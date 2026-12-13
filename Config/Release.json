@@ -2,7 +2,7 @@
   "repository": "geyihan/PaperIsle",
   "branch": "main",
   "architecture": "arm64",
-  "visibility": "PRIVATE",
+  "visibility": "PUBLIC",
   "versionPrefix": "v",
   "sections": ["更新", "修复"],
   "distribution": "适用于 Apple Silicon，最低 macOS {minimum}。本机临时签名，未经 Apple 公证。将应用拖入系统「应用程序」目录，MCP 配置可选。"

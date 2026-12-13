@@ -1,5 +1,6 @@
 """Prepare local release notes, publish via Git and gh, or verify an existing release."""
 import argparse
+from enum import Enum
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +20,10 @@ INSTALL_DIR = Path("/Applications")
 MCP_SERVER = "paperisle"
 GIT_REMOTE = "origin"
 WRITE_ROLES = {"ADMIN", "MAINTAIN", "WRITE"}
+
+
+class ReleaseVisibility(str, Enum):
+    PUBLIC = "PUBLIC"
 
 
 def require(valid, reason):
@@ -73,8 +78,8 @@ def prepare(*, generate=True):
     repo, branch = cfg["repository"], cfg["branch"]
     version, name, exe = info["CFBundleShortVersionString"], info["CFBundleName"], info["CFBundleExecutable"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+", repo) and
-            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", branch) and cfg["visibility"] == "PRIVATE",
-            "仓库、分支或可见性配置无效")
+            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", branch), "仓库或分支配置无效")
+    require(cfg.get("visibility") == ReleaseVisibility.PUBLIC, "发布配置必须指定公开仓库")
     require(re.fullmatch(VERSION, version) and re.fullmatch(r"[1-9][0-9]*", info["CFBundleVersion"])
             and all(re.fullmatch(r"[\w-]+", x) for x in (name, exe, cfg["architecture"], info["PaperIsleMCPExecutable"]))
             and cfg["versionPrefix"] == "v", "版本或应用元数据异常")
@@ -100,7 +105,8 @@ def check_remote(cfg, *, writing):
     require(run("git", "remote", "get-url", "--push", "--all", GIT_REMOTE) == url
             and run("git", "remote", "get-url", GIT_REMOTE) == url, "远端地址与版本配置不一致")
     meta = json.loads(run("gh", "repo", "view", f"{HOST}/{repo}", "--json", "nameWithOwner,visibility,viewerPermission"))
-    require(meta["nameWithOwner"] == repo and meta["visibility"] == cfg["visibility"], "仓库归属或可见性发生变化")
+    require(meta["nameWithOwner"] == repo, "远端仓库归属与版本配置不一致")
+    require(meta["visibility"] == cfg["visibility"], "远端仓库未处于配置要求的公开状态")
     require(not writing or meta["viewerPermission"] in WRITE_ROLES, "当前 GitHub CLI 账户没有仓库写入权限")
 
 
@@ -148,7 +154,7 @@ def publish(cfg, tag, title, notes, files):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--publish", action="store_true", help="推送已提交的版本，创建私有 Release 并核对附件")
+    action.add_argument("--publish", action="store_true", help="推送已提交的版本，在指定公开仓库创建 Release 并核对附件")
     action.add_argument("--verify", action="store_true", help="只读核对已经发布的版本、标签和附件")
     options = parser.parse_args()
     try:

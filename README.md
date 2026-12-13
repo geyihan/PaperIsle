@@ -12,7 +12,7 @@
 
 ![周视图显示两个跟随上级时间的子任务](Documentation/Images/Follow-week.png)
 
-[标签筛选](Documentation/Planner.md#查看全部标签) · [子任务排期](Documentation/Planner.md#查看-omnifocus-子任务) · [更新与修复](CHANGELOG.md)
+[下载 Apple Silicon 版与 MCP 配置](https://github.com/geyihan/PaperIsle/releases/tag/v0.31.2) · [标签筛选](Documentation/Planner.md#查看全部标签) · [子任务排期](Documentation/Planner.md#查看-omnifocus-子任务) · [更新与修复](CHANGELOG.md)
 
 ## 0.31.1 分清同名项目
 
