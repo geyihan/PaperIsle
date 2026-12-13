@@ -4,6 +4,16 @@ import IsleCore
 enum PlanCalendarLayout {
     static let daysPerWeek = PlanPolicy.weekDays
     static let weekPreview = 50
+    enum Outline {
+        static let compactIndent: CGFloat = 12, indent: CGFloat = 20
+        static let compactLevels = 2, levels = 8
+        static let expand = "chevron.right", collapse = "chevron.down"
+        static let expandLabel = "展开", collapseLabel = "收起"
+        static let unscheduled = PlanScope.unscheduled.rawValue
+        static let contextHelp = "随父任务显示，未单独排期，不增加当天的计划数。"
+        static func children(_ count: Int) -> String { "子任务 \(count)" }
+        static func all(_ count: Int) -> String { "查看全部 \(count) 项" }
+    }
     static let titleLines = 3
     static let secondaryLines = 1
     static let monthDayHeight: CGFloat = 62
@@ -80,6 +90,7 @@ struct PlanCalendarView: View {
     let reveal: (PlanItem) -> Void
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
+    @UIState private var collapsed = Set<UUID>()
 
     private typealias Layout = PlanCalendarLayout
     private var plain: Bool { paperStyle == .plain }
@@ -202,12 +213,13 @@ struct PlanCalendarView: View {
     }
 
     private func weekItems(_ day: PlanDay) -> some View {
-        VStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
-            ForEach(day.items.prefix(Layout.weekPreview)) { item in
-                card(item, compact: true)
+        let rows = visibleRows(day)
+        return VStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
+            ForEach(rows.prefix(Layout.weekPreview)) { row in
+                card(row, compact: true)
             }
-            if day.items.count > Layout.weekPreview {
-                Button("查看全部 \(day.items.count) 项") { selectDay(day.date) }
+            if rows.count > Layout.weekPreview {
+                Button(Layout.Outline.all(rows.count)) { selectDay(day.date) }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).font(.callout)
             }
             if !plain {
@@ -305,8 +317,8 @@ struct PlanCalendarView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: .zero) {
-                    ForEach(day.items) { item in
-                        card(item, compact: false)
+                    ForEach(visibleRows(day)) { row in
+                        card(row, compact: false)
                             .padding(.vertical, Layout.columnInset)
                             .overlay(alignment: .bottom) {
                                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
@@ -321,9 +333,49 @@ struct PlanCalendarView: View {
         }
     }
 
-    private func card(_ item: PlanItem, compact: Bool) -> some View {
-        PlanCalendarTaskRow(item: item, today: today, group: group, compact: compact, review: scope == .review,
-                            edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
-                            omniEnabled: omniEnabled, completion: completion)
+    private func visibleRows(_ day: PlanDay) -> [PlanCalendarOutline.Row] {
+        guard omniEnabled else { return PlanCalendarOutline(flat: day.items).rows }
+        return day.outline.visible(collapsed: collapsed)
+    }
+
+    private func card(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {
+        typealias Outline = Layout.Outline
+        let item = row.item
+        let folded = collapsed.contains(row.id)
+        let indent = compact ? Outline.compactIndent : Outline.indent
+        let depth = min(row.depth, compact ? Outline.compactLevels : Outline.levels)
+        let gap = compact ? (plain ? Layout.Plain.taskGap : Layout.taskGap) : Layout.columnInset
+        return VStack(alignment: .leading, spacing: Layout.secondaryInset) {
+            PlanCalendarTaskRow(item: item, today: today, group: group, compact: compact, review: scope == .review,
+                                edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+                                omniEnabled: omniEnabled, completion: completion,
+                                isContext: row.isContext, hasDisclosure: row.childCount > .zero)
+            if row.childCount > .zero {
+                let label = Outline.children(row.childCount)
+                let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label
+                Button {
+                    if folded { collapsed.remove(row.id) } else { collapsed.insert(row.id) }
+                } label: {
+                    HStack(spacing: Layout.secondaryInset) {
+                        Image(systemName: folded ? Outline.expand : Outline.collapse)
+                        Text(label).monospacedDigit()
+                    }
+                    .font(.caption.weight(.medium)).foregroundStyle(Ink.accent)
+                    .frame(minHeight: Layout.statusSize).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(action)
+                .accessibilityLabel(action + Layout.separator + item.title)
+                .padding(.leading, Layout.statusSize + gap)
+            }
+        }
+        .padding(.leading, CGFloat(depth) * indent)
+        .overlay(alignment: .leading) {
+            if depth > .zero {
+                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+                    .padding(.leading, CGFloat(depth - 1) * indent + Layout.secondaryInset)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }

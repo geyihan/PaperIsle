@@ -77,10 +77,11 @@ struct PlanEditor: View {
         static let confirmDetach = "解除任务与文档的本机关联？"
         static let detachNotice = "仅解除本机关联，保留原文和 OmniFocus 任务。若任务中已有回链，仍可打开文档，但无法再定位选区。"
     }
-    private let model: Workspace
+    @ObservedObject private var model: Workspace
     private let original: PlanItem?
     private let canReveal: Bool
     private let write: ((OmniEditTarget) -> Void)?
+    private let navigate: ((PlanItem) -> Void)?
     private let commit: (PlanItem?) -> Void
     @Environment(\.dismiss) private var dismiss
     @UIState private var form: PlanForm
@@ -93,11 +94,13 @@ struct PlanEditor: View {
     @UIState private var query = ""
 
     init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
-         write: ((OmniEditTarget) -> Void)? = nil, commit: @escaping (PlanItem?) -> Void) {
+         write: ((OmniEditTarget) -> Void)? = nil, navigate: ((PlanItem) -> Void)? = nil,
+         commit: @escaping (PlanItem?) -> Void) {
         self.model = model
         self.original = original
         self.canReveal = canReveal
         self.write = write
+        self.navigate = navigate
         self.commit = commit
         _form = State(initialValue: PlanForm(item, choices: model.plans.items))
     }
@@ -168,6 +171,9 @@ struct PlanEditor: View {
                         }
                         Spacer(minLength: MistLayout.gap)
                         Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")
+                    }
+                    if remote, model.omniEnabled, !item.missing, let original {
+                        OmniTaskFamilyView(store: model.plans, item: original, unsaved: unsaved, navigate: navigate)
                     }
                     if !remote && item.status == .done {
                         field("实际完成") {

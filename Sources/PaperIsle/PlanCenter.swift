@@ -72,6 +72,7 @@ enum PlannerLayout {
 private struct PlanRequest: Equatable {
     let version: UUID
     let filter: PlanFilter
+    let omniEnabled: Bool
 }
 
 private enum PlanDialog: Identifiable {
@@ -151,7 +152,7 @@ struct PlanCenter: View {
         _section = State(initialValue: startToday && seed == nil && model.omniEnabled ? .today : .calendar)
     }
 
-    private var request: PlanRequest { PlanRequest(version: store.generation, filter: filter) }
+    private var request: PlanRequest { PlanRequest(version: store.generation, filter: filter, omniEnabled: model.omniEnabled) }
     private var group: PlanGroup { store.preferences.group }
     private var plain: Bool { paperStyle == .plain }
     private var compact: Bool { size.width < Layout.workArea }
@@ -262,7 +263,7 @@ struct PlanCenter: View {
     @ViewBuilder private func sheet(_ active: PlanDialog) -> some View {
         switch active {
         case let .editor(item, old):
-            PlanEditor(model: model, item: item, original: old, write: compose) { saved in
+            PlanEditor(model: model, item: item, original: old, write: compose, navigate: edit) { saved in
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
                 if viewingCalendar && (old == nil || old?.planned != saved.planned) {
@@ -278,7 +279,7 @@ struct PlanCenter: View {
                 } else {
                     feedback = "已保存到本机计划。"
                 }
-            }
+            }.id(item.id)
         case .omni(let draft):
             OmniTaskEditor(model: model, draft: draft) { outcome in
                 dialog = nil
@@ -784,10 +785,11 @@ struct PlanCenter: View {
     private func load(_ input: PlanRequest) async {
         guard store.issue == nil else { return }
         let prefs = store.preferences, items = store.items
+        let catalog = input.omniEnabled ? store.catalog : nil
         var libraries = [UUID: String]()
         for shelf in model.shelves { libraries[shelf.id] = shelf.displayName }
         let work = Task.detached(priority: .userInitiated) {
-            try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries)
+            try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries, catalog: catalog)
         }
         do {
             let output = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })

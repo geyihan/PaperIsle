@@ -1,0 +1,58 @@
+import Foundation
+
+/// A display-only index over the full snapshot. A date filter can omit a
+/// task's relatives, and the local archive can have a different sibling order.
+struct OmniTaskTree: Sendable {
+    private let items: [PlanItem]
+    private var positions = [String: Int]()
+    private var parentPositions = [String: Int]()
+    private var childrenByParent = [String: [PlanItem]]()
+
+    init(catalog: OmniCatalog?, items: [PlanItem], includeCancelled: Bool = true) throws {
+        try Task.checkCancellation()
+        guard let catalog else {
+            self.items = []
+            return
+        }
+        // Validate even hidden branches before following any parent links.
+        try catalog.validate(items: items)
+        self.items = items
+        var identities = Set<UUID>()
+        for (offset, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {
+            try Task.checkCancellation()
+            try item.validate()
+            guard let remote = item.remoteID, identities.insert(item.id).inserted else {
+                throw PlanArchivePolicy.invalidSync
+            }
+            if includeCancelled || item.status.countsAsWork { positions[remote] = offset }
+        }
+
+        for id in catalog.taskIDs {
+            try Task.checkCancellation()
+            guard let child = positions[id] else { continue }
+            // As in Projects, keep active descendants of a hidden cancelled
+            // group under the nearest visible ancestor. Never change the catalog.
+            var parent = catalog.parents[id]
+            while let key = parent, positions[key] == nil { parent = catalog.parents[key] }
+            guard let parent, let offset = positions[parent] else { continue }
+            parentPositions[id] = offset
+            childrenByParent[parent, default: []].append(items[child])
+        }
+    }
+
+    func children(of item: PlanItem) -> [PlanItem] {
+        guard let id = identifier(of: item) else { return [] }
+        return childrenByParent[id] ?? []
+    }
+
+    func parent(of item: PlanItem) -> PlanItem? {
+        guard let id = identifier(of: item), let offset = parentPositions[id] else { return nil }
+        return items[offset]
+    }
+
+    private func identifier(of item: PlanItem) -> String? {
+        guard item.origin == .omniFocus, !item.missing, let id = item.remoteID,
+              let offset = positions[id], items[offset].id == item.id else { return nil }
+        return id
+    }
+}

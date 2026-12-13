@@ -143,6 +143,8 @@ struct PlanCalendarTaskRow: View {
     let reveal: () -> Void
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
+    var isContext = false
+    var hasDisclosure = false
     private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
@@ -208,7 +210,12 @@ struct PlanCalendarTaskRow: View {
     }
 
     @ViewBuilder private var flags: some View {
-        if let marker = mark.marker { Text(marker.rawValue).foregroundStyle(Ink.secondary) }
+        if isContext {
+            Text(Layout.Outline.unscheduled).foregroundStyle(Ink.secondary).help(Layout.Outline.contextHelp)
+        }
+        if let marker = mark.marker, marker != .group || !hasDisclosure {
+            Text(marker.rawValue).foregroundStyle(Ink.secondary)
+        }
         if item.extra { Text("临时").foregroundStyle(Layout.amber) }
         if item.status == .doing && !item.missing {
             Text(item.status.label).foregroundStyle(Layout.running)

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import IsleCore
 
 struct PlanStats: Equatable, Sendable {
@@ -42,8 +43,10 @@ struct PlanDay: Identifiable, Sendable {
     let date: Date
     let items: [PlanItem]
     let stats: PlanStats
+    let outline: PlanCalendarOutline
     var id: Date { date }
-    init(date: Date, items: [PlanItem]) {
+    init(date: Date, items: [PlanItem], outline: PlanCalendarOutline? = nil) {
+        self.outline = outline ?? PlanCalendarOutline(flat: items)
         self.date = date
         self.items = items
         stats = PlanStats(items)
@@ -174,7 +177,7 @@ struct PlanProjection: Sendable {
     let rows: [PlanItem]
 
     static func make(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
-                     libraries: [UUID: String] = [:]) throws -> Self {
+                     libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil) throws -> Self {
         try preferences.validate()
         try PlanPolicy.validateDate(filter.focus)
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
@@ -228,6 +231,13 @@ struct PlanProjection: Sendable {
             return values
         }
 
+        let useHierarchy = catalog?.parents.isEmpty == false && filter.scope != .month &&
+            (filter.source == nil || filter.source == .omniFocus)
+        let hierarchy = useHierarchy
+            ? try OmniTaskTree(catalog: catalog, items: items, includeCancelled: filter.includesCancelled) : nil
+        let showContext = hierarchy != nil && (filter.scope == .day || filter.scope == .week)
+        var context = Set<UUID>()
+
         // No item is expanded into several rows. Multiple selected tags mean OR.
         for item in items where filter.source == nil || item.origin == filter.source {
             try Task.checkCancellation()
@@ -235,12 +245,17 @@ struct PlanProjection: Sendable {
             let inRange = filter.scope == .unscheduled ? planned == nil :
                 planned.map { $0 >= span.start && $0 < span.end } ?? false
             let inView = inRange && (item.status.countsAsWork || filter.includesCancelled)
+            let canNest = showContext && item.origin == .omniFocus && !item.missing && item.planned == nil &&
+                (item.status.countsAsWork || filter.includesCancelled)
             if !inView && preferences.hideEmpty && selected.isEmpty {
+                if canNest { context.insert(item.id) }
                 if inRange { hiddenCancelled += 1 }
                 continue
             }
             let facets = keys(item, count: inView)
-            if inRange && !inView && (selected.isEmpty || !selected.isDisjoint(with: facets)) {
+            let matches = selected.isEmpty || !selected.isDisjoint(with: facets)
+            if canNest && matches { context.insert(item.id) }
+            if inRange && !inView && matches {
                 hiddenCancelled += 1
             }
             if inView { results.append((item, cal.startOfDay(for: planned ?? filter.focus), facets)) }
@@ -256,10 +271,16 @@ struct PlanProjection: Sendable {
         for row in results where selected.isEmpty || !selected.isDisjoint(with: row.keys) {
             byDay[row.day, default: []].append(row.item)
         }
-        let days = filter.dates.map { date in
-            PlanDay(date: date, items: (byDay[date] ?? []).sorted(by: ordered))
+        let days = try filter.dates.map { date in
+            let assigned = (byDay[date] ?? []).sorted(by: ordered)
+            let outline = try hierarchy.map { try PlanCalendarOutline(items: assigned, tree: $0, context: context) }
+            return PlanDay(date: date, items: assigned, outline: outline)
         }
         let all = days.flatMap(\.items)
+        if hierarchy != nil {
+            let displayed = days.reduce(Int.zero) { $0 + $1.outline.rows.count }
+            PlanArchivePolicy.log.debug("Calendar hierarchy built, assigned=\(all.count), displayed=\(displayed)")
+        }
         let buckets = choices.values.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }
             if a.pinned && b.pinned { return (pins[a.id] ?? .max) < (pins[b.id] ?? .max) }
