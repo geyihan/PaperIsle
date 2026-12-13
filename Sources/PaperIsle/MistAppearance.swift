@@ -24,9 +24,10 @@ struct MistAppearance: Equatable, Codable {
         }
     }
 
-    private enum CodingKeys: CodingKey { case tone, glass, style, outline, documentTheme }
+    private enum CodingKeys: CodingKey { case tone, glass, style, outline, documentTheme, projectDisplay }
     var style = PaperStyle.mist
     var documentTheme = DocumentTheme.standard
+    var projectDisplay = PlanProjectDisplay.automatic
     var outline = true
     static var firstRun: Self {
         var value = Self()
@@ -51,6 +52,13 @@ struct MistAppearance: Equatable, Codable {
             if let theme = try? fields.decode(DocumentTheme.self, forKey: .documentTheme) { documentTheme = theme }
             else { Desktop.log.warning("Invalid document theme, following the interface") }
         }
+        if fields.contains(.projectDisplay) {
+            if let mode = try? fields.decode(PlanProjectDisplay.self, forKey: .projectDisplay) {
+                projectDisplay = mode
+            } else {
+                Desktop.log.warning("Unknown project display, using automatic project paths")
+            }
+        }
         if fields.contains(.outline) {
             if let value = try? fields.decode(Bool.self, forKey: .outline) { outline = value }
             else { Desktop.log.warning("Invalid reading outline preference, using automatic layout") }
@@ -71,8 +79,12 @@ extension Workspace {
         get { local.appearance ?? MistAppearance() }
         set {
             guard newValue != appearance else { return }
+            let displayChanged = appearance.projectDisplay != newValue.projectDisplay
             update { $0.appearance = newValue }
             if local.appearance == newValue {
+                if displayChanged {
+                    PlanArchivePolicy.log.info("Project display saved, mode=\(newValue.projectDisplay.rawValue, privacy: .public)")
+                }
                 Desktop.log.info("Appearance saved style=\(newValue.style.rawValue, privacy: .public) documentTheme=\(newValue.documentTheme.rawValue, privacy: .public) outline=\(newValue.outline) tone=\(newValue.tone.rawValue, privacy: .public) glass=\(newValue.glass)")
             }
         }

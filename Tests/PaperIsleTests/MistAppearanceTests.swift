@@ -17,6 +17,26 @@ struct MistAppearanceTests {
         return try LocalState.read(from: url)
     }
 
+    @Test("项目显示独立于主题，旧设置或异常值回退自动，保留其他偏好")
+    func planProjectDisplay() throws {
+        var appearance = MistAppearance.firstRun
+        appearance.documentTheme = .cherry
+        for mode in PlanProjectDisplay.allCases {
+            appearance.projectDisplay = mode
+            let loaded = try roundTrip(LocalState(appearance: appearance))
+            #expect(loaded.appearance == appearance)
+        }
+        appearance.projectDisplay = .automatic
+        let legacy: [String: Any] = ["documentTheme": "cherry", "style": "plain"]
+        #expect(try roundTrip(LocalState(), appearance: legacy).appearance == appearance)
+        let invalid: [Any] = ["", "future", -1, ["full"], NSNull(), String(repeating: "x", count: 8192)]
+        for value in invalid {
+            var fields = legacy
+            fields["projectDisplay"] = value
+            #expect(try roundTrip(LocalState(), appearance: fields).appearance == appearance)
+        }
+    }
+
     @Test("文档主题在本机独立保存，旧版与无效值沿用原有界面风格")
     func documentThemes() throws {
         var original = MistAppearance.firstRun

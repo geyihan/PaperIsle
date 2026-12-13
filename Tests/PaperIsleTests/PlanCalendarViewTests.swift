@@ -194,7 +194,7 @@ struct PlanCalendarViewTests {
         #expect(mark.category(.tag) == "二级标签 +1")
         #expect(mark.path(.tag) == "父标签 › 二级标签、第二个标签")
         #expect(mark.path(.project) == "文件夹 › 项目")
-        #expect(mark.category(.project) == "项目")
+        #expect(mark.category(.project) == "文件夹 › 项目")
         #expect(mark.category(.library) == Fixture.library)
         #expect(mark.canToggle && mark.canReveal)
     }

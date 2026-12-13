@@ -119,7 +119,8 @@ struct PlanProjectionTests {
             #expect(page.selected == filter.selected && page.rows.isEmpty && page.count == 1)
             #expect(page.hiddenCancelled == 1 && !page.stats.hasReportRows)
             let empty = try #require(page.buckets.first { $0.id == identity })
-            #expect(empty.count == .zero && empty.label == dev.name)
+            let expected = group == .project ? dev.fullName : dev.name
+            #expect(empty.count == .zero && empty.label == expected)
             #expect(throws: Problem.self) { try PlanReport.make(page: page, filter: filter, group: group) }
             let removed = try PlanProjection.make(items: [other], preferences: prefs, filter: filter)
             #expect(removed.selected == filter.selected && removed.rows.isEmpty)

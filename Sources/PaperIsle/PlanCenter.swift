@@ -16,6 +16,9 @@ enum PlannerLayout {
     static let periodScale = 0.85
     static let filterWidth: CGFloat = 100
     static let pillLabelWidth: CGFloat = 62
+    static let projectLabelWidth: CGFloat = 275
+    static let projectDisplayHelp = "更改筛选和任务上的项目名称，保留当前选择。自动模式在重名时补充上级路径。"
+    static let unionHint = " · 多选取并集"
     static let compactLabelLength = 5
     static let editorHeight: CGFloat = 504
     static let fieldWidth: CGFloat = 72
@@ -73,6 +76,7 @@ private struct PlanRequest: Equatable {
     let version: UUID
     let filter: PlanFilter
     let omniEnabled: Bool
+    let projectDisplay: PlanProjectDisplay
 }
 
 private enum PlanDialog: Identifiable {
@@ -152,7 +156,10 @@ struct PlanCenter: View {
         _section = State(initialValue: startToday && seed == nil && model.omniEnabled ? .today : .calendar)
     }
 
-    private var request: PlanRequest { PlanRequest(version: store.generation, filter: filter, omniEnabled: model.omniEnabled) }
+    private var request: PlanRequest {
+        PlanRequest(version: store.generation, filter: filter, omniEnabled: model.omniEnabled,
+                    projectDisplay: model.appearance.projectDisplay)
+    }
     private var group: PlanGroup { store.preferences.group }
     private var plain: Bool { paperStyle == .plain }
     private var compact: Bool { size.width < Layout.workArea }
@@ -448,7 +455,7 @@ struct PlanCenter: View {
             }
             TimelineView(.everyMinute) { time in
                 PlanCalendarView(scope: filter.scope, days: page.days, focus: filter.focus, today: time.date,
-                                 group: group, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
+                                 group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
                                  omniEnabled: model.omniEnabled, completion: completion)
             }
         }
@@ -457,12 +464,12 @@ struct PlanCenter: View {
 
     private func filters(_ page: PlanProjection) -> some View {
         let limit = size.width >= Layout.workArea ? Layout.previewLimit : Layout.previewLimit - 2
-        let visible = page.buckets.prefix(limit)
-        let others = page.selected.subtracting(visible.map(\.id))
-        return HStack(spacing: plain ? Layout.Plain.filterSpacing : MistLayout.gap) {
+        let spacing = plain ? Layout.Plain.filterSpacing : MistLayout.gap
+        return HStack(spacing: spacing) {
             Menu {
                 ForEach(PlanGroup.allCases) { option in
                     Button {
+                        guard option != group else { return }
                         perform {
                             var next = store.preferences
                             next.group = option
@@ -476,16 +483,25 @@ struct PlanCenter: View {
                 }
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
             pill("全部", page.count, selected: page.selected.isEmpty) { filter.selected.removeAll() }
-            ForEach(visible) { choice in
-                pill(choice.label, choice.count, selected: page.selected.contains(choice.id), pin: choice.pinned) {
-                    if filter.selected.remove(choice.id) == nil { filter.selected.insert(choice.id) }
-                }.help(choice.path + " · 多选取并集")
+            if group == .project {
+                // Measure actual names and counts before deciding how many can fit.
+                // Keep "More" available even on narrow windows with long paths.
+                if !page.buckets.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        ForEach((1...min(page.buckets.count, Layout.previewLimit)).reversed(), id: \.self) { count in
+                            HStack(spacing: spacing) { choices(page, limit: count) }
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Spacer(minLength: .zero)
+                }
+                projectDisplayMenu
+            } else {
+                choices(page, limit: limit)
+                Spacer(minLength: .zero)
             }
-            if page.buckets.count > limit {
-                Button(others.isEmpty ? "更多…" : "更多 · \(others.count)") { dialog = .groups(page.buckets) }
-                    .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain).fixedSize()
-            }
-            Spacer(minLength: .zero)
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
             Menu {
                 Button("全部来源") { filter.source = nil; filter.selected.removeAll() }
@@ -500,14 +516,49 @@ struct PlanCenter: View {
         .frame(height: Layout.stripHeight)
     }
 
+    private var projectDisplayMenu: some View {
+        Menu {
+            Picker(PlanProjectDisplay.label, selection: $model.appearance.projectDisplay) {
+                ForEach(PlanProjectDisplay.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }.pickerStyle(.inline)
+        } label: {
+            Text(PlanProjectDisplay.label)
+        }
+        .planMenu(plain: plain)
+        .help(Layout.projectDisplayHelp)
+        .accessibilityValue(model.appearance.projectDisplay.title)
+    }
+
+    @ViewBuilder private func choices(_ page: PlanProjection, limit: Int) -> some View {
+        let visible = page.buckets.prefix(limit)
+        ForEach(visible) { choice in
+            pill(choice.label, choice.count, selected: page.selected.contains(choice.id), pin: choice.pinned,
+                 project: group == .project) {
+                if filter.selected.remove(choice.id) == nil { filter.selected.insert(choice.id) }
+            }
+            .help(choice.displayPath + Layout.unionHint)
+            .accessibilityLabel(Text(verbatim: choice.displayPath))
+            .accessibilityValue(Text(String(choice.count)))
+        }
+        if page.buckets.count > limit {
+            let others = page.selected.subtracting(visible.map(\.id))
+            Button(others.isEmpty ? "更多…" : "更多 · \(others.count)") { dialog = .groups(page.buckets) }
+                .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain).fixedSize()
+        }
+    }
+
     private func pill(_ label: String, _ count: Int, selected: Bool, pin: Bool = false,
-                      action: @escaping () -> Void) -> some View {
+                      project: Bool = false, action: @escaping () -> Void) -> some View {
+        let width = project ? Layout.projectLabelWidth : (label.count > Layout.compactLabelLength ? Layout.pillLabelWidth : nil)
         let active = plain ? Ink.primary : Ink.accent
         return Button(action: action) {
             HStack(spacing: MistLayout.verticalInset) {
                 if pin { Image(systemName: "pin.fill").font(.caption2) }
                 Text(verbatim: label).lineLimit(1)
-                    .frame(maxWidth: label.count > Layout.compactLabelLength ? Layout.pillLabelWidth : nil)
+                    .truncationMode(project ? .middle : .tail)
+                    .frame(maxWidth: width)
                 Text("\(count)").font(.caption.monospacedDigit()).fixedSize()
                     .foregroundStyle(plain ? (selected ? Ink.sheet.opacity(Layout.Plain.countTint) : Ink.secondary)
                                            : (selected ? Ink.sheet : Ink.primary))
@@ -789,7 +840,8 @@ struct PlanCenter: View {
         var libraries = [UUID: String]()
         for shelf in model.shelves { libraries[shelf.id] = shelf.displayName }
         let work = Task.detached(priority: .userInitiated) {
-            try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries, catalog: catalog)
+            try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries, catalog: catalog,
+                                    projectDisplay: input.projectDisplay)
         }
         do {
             let output = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })

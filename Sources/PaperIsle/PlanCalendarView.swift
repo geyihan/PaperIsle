@@ -16,6 +16,7 @@ enum PlanCalendarLayout {
     }
     static let titleLines = 3
     static let secondaryLines = 1
+    static let projectLines = 2
     static let monthDayHeight: CGFloat = 62
     static let monthBarHeight: CGFloat = 30
     static let dayNumber: CGFloat = 23
@@ -83,6 +84,7 @@ struct PlanCalendarView: View {
     let focus: Date
     let today: Date
     let group: PlanGroup
+    var projectLabels = PlanProjectLabels()
     let selectDay: (Date) -> Void
     let add: (Date?) -> Void
     let edit: (PlanItem) -> Void
@@ -346,7 +348,7 @@ struct PlanCalendarView: View {
         let depth = min(row.depth, compact ? Outline.compactLevels : Outline.levels)
         let gap = compact ? (plain ? Layout.Plain.taskGap : Layout.taskGap) : Layout.columnInset
         return VStack(alignment: .leading, spacing: Layout.secondaryInset) {
-            PlanCalendarTaskRow(item: item, today: today, group: group, compact: compact, review: scope == .review,
+            PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
                                 edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
                                 isContext: row.isContext, hasDisclosure: row.childCount > .zero)

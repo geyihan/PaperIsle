@@ -129,6 +129,9 @@ struct PlanBucket: Identifiable, Sendable {
     let path: String
     var count: Int
     var pinned = false
+    // The chooser can distinguish identical paths without changing report text.
+    var pathHint: String?
+    var displayPath: String { pathHint ?? path }
 }
 
 /// A collapsed top-level tag represents a union of its descendants. IDs of
@@ -167,6 +170,7 @@ struct PlanProjection: Sendable {
     static let unassigned = ".none"
     let days: [PlanDay]
     let buckets: [PlanBucket]
+    let projectLabels: PlanProjectLabels
     let stats: PlanStats
     let count: Int
     /// Number that the current selection can reveal, counting each task once.
@@ -177,7 +181,8 @@ struct PlanProjection: Sendable {
     let rows: [PlanItem]
 
     static func make(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
-                     libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil) throws -> Self {
+                     libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
+                     projectDisplay: PlanProjectDisplay = .automatic) throws -> Self {
         try preferences.validate()
         try PlanPolicy.validateDate(filter.focus)
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
@@ -190,6 +195,21 @@ struct PlanProjection: Sendable {
         let cal = PlanPolicy.calendar
         let span = filter.interval
         let grouping = preferences.group
+        let projectLabels: PlanProjectLabels
+        var projects = [String: PlanFacet]()
+        if grouping == .project {
+            // Use the same project set across dates, including unscheduled children.
+            // A stale copy of a moved project must not replace its current path.
+            for item in items {
+                try Task.checkCancellation()
+                if let project = item.project, !item.missing || projects[project.id] == nil {
+                    projects[project.id] = project
+                }
+            }
+            projectLabels = try PlanProjectLabels(projects: Array(projects.values), display: projectDisplay)
+        } else {
+            projectLabels = PlanProjectLabels()
+        }
         // A visibility change, a different week or a refresh must never convert a
         // selection into "All". Explicitly hiding a tag still removes its shortcut.
         let selected = grouping == .tag ? filter.selected.subtracting(preferences.hidden) : filter.selected
@@ -214,8 +234,9 @@ struct PlanProjection: Sendable {
                     insert(.init(id: id.uuidString, label: name, path: name, count: .zero))
                 } else { insert(unassigned) }
             case .project:
-                if let project = item.project {
-                    insert(.init(id: project.id, label: project.name, path: project.fullName, count: .zero))
+                if let id = item.project?.id, let project = projects[id] {
+                    insert(choices[project.id] ?? .init(id: project.id, label: projectLabels.label(for: project),
+                        path: project.fullName, count: .zero, pathHint: projectLabels.fullLabel(for: project)))
                 } else { insert(unassigned) }
             case .tag:
                 if item.tags.isEmpty { insert(unassigned) }
@@ -288,7 +309,7 @@ struct PlanProjection: Sendable {
             let result = a.path.localizedStandardCompare(b.path)
             return result == .orderedSame ? a.id < b.id : result == .orderedAscending
         }
-        return Self(days: days, buckets: buckets, stats: PlanStats(all), count: results.count,
+        return Self(days: days, buckets: buckets, projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
                     hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all)
     }

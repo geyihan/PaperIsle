@@ -82,7 +82,7 @@ struct PlanGroupChooser: View {
     var body: some View {
         let valid = PlanChoiceLayout.valid(query)
         let term = valid ? query.clean : ""
-        let matches = term.isEmpty ? buckets : buckets.filter { $0.path.localizedCaseInsensitiveContains(term) }
+        let matches = term.isEmpty ? buckets : buckets.filter { $0.displayPath.localizedCaseInsensitiveContains(term) }
         VStack(spacing: .zero) {
             VStack(alignment: .leading, spacing: PlannerLayout.gap) {
                 HStack {
@@ -128,7 +128,7 @@ struct PlanGroupChooser: View {
                 if bucket.pinned {
                     Image(systemName: "pin.fill").foregroundStyle(Ink.accent).accessibilityLabel("已置顶")
                 }
-                Text(verbatim: bucket.path).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: bucket.displayPath).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Text("\(bucket.count) 项").font(.callout.monospacedDigit()).foregroundStyle(Ink.secondary)
             }.contentShape(Rectangle())
@@ -137,7 +137,7 @@ struct PlanGroupChooser: View {
         .padding(.horizontal, MistLayout.interval)
         .frame(height: PlanChoiceLayout.rowHeight)
         .background(chosen ? Ink.selected : .clear, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-        .help(bucket.path)
+        .help(bucket.displayPath)
     }
 }
 

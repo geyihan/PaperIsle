@@ -52,20 +52,20 @@ struct PlanCalendarMark {
         return "在 OmniFocus 中打开"
     }
 
-    func category(_ group: PlanGroup) -> String? {
+    func category(_ group: PlanGroup, projectLabels: PlanProjectLabels = .init()) -> String? {
         switch group {
         case .tag:
             guard let first = item.tags.first else { return nil }
             return item.tags.count > 1 ? "\(first.name) +\(item.tags.count - 1)" : first.name
-        case .project: return item.project?.name
+        case .project: return item.project.map { projectLabels.label(for: $0) }
         case .library: return item.libraryName
         }
     }
 
-    func path(_ group: PlanGroup) -> String {
+    func path(_ group: PlanGroup, projectLabels: PlanProjectLabels = .init()) -> String {
         switch group {
         case .tag: return item.tags.map(\.fullName).joined(separator: "、")
-        case .project: return item.project?.fullName ?? group.unassigned
+        case .project: return item.project.map { projectLabels.fullLabel(for: $0) } ?? group.unassigned
         case .library: return item.libraryName ?? group.unassigned
         }
     }
@@ -136,6 +136,7 @@ struct PlanCalendarTaskRow: View {
     let item: PlanItem
     let today: Date
     let group: PlanGroup
+    var projectLabels = PlanProjectLabels()
     let compact: Bool
     let review: Bool
     let edit: () -> Void
@@ -173,7 +174,7 @@ struct PlanCalendarTaskRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovered = $0 }
-            .help(item.title + Layout.separator + item.origin.label)
+            .help(rowHelp)
             if !compact {
                 if let due = item.due {
                     Text(due.formatted(TaskPanelLayout.date) + " 截止")
@@ -193,19 +194,27 @@ struct PlanCalendarTaskRow: View {
         }
     }
 
+    private var rowHelp: String {
+        var parts = [item.title, item.origin.label]
+        if group == .project, item.project != nil { parts.append(mark.path(group, projectLabels: projectLabels)) }
+        return parts.joined(separator: Layout.separator)
+    }
+
     private var titleTone: Color {
         item.status == .done || item.status == .cancelled ? Ink.secondary : Ink.primary
     }
 
     @ViewBuilder private var category: some View {
-        if let name = mark.category(group) {
+        if let name = mark.category(group, projectLabels: projectLabels) {
+            let path = mark.path(group, projectLabels: projectLabels)
             Text(verbatim: name).foregroundStyle(Ink.accent)
-                .lineLimit(Layout.secondaryLines)
+                .lineLimit(compact && group == .project ? Layout.projectLines : Layout.secondaryLines)
+                .truncationMode(group == .project ? .middle : .tail)
                 .padding(.horizontal, Layout.secondaryInset)
                 .padding(.vertical, MistLayout.separator)
                 .background(plain ? Ink.selected.opacity(Layout.Plain.tagTint) : Ink.selected,
                             in: RoundedRectangle(cornerRadius: Layout.secondaryInset))
-                .help(mark.path(group))
+                .help(path).accessibilityLabel(Text(verbatim: path))
         }
     }
 
