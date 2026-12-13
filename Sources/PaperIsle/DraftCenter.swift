@@ -153,7 +153,8 @@ struct DraftCenter: View {
                 Text(DraftLayout.attachmentWarning).font(.callout).foregroundStyle(Ink.accent)
             }
             Divider()
-            WritingPreview(text: item.body, live: false).frame(maxWidth: .infinity, maxHeight: .infinity)
+            WritingPreview(text: item.body, live: false, theme: model.appearance.documentTheme, serif: model.serif)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack {
                 Button("复制正文") { FilePanels.copy(item.body) }.disabled(item.body.isEmpty)
                 Spacer()

@@ -17,6 +17,7 @@ struct ReadingFormat: Equatable {
     let dark: Bool
     var style: PaperStyle = .mist
     var hasActions = false
+    var theme: DocumentTheme = .standard
     private var plain: Bool { style == .plain }
     var measure: CGFloat { plain ? PaperReading.lineWidth : Desktop.lineWidth }
     private var points: CGFloat { CGFloat(size.rawValue) }
@@ -31,7 +32,7 @@ struct ReadingFormat: Equatable {
     func sharesTypesetting(with previous: Self?) -> Bool {
         guard let previous else { return false }
         return size == previous.size && serif == previous.serif && focus == previous.focus &&
-            style == previous.style && hasActions == previous.hasActions
+            style == previous.style && hasActions == previous.hasActions && theme == previous.theme
     }
 
     private func type(_ size: CGFloat, strong: Bool = false) -> NSFont {
@@ -41,7 +42,12 @@ struct ReadingFormat: Equatable {
         return .systemFont(ofSize: size, weight: strong ? .semibold : .regular)
     }
 
-    private func attributes(_ style: ReadingPage.Style) -> [NSAttributedString.Key: Any] {
+    private struct StyleKey: Hashable {
+        let style: ReadingPage.Style
+        let depth: Int?
+    }
+
+    private func attributes(_ style: ReadingPage.Style, depth: Int?, palette: DocumentPalette?) -> [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = points * (focus ? Layout.readingLineSpacing : Layout.lineSpacing)
         paragraph.paragraphSpacingBefore = 11
@@ -92,18 +98,79 @@ struct ReadingFormat: Equatable {
         if focus, style == .title { attrs[.kern] = plain ? PaperReading.titleTracking : Layout.titleTracking }
         if style == .code { attrs[.backgroundColor] = Ink.native(Ink.sidebar, style: self.style) }
         if style == .quote { attrs[.backgroundColor] = Ink.native(Ink.selected, style: self.style).withAlphaComponent(0.48) }
+        if let palette {
+            let level = depth ?? DocumentMetrics.firstHeading
+            let decoration = palette.decoration(level)
+            let ink: NSColor
+            switch style {
+            case .title, .heading:
+                font = palette.headingFont(size: points, depth: level, serif: serif)
+                ink = decoration == .banner ? .white : palette.heading
+                paragraph.alignment = palette.centersHeading(level) ? .center : .left
+                if style == .heading {
+                    paragraph.paragraphSpacingBefore = DocumentMetrics.headingGap
+                    paragraph.paragraphSpacing = DocumentMetrics.gap
+                    paragraph.lineSpacing = DocumentMetrics.gap
+                    if decoration == .stripe || decoration == .banner {
+                        paragraph.headIndent = DocumentMetrics.inset
+                        paragraph.firstLineHeadIndent = paragraph.headIndent
+                        paragraph.tailIndent = -DocumentMetrics.inset
+                    }
+                }
+            case .body, .excerpt, .quote, .code:
+                ink = style == .code ? palette.code : (style == .quote ? palette.quote : palette.body)
+                if style != .code {
+                    font = palette.font(size: points, strong: false, serif: serif)
+                    paragraph.lineSpacing = points * palette.lineFactor
+                }
+                if style == .quote || style == .code {
+                    // ReadingBodyView paints the entire block, including wrapped lines.
+                    attrs[.backgroundColor] = nil
+                    paragraph.headIndent = DocumentMetrics.inset
+                    paragraph.firstLineHeadIndent = paragraph.headIndent
+                    paragraph.tailIndent = -DocumentMetrics.inset
+                    paragraph.paragraphSpacingBefore = DocumentMetrics.blockGap
+                    paragraph.paragraphSpacing = .zero
+                }
+            case .info: ink = palette.secondary
+            case .reference, .action, .locator, .citation: ink = palette.link
+            }
+            attrs[.foregroundColor] = ink
+            attrs[.font] = font
+        }
         return attrs
     }
 
     func render(_ page: ReadingPage) -> NSAttributedString {
         let text = NSMutableAttributedString(string: page.text)
-        var cache = [ReadingPage.Style: [NSAttributedString.Key: Any]]()
+        let palette = theme.palette
+        let characters = text.mutableString
+        var cache = [StyleKey: [NSAttributedString.Key: Any]]()
+        var continuations = [ReadingPage.Style: NSParagraphStyle]()
         text.beginEditing()
         for (index, run) in page.runs.enumerated() {
-            let base = cache[run.style] ?? attributes(run.style)
-            cache[run.style] = base
+            let key = StyleKey(style: run.style, depth: palette == nil ? nil : run.depth)
+            let base = cache[key] ?? attributes(run.style, depth: key.depth, palette: palette)
+            cache[key] = base
             let range = NSRange(location: run.range.location, length: run.range.length + ReadingPolicy.separator.utf16.count)
             text.setAttributes(base, range: range)
+            // A fenced block or quote can contain multiple TextKit paragraphs.
+            // Its outer margin belongs only to the first line.
+            if palette != nil, run.style == .code || run.style == .quote {
+                let firstBreak = characters.range(of: ReadingPolicy.separator, options: .literal, range: run.range)
+                if firstBreak.location != NSNotFound {
+                    if continuations[run.style] == nil,
+                       let paragraph = (base[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
+                        paragraph.paragraphSpacingBefore = .zero
+                        continuations[run.style] = paragraph
+                    }
+                    if let continuation = continuations[run.style] {
+                        let start = NSMaxRange(firstBreak)
+                        text.addAttribute(.paragraphStyle, value: continuation,
+                                          range: NSRange(location: start, length: NSMaxRange(range) - start))
+                    }
+                }
+            }
             if run.link != nil {
                 text.addAttribute(.link, value: "\(ReadingPolicy.linkScheme)://item/\(index)", range: run.range)
             }
@@ -116,6 +183,14 @@ struct ReadingFormat: Equatable {
                 let portion = NSRange(location: position, length: length)
                 var face = base[.font] as? NSFont ?? type(points)
                 if intent.contains(.code) { face = code }
+                if let palette {
+                    if intent.contains(.code) {
+                        text.addAttributes([.foregroundColor: palette.inlineCode, .backgroundColor: palette.inlineBackground],
+                                           range: portion)
+                    } else if run.style != .heading, intent.contains(.stronglyEmphasized) || intent.contains(.emphasized) {
+                        text.addAttribute(.foregroundColor, value: palette.emphasis, range: portion)
+                    }
+                }
                 if intent.contains(.stronglyEmphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .boldFontMask) }
                 if intent.contains(.emphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
                 if intent.contains(.strikethrough) { text.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: portion) }
@@ -123,10 +198,14 @@ struct ReadingFormat: Equatable {
             }
         }
         for (index, item) in page.documentLinks.enumerated() {
-            text.addAttributes([
-                .link: "\(ReadingPolicy.linkScheme)://document/\(index)",
-                .foregroundColor: Ink.native(Ink.accent, style: style)
-            ], range: item.range)
+            let name = "\(ReadingPolicy.linkScheme)://document/\(index)"
+            var ink = palette?.link ?? Ink.native(Ink.accent, style: style)
+            if palette != nil {
+                // A link inside a gradient heading needs the same contrast as the heading.
+                if let depth = item.headingDepth, palette?.decoration(depth) == .banner { ink = .white }
+                text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: item.range)
+            }
+            text.addAttributes([.link: name, .foregroundColor: ink], range: item.range)
         }
         text.endEditing()
         return text
@@ -139,9 +218,11 @@ enum ReadingHighlight {
     private static let clipped = NSColor.systemTeal.withAlphaComponent(0.14)
     private static let match = NSColor.systemYellow.withAlphaComponent(0.18)
     static func apply(to manager: NSLayoutManager, marked: [NSRange], matches: [NSRange], current: NSRange?,
-                      style: PaperStyle = .mist) {
+                      style: PaperStyle = .mist, theme: DocumentTheme = .standard) {
+        let palette = theme.palette
         let active: [NSAttributedString.Key: Any] = [
-            .foregroundColor: Ink.native(Ink.accent, style: style), .backgroundColor: Ink.native(Ink.selected, style: style)
+            .foregroundColor: palette?.selectionText ?? Ink.native(Ink.accent, style: style),
+            .backgroundColor: palette?.selection ?? Ink.native(Ink.selected, style: style)
         ]
         guard let length = manager.textStorage?.length, length > .zero else { return }
         func valid(_ range: NSRange) -> Bool {
@@ -180,12 +261,14 @@ final class PageScrollView: NSScrollView {
 @MainActor
 final class ReadingBodyView: NSTextView {
     private var dividers = [CGFloat]()
+    private var decorations: ReadingDecorations?
     private let edgeColor = Ink.native(Ink.edge, style: .plain)
 
     func setDividers(page: ReadingPage, format: ReadingFormat) {
         dividers.removeAll(keepingCapacity: true)
         defer { needsDisplay = true }
-        guard format.style == .plain, format.focus, let manager = layoutManager,
+        decorations = ReadingDecorations(page: page, palette: format.theme.palette, view: self)
+        guard decorations == nil, format.style == .plain, format.focus, let manager = layoutManager,
               let storage = manager.textStorage, let title = page.runs.first(where: { $0.style == .title }) else { return }
         let firstBody = NSMaxRange(title.range) + ReadingPolicy.separator.utf16.count
         for run in page.runs where run.style == .heading && run.range.location > firstBody &&
@@ -199,6 +282,7 @@ final class ReadingBodyView: NSTextView {
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        decorations?.draw(in: rect)
         guard !dividers.isEmpty, let container = textContainer else { return }
         edgeColor.setFill()
         for y in dividers where y + PaperReading.ruleThickness >= rect.minY {
@@ -237,7 +321,6 @@ struct ReadingText: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.lineFragmentPadding = 0
         view.drawsBackground = false
-        view.linkTextAttributes = [.cursor: NSCursor.pointingHand, .underlineStyle: 0]
         view.delegate = context.coordinator
         scroll.documentView = view
         context.coordinator.attach(scroll, view)
@@ -257,6 +340,7 @@ struct ReadingText: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         private weak var scroll: PageScrollView?
         private weak var view: NSTextView?
+        private var canvas: DocumentCanvas?
         private weak var session: ReadingSession?
         private var format: ReadingFormat?
         private var pageID: UUID?
@@ -281,6 +365,7 @@ struct ReadingText: NSViewRepresentable {
         func attach(_ scroll: PageScrollView, _ view: NSTextView) {
             self.scroll = scroll
             self.view = view
+            canvas = DocumentCanvas(view)
             scroll.contentView.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(didScroll),
                 name: NSView.boundsDidChangeNotification, object: scroll.contentView)
@@ -364,6 +449,12 @@ struct ReadingText: NSViewRepresentable {
             let pageChanged = pageID != session.page.id
             if pageChanged || !format.sharesTypesetting(with: self.format) {
                 positioning = true
+                if self.format?.theme != format.theme {
+                    let colors = format.theme.palette
+                    canvas?.apply(colors, to: view)
+                    view.linkTextAttributes = [.cursor: NSCursor.pointingHand,
+                                               .underlineStyle: colors == nil ? NSUnderlineStyle().rawValue : NSUnderlineStyle.single.rawValue]
+                }
                 self.format = format
                 self.pageID = session.page.id
                 self.highlightsID = nil
@@ -397,7 +488,7 @@ struct ReadingText: NSViewRepresentable {
                 selectedRange = session.visibleTarget
                 marked = session.markedText
                 ReadingHighlight.apply(to: manager, marked: marked, matches: session.matches.ranges, current: selectedRange,
-                                       style: format.style)
+                                       style: format.style, theme: format.theme)
             }
             if jumpID != session.jump.id {
                 jumpID = session.jump.id

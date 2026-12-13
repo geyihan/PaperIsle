@@ -39,8 +39,19 @@
 | 0.29.0 | [MCP 文件夹级只读授权](MCP.md#文件夹级只读授权) | 每库可限定多个目录，保存前可见目标授权，六工具只读选定内容 | 120 组 834 项通过。验证跨库同标识、同名根、实时缩小范围和移动后拒绝旧请求 |
 | 0.30.0 | [AI 多文档专题整理与原文引用](Topic.md) | 输入可核对，每条要点有出处，全部入选文档被引用，输出前拒绝过期结果 | 125 组 860 项通过。隔离库与模拟 CLI 验证请求、六条原文、浅色和深色窗口、草稿与原文回读 |
 | 0.30.1 | [OmniFocus 子任务](Planner.md#查看-omnifocus-子任务) | 有排期父任务下能看到未排期子孙，详情可逐层切换，原排期与报告不变 | 127 组 877 项通过。原生窗口验证两级折叠、上下级往返及未保存保护 |
+| 0.31.0 | [文档主题](Appearance.md#文档主题) | 固定明暗与窗口独立，编辑保留原文，阅读保留选区、位置和链接 | 130 组 888 项通过。原生窗口验证五套主题、切回默认、窄窗口和分栏 |
 
 已完成本机计划中心与首个内置任务适配器，新增跨设备共享仍暂缓。已有发布、订阅和挂载保持兼容。`Deferred/` 只保留早期草稿，正式服务在 `Sources/IsleMCP/`。各版本保留独立应用与镜像。
+
+## 0.31.0 原生文档主题
+
+[主题配置](../Sources/PaperIsle/DocumentTheme.swift)集中管理颜色、标题层级、字号比例、装饰和字体回退。本机外观的 `documentTheme` 字段仅接受预设枚举，缺失或无效时取 `standard`。文档主题与窗口风格、系统明暗分开，沿用本机偏好写入流程，日志只记录选项或异常类别。相比载入外部样式表，这种实现可以继续使用 TextKit 的选区和定位，但新增主题需随应用更新。
+
+[阅读器](../Sources/PaperIsle/ReadingText.swift)按段落类型和标题深度缓存排版，切换主题时复用选区与 UTF-16 阅读位置。[装饰](../Sources/PaperIsle/ReadingDecorations.swift)按布局后首尾字形绘制，避免将标题线条或引用栏写进正文。多行代码与引用只在块首添加段前距。查找使用临时属性，保留链接目标与摘录范围。
+
+[编辑区](../Sources/PaperIsle/MarkdownComposer.swift)原位切换文本、光标与选区配色，输入法标记结束前暂缓应用。[预览](../Sources/PaperIsle/ThemedWritingBlock.swift)复用现有 Markdown 解析和链接限制。知识库、导出、计划归档和 MCP 无格式变更。
+
+[配置测试](../Tests/PaperIsleTests/DocumentThemeTests.swift)、[本机设置测试](../Tests/PaperIsleTests/MistAppearanceTests.swift)、[阅读测试](../Tests/PaperIsleTests/ReadingDocumentThemeTests.swift)和[编辑测试](../Tests/PaperIsleTests/EditorThemeTests.swift)覆盖色彩对比、异常值回退、跨级标题、换行、链接、查找、撤销与输入法标记。隔离知识库验证同一长文中途换色、窗口明暗与纸张相反、分栏预览、选区及设置回读。
 
 ## 0.30.1 OmniFocus 子任务显示
 

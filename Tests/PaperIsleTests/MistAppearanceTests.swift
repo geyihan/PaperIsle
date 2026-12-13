@@ -17,6 +17,29 @@ struct MistAppearanceTests {
         return try LocalState.read(from: url)
     }
 
+    @Test("文档主题在本机独立保存，旧版与无效值沿用原有界面风格")
+    func documentThemes() throws {
+        var original = MistAppearance.firstRun
+        original.tone = .dark
+        original.outline = false
+        for theme in DocumentTheme.allCases {
+            var chosen = original
+            chosen.documentTheme = theme
+            let saved = try roundTrip(LocalState(appearance: chosen, size: .large))
+            #expect(saved.appearance == chosen)
+            #expect(saved.size == .large)
+        }
+        let legacy: [String: Any] = ["tone": "dark", "outline": false, "style": "plain"]
+        let state = LocalState(serif: true)
+        #expect(try roundTrip(state, appearance: legacy).appearance == original)
+        for value: Any in ["", "unknown", -1, ["cherry"], NSNull(), String(repeating: "x", count: 8192)] as [Any] {
+            var invalid = legacy
+            invalid["documentTheme"] = value
+            let result = try roundTrip(state, appearance: invalid)
+            #expect(result.appearance == original && result.serif)
+        }
+    }
+
     @Test("旧版设置继续生效，雾青默认跟随系统，保留原有阅读偏好")
     func legacy() throws {
         let loaded = try roundTrip(LocalState(serif: true, focusSerif: false, lastFocus: false, size: .large))

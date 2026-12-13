@@ -64,6 +64,8 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil)
             }
             CommandGroup(after: .toolbar) {
+                DocumentThemeOptions(model: model)
+                    .disabled(model.inProgress || model.panel != nil)
                 Menu(PaperStyle.label) {
                     Picker(PaperStyle.label, selection: $model.appearance.style) {
                         ForEach(PaperStyle.allCases, id: \.self) { option in Text(option.title).tag(option) }
@@ -536,6 +538,7 @@ private struct ReaderTools: View {
                 ForEach(ReadingSize.allCases, id: \.self) { value in Text("\(value.rawValue) pt").tag(value) }
             }
             Divider()
+            DocumentThemeOptions(model: model)
             Picker(MistLayout.title, selection: $model.appearance.tone) {
                 ForEach(MistAppearance.Tone.allCases, id: \.self) { tone in Text(tone.title).tag(tone) }
             }

@@ -24,8 +24,9 @@ struct MistAppearance: Equatable, Codable {
         }
     }
 
-    private enum CodingKeys: CodingKey { case tone, glass, style, outline }
+    private enum CodingKeys: CodingKey { case tone, glass, style, outline, documentTheme }
     var style = PaperStyle.mist
+    var documentTheme = DocumentTheme.standard
     var outline = true
     static var firstRun: Self {
         var value = Self()
@@ -45,6 +46,10 @@ struct MistAppearance: Equatable, Codable {
         if fields.contains(.style) {
             if let name = try? fields.decode(PaperStyle.self, forKey: .style) { style = name }
             else { Desktop.log.warning("Unknown interface style, falling back to mist") }
+        }
+        if fields.contains(.documentTheme) {
+            if let theme = try? fields.decode(DocumentTheme.self, forKey: .documentTheme) { documentTheme = theme }
+            else { Desktop.log.warning("Invalid document theme, following the interface") }
         }
         if fields.contains(.outline) {
             if let value = try? fields.decode(Bool.self, forKey: .outline) { outline = value }
@@ -68,7 +73,7 @@ extension Workspace {
             guard newValue != appearance else { return }
             update { $0.appearance = newValue }
             if local.appearance == newValue {
-                Desktop.log.info("Appearance saved style=\(newValue.style.rawValue, privacy: .public) outline=\(newValue.outline) tone=\(newValue.tone.rawValue, privacy: .public) glass=\(newValue.glass)")
+                Desktop.log.info("Appearance saved style=\(newValue.style.rawValue, privacy: .public) documentTheme=\(newValue.documentTheme.rawValue, privacy: .public) outline=\(newValue.outline) tone=\(newValue.tone.rawValue, privacy: .public) glass=\(newValue.glass)")
             }
         }
     }
@@ -249,5 +254,6 @@ struct AppearanceSettings: View {
                 Text(MistLayout.systemSolid).font(.caption).foregroundStyle(Ink.secondary).help(MistLayout.reduced)
             }
         }
+        DocumentThemeSetting(model: model)
     }
 }

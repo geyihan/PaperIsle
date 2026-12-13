@@ -7,6 +7,7 @@ enum WritingLayout {
     static let inset: CGFloat = 20
     static let gap: CGFloat = 12
     static let compact: CGFloat = 6
+    static let pointSize: CGFloat = 15
     static let lineSpacing: CGFloat = 4
     static let stripHeight: CGFloat = 24
     static let reviewWidth: CGFloat = 346
@@ -122,6 +123,7 @@ struct EditorSheet: View {
             Picker("视图", selection: $mode) {
                 ForEach(WritingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            DocumentThemeMenu(model: workspace)
             Spacer()
             if let target {
                 EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
@@ -137,14 +139,16 @@ struct EditorSheet: View {
 
     private var writing: some View {
         HStack(spacing: .zero) {
-            MarkdownComposer(text: $session.input.body, placeholder: placeholder, active: mode != .preview)
+            MarkdownComposer(text: $session.input.body, placeholder: placeholder, active: mode != .preview,
+                             theme: workspace.appearance.documentTheme)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .frame(width: mode == .preview ? .zero : nil)
                 .opacity(mode == .preview ? 0 : 1).clipped()
                 .accessibilityHidden(mode == .preview).allowsHitTesting(mode != .preview)
             if mode == .split { Divider().padding(.horizontal, WritingLayout.gap) }
             if mode != .edit {
-                WritingPreview(text: session.input.body, live: mode == .split)
+                WritingPreview(text: session.input.body, live: mode == .split,
+                               theme: workspace.appearance.documentTheme, serif: workspace.serif)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -287,16 +291,21 @@ struct EditorSheet: View {
 struct WritingPreview: View {
     let text: String
     let live: Bool
+    var theme: DocumentTheme = .standard
+    var serif = false
     @UIState private var blocks = [Paragraph]()
 
     var body: some View {
+        let palette = theme.palette
         ScrollView {
             LazyVStack(alignment: .leading, spacing: WritingLayout.gap) {
                 if text.clean.isEmpty {
-                    Text("暂无正文").foregroundStyle(.secondary)
+                    Text("暂无正文").foregroundStyle(palette.map { Color(nsColor: $0.secondary) } ?? .secondary)
                 }
                 ForEach(blocks) { block in
-                    if let quoted = block.blockQuote {
+                    if let palette {
+                        ThemedWritingBlock(block: block, palette: palette, serif: serif)
+                    } else if let quoted = block.blockQuote {
                         Text(quoted.styled).foregroundStyle(Ink.secondary)
                             .padding(.leading, WritingLayout.gap)
                             .overlay(alignment: .leading) { Divider() }
@@ -308,7 +317,12 @@ struct WritingPreview: View {
                     }
                 }
             }.padding(.vertical, WritingLayout.compact).textSelection(.enabled)
+                .padding(.horizontal, palette == nil ? .zero : DocumentMetrics.inset)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(palette.map { Color(nsColor: $0.canvas) } ?? .clear)
+        .transformEnvironment(\.colorScheme) { scheme in
+            if let palette { scheme = palette.isDark ? .dark : .light }
         }
         .task(id: text) {
             if live { try? await Task.sleep(for: WritingLayout.previewDelay) }

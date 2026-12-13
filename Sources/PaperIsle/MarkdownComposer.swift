@@ -7,7 +7,6 @@ private enum MarkdownLayout {
     static let gap: CGFloat = 6
     static let inset: CGFloat = 5
     static let dividerHeight: CGFloat = 16
-    static let pointSize: CGFloat = 15
     static let lineGap: CGFloat = 6
     static let highlightOpacity: CGFloat = 0.55
     static let find: KeyEquivalent = "f"
@@ -26,6 +25,7 @@ struct MarkdownComposer: View {
     @Binding var text: String
     let placeholder: String
     let active: Bool
+    var theme: DocumentTheme = .standard
     @StateObject private var session = MarkdownSession()
     @FocusState private var findFocus: Field?
     @UIState private var confirm = false
@@ -43,11 +43,12 @@ struct MarkdownComposer: View {
                         .lineLimit(2).help(issue)
                 }
             }
-            MarkdownCanvas(text: $text, session: session, active: active)
+            MarkdownCanvas(text: $text, session: session, active: active, theme: theme)
                 .overlay(alignment: .topLeading) {
                     if text.isEmpty && !session.composing {
-                        Text(placeholder).font(.system(size: Layout.pointSize))
-                            .foregroundStyle(.secondary).padding(Layout.inset).allowsHitTesting(false)
+                        Text(placeholder).font(.system(size: WritingLayout.pointSize))
+                            .foregroundStyle(theme.palette.map { Color(nsColor: $0.secondary) } ?? .secondary)
+                            .padding(Layout.inset).allowsHitTesting(false)
                     }
                 }
         }
@@ -138,12 +139,28 @@ struct MarkdownComposer: View {
     }
 }
 
-@MainActor private final class MarkdownTextView: NSTextView {
+@MainActor final class MarkdownTextView: NSTextView {
     private let history = UndoManager()
+    private lazy var canvas = DocumentCanvas(self)
+    private lazy var originalCursor = insertionPointColor
+    private(set) var theme: DocumentTheme = .standard
     override var undoManager: UndoManager? { history }
     override var acceptsFirstResponder: Bool { isEditable && super.acceptsFirstResponder }
     var didUnmark: (() -> Void)?
     var updatingMark = false
+
+    /// Keep the same editor, plain-text storage, typing metrics and undo stack.
+    /// A pending change is retried when the input method commits its marked text.
+    func applyTheme(_ next: DocumentTheme) -> Bool {
+        guard theme != next, !updatingMark, !hasMarkedText() else { return false }
+        let cursor = originalCursor
+        let palette = next.palette
+        canvas.apply(palette, to: self)
+        textColor = palette?.body ?? .labelColor
+        insertionPointColor = palette?.body ?? cursor
+        theme = next
+        return true
+    }
 
     // The sheet's Edit menu can be disabled even when the text view owns
     // undoable edits. Route only the first responder's own history shortcuts.
@@ -188,6 +205,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
     @Binding var text: String
     let session: MarkdownSession
     let active: Bool
+    let theme: DocumentTheme
     @Environment(\.isEnabled) private var enabled
 
     func makeCoordinator() -> MarkdownSession { session }
@@ -216,7 +234,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
         view.textContainer?.lineFragmentPadding = .zero
         view.textContainerInset = NSSize(width: MarkdownLayout.inset, height: MarkdownLayout.inset)
         view.drawsBackground = false
-        view.font = .systemFont(ofSize: MarkdownLayout.pointSize)
+        view.font = .systemFont(ofSize: WritingLayout.pointSize)
         view.textColor = .labelColor
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = MarkdownLayout.lineGap
@@ -231,7 +249,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.update(binding: $text, active: active && enabled)
+        context.coordinator.update(binding: $text, active: active && enabled, theme: theme)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
@@ -241,9 +259,10 @@ private struct MarkdownCanvas: NSViewRepresentable {
     }
 }
 
-@MainActor private final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
+@MainActor final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
     weak var view: MarkdownTextView?
     private var binding: Binding<String>?
+    private var requestedTheme: DocumentTheme = .standard
     private var updating = false
     private var lookup: MarkdownLookup?
     @Published private(set) var composing = false
@@ -257,9 +276,15 @@ private struct MarkdownCanvas: NSViewRepresentable {
     var count: Int { lookup?.hits.count ?? 0 }
     var counter: String { count == 0 ? "0" : "\(index + 1)/\(count)" }
 
-    func update(binding: Binding<String>, active: Bool) {
+    private func updateTheme() {
+        if view?.applyTheme(requestedTheme) == true && finding { highlight(scroll: false) }
+    }
+
+    func update(binding: Binding<String>, active: Bool, theme: DocumentTheme) {
         guard let view else { return }
         self.binding = binding
+        requestedTheme = theme
+        updateTheme()
         if !active && view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
         defer { if view.isEditable != active { view.isEditable = active } }
         guard !view.hasMarkedText(), !view.updatingMark,
@@ -303,6 +328,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
         guard let view, let binding, !updating else { return }
         let marked = view.hasMarkedText() || view.updatingMark
         if composing != marked { composing = marked }
+        if !marked { updateTheme() }
         guard !marked, !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
         do {
             try MarkdownPolicy.validate(view.string)
@@ -398,7 +424,9 @@ private struct MarkdownCanvas: NSViewRepresentable {
 
     private func clearHighlight() {
         guard let view, let manager = view.layoutManager else { return }
-        manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: view.string.utf16.count))
+        let range = NSRange(location: 0, length: view.string.utf16.count)
+        manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
     }
 
     private func highlight(scroll: Bool) {
@@ -406,9 +434,13 @@ private struct MarkdownCanvas: NSViewRepresentable {
         let hit = lookup.hits[index]
         guard !view.hasMarkedText(), (try? MarkdownPolicy.check(hit, in: view.string)) != nil else { return }
         clearHighlight()
-        let color = NSColor.systemOrange.withAlphaComponent(MarkdownLayout.highlightOpacity)
-        view.layoutManager?.addTemporaryAttribute(.backgroundColor, value: color,
-                                                   forCharacterRange: hit)
+        if let palette = view.theme.palette {
+            view.layoutManager?.addTemporaryAttributes([.foregroundColor: palette.selectionText,
+                                                       .backgroundColor: palette.selection], forCharacterRange: hit)
+        } else {
+            let color = NSColor.systemOrange.withAlphaComponent(MarkdownLayout.highlightOpacity)
+            view.layoutManager?.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: hit)
+        }
         if scroll { view.scrollRangeToVisible(hit) }
     }
 }

@@ -41,12 +41,14 @@ struct ReadingPage {
     enum Style { case info, title, heading, body, code, reference, excerpt, locator, action, citation, quote }
     struct Run {
         let style: Style
+        let depth: Int?
         let range: NSRange
         let formatted: AttributedString?
         let link: ReadingLink?
         let segmentIndex: Int?
     }
     struct DocumentLink {
+        let headingDepth: Int?
         let range: NSRange
         let key: EntryKey
     }
@@ -186,7 +188,7 @@ struct ReadingPage {
             referenceCounts[label, default: 0] += 1
             guard let key = targets[label] else { continue }
             let range = NSRange(location: start + span.range.location, length: span.range.length)
-            documentLinks.append(DocumentLink(range: range, key: key))
+            documentLinks.append(DocumentLink(headingDepth: depth, range: range, key: key))
         }
     }
 
@@ -256,7 +258,7 @@ struct ReadingPage {
         let display = formatted.map { String($0.characters) } ?? raw
         if let depth { outline.append(Section(id: length, label: display, depth: depth)) }
         let range = NSRange(location: length, length: display.utf16.count)
-        runs.append(.init(style: style, range: range, formatted: formatted, link: link, segmentIndex: segmentIndex))
+        runs.append(.init(style: style, depth: depth, range: range, formatted: formatted, link: link, segmentIndex: segmentIndex))
         text.append(display)
         text.append(ReadingPolicy.separator)
         length = NSMaxRange(range) + ReadingPolicy.separator.utf16.count

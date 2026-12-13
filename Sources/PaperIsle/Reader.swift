@@ -137,7 +137,8 @@ struct Reader: View {
         let actions = model.focus && model.appearance.style == .plain && session.page.sourceID == nil
         return ReadingText(session: session, format: .init(size: model.local.size, serif: model.serif,
                         focus: model.focus, dark: colorScheme == .dark, style: model.appearance.style,
-                        hasActions: actions), action: follow, capture: capture, createTask: model.omniEnabled ? createTask : nil,
+                        hasActions: actions, theme: model.appearance.documentTheme),
+                        action: follow, capture: capture, createTask: model.omniEnabled ? createTask : nil,
                         planSelection: addToPlan,
                         articleActions: actions ? PaperArticleActions(model: model, entry: entry) : nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -1,0 +1,96 @@
+import AppKit
+import SwiftUI
+
+/// Themes decorate the same inert Markdown that the standard preview displays.
+struct ThemedWritingBlock: View {
+    let block: Paragraph
+    let palette: DocumentPalette
+    let serif: Bool
+    private typealias Metrics = DocumentMetrics
+    private static let points = WritingLayout.pointSize
+
+    static func inline(_ paragraph: Paragraph, palette: DocumentPalette) -> AttributedString {
+        var text = paragraph.styled
+        guard paragraph.role == .body else { return text }
+        for run in text.runs {
+            guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.code) {
+                text[run.range].swiftUI.foregroundColor = Color(nsColor: palette.inlineCode)
+                text[run.range].swiftUI.backgroundColor = Color(nsColor: palette.inlineBackground)
+            } else if intent.contains(.stronglyEmphasized) || intent.contains(.emphasized) {
+                text[run.range].swiftUI.foregroundColor = Color(nsColor: palette.emphasis)
+            }
+        }
+        return text
+    }
+
+    var body: some View {
+        content
+            .font(Font(palette.font(size: Self.points, strong: false, serif: serif) as CTFont))
+            .lineSpacing(Self.points * palette.lineFactor)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch block.role {
+        case .heading:
+            heading
+        case .code:
+            Text(verbatim: block.text)
+                .font(.system(size: Self.points, design: .monospaced))
+                .foregroundStyle(Color(nsColor: palette.code))
+                .padding(Metrics.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: Metrics.radius))
+        case .body:
+            if let quote = block.blockQuote {
+                Text(Self.inline(quote, palette: palette))
+                    .foregroundStyle(Color(nsColor: palette.quote))
+                    .padding(Metrics.inset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: palette.quoteBackground))
+                    .overlay(alignment: .leading) {
+                        if let rule = palette.quoteRule { Color(nsColor: rule).frame(width: Metrics.stripe) }
+                    }
+            } else {
+                Text(Self.inline(block, palette: palette)).foregroundStyle(Color(nsColor: palette.body))
+            }
+        }
+    }
+
+    @ViewBuilder private var heading: some View {
+        let decoration = palette.decoration(block.level)
+        let centered = palette.centersHeading(block.level)
+        let font = palette.headingFont(size: Self.points, depth: block.level, serif: serif)
+        let title = Text(Self.inline(block, palette: palette))
+            .font(Font(font as CTFont))
+            .multilineTextAlignment(centered ? .center : .leading)
+            .foregroundStyle(decoration == .banner ? Color.white : Color(nsColor: palette.heading))
+        let rule = Color(nsColor: palette.rule)
+        switch decoration {
+        case .none:
+            title.frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+        case .underline:
+            title.padding(.bottom, Metrics.gap)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .bottom) { rule.frame(height: Metrics.rule) }
+        case .shortRule:
+            title.padding(.bottom, Metrics.gap + Metrics.shortHeight)
+                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+                .overlay(alignment: centered ? .bottom : .bottomLeading) {
+                    Capsule().fill(gradient).frame(width: Metrics.shortWidth, height: Metrics.shortHeight)
+                }
+        case .stripe:
+            title.padding(.leading, Metrics.inset)
+                .overlay(alignment: .leading) { rule.frame(width: Metrics.stripe) }
+        case .banner:
+            title.padding(.horizontal, Metrics.inset).padding(.vertical, Metrics.gap)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(gradient, in: RoundedRectangle(cornerRadius: Metrics.radius))
+        }
+    }
+
+    private var gradient: LinearGradient {
+        LinearGradient(colors: palette.gradient.map { Color(nsColor: $0) }, startPoint: .leading, endPoint: .trailing)
+    }
+}
