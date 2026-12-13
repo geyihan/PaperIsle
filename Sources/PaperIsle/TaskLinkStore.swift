@@ -32,6 +32,11 @@ struct TaskLink: Identifiable, Codable, Equatable, Sendable {
     var remoteID: String?
     var status: TaskLinkStatus?
     var checked: Date?
+    // A local attachment verifies the cached task at creation time. Keep the
+    // earlier observation separately so it never looks like a fresh remote read.
+    var snapshotAt: Date?
+
+    var observedAt: Date? { checked == created ? snapshotAt ?? checked : checked }
 
     fileprivate func validate() throws {
         try TaskLinkPolicy.validateTitle(title)
@@ -47,7 +52,11 @@ struct TaskLink: Identifiable, Codable, Equatable, Sendable {
                   let checked, checked >= created, checked < .distantFuture else {
                 throw TaskLinkArchivePolicy.unavailable
             }
-        } else if status != nil || checked != nil {
+            if let snapshotAt {
+                try PlanPolicy.validateDate(snapshotAt)
+                guard snapshotAt <= created else { throw TaskLinkArchivePolicy.unavailable }
+            }
+        } else if status != nil || checked != nil || snapshotAt != nil {
             throw TaskLinkArchivePolicy.unavailable
         }
     }
@@ -59,7 +68,7 @@ struct TaskLink: Identifiable, Codable, Equatable, Sendable {
 final class TaskLinkStore: ObservableObject {
     private typealias Settings = TaskLinkArchivePolicy
     private typealias File = LocalArchiveFile<Settings>
-    private enum Operation: String { case reserve, bind, refresh, remove }
+    private enum Operation: String { case reserve, attach, bind, refresh, remove }
 
     private struct Archive: Codable {
         private enum CodingKeys: CodingKey { case schema, items }
@@ -112,6 +121,7 @@ final class TaskLinkStore: ObservableObject {
     func reload() {
         do {
             let data = try File(home: home).read()
+            if issue == nil, baseline == data { return }
             let links = try data.map { try JSONDecoder().decode(Archive.self, from: $0).items } ?? []
             baseline = data
             items = links
@@ -125,19 +135,38 @@ final class TaskLinkStore: ObservableObject {
         }
     }
 
-    func reserve(id: UUID, key: EntryKey, anchor: Clipping?, title: String) throws {
+    func checkRevision() throws {
         guard issue == nil else { throw Settings.unavailable }
+        guard try File(home: home).read() == baseline else { throw Settings.stale }
+    }
+
+    func reserve(id: UUID, key: EntryKey, anchor: Clipping?, title: String) throws {
         let link = TaskLink(id: id, key: key, anchor: anchor, title: title, created: Date())
+        try insert(link, operation: .reserve)
+    }
+
+    /// Already synchronized tasks have a verified identity. Never create a
+    /// pending reservation or ask the remote application to create a task.
+    func attach(_ link: TaskLink, verify: () throws -> Void) throws {
+        guard let id = link.remoteID, !TaskLinkPolicy.isOccurrenceID(id),
+              link.snapshotAt != nil, link.checked == link.created,
+              link.status == .open || link.status == .completed else { throw Settings.invalidID }
+        guard !items.contains(where: { $0.remoteID == id }) else { throw Settings.duplicateID }
+        try insert(link, operation: .attach, verify: verify)
+    }
+
+    private func insert(_ link: TaskLink, operation: Operation, verify: () throws -> Void = {}) throws {
+        guard issue == nil else { throw Settings.unavailable }
         try link.validate()
         guard items.count < Settings.maxItems else { throw Settings.full }
-        guard !items.contains(where: { $0.id == id }) else { throw Settings.stale }
-        let siblings = items.filter { $0.key == key }
-        let name = Organization.key(title)
+        guard !items.contains(where: { $0.id == link.id }) else { throw Settings.stale }
+        let siblings = items.filter { $0.key == link.key }
+        let name = Organization.key(link.title)
         guard !siblings.contains(where: { $0.remoteID == nil && Organization.key($0.title) == name }) else {
             throw Settings.pending
         }
         guard siblings.count < TaskLinkPolicy.maxPerDocument else { throw Settings.documentFull }
-        try publish([link] + items, operation: .reserve)
+        try publish([link] + items, operation: operation, verify: verify)
     }
 
     func bind(id: UUID, remoteID: String, status: TaskLinkStatus = .open) throws {
@@ -167,6 +196,7 @@ final class TaskLinkStore: ObservableObject {
             guard let status = statuses[remoteID] else { throw Settings.mismatch }
             next[index].status = status
             next[index].checked = checked
+            next[index].snapshotAt = nil
             try next[index].validate()
             updated += 1
         }
@@ -174,22 +204,27 @@ final class TaskLinkStore: ObservableObject {
         try publish(next, operation: .refresh)
     }
 
-    func remove(id: UUID) throws {
+    func remove(id: UUID, verify: () throws -> Void = {}) throws {
         guard issue == nil else { throw Settings.unavailable }
         guard let index = items.firstIndex(where: { $0.id == id }) else { throw Settings.stale }
         var next = items
         next.remove(at: index)
-        try publish(next, operation: .remove)
+        try publish(next, operation: .remove, verify: verify)
     }
 
-    private func publish(_ next: [TaskLink], operation: Operation) throws {
+    private func publish(_ next: [TaskLink], operation: Operation, verify: () throws -> Void = {}) throws {
         let trace = UUID().uuidString
         Settings.log.info("Task link \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
             let bytes = try JSONEncoder().encode(Archive(next))
-            let pending = operation == .reserve ? next.lazy.filter { $0.remoteID == nil }.count : .zero
+            let inserting = operation == .reserve || operation == .attach
+            let pending = inserting ? next.lazy.filter { $0.remoteID == nil }.count : .zero
             guard bytes.count <= Settings.maxBytes - pending * Settings.pendingAllowance else { throw Settings.full }
-            try File(home: home).publish(bytes, replacing: baseline)
+            let file = try File(home: home)
+            try file.exclusively {
+                try verify()
+                try file.replaceLocked(bytes, replacing: baseline)
+            }
             baseline = bytes
             items = next
             Settings.log.info("Task link commit \(trace, privacy: .public) finished, count \(next.count, privacy: .public)")

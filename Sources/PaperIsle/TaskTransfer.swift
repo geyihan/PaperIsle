@@ -9,12 +9,15 @@ import OSLog
 final class TaskTransfer: ObservableObject {
     private let store: TaskLinkStore
     private let destination: any TaskDestination
+    private let catalog: @MainActor () -> OmniCatalog?
     private let canAccess: @MainActor () -> Bool
     @Published private(set) var busy = false
     var editing = false
 
     init(store: TaskLinkStore, destination: any TaskDestination,
+         catalog: @escaping @MainActor () -> OmniCatalog? = { nil },
          canAccess: @escaping @MainActor () -> Bool) {
+        self.catalog = catalog
         self.canAccess = canAccess
         self.store = store
         self.destination = destination
@@ -69,11 +72,13 @@ final class TaskTransfer: ObservableObject {
         defer { busy = false }
         guard item.remoteID == nil, store.items.contains(item) else { throw TaskLinkArchivePolicy.stale }
         let id = try TaskLinkPolicy.taskID(pasted)
+        guard ExistingTaskLink.isCurrent(id, catalog: catalog()) else { throw OmniCompletionAccess.history }
         guard !store.items.contains(where: { $0.remoteID == id }) else { throw TaskLinkArchivePolicy.duplicateID }
         let reply = try await destination.statuses([id])
         guard reply.count == 1, let status = reply[id], status != .missing else {
             throw Problem("未找到此任务，请核对链接和当前 OmniFocus 数据库。")
         }
+        guard ExistingTaskLink.isCurrent(id, catalog: catalog()) else { throw OmniCompletionAccess.history }
         try store.bind(id: item.id, remoteID: id, status: status)
     }
 }
@@ -97,7 +102,6 @@ extension Workspace {
             notify("文档已变化，请重新打开。")
             return
         }
-        taskLinks.reload()
         plans.reload()
         panel = .taskLinks(entry, anchor)
     }

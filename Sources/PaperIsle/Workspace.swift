@@ -223,8 +223,8 @@ final class Workspace: ObservableObject {
     }
     let readingHistory = ReadingHistory()
     let clippings = ClippingStore()
-    lazy var taskLinks = TaskLinkStore()
     lazy var plans = PlanStore()
+    var taskLinks: TaskLinkStore { plans.taskLinks }
     let omniWrites = OmniWriteback()
     lazy var omniRefresh = OmniRefreshController(checkpoint: .init(home: Desktop.home)) { [weak self] trigger in
         guard let self else { throw CancellationError() }
@@ -232,7 +232,8 @@ final class Workspace: ObservableObject {
     }
     var plannerVisible = false { didSet { updateOmniRefresh() } }
     var editingPlan = false { didSet { updateOmniRefresh() } }
-    lazy var taskTransfer = TaskTransfer(store: taskLinks, destination: OmniFocusBridge()) { [weak self] in
+    lazy var taskTransfer = TaskTransfer(store: taskLinks, destination: OmniFocusBridge(),
+                                        catalog: { [weak self] in self?.plans.catalog }) { [weak self] in
         self?.omniEnabled == true
     }
     let captureSelection = PassthroughSubject<Void, Never>()

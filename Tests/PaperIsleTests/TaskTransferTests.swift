@@ -182,6 +182,20 @@ struct TaskTransferTests {
         }
     }
 
+    @Test func pendingReceiptCannotBeBoundToHistoricalOccurrence() async throws {
+        try await isolated { store, _ in
+            let form = try draft()
+            let target = Destination(.interrupted)
+            let transfer = TaskTransfer(store: store, destination: target) { true }
+            await #expect(throws: Problem.self) { try await transfer.submit(form) }
+            let pending = try #require(store.items.first)
+            let historical = TaskLinkPolicy.remotePrefix + "cycle.1"
+            await #expect(throws: Problem.self) { try await transfer.recover(pending, pasted: historical) }
+            #expect(await target.queries.isEmpty)
+            #expect(store.items == [pending] && !transfer.busy)
+        }
+    }
+
     @Test func invalidReceiptAndIncompleteRefreshNeverOverwriteSnapshot() async throws {
         try await isolated { store, _ in
             let form = try draft()

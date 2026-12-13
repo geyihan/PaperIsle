@@ -59,7 +59,7 @@ enum TaskLinkPolicy {
     static let routeParts = 4
     static let remotePrefix = "omnifocus:///task/"
     static let menu = "OmniFocus 任务…"
-    static let createMenu = "创建 OmniFocus 任务…"
+    static let createMenu = "创建或关联 OmniFocus 任务…"
     static let log = Logger(subsystem: Policy.subsystem, category: "task-destination")
     static let confirmUnknown = "任务可能已创建。请在 OmniFocus 中核对，找到后可粘贴任务链接恢复关联。"
 

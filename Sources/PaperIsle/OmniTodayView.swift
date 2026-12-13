@@ -27,6 +27,7 @@ enum OmniTodayUI {
     static let issue = "今日任务无法显示", fallback = "已失效"
     static let overdue = "exclamationmark.circle", due = "clock", planned = "calendar", done = "checkmark.circle"
     static let edit = "编辑并同步…", local = "本机详情…", actions = "任务操作", more = "ellipsis.circle"
+    static let documentIcon = "doc.text", openDocument = "打开关联原文"
     static let time = Date.FormatStyle.dateTime.hour().minute().locale(Desktop.dateFormat.locale)
     static let dateTime = Desktop.dateFormat.hour().minute()
     static let day = Desktop.dateFormat.weekday()
@@ -106,6 +107,7 @@ struct OmniTodayView: View {
     let locate: (UUID) -> Void
     let read: () -> Void
     let open: (PlanItem) -> Void
+    let reveal: (PlanItem) -> Void
 
     private struct Request: Hashable, Sendable {
         let version: UUID
@@ -336,6 +338,9 @@ struct OmniTodayView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).help([item.title, metadata].filter { !$0.isEmpty }.joined(separator: UI.separator))
+            if item.key != nil {
+                IconButton(UI.documentIcon, UI.openDocument) { reveal(item) }
+            }
             Button { locate(item.id) } label: {
                 Text(verbatim: project).lineLimit(UI.line).truncationMode(.middle)
                     .font(.callout).foregroundStyle(Ink.secondary)
@@ -386,6 +391,7 @@ struct OmniTodayView: View {
     @ViewBuilder private func actions(_ item: PlanItem, mark: PlanCalendarMark) -> some View {
         if mark.canToggle { Button(mark.toggleLabel) { toggle(item) } }
         Button(UI.local) { edit(item) }
+        if item.key != nil { Button(UI.openDocument) { reveal(item) } }
         if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }
         Divider()
         Button(OmniSyncUI.locate) { locate(item.id) }

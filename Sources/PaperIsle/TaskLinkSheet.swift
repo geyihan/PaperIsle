@@ -6,7 +6,7 @@ enum TaskPanelLayout {
     static let height: CGFloat = 504
     static let margin: CGFloat = 20
     static let sectionGap: CGFloat = 14
-    static let tabsWidth: CGFloat = 214
+    static let tabsWidth: CGFloat = 300, previewHeight: CGFloat = 214
     static let headerIcon: CGFloat = 22
     static let fieldLabel: CGFloat = 60
     static let rowHeight: CGFloat = 27
@@ -26,11 +26,21 @@ enum TaskPanelLayout {
     static let projectHint = "留空放入收件箱，或填写已有项目的完整名称"
     static let tagsHint = "已有标签名，多个用逗号分隔"
     static let snapshot = "显示上次核对的状态。刷新只查询本文关联的任务。"
+    static let existing = "关联已有"
+    static let localOnly = "仅在本机建立关联，不会向 OmniFocus 发送文档或选中文字。"
+    static let linked = "已关联本文，OmniFocus 任务保持原样。"
+    static let reload = "重新载入", reloadIcon = "externaldrive"
+    static let reloadHelp = "重新读取本机计划和关联记录，不访问 OmniFocus"
+    static let emptyLinks = "可新建任务，或在“关联已有”中选择已同步的任务。"
+    static let discard = "放弃未提交的输入？", confirmDiscard = "放弃并关闭", keepEditing = "继续编辑"
+    static let removeHint = "OmniFocus 任务会保留。若任务中已有回链，移除后仍可打开文档，但无法再定位选区。"
+    static let showPlan = "在计划中心查看任务", planIcon = "calendar"
+    static let finishInput = "请先处理未提交的输入，再离开此面板。"
 }
 
 struct TaskLinkSheet: View {
     typealias Layout = TaskPanelLayout
-    private enum Tab { case create, links }
+    private enum Tab { case create, existing, links }
     private struct Choices {
         let version: UUID
         let projects: [PlanFacet]
@@ -39,10 +49,13 @@ struct TaskLinkSheet: View {
     private let model: Workspace
     private let entry: Entry
     @ObservedObject private var store: TaskLinkStore
+    @ObservedObject private var plans: PlanStore
     @ObservedObject private var transfer: TaskTransfer
     @Environment(\.dismiss) private var dismiss
     @UIState private var tab: Tab
     @UIState private var draft: TaskDraft
+    @UIState private var startingTitle: String
+    @UIState private var discard = false
     @UIState private var dueDate = Layout.defaultDue
     @UIState private var problem: String?
     @UIState private var feedback: String?
@@ -59,13 +72,28 @@ struct TaskLinkSheet: View {
         self.model = model
         self.entry = entry
         self.store = model.taskLinks
+        self.plans = model.plans
         self.transfer = model.taskTransfer
         let existing = model.taskLinks.items.contains { $0.key == entry.id }
         _tab = State(initialValue: anchor == nil && existing ? .links : .create)
-        _draft = State(initialValue: TaskDraft(entry: entry, anchor: anchor))
+        let draft = TaskDraft(entry: entry, anchor: anchor)
+        _draft = State(initialValue: draft)
+        _startingTitle = State(initialValue: draft.title)
     }
 
-    private var links: [TaskLink] { store.items.filter { $0.key == entry.id } }
+    private var hasInput: Bool {
+        draft.title != startingTitle || !draft.project.isEmpty || !draft.tagText.isEmpty ||
+            !draft.includeQuote || draft.due != nil || selection != TaskFacetSelection() ||
+            (recovering != nil && !pasted.isEmpty)
+    }
+
+    private var hint: String {
+        switch tab {
+        case .create: Layout.privacy
+        case .existing: Layout.localOnly
+        case .links: Layout.snapshot
+        }
+    }
 
     var body: some View {
         VStack(spacing: .zero) {
@@ -75,11 +103,14 @@ struct TaskLinkSheet: View {
                 if let issue = store.issue {
                     VStack(spacing: MistLayout.interval) {
                         BlankState(symbol: "externaldrive.badge.exclamationmark", title: "无法读取关联记录", detail: issue)
-                        Button("重新载入") { store.reload() }
+                        Button(Layout.reload, action: reload)
                     }
                 } else if tab == .create {
                     if preparing { ProgressView().controlSize(.small) }
                     else { ScrollView { form } }
+                } else if tab == .existing {
+                    ExistingTaskPicker(plans: plans, store: store, key: entry.id, anchor: draft.anchor,
+                                       reload: reload, attach: attach)
                 } else {
                     associations
                 }
@@ -92,25 +123,29 @@ struct TaskLinkSheet: View {
         .frame(width: Desktop.sheetWidth, height: Layout.height)
         .mistSheet()
         .foregroundStyle(Ink.primary)
-        .interactiveDismissDisabled(transfer.busy)
+        .interactiveDismissDisabled(transfer.busy || hasInput)
         .disabled(transfer.busy)
-        .onChange(of: tab, initial: true) { _, tab in
-            transfer.editing = tab == .create
+        .onChange(of: tab == .create || hasInput, initial: true) { _, editing in
+            transfer.editing = editing
         }
-        .task { await loadChoices() }
+        .task(id: plans.generation) { await loadChoices() }
         .onDisappear { transfer.editing = false }
+        .confirmationDialog(Layout.discard, isPresented: $discard, titleVisibility: .visible) {
+            Button(Layout.confirmDiscard, role: .destructive) { dismiss() }
+            Button(Layout.keepEditing, role: .cancel) {}
+        }
         .confirmationDialog("移除本机关联？", isPresented: Binding(get: { removing != nil },
                             set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { link in
             Button("移除关联", role: .destructive) {
                 perform {
-                    try store.remove(id: link.id)
-                    recovering = nil
+                    try model.removeDocumentLink(link)
+                    if recovering?.id == link.id { recovering = nil }
                     feedback = "已移除本机关联，OmniFocus 任务保持原样。"
                 }
             }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("OmniFocus 里的任务会保留。回链仍可打开文档，但无法再定位原文选区。")
+            Text(Layout.removeHint)
         }
     }
 
@@ -124,11 +159,11 @@ struct TaskLinkSheet: View {
             Spacer()
             Picker("任务视图", selection: Binding(get: { tab }, set: {
                 clear()
-                recovering = nil
                 tab = $0
             })) {
                 Text("新建任务").tag(Tab.create)
-                Text("已关联 \(links.count)").tag(Tab.links)
+                Text(Layout.existing).tag(Tab.existing)
+                Text("已关联 \(store.items.lazy.filter { $0.key == entry.id }.count)").tag(Tab.links)
             }.pickerStyle(.segmented).labelsHidden().frame(width: Layout.tabsWidth)
         }.padding(.horizontal, Layout.margin).padding(.vertical, Layout.sectionGap)
     }
@@ -181,7 +216,7 @@ struct TaskLinkSheet: View {
                         ScrollView {
                             Text(verbatim: draft.note).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(MistLayout.toolbarInset)
-                        }.frame(width: ControlLayout.detailWidth, height: Layout.tabsWidth)
+                        }.frame(width: ControlLayout.detailWidth, height: Layout.previewHeight)
                     }
             }
             VStack(alignment: .leading, spacing: MistLayout.gap) {
@@ -214,13 +249,15 @@ struct TaskLinkSheet: View {
     }
 
     private var associations: some View {
-        VStack(spacing: .zero) {
+        let links = model.displayTaskLinks(for: entry.id)
+        let available = Set(plans.items.lazy.filter { $0.origin == .omniFocus && $0.key == entry.id }.compactMap(\.remoteID))
+        return VStack(spacing: .zero) {
             HStack(spacing: MistLayout.interval) {
                 Text("本文任务").font(.headline)
                 Spacer()
-                Button { clear(); store.reload(); recovering = nil } label: {
-                    Label("重新载入", systemImage: "externaldrive")
-                }.help("重新读取本机记录，不访问 OmniFocus")
+                Button(action: reload) {
+                    Label(Layout.reload, systemImage: Layout.reloadIcon)
+                }.help(Layout.reloadHelp)
                 Button { refresh() } label: {
                     Label("刷新状态", systemImage: "arrow.clockwise")
                 }.disabled(!links.contains { $0.remoteID != nil })
@@ -228,13 +265,13 @@ struct TaskLinkSheet: View {
             Divider()
             if links.isEmpty {
                 BlankState(symbol: "checkmark.circle", title: "本文还没有关联任务",
-                           detail: "可以从本篇文档创建任务，或回到原文，选中文字后用右键创建。")
+                           detail: Layout.emptyLinks)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: .zero) {
                         ForEach(links) { link in
-                            row(link)
+                            row(link, inPlan: link.remoteID.map(available.contains) == true && plans.issue == nil)
                             Divider()
                         }
                     }.padding(.horizontal, Layout.margin)
@@ -243,7 +280,7 @@ struct TaskLinkSheet: View {
         }
     }
 
-    private func row(_ link: TaskLink) -> some View {
+    private func row(_ link: TaskLink, inPlan: Bool) -> some View {
         VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(spacing: MistLayout.interval) {
                 Image(systemName: link.status?.symbol ?? "exclamationmark.circle")
@@ -252,12 +289,17 @@ struct TaskLinkSheet: View {
                     Text(verbatim: link.title).lineLimit(1).help(link.title)
                     HStack(spacing: MistLayout.gap) {
                         Text(link.status?.label ?? "待核对").fontWeight(.medium)
-                        if let date = link.checked { Text(date.formatted(Layout.date)) }
+                        if let date = link.observedAt { Text(date.formatted(Layout.date)) }
                         if let anchor = link.anchor { Text(verbatim: anchor.quote).lineLimit(1) }
                     }.font(.callout).foregroundStyle(Ink.secondary)
                 }
                 Spacer(minLength: .zero)
                 if let id = link.remoteID {
+                    if inPlan {
+                        IconButton(Layout.planIcon, Layout.showPlan) {
+                            perform { try model.openLinkedTask(link) }
+                        }.disabled(hasInput).help(hasInput ? Layout.finishInput : Layout.showPlan)
+                    }
                     IconButton("arrow.up.right.square", "在 OmniFocus 打开") { openTask(id) }
                 } else {
                     Button("核对链接") { clear(); recovering = link; pasted = "" }
@@ -265,7 +307,7 @@ struct TaskLinkSheet: View {
                 IconButton("text.magnifyingglass", "返回来源文档") {
                     model.panel = nil
                     model.follow(.task(TaskBacklink(key: link.key, id: link.id)))
-                }
+                }.disabled(hasInput).help(hasInput ? Layout.finishInput : "返回来源文档")
                 IconButton("minus.circle", "移除本机关联") { removing = link }
             }
             if recovering?.id == link.id {
@@ -284,12 +326,14 @@ struct TaskLinkSheet: View {
                 ProgressView().controlSize(.small)
                 Text("正在等待 OmniFocus…").font(.callout)
             } else {
-                Text(problem ?? feedback ?? (tab == .create ? Layout.privacy : Layout.snapshot))
+                Text(problem ?? feedback ?? hint)
                     .foregroundStyle(problem != nil ? Color.red : (feedback == nil ? Ink.secondary : Ink.accent))
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: .zero)
-            Button(tab == .create ? "取消" : "完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button(tab == .create ? "取消" : "完成") {
+                if hasInput { discard = true } else { dismiss() }
+            }.keyboardShortcut(.cancelAction)
             if tab == .create && store.issue == nil {
                 Button("创建到 OmniFocus") { submit() }.mistPrimaryAction()
                     .disabled(preparing || draft.title.clean.isEmpty)
@@ -298,6 +342,21 @@ struct TaskLinkSheet: View {
     }
 
     private func clear() { problem = nil; feedback = nil }
+
+    private func reload() {
+        clear()
+        plans.reload()
+        if let issue = plans.issue { problem = issue }
+        if store.issue == nil, let recovering, !store.items.contains(recovering) { self.recovering = nil }
+    }
+
+    private func attach(_ item: PlanItem, anchor: Clipping?, version: UUID) {
+        perform {
+            _ = try model.attachExistingTask(item, to: entry, anchor: anchor, version: version)
+            tab = .links
+            feedback = Layout.linked
+        }
+    }
 
     private func perform(_ operation: () throws -> Void) {
         clear()
@@ -320,9 +379,10 @@ struct TaskLinkSheet: View {
     }
 
     private func loadChoices() async {
-        guard preparing else { return }
+        preparing = true
         guard model.omniEnabled, model.plans.issue == nil,
               let catalog = model.plans.catalog, let tags = catalog.tags else {
+            if selection == TaskFacetSelection() { choices = nil }
             preparing = false
             return
         }
@@ -331,7 +391,8 @@ struct TaskLinkSheet: View {
         do {
             let projects = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                                  onCancel: { worker.cancel() })
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, version == plans.generation else { return }
+            if choices == nil, !draft.project.isEmpty || !draft.tagText.isEmpty { byName = true }
             choices = Choices(version: version, projects: projects, tags: tags)
         } catch is CancellationError { return } catch {
             problem = error.localizedDescription
@@ -342,6 +403,7 @@ struct TaskLinkSheet: View {
     private func resetDraft() {
         tab = .links
         draft = TaskDraft(entry: entry, anchor: nil)
+        startingTitle = draft.title
         selection = TaskFacetSelection()
         byName = false
     }
@@ -366,6 +428,7 @@ struct TaskLinkSheet: View {
                     try selected.validate(in: catalog)
                 }
                 try await transfer.submit(request)
+                plans.reconcileTaskLinks()
                 feedback = "已创建任务并关联本文。"
             } catch {
                 if store.items.contains(where: { $0.id == request.route.id }) {
@@ -388,6 +451,7 @@ struct TaskLinkSheet: View {
         let input = pasted
         run {
             try await transfer.recover(link, pasted: input)
+            plans.reconcileTaskLinks()
             recovering = nil
             feedback = "已验证任务并恢复关联。"
         }

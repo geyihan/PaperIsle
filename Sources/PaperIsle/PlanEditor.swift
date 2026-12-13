@@ -68,6 +68,14 @@ struct PlanEditor: View {
         static let nextDay = 1
         static let revealBlocked = "还有未保存的复盘文字或排期，请先处理草稿再打开原文。"
         static let reveal = "打开原文"
+        static let source = "来源"
+        static let attach = "关联文档…"
+        static let local = "仅保存在本机"
+        static let saveFirst = "更改关联前，请先保存本机更改。"
+        static let missing = "知识库未挂载或文档已移除"
+        static let detach = "解除关联"
+        static let confirmDetach = "解除任务与文档的本机关联？"
+        static let detachNotice = "仅解除本机关联，保留原文和 OmniFocus 任务。若任务中已有回链，仍可打开文档，但无法再定位选区。"
     }
     private let model: Workspace
     private let original: PlanItem?
@@ -79,6 +87,8 @@ struct PlanEditor: View {
     @UIState private var error: String?
     @UIState private var deletion = false
     @UIState private var confirmReveal = false
+    @UIState private var documentPicker: TaskDocumentSnapshot?
+    @UIState private var detachVersion: UUID?
     @UIState private var picker: PlanGroup?
     @UIState private var query = ""
 
@@ -94,6 +104,11 @@ struct PlanEditor: View {
 
     private var item: PlanItem { form.item }
     private var remote: Bool { item.origin == .omniFocus }
+    private var managesSource: Bool { remote && model.omniEnabled && write != nil && original != nil }
+    private var canAttach: Bool {
+        managesSource && item.key == nil && ExistingTaskLink.canAttach(item, catalog: model.plans.catalog)
+    }
+    private var unsaved: Bool { form.hasChanges(since: original) }
     private var changedDay: Bool {
         guard let before = original?.planned else { return false }
         guard let after = item.planned else { return true }
@@ -243,6 +258,17 @@ struct PlanEditor: View {
             }
             Button(Layout.cancel, role: .cancel) {}
         } message: { Text("将一并移除本机改期记录和备注，来源文档保持原样。") }
+        .confirmationDialog(UI.confirmDetach, isPresented: Binding(get: { detachVersion != nil },
+                            set: { if !$0 { detachVersion = nil } }), titleVisibility: .visible,
+                            presenting: detachVersion) { version in
+            Button(UI.detach, role: .destructive) {
+                perform {
+                    guard managesSource, !unsaved, item.key != nil else { throw PlanArchivePolicy.stale }
+                    commit(try model.detachTaskDocument(item, version: version))
+                }
+            }
+            Button(Layout.cancel, role: .cancel) {}
+        } message: { _ in Text(UI.detachNotice) }
     }
 
     private var hint: String {
@@ -293,22 +319,47 @@ struct PlanEditor: View {
 
     @ViewBuilder private var source: some View {
         if let key = item.key {
-            field("来源") {
+            field(UI.source) {
                 let library = model.shelves.first { $0.id == key.library }
                 let doc = library?.library.documents.first { $0.id == key.document }
-                Text(verbatim: [library?.displayName ?? item.libraryName, doc?.title ?? item.anchor?.documentTitle]
-                    .compactMap { $0 }.joined(separator: PlanPolicy.separator))
-                    .lineLimit(2).truncationMode(.middle)
+                let label = [library?.displayName ?? item.libraryName, doc?.title ?? item.anchor?.documentTitle]
+                    .compactMap { $0 }.joined(separator: PlanPolicy.separator)
+                Text(verbatim: doc == nil ? UI.missing : label)
+                    .lineLimit(2).truncationMode(.middle).help(label.isEmpty ? UI.missing : label)
                 Spacer()
                 Button(UI.reveal) {
                     if form.hasChanges(since: original) { confirmReveal = true }
                     else { perform { try model.revealPlan(item) } }
-                }.disabled(doc == nil || !canReveal).help(canReveal ? UI.reveal : UI.revealBlocked)
+                }.disabled(doc == nil || !canReveal).help(doc == nil ? UI.missing : (canReveal ? UI.reveal : UI.revealBlocked))
+                if managesSource {
+                    Button(UI.detach) { detachVersion = model.plans.generation }
+                        .disabled(unsaved).help(unsaved ? UI.saveFirst : UI.detachNotice)
+                }
             }
+            if managesSource && unsaved { Text(UI.saveFirst).font(.callout).foregroundStyle(Ink.secondary) }
             if !canReveal { Text(UI.revealBlocked).font(.callout).foregroundStyle(Ink.secondary) }
             if let text = item.anchor?.quote ?? item.markdown?.text {
                 Text(verbatim: text).font(.callout).foregroundStyle(Ink.secondary)
                     .lineLimit(UI.titleLines).textSelection(.enabled)
+            }
+        } else if canAttach {
+            field(UI.source) {
+                Button(UI.attach) {
+                    error = nil
+                    documentPicker = TaskDocumentSnapshot(version: model.plans.generation, shelves: model.shelves,
+                                                          state: model.local, indexes: model.indexes)
+                }
+                .disabled(unsaved || model.inProgress)
+                .popover(item: $documentPicker) { snapshot in
+                    TaskDocumentPicker(snapshot: snapshot, close: { documentPicker = nil }) { target in
+                        guard canAttach, !unsaved else { throw PlanArchivePolicy.stale }
+                        let entry = try snapshot.resolve(target, in: model.shelves)
+                        let updated = try model.attachExistingTask(item, to: entry, version: snapshot.version)
+                        documentPicker = nil
+                        commit(updated)
+                    }
+                }
+                Text(unsaved ? UI.saveFirst : UI.local).font(.callout).foregroundStyle(Ink.secondary)
             }
         }
         if remote && model.omniEnabled {

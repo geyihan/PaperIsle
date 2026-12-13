@@ -8,7 +8,7 @@ struct TaskMenuTests {
     private enum Sample {
         static let capture = "摘录所选文字…"
         static let plan = "加入计划…"
-        static let task = "创建 OmniFocus 任务…"
+        static let task = "创建或关联 OmniFocus 任务…"
         static let original = "复制"
         static let first = "校对𠮷字"
         static let second = "确认交付"

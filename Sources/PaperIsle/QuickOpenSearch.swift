@@ -198,7 +198,7 @@ enum QuickOpenSearch {
     }
 
     static func run(_ raw: String, shelves: [Shelf], state: LocalState,
-                    indexes: [UUID: LibraryIndex] = [:]) throws -> QuickOpenPage {
+                    indexes: [UUID: LibraryIndex] = [:], documentsOnly: Bool = false) throws -> QuickOpenPage {
         let query = try QuickOpenQuery(raw)
         var ranking = Ranking(state)
         var trees = [UUID: LibraryIndex]()
@@ -211,12 +211,14 @@ enum QuickOpenSearch {
             names[shelf.id] = shelf.displayName
             let name = Organization.key(shelf.displayName)
             let root = query.match(name: name, parent: nil, inherited: 0, in: tree, library: name, isRoot: true)
-            ranking.offer(.library(shelf.id), shelf.displayName, parent: nil, match: root)
+            // Keep ancestor matches for documents, but never let a folder or
+            // library displace a selectable document in the bounded shortlist.
+            if !documentsOnly { ranking.offer(.library(shelf.id), shelf.displayName, parent: nil, match: root) }
 
             // Empty input only needs pinned folders. The validated shelf is the source of truth.
             var paths = [UUID: UInt64]()
             if query.isEmpty {
-                for pin in ranking.pins.keys {
+                for pin in ranking.pins.keys where !documentsOnly {
                     guard case let .folder(id, folder) = pin, id == shelf.id, let item = tree.byID[folder] else { continue }
                     ranking.offer(pin, item.name, parent: item.parentID, match: root)
                 }
@@ -228,7 +230,9 @@ enum QuickOpenSearch {
                     let match = query.match(name: folder.name, parent: folder.parentID, inherited: inherited,
                                             in: tree, library: name)
                     paths[folder.id] = match.pathBits
-                    ranking.offer(.folder(shelf.id, folder.id), folder.name, parent: folder.parentID, match: match)
+                    if !documentsOnly {
+                        ranking.offer(.folder(shelf.id, folder.id), folder.name, parent: folder.parentID, match: match)
+                    }
                     for child in (tree.branches[folder.id] ?? []).reversed() { pending.append((child, match.pathBits)) }
                 }
             }

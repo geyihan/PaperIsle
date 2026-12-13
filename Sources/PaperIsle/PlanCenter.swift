@@ -42,7 +42,8 @@ enum PlannerLayout {
     static let noteUnavailable = "个人知识库暂不可用，未创建笔记。"
     static let upgrade = "保存重复任务的独立复盘记录或超出手动上限的改期历史后，本机计划需使用纸屿 0.24.1 或更高版本打开。"
     static let refreshNotice = "读取默认数据库的文件夹、项目和全部任务，包括空项目、父子关系、全部标签、日期与状态。在本机保存明文副本，不读取备注或附件。最多 \(PlanPolicy.maxRemote) 项任务。外部计划日变化时更新本机排期。"
-    static let clearNotice = "将停止自动刷新，移除本机项目目录、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、从文档创建任务的关联和其他计划保留。"
+    static let clearNotice = "将停止自动刷新，移除本机项目目录、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、任务与文档的本机关联和其他计划保留。"
+    static let linked = "已在本机关联文档。", unlinked = "已解除本机关联。"
     static let projectTitle = "OmniFocus 项目"
     static let projects = "项目"
     static let projectIcon = "folder"
@@ -174,7 +175,7 @@ struct PlanCenter: View {
                     OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
                                   completion: completion,
                                   edit: edit, toggle: toggle, write: compose, locate: locate,
-                                  read: { confirmSync = true }, open: openInOmni)
+                                  read: { confirmSync = true }, open: openInOmni, reveal: reveal)
                         .disabled(importing)
                 } else if viewingProjects {
                     OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
@@ -270,7 +271,11 @@ struct PlanCenter: View {
                         if filter.scope == .unscheduled || filter.scope == .review { filter.scope = .week }
                     } else { filter.scope = .unscheduled }
                 }
-                feedback = "已保存到本机计划。"
+                if saved.origin == .omniFocus, old?.key != saved.key {
+                    feedback = saved.key == nil ? Layout.unlinked : Layout.linked
+                } else {
+                    feedback = "已保存到本机计划。"
+                }
             }
         case .omni(let draft):
             OmniTaskEditor(model: model, draft: draft) { outcome in
@@ -770,7 +775,12 @@ struct PlanCenter: View {
             if output.selected != filter.selected { filter.selected = output.selected }
             if !openedSeed, let seed {
                 openedSeed = true
-                if let existing = PlanWorkflow.existing(seed, items: items) { edit(existing) }
+                if seed.origin == .omniFocus {
+                    guard model.omniEnabled, let id = seed.remoteID, seed.key != nil,
+                          let task = items.first(where: { $0.id == seed.id && $0.remoteID == id && $0.key == seed.key })
+                    else { problem = TaskLinkArchivePolicy.stale.message; return }
+                    edit(task)
+                } else if let existing = PlanWorkflow.existing(seed, items: items) { edit(existing) }
                 else { dialog = .editor(seed, nil) }
             }
         } catch is CancellationError {} catch {

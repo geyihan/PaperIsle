@@ -261,6 +261,9 @@ struct PlanReportSheet: View {
         guard let report = available else { return nil }
         do {
             try store.checkRevision(version)
+            if case .calendar(_, _, .library) = source {
+                try store.taskLinks.checkRevision()
+            }
             return report
         } catch {
             invalidated = true

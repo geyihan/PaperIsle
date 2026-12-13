@@ -31,8 +31,8 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     }
 }
 
-/// The planner owns its local timeline. Imported identifiers are pointers only:
-/// no plan operation writes to a source document, task association or remote app.
+/// The planner owns its local timeline. Document links have a separate,
+/// authoritative archive and are joined to the live plan by exact task ID.
 @MainActor
 final class PlanStore: ObservableObject {
     private typealias Config = PlanArchivePolicy
@@ -57,7 +57,7 @@ final class PlanStore: ObservableObject {
 
     private struct Archive: Codable {
         let schema: Int
-        let items: [PlanItem]
+        var items: [PlanItem]
         let preferences: PlanPreferences
         let lastSync: Date?
         let weeks: [WeekSnapshot]?
@@ -213,6 +213,7 @@ final class PlanStore: ObservableObject {
 
     private let home: URL
     private var baseline: Data?
+    let taskLinks: TaskLinkStore
     let syncActivity = OmniSyncActivity()
     @Published private(set) var generation = UUID()
     @Published private(set) var items = [PlanItem]()
@@ -225,6 +226,7 @@ final class PlanStore: ObservableObject {
 
     init(home: URL = Desktop.home) {
         self.home = home
+        taskLinks = TaskLinkStore(home: home)
         reload()
     }
 
@@ -235,12 +237,17 @@ final class PlanStore: ObservableObject {
     }
 
     func reload() {
+        taskLinks.reload()
         do {
-            let (snapshot, bytes) = try readArchive()
+            var (snapshot, bytes) = try readArchive()
             // Reopening a view with the exact same file must not invalidate a
             // running read. Recovery from an earlier read error still installs.
-            if issue == nil, baseline == bytes { return }
+            if issue == nil, baseline == bytes {
+                reconcileTaskLinks()
+                return
+            }
             syncActivity.clear()
+            ExistingTaskLink.project(taskLinks.items, onto: &snapshot.items)
             install(snapshot, baseline: bytes)
             issue = nil
             Config.log.info("Loaded planner, count \(snapshot.items.count, privacy: .public)")
@@ -249,6 +256,16 @@ final class PlanStore: ObservableObject {
             issue = Config.unavailable.message
             Config.log.error("Cannot load planner archive, preserving previous snapshot and blocking writes")
         }
+    }
+
+    /// A link edit is a single-file commit. Rebuild the dependent views
+    /// without advancing the sync timestamp or changing historical reports.
+    func reconcileTaskLinks() {
+        var current = items
+        ExistingTaskLink.project(taskLinks.items, onto: &current)
+        guard current != items else { return }
+        generation = UUID()
+        items = current
     }
 
     /// Preserve the last successful import across unrelated local edits.
@@ -307,13 +324,16 @@ final class PlanStore: ObservableObject {
         do {
             try notes.validate()
             try WeekSchedule.checkReason(draft.reason)
-            let (latest, bytes) = try readArchive()
+            var (latest, bytes) = try readArchive()
             let previous = weeks.first { $0.start == start }
             let saved = latest.weeks?.first { $0.start == start }
             if previous != nil, saved == nil, notes != previous?.notes { throw WeekPolicy.noteConflict }
             let merged = try notes.merging(original: previous?.notes ?? WeekNotes(), latest: saved?.notes ?? WeekNotes())
             let affected = draft.selected.union(draft.changes.keys)
             if !affected.isEmpty {
+                // Compare both schedules with the same set of local links.
+                // Neither a legacy embedded source nor a link edit is a move.
+                ExistingTaskLink.project(taskLinks.items, onto: &latest.items)
                 let original = Dictionary(uniqueKeysWithValues: items.compactMap { item in
                     affected.contains(item.id) ? (item.id, item) : nil
                 })
@@ -323,6 +343,8 @@ final class PlanStore: ObservableObject {
                 _ = try WeekSchedule(items: latest.items, start: start).preview(draft)
             }
             if bytes != baseline { syncActivity.clear() }
+            taskLinks.reload()
+            ExistingTaskLink.project(taskLinks.items, onto: &latest.items)
             install(latest, baseline: bytes)
             Config.log.info("Reloaded weekly draft with \(affected.count, privacy: .public) pending tasks")
             return merged
@@ -599,9 +621,7 @@ final class PlanStore: ObservableObject {
     }
 
     private func update(_ item: inout PlanItem, record: OmniPlanRecord?, link: TaskLink?, at: Date) throws {
-        item.key = link?.key
-        item.anchor = link?.anchor
-        item.libraryName = link?.anchor?.libraryName
+        ExistingTaskLink.apply(link, to: &item)
         item.missing = record == nil
         guard let record else { return }
         item.title = record.title
@@ -667,7 +687,11 @@ final class PlanStore: ObservableObject {
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
             try snapshot.validate()
-            let data = try JSONEncoder().encode(snapshot)
+            // Do not duplicate selected text in plans.json. Old archives with
+            // cached links are read normally and normalized on the next save.
+            var persisted = snapshot
+            ExistingTaskLink.project([], onto: &persisted.items)
+            let data = try JSONEncoder().encode(persisted)
             guard data.count <= Config.maxBytes else { throw Config.full }
             try File(home: home).publish(data, replacing: baseline)
             install(snapshot, baseline: data)
