@@ -28,6 +28,7 @@ enum Panel: Identifiable {
     case organize(Library, OrganizationAction)
     case importPreview([URL])
     case summary(Entry)
+    case topic(TopicSelection)
     case create
     case folderInfo(Library, LibraryFolder)
     case trashFolder(Library, LibraryFolder)
@@ -73,6 +74,7 @@ enum Panel: Identifiable {
         case .organize: return "organize"
         case .importPreview: return "importPreview"
         case .summary: return "summary"
+        case .topic: return TopicUI.panelID
         case .create: return "create"
         case .folderInfo: return "folderInfo"
         case .trashFolder: return "trashFolder"

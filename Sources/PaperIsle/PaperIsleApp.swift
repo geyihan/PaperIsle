@@ -93,6 +93,8 @@ struct PaperIsleApp: App {
                 Button("任务清单…") { model.panel = .checklist(nil) }
                     .keyboardShortcut(Workbench.checklistKey, modifiers: Workbench.modifiers)
                     .disabled(model.panel != nil || model.inProgress)
+                Button(TopicUI.entry) { model.showTopic() }
+                    .disabled(!model.canOpenTopic)
                 Button("文档看板…") {
                     if let shelf = model.scopedShelf { model.panel = .board(shelf, model.currentFolderID) }
                 }.keyboardShortcut(Workbench.boardKey, modifiers: Workbench.modifiers)
@@ -222,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return session.requestTermination(sender)
         case .taskLinks where !model.taskTransfer.editing: return .terminateNow
         case .planner where !model.editingPlan: return .terminateNow
-        case .summary, .capture, .clippings, .templates, .taskLinks, .planner:
+        case .summary, .topic, .capture, .clippings, .templates, .taskLinks, .planner:
             let prompt = NSAlert()
             prompt.messageText = "文档仍在编辑中"
             prompt.informativeText = "退出会丢失尚未保存的内容。"
@@ -375,6 +377,7 @@ struct RootView: View {
         case .export(let library, let selected): FolderSheet(library: library, selected: selected)
         case let .source(entry, source, query): SourceSheet(entry: entry, source: source, query: query)
         case .summary(let entry): SummarySheet(entry: entry)
+        case .topic(let selection): TopicSheet(model: model, selection: selection)
         }
     }
     @ViewBuilder private var empty: some View {

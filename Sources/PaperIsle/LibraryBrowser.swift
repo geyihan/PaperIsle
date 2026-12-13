@@ -468,6 +468,8 @@ private struct SelectionActions: View {
                     Button("移除标签…") { model.panel = .organize(shelf.library, .removeTags(ids)) }
                 }
                 Button("分享选集…") { model.panel = .selection(shelf.library, ids, nil) }
+                Button(TopicUI.entry) { model.showTopic() }
+                    .disabled(!model.canOpenTopic).help(TopicUI.selectionHint)
             }
             Spacer()
             Button("取消选择") { model.checked.removeAll() }

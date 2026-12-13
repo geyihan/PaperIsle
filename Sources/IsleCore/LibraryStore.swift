@@ -22,6 +22,18 @@ package enum LibraryStore {
         }
     }
 
+    /// A read-only view for comparing selected documents against an in-memory
+    /// snapshot. Validate the whole manifest, but read only the selected files.
+    package static func loadSelection(at root: URL, ids: Set<UUID>) throws -> Library {
+        try logged(.load) {
+            guard !ids.isEmpty, ids.count <= Policy.maxTopics else { throw Format.invalid }
+            let folder = try LibraryFiles(root)
+            let snapshot = try Snapshot(folder, selection: ids)
+            try folder.verifyDirectories()
+            return snapshot.library(at: root)
+        }
+    }
+
     /// Revalidate the grant before opening document data under the same shared lock.
     static func loadAuthorized(_ grant: MCPAccess.Grant, preview: Library? = nil) throws -> Library {
         try logged(.load) {
@@ -515,11 +527,16 @@ package enum LibraryStore {
         }
 
         init(_ folder: LibraryFiles, expecting existing: Library? = nil, authorization: MCPAccess.Grant? = nil,
+             selection: Set<UUID>? = nil,
              check: ((Format.Manifest, Data) throws -> Void)? = nil) throws {
             (originalManifest, manifest) = try Self.openManifest(folder, expecting: existing)
             try check?(manifest, originalManifest)
             guard existing == nil || manifest.folderRecovery == nil else { throw Problem("文件夹恢复副本只能用于还原，不能直接改写或导出。") }
             if let authorization { try manifest.restrictForReading(authorization) }
+            if let selection {
+                manifest.documents.removeAll { !selection.contains($0.id) }
+                guard manifest.documents.count == selection.count else { throw Format.changed }
+            }
             for page in manifest.documents {
                 try Task.checkCancellation()
                 let data = try folder.read(page.path, limit: Policy.maxRecord)
