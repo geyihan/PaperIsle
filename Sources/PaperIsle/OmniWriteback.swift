@@ -1,0 +1,344 @@
+import Foundation
+import Combine
+import IsleCore
+import OSLog
+
+enum OmniEditTarget: Identifiable {
+    case create(project: String?)
+    case today(project: String?, tag: String?, planned: Date)
+    case child(PlanItem)
+    case edit(PlanItem)
+
+    var id: String {
+        switch self {
+        case .create, .today: "omni-new"
+        case .child(let item): "omni-child-" + item.id.uuidString
+        case .edit(let item): "omni-edit-" + item.id.uuidString
+        }
+    }
+}
+
+extension OmniCatalog {
+    var supportsWriting: Bool { tags != nil && plannedDates != nil && displayOnly != nil }
+}
+
+enum OmniWritePolicy {
+    static let refresh = Problem("请先刷新 OmniFocus，获取最新的项目、标签和任务层级。")
+    static let pending = Problem("上次写入尚未核对。请先刷新 OmniFocus 并检查原任务。")
+    static let unavailable = Problem("这项任务已失联或已放弃，不能写回。")
+    static let protectedTitle = Problem("原任务标题为空或已整理为单行，请在 OmniFocus 中修改原名后刷新。")
+    static let parent = Problem("父任务不可用、与项目不符或会形成循环。")
+    static let group = Problem("父任务和重复任务的完成状态请用计划中心的圆圈修改。移动任务组请在 OmniFocus 中操作。")
+    static let moveSeries = Problem("涉及重复任务的层级调整请在 OmniFocus 中操作。")
+    static let openChild = Problem("重复任务下只能新建未完成的普通子任务。")
+    static let completedOnce = "本次重复已完成，已同步后续安排。"
+    static let activeRule = Problem("只有未完成的任务可以更改重复规则。")
+    static let unsupportedRule = Problem("此任务的重复规则无法安全修改。请刷新后核对，复杂规则请在 OmniFocus 中处理。")
+    static let nestedRule = Problem("上级任务已经重复。请将这项任务放到不重复的父任务下，或直接使用上级的重复规则。")
+    static let repeatingChild = Problem("下级任务已有独立重复规则，不能再设置上级重复。")
+    static let invalidChoice = Problem("所选项目或标签已变化，请刷新后重试。")
+    static let noChange = Problem("没有需要同步的更改。")
+    static let busy = Problem("已有一条任务正在写回。")
+    static let reconcile = "OmniFocus 已返回成功，但本机未能核对新状态。请刷新并检查原任务，勿重复提交。"
+    static let verify = "任务已提交，结果尚未确认。请刷新并核对原任务，勿重复提交。"
+    static let log = Logger(subsystem: Policy.subsystem, category: "omnifocus-writeback")
+    static let one = 1
+}
+
+/// This draft is separate from PlanForm. In particular a local scheduling
+/// override is not evidence that the user changed the external planned date.
+struct OmniEditDraft {
+    private typealias Rule = OmniWritePolicy
+    let version: UUID
+    let id: String?
+    let before: OmniTaskValues?
+    var values: OmniTaskValues
+    let projects: [PlanFacet]
+    let tags: [PlanFacet]
+    let hasChildren: Bool
+    let hasRepeatingDescendant: Bool
+    let isRepeating: Bool
+    let isHistorical: Bool
+    let localDayDiffers: Bool
+    private let catalog: OmniCatalog
+    private let tasks: [String: PlanItem]
+    private let parentIDs: Set<String>
+
+    init(target: OmniEditTarget, catalog: OmniCatalog?, items: [PlanItem], version: UUID) throws {
+        guard let catalog, catalog.supportsWriting, let tags = catalog.tags else { throw Rule.refresh }
+        try catalog.validate(items: items)
+        self.catalog = catalog
+        self.version = version
+        self.tags = tags
+        self.projects = try catalog.projectFacets()
+        var tasks = [String: PlanItem]()
+        for item in items where item.origin == .omniFocus && !item.missing {
+            guard let remote = item.remoteID, tasks.updateValue(item, forKey: remote) == nil else {
+                throw PlanArchivePolicy.invalidSync
+            }
+        }
+        self.tasks = tasks
+        let access = OmniCompletionAccess(enabled: true, catalog: catalog)
+        var values = OmniTaskValues(title: "", projectID: nil, parentID: nil, tagIDs: [],
+                                    planned: nil, due: nil, completed: false)
+        var existing: String?
+        var overridden = false
+        switch target {
+        case .create(let project), .today(let project, _, _):
+            if let project, !projects.contains(where: { $0.id == project }) { throw Rule.invalidChoice }
+            values.projectID = project
+            if case let .today(_, tag, planned) = target {
+                try PlanPolicy.validateDate(planned)
+                if let tag {
+                    guard tags.contains(where: { $0.id == tag }) else { throw Rule.invalidChoice }
+                    values.tagIDs = [tag]
+                }
+                guard let minute = PlanPolicy.calendar.dateInterval(of: .minute, for: planned) else {
+                    throw PlanPolicy.invalid
+                }
+                values.planned = minute.start
+            }
+        case .child(let parent):
+            guard let remote = parent.remoteID, tasks[remote] == parent,
+                  !access.isHistorical(remote),
+                  parent.status == .todo || parent.status == .doing else { throw Rule.parent }
+            values.parentID = remote
+            values.projectID = parent.project?.id
+        case .edit(let item):
+            guard let remote = item.remoteID, tasks[remote] == item, item.status != .cancelled else { throw Rule.unavailable }
+            guard catalog.displayOnly?.contains(remote) != true else { throw Rule.protectedTitle }
+            existing = remote
+            overridden = item.planned != item.remotePlan
+            values = OmniTaskValues(title: item.title, projectID: item.project?.id, parentID: catalog.parents[remote],
+                                    tagIDs: item.tags.map(\.id), planned: catalog.plannedDates?[remote],
+                                    due: item.due, completed: item.status == .done,
+                                    recurrence: catalog.completionStates?[remote]?.recurrence)
+        }
+        self.id = existing
+        isRepeating = existing.map(access.belongsToSeries) ?? false
+        isHistorical = existing.map(access.isHistorical) ?? false
+        self.before = existing == nil ? nil : values
+        self.values = values
+        self.localDayDiffers = overridden
+        let group = existing.map { catalog.parents.values.contains($0) } ?? false
+        self.hasChildren = group
+        if group, let existing {
+            hasRepeatingDescendant = catalog.descendantEdges(of: existing).keys.contains {
+                catalog.completionStates?[$0]?.repeating == true && !access.isHistorical($0)
+            }
+        } else {
+            hasRepeatingDescendant = false
+        }
+        var allowed = Set<String>()
+        for key in catalog.taskIDs {
+            guard catalog.displayOnly?.contains(key) == false, !access.isHistorical(key), let candidate = tasks[key],
+                  candidate.status == .todo || candidate.status == .doing else { continue }
+            var ancestor: String? = key
+            var depth = Int.zero
+            while let next = ancestor, next != existing, depth < PlanPolicy.maxDepth {
+                guard let upper = tasks[next], upper.status == .todo || upper.status == .doing else { break }
+                depth += Rule.one
+                ancestor = catalog.parents[next]
+            }
+            if ancestor == nil && depth < PlanPolicy.maxDepth { allowed.insert(key) }
+        }
+        self.parentIDs = allowed
+        if existing == nil, let parent = values.parentID, !allowed.contains(parent) { throw Rule.parent }
+    }
+
+    var parentTitle: String? { values.parentID.flatMap { tasks[$0]?.title } }
+    func parentContext(for id: String) -> String? {
+        catalog.parents[id].flatMap { tasks[$0]?.title }
+    }
+
+    var changed: Bool { before.map { !$0.matches(values) } ?? !values.title.clean.isEmpty }
+    var recurrenceChanged: Bool { before?.recurrence != values.recurrence }
+    var inheritsRecurrence: Bool {
+        // The draft only accepts a validated, acyclic catalog. Walk the
+        // selected parent, which may differ from the original one.
+        var parent = values.parentID
+        while let id = parent {
+            if catalog.completionStates?[id]?.repeating == true { return true }
+            parent = catalog.parents[id]
+        }
+        return false
+    }
+    var canEditRecurrence: Bool {
+        guard !isHistorical, before?.completed != true else { return false }
+        guard let id else { return true }
+        guard let state = catalog.completionStates?[id] else { return false }
+        return !state.repeating || state.recurrence != nil
+    }
+
+    mutating func selectProject(_ id: String?) {
+        if id != values.projectID {
+            values.projectID = id
+            values.parentID = nil
+        }
+    }
+
+    func parentOptions(query: String) throws -> [PlanItem] {
+        try PlanPolicy.checkInput(query, "父任务搜索词", limit: PlannerLayout.filterLimit)
+        let term = query.clean
+        return catalog.taskIDs.compactMap { id in
+            guard parentIDs.contains(id), let task = tasks[id], task.project?.id == values.projectID,
+                  term.isEmpty || task.title.localizedCaseInsensitiveContains(term) else { return nil }
+            return task
+        }
+    }
+
+    func change(direct: Bool = false) throws -> OmniTaskChange {
+        guard !isHistorical else { throw OmniCompletionAccess.history }
+        guard changed else { throw Rule.noChange }
+        if recurrenceChanged {
+            guard canEditRecurrence else { throw Rule.unsupportedRule }
+            if values.recurrence != nil && hasRepeatingDescendant { throw Rule.repeatingChild }
+            if values.recurrence != nil && inheritsRecurrence {
+                throw Rule.nestedRule
+            }
+        }
+        var change = OmniTaskChange(id: id, before: before, after: values, note: nil)
+        if direct, let id, let state = catalog.completionStates?[id] {
+            change.completion = OmniCompletionIntent(id: id, catalog: catalog, state: state)
+        }
+        try change.validate()
+        if let project = values.projectID, !projects.contains(where: { $0.id == project }) { throw Rule.invalidChoice }
+        guard Set(values.tagIDs).isSubset(of: Set(tags.map(\.id))) else { throw Rule.invalidChoice }
+        if let before {
+            if before.projectID != values.projectID || before.parentID != values.parentID {
+                if hasChildren { throw Rule.group }
+                if isRepeating || inheritsRecurrence { throw Rule.moveSeries }
+            }
+            if (hasChildren || isRepeating) && before.completed != values.completed && change.completion == nil {
+                throw Rule.group
+            }
+        } else if values.completed && inheritsRecurrence { throw Rule.openChild }
+        if let parent = values.parentID {
+            guard let item = tasks[parent], item.project?.id == values.projectID,
+                  before?.parentID == parent || parentIDs.contains(parent) else { throw Rule.parent }
+        }
+        return change
+    }
+}
+
+extension OmniTaskValues {
+    func matches(_ other: Self, compareRecurrence: Bool = true) -> Bool {
+        func sameInstant(_ a: Date?, _ b: Date?) -> Bool {
+            guard let a, let b else { return a == b }
+            return a.timeIntervalSince1970.rounded(.down) == b.timeIntervalSince1970.rounded(.down)
+        }
+        return title == other.title && parentID == other.parentID && projectID == other.projectID &&
+            Set(tagIDs) == Set(other.tagIDs) && completed == other.completed &&
+            (!compareRecurrence || recurrence == other.recurrence) &&
+            sameInstant(planned, other.planned) && sameInstant(due, other.due)
+    }
+}
+
+/// One explicit mutation, followed by a verified read. Neither a lost
+/// receipt nor a failed read is grounds to submit a second mutation.
+@MainActor
+final class OmniWriteback: ObservableObject {
+    private typealias Rule = OmniWritePolicy
+    enum Outcome {
+        case saved(PlanItem)
+        case needsRefresh(String)
+    }
+    @Published private(set) var busy = false
+    @Published private(set) var pendingCompletion: UUID?
+
+    /// The status button authorizes only this transition. Build from the remote
+    /// baseline so local schedule overrides and notes never enter the mutation.
+    func toggleCompletion(_ item: PlanItem, store: PlanStore, preferences: () -> ExtensionPreferences,
+                          sync: OmniRefreshController, writer: OmniTaskWriter, reader: OmniPlanReader,
+                          links: () throws -> [TaskLink]) async throws -> Outcome {
+        guard !busy else { throw Rule.busy }
+        let access = OmniCompletionAccess(enabled: OmniPlanSync.Trigger.manual.permitted(preferences()),
+                                          catalog: store.catalog, pending: pendingCompletion,
+                                          requiresRefresh: sync.requiresRefresh, items: store.items)
+        if let problem = access.restriction(item) { throw problem }
+        pendingCompletion = item.id
+        defer { pendingCompletion = nil }
+        var draft = try OmniEditDraft(target: .edit(item), catalog: store.catalog, items: store.items,
+                                      version: store.generation)
+        draft.values.completed.toggle()
+        Rule.log.info("Direct completion requested, completed \(draft.values.completed, privacy: .public)")
+        return try await apply(draft, store: store, sync: sync, preferences: preferences,
+                               writer: writer, reader: reader, links: links, direct: true)
+    }
+
+    func apply(_ draft: OmniEditDraft, store: PlanStore, sync: OmniRefreshController,
+               preferences: () -> ExtensionPreferences,
+               writer: OmniTaskWriter, reader: OmniPlanReader, links: () throws -> [TaskLink],
+               direct: Bool = false) async throws -> Outcome {
+        guard !busy else { throw Rule.busy }
+        let access = preferences()
+        guard OmniPlanSync.Trigger.manual.permitted(access) else { throw ExtensionPreferences.unavailable }
+        try Task.checkCancellation()
+        try store.checkRevision(draft.version)
+        let change = try draft.change(direct: direct)
+        if change.id == nil || change.completion?.state.repeating == true {
+            let additional = Rule.one + (change.completion?.descendants.count ?? .zero)
+            guard let catalog = store.catalog, catalog.taskIDs.count + additional <= PlanPolicy.maxRemote,
+                  store.items.count + additional <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        }
+        try sync.beginWrite(direct ? .completion : .editor)
+        busy = true
+        defer {
+            busy = false
+            sync.endWrite()
+        }
+        let outcome = try await writeAndVerify(change, version: draft.version, store: store,
+                                               access: access, preferences: preferences, writer: writer,
+                                               reader: reader, links: links)
+        // Record uncertainty immediately, even if the editor has not closed.
+        sync.wroteTask(outcome)
+        return outcome
+    }
+
+    private func writeAndVerify(_ change: OmniTaskChange, version: UUID, store: PlanStore,
+                                access: ExtensionPreferences, preferences: () -> ExtensionPreferences,
+                                writer: OmniTaskWriter, reader: OmniPlanReader,
+                                links: () throws -> [TaskLink]) async throws -> Outcome {
+        let receipt: TaskReceipt
+        do {
+            receipt = try await writer.write(change)
+        } catch let failure as TaskNotCreated {
+            throw failure
+        } catch {
+            Rule.log.error("Unconfirmed remote mutation. Manual verification required")
+            return .needsRefresh(Rule.verify)
+        }
+        do {
+            guard preferences() == access else { throw ExtensionPreferences.unavailable }
+            guard change.id == receipt.id || !store.items.contains(where: { $0.remoteID == receipt.id }) else {
+                throw PlanArchivePolicy.invalidSync
+            }
+            try store.checkRevision(version)
+            _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
+                                           verifyingWrite: true, links: links)
+            guard let item = store.items.first(where: { $0.remoteID == receipt.id && !$0.missing }) else {
+                throw Rule.unavailable
+            }
+            let verified = try OmniEditDraft(target: .edit(item), catalog: store.catalog, items: store.items,
+                                             version: store.generation)
+            guard verified.values.matches(change.after, compareRecurrence: change.completion == nil) else {
+                throw PlanArchivePolicy.stale
+            }
+            // A nil decoded rule can also mean an unsupported remote pattern.
+            // A removal succeeds only if the source no longer repeats at all.
+            if change.changesRecurrence {
+                guard let state = store.catalog?.completionStates?[receipt.id],
+                      !state.past, state.repeating == (change.after.recurrence != nil),
+                      state.recurrence == change.after.recurrence else { throw PlanArchivePolicy.stale }
+            }
+            if let intent = change.completion, let original = change.id {
+                try intent.verify(source: original, result: receipt.id, completed: change.after.completed, store: store)
+            }
+            Rule.log.info("Confirmed write and read-back")
+            return .saved(item)
+        } catch {
+            Rule.log.error("Remote receipt confirmed, local reconciliation failed")
+            return .needsRefresh(Rule.reconcile)
+        }
+    }
+}

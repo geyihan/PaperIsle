@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>纸屿</string>
+<key>CFBundleDisplayName</key><string>纸屿</string>
+<key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
+<key>CFBundleExecutable</key><string>PaperIsle</string>
+<key>CFBundleIconFile</key><string>PaperIsle</string>
+<key>CFBundleShortVersionString</key><string>0.26.1</string>
+<key>CFBundleVersion</key><string>38</string>
+<key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
+<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTTypeIdentifier</key><string>local.paperisle.mac.library-documents</string>
+<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+<key>UTTypeDescription</key><string>纸屿文档选择</string>
+</dict><dict>
+<key>UTTypeIdentifier</key><string>local.paperisle.mac.plan-schedule</string>
+<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+<key>UTTypeDescription</key><string>纸屿排期任务</string>
+</dict></array>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLName</key><string>local.paperisle.mac.document</string>
+<key>CFBundleURLSchemes</key><array><string>paperisle</string></array>
+</dict></array>
+<key>NSAppleEventsUsageDescription</key><string>读取 OmniFocus 项目、标签、层级、日期与重复规则。确认后新建或修改任务及重复规则。勾选直接同步，父任务会影响下级，重复任务仅完成本次。</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+</dict></plist>

@@ -1,0 +1,378 @@
+"""Black-box MCP checks in a temporary PAPERISLE_HOME using the bundled guide."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+
+RPC = "2.0"
+LEGACY = "2025-11-25"
+MODERN = "2026-07-28"
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+MODERN_META = {VERSION_KEY: MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+CATALOG_TTL_MS, CATALOG_SCOPE = 0, "private"
+PARSE_ERROR, INVALID_REQUEST, INVALID_PARAMS, UNSUPPORTED = -32700, -32600, -32602, -32022
+TIMEOUT = 15
+LINE_BYTES = 64 * 1024
+RESPONSE_BYTES = 128 * 1024
+MAX_QUERY = 120
+AUTH_FILE = "mcp-access.json"
+PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
+MANIFEST = "paperisle.json"
+TOOLS = {"list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source"}
+DEMO_CHECKS = json.loads((Path(__file__).resolve().parents[1] / "Config" / "DemoChecks.json").read_text(encoding="utf-8"))
+if (not isinstance(DEMO_CHECKS, dict) or set(DEMO_CHECKS) != {"title", "source", "body", "attribute", "filename"}
+        or not all(isinstance(term, str) and term.strip() == term and 0 < len(term) <= MAX_QUERY
+                   and term.isprintable() for term in DEMO_CHECKS.values())):
+    raise ValueError("Invalid sample search checks")
+TOPIC_TERM = DEMO_CHECKS["title"]
+SOURCE_TERM = DEMO_CHECKS["source"]
+SCAN_SCHEMA = 5
+PRIVATE_TERM = "仅见于第二个库"
+PRIVATE_BODY = "甲𠮷e\u0301乙\n" + PRIVATE_TERM
+SCAN_NAME = "无文字层.pdf"
+
+
+def uid():
+    return str(uuid.uuid4()).upper()
+
+
+def fingerprint(root):
+    """Check names, contents, file modes and last writes, including unexpected side files."""
+    result = {}
+    for item in root.rglob("*"):
+        if item.is_symlink() or not (item.is_dir() or item.is_file()):
+            raise ValueError("Fixture must contain only ordinary files and folders")
+        info = item.stat()
+        checksum = hashlib.sha256(item.read_bytes()).digest() if item.is_file() else None
+        result[item.relative_to(root)] = (info.st_mode, info.st_mtime_ns, checksum)
+    return result
+
+
+class Client:
+    def __init__(self, server, home):
+        self.home = home
+        self.proc = subprocess.Popen(
+            [server], env={**os.environ, "PAPERISLE_HOME": str(home), "HOME": str(home)}, cwd=home,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+        )
+        self.seq = 0
+        self.frames = 0
+        self.pending = bytearray()
+
+    def send(self, data):
+        self.frames += 1
+        remaining = memoryview(data + b"\n")
+        while remaining:
+            sent = self.proc.stdin.write(remaining)
+            assert sent, "stdin stopped accepting requests"
+            remaining = remaining[sent:]
+
+    def receive(self):
+        deadline = time.monotonic() + TIMEOUT
+        while b"\n" not in self.pending:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([self.proc.stdout], [], [], remaining)[0], "stdio timed out"
+            chunk = os.read(self.proc.stdout.fileno(), RESPONSE_BYTES)
+            assert chunk, "stdout stopped before responding"
+            self.pending.extend(chunk)
+            assert len(self.pending) <= RESPONSE_BYTES or b"\n" in self.pending, "oversize JSON reply"
+        data, _, self.pending = self.pending.partition(b"\n")
+        assert len(data) <= RESPONSE_BYTES, "oversize JSON reply"
+        response = json.loads(data)
+        assert response["jsonrpc"] == RPC
+        assert str(self.home) not in json.dumps(response, ensure_ascii=False).replace(r"\/", "/")
+        return response
+
+    def request(self, method, params=None, error=None):
+        self.seq += 1
+        self.send(json.dumps({"jsonrpc": RPC, "id": self.seq, "method": method,
+                              "params": {} if params is None else params}, ensure_ascii=False).encode())
+        response = self.receive()
+        assert response["id"] == self.seq
+        if error is not None:
+            assert response["error"]["code"] == error, response
+            return response["error"]
+        assert "result" in response and "error" not in response, response
+        return response["result"]
+
+    def invoke(self, name, args=None, *, denied=False, modern=False):
+        payload = {"name": name, "arguments": args or {}}
+        if modern:
+            payload["_meta"] = MODERN_META
+        response = self.request("tools/call", payload)
+        assert response["isError"] is denied, response
+        content = response["content"]
+        assert len(content) == 1 and content[0]["type"] == "text"
+        text = content[0]["text"]
+        if denied:
+            assert text and PRIVATE_TERM not in text and SOURCE_TERM not in text
+            return
+        return json.loads(text)
+
+    def close(self):
+        self.proc.stdin.close()
+        try:
+            assert self.proc.wait(TIMEOUT) == 0
+            assert not self.pending and not self.proc.stdout.read(), "unexpected protocol output"
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise
+        finally:
+            self.proc.stdout.close()
+
+
+def protocol(client):
+    for malformed in (b"{", b"\xff", b" " * (LINE_BYTES + 1)):
+        client.send(malformed)
+        assert client.receive()["error"]["code"] == PARSE_ERROR
+    client.request("ping")
+    for invalid in (b"true", b"[]", b'{"jsonrpc":"2.0","id":true,"method":"ping"}'):
+        client.send(invalid)
+        assert client.receive()["error"]["code"] == INVALID_REQUEST
+    client.request("tools/list", error=INVALID_REQUEST)
+    client.request("server/discover", {"_meta": {}}, INVALID_PARAMS)
+    unknown = {**MODERN_META, VERSION_KEY: "1990-01-01"}
+    client.request("server/discover", {"_meta": unknown}, UNSUPPORTED)
+    discovered = client.request("server/discover", {"_meta": MODERN_META})
+    assert discovered["resultType"] == "complete" and MODERN in discovered["supportedVersions"]
+    modern_tools = client.request("tools/list", {"_meta": MODERN_META})
+    assert {tool["name"] for tool in modern_tools["tools"]} == TOOLS
+    for result in (discovered, modern_tools):
+        assert type(result["ttlMs"]) is int and result["ttlMs"] == CATALOG_TTL_MS
+        assert result["cacheScope"] == CATALOG_SCOPE
+    assert not client.invoke("list_libraries", modern=True)["items"]
+    init = client.request("initialize", {"protocolVersion": LEGACY, "capabilities": {},
+                                         "clientInfo": {"name": "PaperIsleUI", "version": "test"}})
+    assert init["protocolVersion"] == LEGACY and "tools" in init["capabilities"]
+    client.request("tools/list", error=INVALID_REQUEST)
+    client.send(json.dumps({"jsonrpc": RPC, "method": "notifications/initialized"}).encode())
+    listed = client.request("tools/list")["tools"]
+    assert {tool["name"] for tool in listed} == TOOLS
+    for tool in listed:
+        assert tool["annotations"]["readOnlyHint"] and not tool["annotations"]["destructiveHint"]
+        assert tool["inputSchema"]["additionalProperties"] is False
+    client.request("tools/call", {"name": "write_file"}, INVALID_PARAMS)
+    client.request("tools/call", {"name": "get_topic", "arguments": []}, INVALID_PARAMS)
+    client.request("tools/list", [], INVALID_PARAMS)
+    client.request("tools/list", {"cursor": "unknown"}, INVALID_PARAMS)
+    for query in (None, True, 1, {}, [], " ", "a\x00b", "字" * (MAX_QUERY + 1)):
+        client.invoke("search_knowledge", {"query": query}, denied=True)
+    for bad in ({"offset": -1}, {"limit": 0}, {"limit": True}, {"offset": 1.5}, {"limit": "1"},
+                {"limit": 1.0}, {"offset": 2 ** 64},
+                {"path": "/tmp"}, {"library_id": "../x"}, {"folder_id": uid()}, {"revision": uid()}):
+        client.invoke("search_knowledge", {"query": "x", **bad}, denied=True)
+
+
+def blank_pdf():
+    """Build a valid single-page PDF with no text layer, without external fixtures."""
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for item in (b"/Type /Catalog /Pages 2 0 R", b"/Type /Pages /Kids [3 0 R] /Count 1",
+                 b"/Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources <<>> /Contents []"):
+        offsets.append(len(data))
+        data.extend(f"{len(offsets)} 0 obj\n<< ".encode() + item + b" >>\nendobj\n")
+    xref = len(data)
+    count = len(offsets) + 1
+    data.extend(f"xref\n0 {count}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        data.extend(f"{offset:010} 00000 n \n".encode())
+    data.extend(f"trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(data)
+
+
+def second_fixture(root, shared_id):
+    """Reuse the demo's topic ID in another library. Its content must remain isolated."""
+    (root / "Sources").mkdir(parents=True)
+    (root / "Wiki").mkdir()
+    parent = {"id": uid(), "name": "归档"}
+    child = {"id": uid(), "name": "子目录", "parentID": parent["id"]}
+    pdf = blank_pdf()
+    digest = hashlib.sha256(pdf).hexdigest()
+    (root / "Sources" / f"{digest}.pdf").write_bytes(pdf)
+    title, version = "扫描档案", uid()
+    md = f"# {title}\n\n{PRIVATE_BODY}\n\n### 来源 1 · [{SCAN_NAME}](../Sources/{digest}.pdf)\n\n".encode()
+    (root / "Wiki" / f"{title}-{version}.md").write_bytes(md)
+    doc = dict(id=shared_id, title=title, version=version, bodyBytes=len(PRIVATE_BODY.encode()),
+               folderID=child["id"], digest=hashlib.sha256(md).hexdigest(), modified=0,
+               sources=[dict(id=uid(), name=SCAN_NAME, digest=digest, imageOnlyPDF=True)])
+    manifest = dict(schema=SCAN_SCHEMA, id=uid(), revision=uid(), name="扫描资料",
+                    documents=[doc], folders=[parent, child, {"id": uid(), "name": "空目录"}])
+    (root / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def demo_checks(client, manifest):
+    library = {"library_id": manifest["id"]}
+    # The session may acknowledge ping before its concurrent tools/call finishes.
+    client.send(json.dumps({"jsonrpc": RPC, "method": "tools/call", "id": "probe",
+                            "params": {"name": "list_topics", "arguments": library}}).encode())
+    client.send(json.dumps({"jsonrpc": RPC, "method": "ping", "id": "alive"}).encode())
+    replies = {item["id"]: item["result"] for item in (client.receive(), client.receive())}
+    assert replies["alive"] == {} and not replies["probe"]["isError"]
+    listed = client.invoke("list_libraries")["items"]
+    assert len(listed) == 1 and listed[0]["library_id"] == manifest["id"]
+    assert listed[0]["count"] == len(manifest["documents"])
+    assert listed[0]["folder_count"] == len(manifest["folders"])
+    page = client.invoke("list_topics", {**library, "limit": 1})
+    assert len(page["items"]) == 1 and page["next_offset"] == 1
+    next_page = client.invoke("list_topics", {**library, "offset": page["next_offset"]})
+    all_ids = {d["topic_id"] for d in page["items"] + next_page["items"]}
+    assert all_ids == {d["id"] for d in manifest["documents"]}
+    results = client.invoke("search_knowledge", {"query": TOPIC_TERM})
+    assert results["total"] == 1
+    hit = results["items"][0]
+    assert hit["link"] == f"paperisle://document/{manifest['id']}/{hit['topic_id']}"
+    topic = {**library, "topic_id": hit["topic_id"], "revision": hit["revision"]}
+    first = client.invoke("get_topic", {**topic, "length": 4})
+    assert len(first["text"]) == first["next_offset"] == 4
+    rest = client.invoke("get_topic", {**topic, "offset": first["next_offset"]})
+    assert first["text"] + rest["text"] == client.invoke("get_topic", topic)["text"]
+    source_hit = client.invoke("search_knowledge", {"query": SOURCE_TERM})["items"][0]
+    original = {**topic, "source_id": source_hit["source_id"], "segment": source_hit["segment"]}
+    source = client.invoke("get_source", original)
+    assert SOURCE_TERM in source["text"] and source["locator"] == source_hit["locator"]
+    for segment in (0, True, source["segments"] + 1):
+        client.invoke("get_source", {**original, "segment": segment}, denied=True)
+    unrelated = next(d for d in all_ids if d != topic["topic_id"])
+    client.invoke("get_source", {**original, "topic_id": unrelated}, denied=True)
+    for bad in ({"library_id": uid()}, {"revision": uid()}, {"offset": -1}, {"path": MANIFEST}):
+        client.invoke("get_topic", {**topic, **bad}, denied=True)
+    for field in ("body", "attribute", "filename"):
+        query = DEMO_CHECKS[field]
+        matches = client.invoke("search_knowledge", {"query": query})
+        assert any(item["matched_field"] == field for item in matches["items"])
+    assert client.invoke("search_knowledge", {"query": uid()})["total"] == 0
+    return topic, original
+
+
+def nested_checks(client, manifest):
+    library = {"library_id": manifest["id"], "revision": manifest["revision"]}
+    parent, child, empty = manifest["folders"]
+    folders = client.invoke("list_folders", {**library, "limit": 1})
+    assert folders["total"] == 2 and folders["next_offset"] == 1
+    rest = client.invoke("list_folders", {**library, "offset": folders["next_offset"]})
+    assert {f["folder_id"] for f in folders["items"] + rest["items"]} == {parent["id"], empty["id"]}
+    children = client.invoke("list_folders", {**library, "parent_id": parent["id"]})
+    assert children["total"] == 1 and children["items"][0]["folder_id"] == child["id"]
+    client.invoke("list_folders", {**library, "parent_id": uid()}, denied=True)
+    client.invoke("list_topics", {**library, "folder_id": uid()}, denied=True)
+    scope = {**library, "folder_id": parent["id"]}
+    listing = client.invoke("list_topics", scope)
+    assert listing["total"] == 1 and listing["items"][0]["folder_id"] == child["id"]
+    assert client.invoke("list_topics", {**library, "folder_id": empty["id"]})["total"] == 0
+    search = client.invoke("search_knowledge", {**scope, "query": PRIVATE_TERM})
+    hit = search["items"][0]
+    assert hit["folder_path"] == [parent["name"], child["name"]]
+    topic = {**library, "topic_id": hit["topic_id"]}
+    first = client.invoke("get_topic", {**topic, "length": 3})
+    second = client.invoke("get_topic", {**topic, "offset": first["next_offset"]})
+    assert first["text"] == PRIVATE_BODY[:3] and second["text"] == PRIVATE_BODY[3:]
+    scan = first["sources"][0]
+    assert scan["name"] == SCAN_NAME and scan["segments"] == 0
+    client.invoke("get_source", {**topic, "source_id": scan["source_id"], "segment": 1}, denied=True)
+
+
+def verify(client, fixture, home):
+    registry = home / AUTH_FILE
+
+    def grant(entries):
+        registry.write_text(json.dumps(entries), encoding="utf-8")
+        registry.chmod(PRIVATE_MODE)
+
+    manifest_path = fixture / MANIFEST
+    manifest = json.loads(manifest_path.read_bytes())
+    first_id = next(d["id"] for d in manifest["documents"] if TOPIC_TERM in d["title"])
+    second = home / "同 ID 扫描库"
+    scans = second_fixture(second, first_id)
+    before = {root: fingerprint(root) for root in (fixture, second)}
+    entry = {"id": manifest["id"], "path": str(fixture)}
+    alternate = {"id": scans["id"], "path": str(second)}
+    protocol(client)
+    assert client.invoke("list_libraries")["items"] == []
+    client.invoke("list_topics", {"library_id": manifest["id"]}, denied=True)
+    grant([entry])
+    topic, original = demo_checks(client, manifest)
+    other_topic = {"library_id": scans["id"], "topic_id": first_id}
+    client.invoke("get_topic", other_topic, denied=True)
+    assert client.invoke("search_knowledge", {"query": PRIVATE_TERM})["total"] == 0
+    grant([entry, alternate])
+    nested_checks(client, scans)
+    assert client.invoke("list_libraries")["total"] == 2
+    results = client.invoke("list_topics")["items"]
+    assert {item["library_id"] for item in results if item["topic_id"] == first_id} == {entry["id"], alternate["id"]}
+    grant([alternate])
+    client.invoke("get_topic", {"library_id": entry["id"], "topic_id": first_id}, denied=True)
+    assert client.invoke("get_topic", other_topic, modern=True)["text"] == PRIVATE_BODY
+    grant([])
+    assert client.invoke("list_topics")["items"] == []
+    client.invoke("get_source", original, denied=True)
+    client.invoke("get_topic", topic, denied=True)
+    client.invoke("get_topic", other_topic, denied=True)
+    registry.unlink()
+    for root, expected in before.items():
+        assert fingerprint(root) == expected, "MCP changed library contents or file metadata"
+    grant([entry])
+    registry.chmod(PRIVATE_MODE | stat.S_IRGRP)
+    client.invoke("list_libraries", denied=True)
+    registry.chmod(PRIVATE_MODE)
+    saved = registry.with_suffix(".saved")
+    registry.rename(saved)
+    registry.symlink_to(saved)
+    client.invoke("list_libraries", denied=True)
+    registry.unlink()
+    saved.rename(registry)
+    manifest["revision"] = uid()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    client.invoke("get_topic", topic, denied=True)
+    refreshed = client.invoke("get_topic", {**topic, "revision": manifest["revision"]})
+    assert refreshed["revision"] == manifest["revision"]
+    manifest["id"] = uid()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert client.invoke("list_libraries")["unavailable_libraries"] == 1
+    client.invoke("get_topic", topic, denied=True)
+    grant([entry, entry])
+    client.invoke("list_libraries", denied=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=Path)
+    parser.add_argument("example_library", type=Path)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run tests without Python optimization so assertions remain enabled")
+    with tempfile.TemporaryDirectory(prefix="isle-mcp-") as location:
+        home = Path(location).absolute()
+        # Match Foundation's standardizedFileURL, which removes Darwin's /private alias.
+        if home.parts[:2] == ("/", "private"):
+            alias = Path("/", *home.parts[2:])
+            if alias.exists() and alias.samefile(home):
+                home = alias
+        fixture = home / "示例"
+        shutil.copytree(args.example_library, fixture, symlinks=True)
+        fingerprint(fixture)
+        manifest = fixture / MANIFEST
+        if not manifest.is_file():
+            raise ValueError("Expected a local example library with a regular manifest")
+        manifest.chmod(PRIVATE_MODE)
+        client = Client(args.server.resolve(strict=True), home)
+        try:
+            verify(client, fixture, home)
+        finally:
+            client.close()
+        print(f"MCP stdio OK · {client.frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
+              "nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
+              "identity and unchanged libraries")
+
+
+if __name__ == "__main__":
+    main()

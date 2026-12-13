@@ -1,0 +1,291 @@
+import Foundation
+import IsleCore
+
+struct PlanStats: Equatable, Sendable {
+    private(set) var total = 0, finished = 0, extras = 0, onTime = 0, postponed = 0, running = 0
+    private(set) var unknownTime = 0, cancelled = 0, missing = 0, unplanned = 0
+    var late: Int { finished - unknownTime - onTime }
+    var waiting: Int { total - finished - running }
+    var hasReportRows: Bool { total + unplanned + cancelled > .zero }
+    var fraction: Double { total == .zero ? .zero : Double(finished) / Double(total) }
+    var rate: String { Self.rate(finished: finished, total: total) }
+    static func rate(finished: Int, total: Int) -> String {
+        guard total > .zero else { return PlanCalendarLayout.valueMissing }
+        return "\(Int((Double(finished) / Double(total) * Double(PlanPolicy.percent)).rounded()))%"
+    }
+
+    init(_ items: [PlanItem] = []) {
+        let calendar = PlanPolicy.calendar
+        for item in items {
+            if item.missing { missing += 1; continue }
+            guard item.status.countsAsWork else { cancelled += 1; continue }
+            postponed += item.moves.filter { $0.from != nil }.count
+            if item.extra {
+                unplanned += 1
+                if item.status == .done { extras += 1 }
+                continue
+            }
+            total += 1
+            if item.status == .doing { running += 1 }
+            guard item.status == .done else { continue }
+            finished += 1
+            guard let goal = item.original ?? item.planned, let actual = item.completed else {
+                unknownTime += 1
+                continue
+            }
+            if calendar.compare(actual, to: goal, toGranularity: .day) != .orderedDescending { onTime += 1 }
+        }
+    }
+}
+
+struct PlanDay: Identifiable, Sendable {
+    let date: Date
+    let items: [PlanItem]
+    let stats: PlanStats
+    var id: Date { date }
+    init(date: Date, items: [PlanItem]) {
+        self.date = date
+        self.items = items
+        stats = PlanStats(items)
+    }
+}
+
+struct PlanFilter: Hashable, Sendable {
+    var scope: PlanScope = .week
+    var focus = PlanPolicy.calendar.startOfDay(for: .now)
+    var source: PlanOrigin?
+    var selected = Set<String>()
+    var reviewDay = false
+    var showCancelled = false
+
+    var isDailyReview: Bool { scope == .review && reviewDay }
+    var includesCancelled: Bool { scope == .review || showCancelled }
+
+    mutating func selectDay(_ date: Date) {
+        guard (PlanPolicy.earliest...PlanPolicy.latest).contains(date) else { return }
+        focus = date
+        if scope == .review { reviewDay = true }
+        else { scope = .day }
+    }
+
+    var unit: Calendar.Component {
+        switch scope {
+        case .day, .unscheduled: .day
+        case .week: .weekOfYear
+        case .review: isDailyReview ? .day : .weekOfYear
+        case .month: .month
+        }
+    }
+    var interval: DateInterval {
+        let cal = PlanPolicy.calendar
+        return cal.dateInterval(of: unit, for: focus) ?? DateInterval(start: focus, duration: .zero)
+    }
+    var dates: [Date] {
+        let cal = PlanPolicy.calendar, span = interval
+        var start = span.start, end = span.end
+        if scope == .month {
+            start = cal.dateInterval(of: .weekOfYear, for: span.start)?.start ?? start
+            if let last = cal.date(byAdding: .day, value: -1, to: span.end) {
+                end = cal.dateInterval(of: .weekOfYear, for: last)?.end ?? end
+            }
+        }
+        let count = cal.dateComponents([.day], from: start, to: end).day ?? .zero
+        return (0..<min(PlanPolicy.maxGrid, max(1, count))).compactMap { cal.date(byAdding: .day, value: $0, to: start) }
+    }
+    func shifting(_ steps: Int) -> Date? {
+        guard let date = PlanPolicy.calendar.date(byAdding: unit, value: steps, to: focus),
+              (PlanPolicy.earliest...PlanPolicy.latest).contains(date) else { return nil }
+        return date
+    }
+    var title: String {
+        let cal = PlanPolicy.calendar
+        func display(_ date: Date, year: Bool, month: Bool = true) -> String {
+            (year ? "\(cal.component(.year, from: date)) 年 " : "") +
+                (month ? "\(cal.component(.month, from: date)) 月 " : "") +
+                "\(cal.component(.day, from: date)) 日"
+        }
+        switch scope {
+        case .unscheduled: return scope.rawValue
+        case .month: return "\(cal.component(.year, from: focus)) 年 \(cal.component(.month, from: focus)) 月"
+        case .day: return display(focus, year: true)
+        case .week, .review:
+            if isDailyReview { return display(focus, year: true) }
+            let first = interval.start
+            guard let last = cal.date(byAdding: .day, value: -1, to: interval.end) else { return display(focus, year: true) }
+            let cross = !cal.isDate(first, equalTo: last, toGranularity: .year)
+            let sameMonth = cal.isDate(first, equalTo: last, toGranularity: .month)
+            return display(first, year: cross || !cal.isDate(first, equalTo: .now, toGranularity: .year)) +
+                " – " + display(last, year: cross, month: !sameMonth)
+        }
+    }
+}
+
+struct PlanBucket: Identifiable, Sendable {
+    let id: String
+    let label: String
+    let path: String
+    var count: Int
+    var pinned = false
+}
+
+/// A collapsed top-level tag represents a union of its descendants. IDs of
+/// actual OmniFocus items always stay intact, including after a rename.
+struct PlanTagTree: Sendable {
+    struct Root: Identifiable, Sendable {
+        let id: String
+        let label: String
+        let children: [PlanFacet]
+    }
+    let tags: [PlanFacet]
+    let branches: [Root]
+    let parent: [String: String]
+    static let treePrefix = "tree_"
+
+    init(_ items: [PlanItem]) {
+        var unique = [String: PlanFacet]()
+        for item in items {
+            for tag in item.tags { unique[tag.id] = tag }
+        }
+        tags = unique.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+        let roots = Dictionary(grouping: tags, by: { $0.path.first ?? $0.name })
+        var rows = [Root](), parents = [String: String]()
+        for (name, nodes) in roots where nodes.contains(where: { $0.path.count > 1 }) {
+            guard let rootID = try? PlanFacet.local(name).id else { continue }
+            let id = Self.treePrefix + rootID
+            rows.append(Root(id: id, label: name, children: nodes))
+            for tag in nodes { parents[tag.id] = id }
+        }
+        parent = parents
+        branches = rows.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+}
+
+struct PlanProjection: Sendable {
+    static let unassigned = ".none"
+    let days: [PlanDay]
+    let buckets: [PlanBucket]
+    let stats: PlanStats
+    let count: Int
+    /// Number that the current selection can reveal, counting each task once.
+    let hiddenCancelled: Int
+    let includesCancelled: Bool
+    let tree: PlanTagTree
+    let selected: Set<String>
+    let rows: [PlanItem]
+
+    static func make(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
+                     libraries: [UUID: String] = [:]) throws -> Self {
+        try preferences.validate()
+        try PlanPolicy.validateDate(filter.focus)
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard filter.selected.count <= PlanPolicy.maxItems * PlanPolicy.maxTags,
+              filter.selected.allSatisfy({ $0 == Self.unassigned || TaskLinkPolicy.validID($0) }) else {
+            throw PlanPolicy.invalid
+        }
+        let tree = PlanTagTree(items)
+        try Task.checkCancellation()
+        let cal = PlanPolicy.calendar
+        let span = filter.interval
+        let grouping = preferences.group
+        // A visibility change, a different week or a refresh must never convert a
+        // selection into "All". Explicitly hiding a tag still removes its shortcut.
+        let selected = grouping == .tag ? filter.selected.subtracting(preferences.hidden) : filter.selected
+        let pins = Dictionary(uniqueKeysWithValues: preferences.pinned.enumerated().map { ($0.element, $0.offset) })
+        var choices = [String: PlanBucket]()
+        var hiddenCancelled = Int.zero
+        var results = [(item: PlanItem, day: Date, keys: Set<String>)]()
+        let unassigned = PlanBucket(id: unassigned, label: grouping.unassigned, path: grouping.unassigned, count: .zero)
+
+        func keys(_ item: PlanItem, count: Bool) -> Set<String> {
+            var values = Set<String>()
+            func insert(_ entry: PlanBucket) {
+                guard count || !preferences.hideEmpty || selected.contains(entry.id) else { return }
+                guard values.insert(entry.id).inserted else { return }
+                if choices[entry.id] == nil { choices[entry.id] = entry }
+                if count { choices[entry.id]?.count += 1 }
+            }
+            switch grouping {
+            case .library:
+                if let id = item.key?.library {
+                    let name = libraries[id] ?? item.libraryName ?? "未挂载的知识库"
+                    insert(.init(id: id.uuidString, label: name, path: name, count: .zero))
+                } else { insert(unassigned) }
+            case .project:
+                if let project = item.project {
+                    insert(.init(id: project.id, label: project.name, path: project.fullName, count: .zero))
+                } else { insert(unassigned) }
+            case .tag:
+                if item.tags.isEmpty { insert(unassigned) }
+                for tag in item.tags where !preferences.hidden.contains(tag.id) {
+                    if let branch = tree.parent[tag.id], preferences.collapsed.contains(branch) {
+                        let label = tag.path.first ?? tag.name
+                        insert(.init(id: branch, label: label, path: label + "（含子标签）", count: .zero))
+                    } else {
+                        insert(.init(id: tag.id, label: tag.name, path: tag.fullName, count: .zero, pinned: pins[tag.id] != nil))
+                    }
+                }
+            }
+            return values
+        }
+
+        // No item is expanded into several rows. Multiple selected tags mean OR.
+        for item in items where filter.source == nil || item.origin == filter.source {
+            try Task.checkCancellation()
+            let planned = filter.scope == .review ? (item.original ?? item.planned) : item.planned
+            let inRange = filter.scope == .unscheduled ? planned == nil :
+                planned.map { $0 >= span.start && $0 < span.end } ?? false
+            let inView = inRange && (item.status.countsAsWork || filter.includesCancelled)
+            if !inView && preferences.hideEmpty && selected.isEmpty {
+                if inRange { hiddenCancelled += 1 }
+                continue
+            }
+            let facets = keys(item, count: inView)
+            if inRange && !inView && (selected.isEmpty || !selected.isDisjoint(with: facets)) {
+                hiddenCancelled += 1
+            }
+            if inView { results.append((item, cal.startOfDay(for: planned ?? filter.focus), facets)) }
+        }
+        // Even the last matching task can disappear after a remote edit. Keep
+        // a removable, zero-count choice without exposing a raw remote ID.
+        for id in selected where choices[id] == nil {
+            try Task.checkCancellation()
+            let label = grouping.unavailable
+            choices[id] = id == Self.unassigned ? unassigned : PlanBucket(id: id, label: label, path: label, count: .zero)
+        }
+        var byDay = [Date: [PlanItem]]()
+        for row in results where selected.isEmpty || !selected.isDisjoint(with: row.keys) {
+            byDay[row.day, default: []].append(row.item)
+        }
+        let days = filter.dates.map { date in
+            PlanDay(date: date, items: (byDay[date] ?? []).sorted(by: ordered))
+        }
+        let all = days.flatMap(\.items)
+        let buckets = choices.values.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned }
+            if a.pinned && b.pinned { return (pins[a.id] ?? .max) < (pins[b.id] ?? .max) }
+            if a.count != b.count { return a.count > b.count }
+            let result = a.path.localizedStandardCompare(b.path)
+            return result == .orderedSame ? a.id < b.id : result == .orderedAscending
+        }
+        return Self(days: days, buckets: buckets, stats: PlanStats(all), count: results.count,
+                    hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
+                    tree: tree, selected: selected, rows: all)
+    }
+
+    private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {
+        if a.extra != b.extra { return !a.extra }
+        if a.missing != b.missing { return !a.missing }
+        if a.status != b.status { return priority(a.status) < priority(b.status) }
+        if a.due != b.due { return (a.due ?? .distantFuture) < (b.due ?? .distantFuture) }
+        return a.title.localizedStandardCompare(b.title) == .orderedAscending
+    }
+
+    private static func priority(_ status: PlanStatus) -> Int {
+        switch status {
+        case .doing: 0
+        case .todo: 1
+        case .done: 2
+        case .cancelled: 3
+        }
+    }
+}

@@ -1,0 +1,966 @@
+import Foundation
+import OSLog
+
+/// Storage is synchronous. The app calls this layer on a background executor.
+package enum LibraryStore {
+    private typealias Format = LibraryFormat
+
+    package static func create(at root: URL, name: String) throws -> Library {
+        try logged(.create) {
+            let name = name.clean
+            try Format.validateName(name)
+            let manifest = Format.Manifest(id: UUID(), name: name, revision: UUID(), documents: [])
+            let folder = try LibraryFiles(root, writing: true, fresh: true)
+            try folder.publish(manifest.encoded(), replacing: nil)
+            return Library(id: manifest.id, name: name, revision: manifest.revision, root: root, documents: [])
+        }
+    }
+
+    package static func load(at root: URL) throws -> Library {
+        try logged(.load) {
+            try Snapshot(LibraryFiles(root)).library(at: root)
+        }
+    }
+
+    /// Revalidate the grant before opening document data under the same shared lock.
+    static func loadAuthorized(at root: URL, id: UUID) throws -> Library {
+        try logged(.load) {
+            let folder = try LibraryFiles(publication: root)
+            let snapshot = try Snapshot(folder) { manifest, _ in
+                guard manifest.id == id, manifest.folderRecovery == nil else { throw Format.changed }
+            }
+            try folder.verifyDirectories()
+            return snapshot.library(at: root)
+        }
+    }
+
+    /// UI inspection is advisory. The committing operation re-reads the selected bytes.
+    package static func inspectImport(_ url: URL) throws -> Int {
+        let bytes = try readInput(url)
+        _ = try Format.segments(bytes, ext: url.pathExtension.lowercased())
+        return bytes.count
+    }
+
+    package static func importDigest(_ url: URL) throws -> String {
+        Format.sha(try readInput(url))
+    }
+
+    private static func readInput(_ file: URL) throws -> Data {
+        try Format.validateName(file.lastPathComponent, file: true)
+        let bytes = try LibraryFiles.readImport(file)
+        guard bytes.starts(with: Format.pdfMagic) == (file.pathExtension.lowercased() == Policy.pdfExtension) else {
+            throw Problem("文件扩展名与内容不符，无法按指定格式导入。")
+        }
+        return bytes
+    }
+
+    package static func organize(_ change: LibraryChange, in library: Library) throws -> Library {
+        try logged(.organize) {
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            try snapshot.manifest.apply(change)
+            return try snapshot.commitOrganization(in: library, to: folder)
+        }
+    }
+
+    package static func importFiles(_ files: [ImportFile], into library: Library, folderID: UUID? = nil,
+                                    tags: [String] = []) throws -> Library {
+        try logged(.importFiles) {
+            guard !files.isEmpty, files.count <= Policy.maxBatchFiles else {
+                throw Problem("一次可导入 1 至 \(Policy.maxBatchFiles) 份资料。")
+            }
+            let labels = try Organization.tags(tags)
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            var tree = try Organization.Tree(snapshot.manifest.hierarchy)
+            try tree.require(folderID)
+            let targets = try files.map { file in
+                if let expected = file.expectedDigest {
+                    guard Format.validDigest(expected) else { throw Format.invalid }
+                }
+                return try tree.resolve(file.folders, below: folderID)
+            }
+            var seen = [UUID?: Set<String>]()
+            for doc in snapshot.documents { seen[doc.folderID, default: []].formUnion(doc.sources.map(\.digest)) }
+            var added = Set<String>()
+            var newPages = [Format.Page]()
+            var newDocs = [Document]()
+            var batchBytes = 0
+            for (file, target) in zip(files, targets) {
+                try Task.checkCancellation()
+                let url = file.url
+                let data = try readInput(url)
+                batchBytes += data.count
+                guard batchBytes <= Policy.maxBatchBytes else { throw batchTooLarge }
+                let digest = Format.sha(data)
+                if let expected = file.expectedDigest, expected != digest {
+                    throw Problem("预览后资料已发生变化，未提交本批内容。请重新检查。")
+                }
+                guard seen[target, default: []].insert(digest).inserted else { continue }
+                guard snapshot.documents.count + newDocs.count < Policy.maxTopics else { throw tooManyTopics }
+                let source = try snapshot.importSource(name: url.lastPathComponent, data: data, digest: digest, added: &added)
+                let stem = url.deletingPathExtension().lastPathComponent.clean
+                let title = String((stem.isEmpty ? url.lastPathComponent : stem).prefix(Policy.maxName)).clean
+                try Format.validateName(title)
+                let doc = Document(title: title, body: "", sources: [source], folderID: target, tags: labels)
+                let markdown = try Format.Page.markdown(doc)
+                let page = Format.Page(doc, markdown: markdown)
+                try snapshot.put(.init(staging: markdown), at: page.path)
+                newPages.append(page)
+                newDocs.append(doc)
+            }
+            guard !newPages.isEmpty else { return library }
+            if tree.folders != snapshot.manifest.hierarchy { snapshot.manifest.folders = tree.folders }
+            snapshot.manifest.documents.insert(contentsOf: newPages, at: 0)
+            snapshot.documents.insert(contentsOf: newDocs, at: 0)
+            snapshot.manifest.revision = UUID()
+            snapshot.manifest.prepareForWrite()
+            try snapshot.manifest.validate()
+            let manifest = try snapshot.manifest.encoded()
+            try snapshot.addBlobs(added, to: folder)
+            for page in newPages {
+                try Task.checkCancellation()
+                guard let data = snapshot.contents[page.path] else { throw Format.invalid }
+                try folder.add(data.read(page.path), to: page.path)
+            }
+            try folder.verify(snapshot.contents)
+            try Task.checkCancellation()
+            try folder.publish(manifest, replacing: snapshot.originalManifest)
+            Policy.logger.info("Imported \(newDocs.count) topics, skipped \(files.count - newDocs.count) duplicates")
+            return snapshot.library(at: library.root)
+        }
+    }
+
+    package static func save(_ document: Document, in library: Library, importing files: [URL] = [],
+                             removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic) throws -> Library {
+        try logged(.save) {
+            var updated = document
+            updated.title = updated.title.clean
+            try Format.validateName(updated.title)
+            updated.tags = try Organization.tags(updated.tags)
+            try Details.validateAttributes(updated.attributes)
+            guard files.count <= Policy.maxFiles, updated.sources.count <= Policy.maxFiles,
+                  removedIDs.count <= Policy.maxFiles else { throw tooManyFiles }
+            try Format.checkBody(updated.body, hasSources: !updated.sources.isEmpty || !files.isEmpty)
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            try Organization.Tree(snapshot.manifest.hierarchy).require(updated.folderID)
+            let existingIndex = snapshot.documents.firstIndex { $0.id == updated.id }
+            let original = existingIndex.map { snapshot.documents[$0] }
+            switch links {
+            case .automatic:
+                updated.references = try WikiLinks.bindings(for: updated, prior: original, in: snapshot.documents)
+            case .preserve:
+                guard let existingIndex, let original, files.isEmpty, removedIDs.isEmpty,
+                      original.references == updated.references, original.title == updated.title,
+                      original.folderID == updated.folderID, original.tags == updated.tags,
+                      original.body.utf8.elementsEqual(library.documents[existingIndex].body.utf8)
+                else { throw Format.changed }
+                updated.references = original.references
+            case let .manual(change):
+                guard let existingIndex, let original, files.isEmpty, removedIDs.isEmpty,
+                      original.body.utf8.elementsEqual(library.documents[existingIndex].body.utf8)
+                else { throw Format.changed }
+                let plan = try WikiLinks.preview(change, sourceID: original.id, in: snapshot.library(at: library.root))
+                guard document == plan.document, document.body.utf8.elementsEqual(plan.document.body.utf8)
+                else { throw Format.changed }
+                updated = plan.document
+                Policy.logger.info("Verified manual link change, append \(plan.appended), occurrences \(plan.occurrences)")
+            }
+            updated.position = original?.folderID == updated.folderID ? original?.position : nil
+            let previous = existingIndex.map { snapshot.manifest.documents[$0] }
+            guard updated.sources == (original?.sources ?? []),
+                  removedIDs.isSubset(of: Set(updated.sources.map(\.id))) else {
+                throw Format.changed
+            }
+            if !removedIDs.isEmpty {
+                snapshot.detachSources(from: updated, removing: removedIDs)
+                updated.sources.removeAll { removedIDs.contains($0.id) }
+            }
+            // Moving or tagging from the editor must not invalidate unchanged reading anchors either.
+            if let i = existingIndex, let original, files.isEmpty, removedIDs.isEmpty, original.title == updated.title,
+               original.body.utf8.elementsEqual(updated.body.utf8) {
+                snapshot.manifest.documents[i].folderID = updated.folderID
+                snapshot.manifest.documents[i].tags = updated.tags.isEmpty ? nil : updated.tags
+                snapshot.manifest.documents[i].attributes = updated.attributes.isEmpty ? nil : updated.attributes
+                snapshot.manifest.documents[i].references = updated.references.isEmpty ? nil : updated.references
+                snapshot.manifest.documents[i].position = updated.position
+                return try snapshot.commitOrganization(in: library, to: folder)
+            }
+            guard previous != nil || snapshot.documents.count < Policy.maxTopics else {
+                throw tooManyTopics
+            }
+            var added = Set<String>()
+            var digests = Set(updated.sources.map(\.digest))
+            var batchBytes = 0
+            for file in files {
+                let name = file.lastPathComponent
+                let data = try readInput(file)
+                batchBytes += data.count
+                guard batchBytes <= Policy.maxBatchBytes else { throw batchTooLarge }
+                let digest = Format.sha(data)
+                guard digests.insert(digest).inserted else { continue }
+                guard digests.count <= Policy.maxFiles else { throw tooManyFiles }
+                let source = try snapshot.importSource(name: name, data: data, digest: digest, added: &added)
+                updated.sources.append(source)
+            }
+            try Format.checkBody(updated.body, hasSources: !updated.sources.isEmpty)
+            updated.modified = Date()
+            try snapshot.commit(updated, replacing: previous, adding: added, to: folder)
+            return snapshot.library(at: library.root)
+        }
+    }
+
+    /// Publish the single-document recovery copy before changing the original manifest.
+    /// The caller owns the private location. A failed or repeated restore never consumes it.
+    package static func remove(_ document: Document, from library: Library, backupAt backup: URL) throws -> Library {
+        try logged(.remove) {
+            try LibraryFiles.requireSeparateDestination(backup, outside: library.root)
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            guard snapshot.documents.contains(document),
+                  let removed = snapshot.manifest.documents.first(where: { $0.id == document.id }) else {
+                throw Format.changed
+            }
+
+            let recovery = try snapshot.manifest.subset([removed], libraryID: library.id)
+            let paths = Set(removed.sources.map(\.path)).union([removed.path])
+            let copy = snapshot.contents.filter { paths.contains($0.key) }
+            guard copy.count == paths.count else { throw Format.invalid }
+            let destination = try LibraryFiles(backup, writing: true, fresh: true)
+            for (path, bytes) in copy { try destination.add(bytes.read(path), to: path) }
+            try destination.verify(copy)
+            let manifestBytes = try recovery.encoded()
+            try destination.publish(manifestBytes, replacing: nil)
+
+            snapshot.manifest.documents.removeAll { $0.id == document.id }
+            snapshot.documents.removeAll { $0.id == document.id }
+            snapshot.manifest.revision = UUID()
+            let retained = Set(snapshot.manifest.documents.flatMap { $0.sources.map(\.path) })
+            let encoded = try snapshot.manifest.encoded()
+            try folder.verify(snapshot.contents)
+            try destination.verify(copy)
+            guard try destination.read(Policy.manifest, limit: Policy.maxManifest) == manifestBytes else {
+                throw Format.changed
+            }
+            try folder.publish(encoded, replacing: snapshot.originalManifest)
+            for (path, bytes) in copy where !retained.contains(path) {
+                folder.retire(path, ifMatching: bytes)
+            }
+            return snapshot.library(at: library.root)
+        }
+    }
+
+    package static func restore(from backup: URL, in library: Library) throws -> Library {
+        try logged(.restore) {
+            try LibraryFiles.requireSeparateDestination(backup, outside: library.root)
+            let recovered = try Snapshot(LibraryFiles(backup))
+            guard recovered.manifest.folderRecovery == nil else { throw Problem("请按文件夹恢复这份副本。") }
+            guard recovered.manifest.id == library.id, recovered.documents.count == 1,
+                  var document = recovered.documents.first else {
+                throw Problem("该备份不属于这个知识库，或包含多篇文档。")
+            }
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            guard !snapshot.documents.contains(where: { $0.id == document.id }) else {
+                throw Problem("该文档已存在，未覆盖现有内容。")
+            }
+            guard snapshot.documents.count < Policy.maxTopics else {
+                throw tooManyTopics
+            }
+            if let id = document.folderID, !snapshot.manifest.hierarchy.contains(where: { $0.id == id }) {
+                document.folderID = nil
+                document.position = nil
+                Policy.logger.info("Restoring to root because the original folder is no longer available")
+            } else if let rank = document.position {
+                let occupied = snapshot.documents.compactMap { $0.folderID == document.folderID ? $0.position : nil }
+                document.position = try Details.restoredRank(rank, occupied: occupied, in: Details.documentRanks)
+            }
+            var added = Set<String>()
+            for source in document.sources {
+                let item = Format.Original(source)
+                guard let data = recovered.contents[item.path] else { throw Format.invalid }
+                if snapshot.contents[item.path] == nil { added.insert(item.path) }
+                _ = try snapshot.original(item, bytes: data.read(item.path), backing: data)
+            }
+            try snapshot.commit(document, replacing: nil, adding: added, to: folder)
+            return snapshot.library(at: library.root)
+        }
+    }
+
+    package static func export(_ library: Library, to root: URL) throws -> Library {
+        try share(library, to: root, kind: .whole)
+    }
+
+    /// Produce a separate version-one library for older readers, without changing the working copy.
+    package static func exportLegacy(_ library: Library, to root: URL) throws -> Library {
+        try share(library, to: root, kind: .legacy)
+    }
+
+    /// A curated share is independently mountable even if every document was selected.
+    package static func export(_ library: Library, to root: URL, including documentIDs: Set<UUID>) throws -> Library {
+        try share(library, to: root, kind: .selection(documentIDs))
+    }
+
+    /// A folder share starts at the requested folder, even for a partial selection.
+    package static func exportFolder(_ id: UUID, from library: Library, to root: URL,
+                                     including selectedIDs: Set<UUID>? = nil) throws -> Library {
+        try share(library, to: root, kind: .folder(id, selectedIDs))
+    }
+
+    /// Keep the same locked directory for manifest, referenced content and usage.
+    /// The verified file table already contains the size of each unique original.
+    static func readBackup(at root: URL, record: BackupRecord) throws -> (Library, LibraryUsage) {
+        let folder = try LibraryFiles(publication: root)
+        let snapshot = try Snapshot(folder, check: record.check)
+        return (snapshot.library(at: root), try backupUsage(snapshot, in: folder))
+    }
+
+    private static func backupUsage(_ snapshot: Snapshot, in folder: LibraryFiles) throws -> LibraryUsage {
+        let result = try usage(of: snapshot.manifest, bytes: snapshot.originalManifest, in: folder,
+                               checked: snapshot.contents)
+        try folder.verifyDirectories()
+        return result
+    }
+
+    /// Bind creation to the exact saved manifest, even if an external editor
+    /// replaces a file without changing its library ID or revision.
+    package static func inspectBackupSource(_ library: Library) throws -> (usage: LibraryUsage, digest: String) {
+        try logged(.inspectBackupSource) {
+            try BackupDestination.validateDirectory(library.root)
+            let folder = try LibraryFiles(publication: library.root)
+            let snapshot = try Snapshot(folder, expecting: library)
+            return (try backupUsage(snapshot, in: folder), Format.sha(snapshot.originalManifest))
+        }
+    }
+
+    static func exportBackup(_ library: Library, to destination: URL, expectedDigest: String?) throws -> Library {
+        try share(library, to: destination, kind: .backup(expectedDigest))
+    }
+
+    /// Restores use the same verified file pipeline as a whole-library export.
+    /// Only the library identity and revision change, so both copies can be mounted.
+    static func restoreBackup(_ library: Library, to destination: URL, record: BackupRecord) throws -> Library {
+        try share(library, to: destination, kind: .restored(record))
+    }
+
+    private enum ExportKind { case whole, backup(String?), restored(BackupRecord), legacy, selection(Set<UUID>), folder(UUID, Set<UUID>?) }
+
+    private static func share(_ library: Library, to root: URL, kind: ExportKind) throws -> Library {
+        try logged(.export) {
+            if case let .selection(selection) = kind {
+                guard !selection.isEmpty, selection.count <= Policy.maxTopics,
+                      selection.isSubset(of: Set(library.documents.map(\.id))) else {
+                    throw Problem("请选择当前知识库中至少一篇有效文档。")
+                }
+            } else if case let .folder(id, selection) = kind {
+                guard library.folders.contains(where: { $0.id == id }) else { throw Organization.missing }
+                guard (selection?.count ?? 0) <= Policy.maxTopics else { throw tooManyTopics }
+            }
+            try LibraryFiles.requireSeparateDestination(root, outside: library.root)
+            let source: LibraryFiles
+            let snapshot: Snapshot
+            switch kind {
+            case .restored(let record):
+                source = try LibraryFiles(publication: library.root)
+                snapshot = try Snapshot(source, expecting: library, check: record.check)
+            case .backup(let expected):
+                source = try LibraryFiles(publication: library.root)
+                snapshot = try Snapshot(source, expecting: library) { _, bytes in
+                    if let expected, Format.sha(bytes) != expected { throw Format.changed }
+                }
+            default:
+                source = try LibraryFiles(library.root)
+                snapshot = try Snapshot(source, expecting: library)
+            }
+            let manifest: Format.Manifest
+            let documents: [Document]
+            let contents: [String: StoredFile]
+            switch kind {
+            case let .selection(selection):
+                let selected = snapshot.manifest.documents.filter { selection.contains($0.id) }
+                guard selected.count == selection.count else { throw Format.changed }
+                manifest = try snapshot.manifest.subset(selected, libraryID: UUID())
+                (documents, contents) = try snapshot.records(for: manifest)
+            case let .folder(id, selection):
+                manifest = try snapshot.folderShare(id, including: selection)
+                (documents, contents) = try snapshot.records(for: manifest)
+                Policy.logger.info("Exporting folder with \(manifest.hierarchy.count) folders and \(documents.count) documents")
+            case .legacy:
+                guard snapshot.supportsLegacy else { throw Problem(Policy.Legacy.incompatible) }
+                let pages = snapshot.manifest.documents.map { page in
+                    var flat = page
+                    flat.folderID = nil
+                    flat.tags = nil
+                    flat.attributes = nil
+                    flat.references = nil
+                    flat.position = nil
+                    return flat
+                }
+                manifest = Format.Manifest(id: UUID(), name: snapshot.manifest.name, revision: UUID(), documents: pages)
+                try manifest.validate()
+                documents = snapshot.documents.map { document in
+                    var flat = document
+                    flat.folderID = nil
+                    flat.tags = []
+                    flat.attributes = [:]
+                    flat.references = [:]
+                    flat.position = nil
+                    return flat
+                }
+                contents = snapshot.contents
+                Policy.logger.info("Exporting an independent version-one library")
+            case .whole, .backup:
+                manifest = snapshot.manifest
+                documents = snapshot.documents
+                contents = snapshot.contents
+            case .restored:
+                let original = snapshot.manifest
+                manifest = Format.Manifest(schema: original.schema, id: UUID(), name: original.name,
+                                           revision: UUID(), documents: original.documents, folders: original.folders)
+                try manifest.validate()
+                documents = snapshot.documents
+                contents = snapshot.contents
+            }
+            let encoded = try manifest.encoded()
+            if case .legacy = kind, encoded.count > Policy.Legacy.maxManifest {
+                throw Problem(Policy.Legacy.incompatible)
+            }
+            let destination = try LibraryFiles(root, writing: true, fresh: true)
+            // Never enumerate a source directory for export. Only validated, referenced files travel.
+            for (path, bytes) in contents {
+                try Task.checkCancellation()
+                try destination.add(bytes.read(path), to: path)
+            }
+            try destination.verify(contents)
+            switch kind {
+            case .backup, .restored:
+                try source.verifyDirectories()
+                guard try source.read(Policy.manifest, limit: Policy.maxManifest) == snapshot.originalManifest
+                else { throw Format.changed }
+            default: break
+            }
+            try destination.publish(encoded, replacing: nil)
+            return Library(id: manifest.id, name: manifest.name, revision: manifest.revision,
+                           root: root, documents: documents, folders: manifest.hierarchy)
+        }
+    }
+
+    package static func sourceURL(_ source: Source, in library: Library) throws -> URL {
+        try logged(.sourceURL) {
+            guard library.documents.contains(where: { $0.sources.contains(source) }) else { throw Format.invalid }
+            let folder = try LibraryFiles(library.root)
+            let (_, manifest) = try Snapshot.openManifest(folder, expecting: library)
+            guard manifest.documents.contains(where: { page in page.sources.contains {
+                $0.id == source.id && $0.name == source.name && $0.digest == source.digest
+            } }) else { throw Format.invalid }
+            let path = Format.Original(source).path
+            let data = try folder.read(path, limit: Policy.maxBytes)
+            guard Format.sha(data) == source.digest else { throw Format.changed }
+            return library.root.appending(path: path)
+        }
+    }
+
+    private static let tooManyFiles = Problem("每篇专题最多关联 \(Policy.maxFiles) 份资料。")
+    private static let tooManyTopics = Problem("知识库最多存放 \(Policy.maxTopics) 个专题。")
+    private static let batchTooLarge = Problem("单次导入文件合计超过 \(Policy.maxBatchBytes / Policy.mebibyte) MiB，请分批导入。")
+
+    private enum Operation: String {
+        case create, load, save, remove, restore, export, sourceURL, organize, importFiles
+        case recoveryInfo, removeFolder, restoreFolder, replaceDocument, usage
+        case planPublication, publish, inspectBackupSource
+    }
+
+    private static func logged<T>(_ operation: Operation, _ work: () throws -> T) throws -> T {
+        let trace = UUID().uuidString
+        let action = operation.rawValue
+        Policy.logger.info("Store \(action, privacy: .public) start \(trace, privacy: .public)")
+        do {
+            let result = try work()
+            Policy.logger.info("Store \(action, privacy: .public) complete \(trace, privacy: .public)")
+            return result
+        } catch {
+            let code = (error as NSError).code
+            Policy.logger.error("Store \(action, privacy: .public) failed \(trace, privacy: .public) \(code)")
+            throw error
+        }
+    }
+
+    private struct Snapshot {
+        let originalManifest: Data
+        var manifest: Format.Manifest
+        var documents: [Document] = []
+        var contents: [String: StoredFile] = [:]
+        private var retired: [String: StoredFile] = [:]
+        private var extracted: [String: [Segment]] = [:]
+        private var storedBytes = 0
+        private var parsedBytes = 0
+        private var parsedSegments = 0
+
+        var supportsLegacy: Bool {
+            !manifest.hasModernAttachments && !manifest.hasImageOnlyPDF && documents.count <= Policy.Legacy.maxTopics &&
+                storedBytes <= Policy.Legacy.maxLibrary && parsedBytes <= Policy.Legacy.maxLibrary
+        }
+
+        init(_ folder: LibraryFiles, expecting existing: Library? = nil,
+             check: ((Format.Manifest, Data) throws -> Void)? = nil) throws {
+            (originalManifest, manifest) = try Self.openManifest(folder, expecting: existing)
+            try check?(manifest, originalManifest)
+            guard existing == nil || manifest.folderRecovery == nil else { throw Problem("文件夹恢复副本只能用于还原，不能直接改写或导出。") }
+            for page in manifest.documents {
+                try Task.checkCancellation()
+                let data = try folder.read(page.path, limit: Policy.maxRecord)
+                let body = try page.body(in: data)
+                try put(.init(checked: data, digest: page.digest, from: folder), at: page.path)
+                var sources: [Source] = []
+                for item in page.sources {
+                    let source = try original(item, bytes: folder.read(item.path, limit: Policy.maxBytes), folder: folder)
+                    try item.validateTextLayer(source.segments)
+                    sources.append(source)
+                }
+                documents.append(Document(id: page.id, title: page.title, body: body, modified: page.modified,
+                                          sources: sources, folderID: page.folderID, tags: page.tags ?? [],
+                                          attributes: page.attributes ?? [:], references: page.references ?? [:], position: page.position))
+            }
+            if let existing, existing.documents != documents { throw Format.changed }
+        }
+
+        static func openManifest(_ folder: LibraryFiles, expecting existing: Library?) throws -> (Data, Format.Manifest) {
+            let bytes = try folder.read(Policy.manifest, limit: Policy.maxManifest)
+            let manifest = try Format.Manifest.validated(bytes)
+            if let existing {
+                guard manifest.id == existing.id, manifest.revision == existing.revision,
+                      manifest.name == existing.name, manifest.hierarchy == existing.folders else { throw Format.changed }
+            }
+            return (bytes, manifest)
+        }
+
+        func folderShare(_ id: UUID, including selection: Set<UUID>?) throws -> Format.Manifest {
+            // Detach on a value copy only. The recovery metadata knows about the
+            // old parent and sibling, so build the public manifest from scratch.
+            var working = manifest
+            let branch = try working.detachFolder(id)
+            guard let root = branch.hierarchy.first(where: { $0.id == id }) else { throw Organization.missing }
+            let available = Set(branch.documents.map(\.id))
+            let selected = selection ?? available
+            guard selected.isSubset(of: available), !selected.isEmpty || available.isEmpty else {
+                throw Problem("只能选择此文件夹下的文档。有文档时至少选择一篇。")
+            }
+            let pages = branch.documents.filter { selected.contains($0.id) }
+            var copy = Format.Manifest(id: UUID(), name: root.name, revision: UUID(), documents: pages)
+            if selected == available {
+                copy.folders = branch.hierarchy
+            } else {
+                copy.folders = try Organization.Tree(branch.hierarchy).ancestors(for: pages)
+            }
+            copy.prepareForWrite()
+            try copy.validate()
+            return copy
+        }
+
+        func records(for share: Format.Manifest) throws -> ([Document], [String: StoredFile]) {
+            let ids = Set(share.documents.map(\.id))
+            let selected = documents.filter { ids.contains($0.id) }
+            let paths = Set(share.documents.flatMap { [$0.path] + $0.sources.map(\.path) })
+            let bytes = contents.filter { paths.contains($0.key) }
+            guard selected.count == ids.count, bytes.count == paths.count else { throw Format.invalid }
+            return (selected, bytes)
+        }
+
+        mutating func commitOrganization(in previous: Library, to folder: LibraryFiles) throws -> Library {
+            manifest.prepareForWrite()
+            try manifest.validate()
+            for (i, page) in manifest.documents.enumerated() {
+                documents[i].folderID = page.folderID
+                documents[i].tags = page.tags ?? []
+                documents[i].attributes = page.attributes ?? [:]
+                documents[i].references = page.references ?? [:]
+                documents[i].position = page.position
+            }
+            guard manifest.name != previous.name || manifest.hierarchy != previous.folders ||
+                    documents != previous.documents else { return previous }
+            manifest.revision = UUID()
+            let encoded = try manifest.encoded()
+            try folder.verify(contents)
+            try folder.publish(encoded, replacing: originalManifest)
+            return library(at: previous.root)
+        }
+
+        mutating func commit(_ updated: Document, replacing previous: Format.Page?, adding added: Set<String>, to folder: LibraryFiles) throws {
+            let markdown = try Format.Page.markdown(updated)
+            let page = Format.Page(updated, markdown: markdown)
+            manifest.revision = UUID()
+            manifest.documents.removeAll { $0.id == updated.id }
+            manifest.documents.insert(page, at: 0)
+            documents.removeAll { $0.id == updated.id }
+            documents.insert(updated, at: 0)
+            let prior = previous.flatMap { remove(at: $0.path) }
+            try put(.init(staging: markdown), at: page.path)
+            manifest.prepareForWrite()
+            try manifest.validate()
+            let encoded = try manifest.encoded()
+            try addBlobs(added, to: folder)
+            try folder.add(markdown, to: page.path)
+            try folder.verify(contents)
+            if let previous, let prior { _ = try prior.checkedRead(previous.path, from: folder) }
+            try folder.verify(retired)
+            try folder.publish(encoded, replacing: originalManifest)
+            if let previous, let prior { folder.retire(previous.path, ifMatching: prior) }
+            for (path, blob) in retired where contents[path] == nil {
+                folder.retire(path, ifMatching: blob)
+            }
+        }
+
+        /// Release only this document's budget. Shared blobs stay reachable until
+        /// the last document drops them. No on-disk data changes before publication.
+        mutating func detachSources(from doc: Document, removing ids: Set<UUID>) {
+            let retained = Set(manifest.documents.lazy.filter { $0.id != doc.id }.flatMap { $0.sources.map(\.path) })
+            for source in doc.sources where ids.contains(source.id) {
+                parsedSegments -= source.segments.count
+                parsedBytes -= source.segments.reduce(0) { $0 + $1.text.utf8.count }
+                let path = Format.Original(source).path
+                if !retained.contains(path) {
+                    retired[path] = remove(at: path)
+                    extracted[path] = nil
+                }
+            }
+        }
+
+        func addBlobs(_ paths: Set<String>, to folder: LibraryFiles) throws {
+            for path in paths.sorted() {
+                try Task.checkCancellation()
+                guard let data = contents[path] else { throw Format.invalid }
+                try folder.addBlob(data.read(path), to: path)
+            }
+        }
+
+        mutating func put(_ data: StoredFile, at path: String) throws {
+            guard contents[path] == nil else { throw Format.invalid }
+            storedBytes += data.count
+            guard storedBytes <= Policy.maxLibrary else {
+                throw Problem("原件和专题合计超过 \(Policy.maxLibrary) 字节，请拆分知识库。")
+            }
+            contents[path] = data
+        }
+
+        mutating func remove(at path: String) -> StoredFile? {
+            let previous = contents.removeValue(forKey: path)
+            storedBytes -= previous?.count ?? 0
+            return previous
+        }
+
+        mutating func importSource(name: String, data: Data, digest: String, added: inout Set<String>) throws -> Source {
+            let item = Format.Original(Source(name: name, digest: digest, segments: []))
+            if contents[item.path] == nil { added.insert(item.path) }
+            return try original(item, bytes: data)
+        }
+
+        mutating func original(_ item: Format.Original, bytes input: @autoclosure () throws -> Data,
+                               folder: LibraryFiles? = nil, backing: StoredFile? = nil) throws -> Source {
+            let segments: [Segment]
+            if let cached = extracted[item.path] {
+                segments = cached
+            } else {
+                let bytes = try input()
+                guard Format.sha(bytes) == item.digest else { throw Format.changed }
+                let file = backing ?? folder.map { StoredFile(checked: bytes, digest: item.digest, from: $0) }
+                try put(file ?? .init(staging: bytes), at: item.path)
+                segments = try ExtractionCache.segments(bytes, item: item)
+                extracted[item.path] = segments
+            }
+            parsedSegments += segments.count
+            parsedBytes += segments.reduce(0) { $0 + $1.text.utf8.count }
+            guard parsedSegments <= Format.maxLibrarySegments, parsedBytes <= Policy.maxIndexedText else {
+                throw Problem("知识库可检索文本或段落数超出容量，请拆分知识库。")
+            }
+            return Source(id: item.id, name: item.name, digest: item.digest, segments: segments)
+        }
+
+        func library(at root: URL) -> Library {
+            Library(id: manifest.id, name: manifest.name, revision: manifest.revision,
+                    root: root, documents: documents, folders: manifest.hierarchy)
+        }
+    }
+}
+
+extension LibraryStore {
+    /// Count referenced files once. Historical copies, trash, indexes and stray
+    /// files outside the live manifest do not consume this library's byte budget.
+    package static func usage(of library: Library) throws -> LibraryUsage {
+        try logged(.usage) {
+            let folder = try LibraryFiles(library.root)
+            let (bytes, manifest) = try Snapshot.openManifest(folder, expecting: library)
+            return try usage(of: manifest, bytes: bytes, in: folder)
+        }
+    }
+
+    private static func usage(of manifest: Format.Manifest, bytes: Data, in folder: LibraryFiles,
+                              checked: [String: StoredFile]? = nil) throws -> LibraryUsage {
+        func count(_ path: String, limit: Int) throws -> Int {
+            guard let checked else { return try folder.byteCount(path, limit: limit) }
+            guard let file = checked[path] else { throw Format.changed }
+            return file.count
+        }
+        var usage = LibraryUsage(schema: manifest.schema, manifestBytes: bytes.count)
+        var files = [String: LibraryUsage.Original]()
+        for page in manifest.documents {
+            try Task.checkCancellation()
+            usage.markdownBytes += try count(page.path, limit: Policy.maxRecord)
+            for source in page.sources {
+                let path = source.path
+                if files[path] == nil {
+                    let count = try count(path, limit: Policy.maxBytes)
+                    files[path] = .init(id: source.id, name: source.name, bytes: count, document: page.id)
+                    usage.originalBytes += count
+                }
+                files[path]?.references += 1
+            }
+        }
+        guard try folder.read(Policy.manifest, limit: Policy.maxManifest) == bytes else { throw Format.changed }
+        usage.originals = files.values.sorted {
+            $0.bytes == $1.bytes ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.bytes > $1.bytes
+        }
+        return usage
+    }
+
+    /// Restoring a snapshot is a fresh revision at the current location. Never
+    /// accept loose file paths or an attachment list supplied by the history UI.
+    package static func replaceDocument(_ id: UUID, in library: Library, from archive: Library) throws -> Library {
+        try logged(.replaceDocument) {
+            guard archive.id != library.id, archive.documents.count == 1, archive.documents.first?.id == id else {
+                throw Problem("此历史版本不属于当前文档。")
+            }
+            try LibraryFiles.requireSeparateDestination(archive.root, outside: library.root)
+            let source = try LibraryFiles(archive.root)
+            let checked = try Snapshot(source, expecting: archive)
+            guard var version = checked.documents.first else { throw Format.invalid }
+            let folder = try LibraryFiles(library.root, writing: true)
+            var current = try Snapshot(folder, expecting: library)
+            guard let previous = current.manifest.documents.first(where: { $0.id == id }),
+                  let doc = current.documents.first(where: { $0.id == id }) else { throw Format.changed }
+            current.detachSources(from: doc, removing: Set(doc.sources.map(\.id)))
+            var added = Set<String>()
+            for attachment in version.sources {
+                try Task.checkCancellation()
+                let item = Format.Original(attachment)
+                guard let blob = checked.contents[item.path] else { throw Format.invalid }
+                if current.contents[item.path] == nil { added.insert(item.path) }
+                _ = try current.original(item, bytes: blob.read(item.path), backing: blob)
+            }
+            version.folderID = doc.folderID
+            version.position = doc.position
+            version.modified = Date()
+            try source.verify(checked.contents)
+            guard try source.read(Policy.manifest, limit: Policy.maxManifest) == checked.originalManifest else {
+                throw Format.changed
+            }
+            try current.commit(version, replacing: previous, adding: added, to: folder)
+            return current.library(at: library.root)
+        }
+    }
+
+    /// The list needs just the validated manifest. Full source integrity is
+    /// checked under the backup lock before every restore.
+    package static func recoveryInfo(at url: URL) throws -> RecoveryInfo {
+        try logged(.recoveryInfo) {
+            let (_, manifest) = try Snapshot.openManifest(LibraryFiles(url), expecting: nil)
+            return try manifest.recoveryInfo()
+        }
+    }
+
+    package static func removeFolder(_ folderID: UUID, from library: Library, backupAt backup: URL) throws -> Library {
+        try logged(.removeFolder) {
+            try LibraryFiles.requireSeparateDestination(backup, outside: library.root)
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            let removed = try snapshot.manifest.detachFolder(folderID)
+            let documentIDs = Set(removed.documents.map(\.id))
+            snapshot.documents.removeAll { documentIDs.contains($0.id) }
+            let paths = Set(removed.documents.flatMap { [$0.path] + $0.sources.map(\.path) })
+            let copy = snapshot.contents.filter { paths.contains($0.key) }
+            guard paths.count == copy.count else { throw Format.invalid }
+            let retained = Set(snapshot.manifest.documents.flatMap { $0.sources.map(\.path) })
+            let encoded = try snapshot.manifest.encoded()
+            let recovery = try removed.encoded()
+            let destination = try LibraryFiles(backup, writing: true, fresh: true)
+            for (path, bytes) in copy {
+                try Task.checkCancellation()
+                try destination.add(bytes.read(path), to: path)
+            }
+            try folder.verify(snapshot.contents)
+            try destination.withPreparedBackup(recovery, contents: copy) {
+                try Task.checkCancellation()
+                try folder.publish(encoded, replacing: snapshot.originalManifest)
+            }
+            for (path, bytes) in copy where !retained.contains(path) {
+                folder.retire(path, ifMatching: bytes)
+            }
+            Policy.logger.info("Archived \(removed.hierarchy.count) folders, \(removed.documents.count) documents")
+            return snapshot.library(at: library.root)
+        }
+    }
+
+    package static func restoreFolder(from backup: URL, in library: Library, expectedID: UUID? = nil) throws -> Library {
+        try logged(.restoreFolder) {
+            try LibraryFiles.requireSeparateDestination(backup, outside: library.root)
+            let source = try LibraryFiles(backup)
+            let recovered = try Snapshot(source)
+            if let expectedID, recovered.manifest.folderRecovery?.rootID != expectedID { throw Format.changed }
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            try snapshot.manifest.restoreFolder(recovered.manifest)
+            let encoded = try snapshot.manifest.encoded()
+            var added = Set<String>()
+            for page in recovered.manifest.documents {
+                try Task.checkCancellation()
+                guard let markdown = recovered.contents[page.path] else { throw Format.invalid }
+                try snapshot.put(markdown, at: page.path)
+                for item in page.sources {
+                    guard let bytes = recovered.contents[item.path] else { throw Format.invalid }
+                    if snapshot.contents[item.path] == nil { added.insert(item.path) }
+                    _ = try snapshot.original(item, bytes: bytes.read(item.path), backing: bytes)
+                }
+            }
+            snapshot.documents.insert(contentsOf: recovered.documents, at: snapshot.documents.startIndex)
+            try snapshot.addBlobs(added, to: folder)
+            for page in recovered.manifest.documents {
+                try Task.checkCancellation()
+                guard let markdown = recovered.contents[page.path] else { throw Format.invalid }
+                try folder.add(markdown.read(page.path), to: page.path)
+            }
+            try source.verify(recovered.contents)
+            guard try source.read(Policy.manifest, limit: Policy.maxManifest) == recovered.originalManifest else {
+                throw Format.changed
+            }
+            try folder.verify(snapshot.contents)
+            try Task.checkCancellation()
+            try folder.publish(encoded, replacing: snapshot.originalManifest)
+            Policy.logger.info("Restored \(recovered.manifest.hierarchy.count) folders, \(recovered.documents.count) documents")
+            return snapshot.library(at: library.root)
+        }
+    }
+}
+
+extension LibraryStore {
+    /// nil revision is exclusively for a first publication into a chosen empty directory.
+    package static func planPublication(_ source: Library, folderID: UUID?, to destination: URL,
+                                        targetID: UUID, expectedRevision: UUID?,
+                                        expectedDigest: String? = nil) throws -> PublicationPlan {
+        try logged(.planPublication) {
+            try Task.checkCancellation()
+            guard targetID != source.id,
+                  expectedDigest.map({ expectedRevision != nil && Format.validDigest($0) }) ?? true else {
+                throw PublicationIssue.invalidTarget
+            }
+            if let folderID, !source.folders.contains(where: { $0.id == folderID }) { throw Organization.missing }
+            try requireSeparatePublication(source.root, destination)
+            let input = try LibraryFiles(publication: source.root)
+            let output = try LibraryFiles(publication: destination, empty: expectedRevision == nil)
+            let previous = try priorPublication(output, id: targetID, revision: expectedRevision, digest: expectedDigest)
+            let snapshot = try Snapshot(input, expecting: source)
+            let result = try projection(snapshot, folderID: folderID, to: destination, id: targetID, revision: UUID())
+            try input.verifyDirectories()
+            try output.verifyDirectories()
+            let bytes = result.contents.values.reduce(result.manifest.count) { $0 + $1.count }
+            Policy.logger.info("Publication preview \(result.library.documents.count) documents, \(bytes) bytes")
+            return PublicationPlan(source: source, folderID: folderID, preview: result.library,
+                                   previous: previous?.library(at: destination), bytes: bytes,
+                                   manifestDigest: Format.sha(result.manifest),
+                                   previousDigest: previous.map { Format.sha($0.originalManifest) },
+                                   sourceDigest: Format.sha(snapshot.originalManifest),
+                                   sourceDirectory: try input.identity(), targetDirectory: try output.identity())
+        }
+    }
+
+    /// Lock only for the duration of the transaction. Rebuild the validated projection
+    /// under lock before copying any records. The approved manifest must match exactly.
+    package static func publish(_ plan: PublicationPlan) throws -> Library {
+        try logged(.publish) {
+            try Task.checkCancellation()
+            let target = plan.preview
+            try requireSeparatePublication(plan.source.root, target.root)
+            let input = try LibraryFiles(publication: plan.source.root)
+            guard try input.identity() == plan.sourceDirectory else { throw PublicationIssue.stale }
+            let source = try Snapshot(input, expecting: plan.source) { _, data in
+                guard Format.sha(data) == plan.sourceDigest else { throw PublicationIssue.stale }
+            }
+            let next = try projection(source, folderID: plan.folderID, to: target.root,
+                                      id: target.id, revision: target.revision)
+            guard Format.sha(next.manifest) == plan.manifestDigest else { throw PublicationIssue.stale }
+            let output = try LibraryFiles(publication: target.root, empty: plan.previous == nil,
+                                          updating: plan.targetDirectory)
+            let previous = try priorPublication(output, id: target.id, revision: plan.previous?.revision,
+                                                digest: plan.previousDigest)
+            let old = previous?.contents ?? [:]
+            var added = [String: StoredFile]()
+            for (path, file) in next.contents {
+                try Task.checkCancellation()
+                if let item = old[path] {
+                    guard item.digest == file.digest && item.count == file.count else { throw PublicationIssue.conflict }
+                } else {
+                    // Never claim an unrelated loose file at the same path, even with matching bytes.
+                    try output.add(file.read(path), to: path)
+                    added[path] = file
+                }
+            }
+            try output.verify(old)
+            try output.verify(added)
+            try input.verify(source.contents)
+            guard try input.read(Policy.manifest, limit: Policy.maxManifest) == source.originalManifest else {
+                throw PublicationIssue.stale
+            }
+            try output.verifyDirectories()
+            try Task.checkCancellation()
+            try output.publish(next.manifest, replacing: previous?.originalManifest)
+            let obsolete = old.filter { next.contents[$0.key] == nil }
+            for (path, file) in obsolete { output.retire(path, ifMatching: file) }
+            Policy.logger.info("Publication committed \(added.count) new files, \(obsolete.count) obsolete files")
+            return next.library
+        }
+    }
+
+    private static func requireSeparatePublication(_ source: URL, _ destination: URL) throws {
+        do {
+            try LibraryFiles.requireSeparateDestination(destination, outside: source)
+            try LibraryFiles.requireSeparateDestination(source, outside: destination)
+        } catch let issue as Problem { throw issue }
+        catch { throw PublicationIssue.unavailable }
+    }
+
+    private static func priorPublication(_ folder: LibraryFiles, id: UUID, revision: UUID?,
+                                         digest: String?) throws -> Snapshot? {
+        guard let revision else { return nil }
+        return try Snapshot(folder) { manifest, bytes in
+            guard manifest.folderRecovery == nil, manifest.id == id, manifest.revision == revision,
+                  digest.map({ Format.sha(bytes) == $0 }) ?? true else { throw PublicationIssue.conflict }
+        }
+    }
+
+    private struct Projection {
+        let library: Library
+        let manifest: Data
+        let contents: [String: StoredFile]
+    }
+
+    private static func projection(_ source: Snapshot, folderID: UUID?, to destination: URL,
+                                   id: UUID, revision: UUID) throws -> Projection {
+        let scope = try folderID.map { try source.folderShare($0, including: nil) } ?? source.manifest
+        var result = Format.Manifest(schema: scope.schema, id: id, name: scope.name, revision: revision,
+                                     documents: scope.documents, folders: scope.folders)
+        var (documents, contents) = try source.records(for: scope)
+        if folderID != nil {
+            // Keep the author's Markdown intact, but do not publish IDs of private documents.
+            let visible = Set(documents.map(\.id))
+            for index in documents.indices where !documents[index].references.isEmpty {
+                guard documents[index].id == result.documents[index].id else { throw Format.invalid }
+                let links = documents[index].references.filter { visible.contains($0.value) }
+                documents[index].references = links
+                result.documents[index].references = links.isEmpty ? nil : links
+            }
+        }
+        try result.validate()
+        let library = Library(id: id, name: result.name, revision: revision, root: destination,
+                              documents: documents, folders: result.hierarchy)
+        return try Projection(library: library, manifest: result.encoded(), contents: contents)
+    }
+}

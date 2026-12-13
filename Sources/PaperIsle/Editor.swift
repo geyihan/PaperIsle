@@ -1,0 +1,319 @@
+import SwiftUI
+import IsleCore
+
+enum WritingLayout {
+    static let width: CGFloat = 824
+    static let height: CGFloat = 592
+    static let inset: CGFloat = 20
+    static let gap: CGFloat = 12
+    static let compact: CGFloat = 6
+    static let lineSpacing: CGFloat = 4
+    static let stripHeight: CGFloat = 24
+    static let reviewWidth: CGFloat = 346
+    static let attachmentListHeight: CGFloat = 136
+    static let messageLines = 2
+    static let headingFont = Font.title3.weight(.medium)
+    static let previewDelay: Duration = .milliseconds(160)
+}
+
+private enum WritingMode: String, CaseIterable {
+    case edit = "编辑", split = "分栏", preview = "预览"
+}
+
+struct EditorSheet: View {
+    @EnvironmentObject private var workspace: Workspace
+    @Environment(\.paperStyle) private var paperStyle
+    @StateObject private var session: EditorSession
+    @UIState private var previewSource: Source?
+    @UIState private var deciding = false
+    @UIState private var reviewingFiles = false
+    @UIState private var mode = WritingMode.edit
+    @FocusState private var naming: Bool
+
+    init(library: Library, document: Document, files: [URL], recovered: DraftRecord? = nil, asCopy: Bool = false) {
+        _session = StateObject(wrappedValue: EditorSession(library: library, document: document, files: files,
+                                                          recovered: recovered, asCopy: asCopy))
+    }
+
+    private var target: Library? { workspace.writable.first { $0.id == session.input.libraryID }?.library }
+    private var heading: String {
+        if session.asCopy { return "草稿另存为新笔记" }
+        if session.existing { return "编辑文档" }
+        return session.input.files.isEmpty ? "新建笔记" : "导入为专题"
+    }
+    private var busy: Bool { session.closing || workspace.inProgress }
+    private var placeholder: String {
+        session.attachmentCount == 0 ? "写下笔记，或在下方添加资料…" : "可以留空。保存后可预览原件、搜索文件名和可提取的文字。"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: WritingLayout.gap) {
+            header
+            Divider()
+            toolbar
+            writing
+            if !session.input.files.isEmpty || !session.original.sources.isEmpty { attachments }
+            Divider()
+            feedback
+            actions
+        }
+        .padding(WritingLayout.inset).frame(width: WritingLayout.width, height: WritingLayout.height)
+        .disabled(busy)
+        .interactiveDismissDisabled(session.needsDecision || busy)
+        .onAppear { session.attach(to: workspace); naming = session.input.title.isEmpty }
+        .onDisappear { session.detach() }
+        .sheet(item: $previewSource) { source in
+            if let target { AttachmentSheet(library: target, source: source) }
+        }
+        .dropDestination(for: URL.self) { urls, _ in append(urls); return !urls.isEmpty }
+        .confirmationDialog("如何处理未保存的修改？", isPresented: $deciding, titleVisibility: .visible) {
+            if session.canKeep { Button("保留草稿并关闭") { finish(.keep) } }
+            Button("放弃修改并删除本次草稿", role: .destructive) { finish(.discard) }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text("存入草稿箱不会改动原文。\(WritingPolicy.newAttachment)")
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: WritingLayout.compact) {
+            HStack {
+                Text(heading).font(paperStyle == .plain ? PaperLayout.smallHeader : .title2.weight(.semibold))
+                    .foregroundStyle(paperStyle == .plain ? Ink.secondary : Ink.primary)
+                if session.draftIssue.isEmpty {
+                    Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary)
+                        .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
+                }
+                Spacer()
+                if session.existing {
+                    Text(target?.name ?? "").foregroundStyle(.secondary).lineLimit(1)
+                } else {
+                    Picker("保存到", selection: $session.input.libraryID) {
+                        ForEach(workspace.writable) { shelf in Text(shelf.displayName).lineLimit(1).tag(shelf.id) }
+                    }.frame(maxWidth: WritingLayout.reviewWidth)
+                }
+            }
+            TextField("文档标题", text: $session.input.title).focused($naming)
+                .textFieldStyle(.plain).font(paperStyle == .plain ? PaperLayout.heading : WritingLayout.headingFont).padding(.vertical, WritingLayout.compact)
+            if let target {
+                HStack(spacing: WritingLayout.gap) {
+                    FolderPicker(library: target, selection: $session.input.folderID)
+                    TagField(text: $session.input.tags)
+                }
+                if let notice {
+                    Text(notice).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1).help(notice)
+                }
+            }
+        }
+    }
+
+    private var notice: String? {
+        if let note = AttachmentFormat.compatibilityNotice(for: session.input.files) { return note }
+        if !session.input.attributes.isEmpty || session.input.body.contains(DocumentAddition.opening) {
+            return Desktop.enrichedNotice
+        }
+        if !session.input.tags.clean.isEmpty || session.input.folderID != nil { return Desktop.organizationNotice }
+        return nil
+    }
+
+    private var toolbar: some View {
+        HStack {
+            Picker("视图", selection: $mode) {
+                ForEach(WritingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            Spacer()
+            if let target {
+                EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
+                    try append($0, in: target)
+                }
+            }
+            Spacer()
+            let count = session.input.body.count
+            Text("\(count) / \(Policy.maxNote)").font(.caption.monospacedDigit())
+                .foregroundStyle(count > Policy.maxNote ? Color.red : Ink.secondary)
+        }
+    }
+
+    private var writing: some View {
+        HStack(spacing: .zero) {
+            MarkdownComposer(text: $session.input.body, placeholder: placeholder, active: mode != .preview)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: mode == .preview ? .zero : nil)
+                .opacity(mode == .preview ? 0 : 1).clipped()
+                .accessibilityHidden(mode == .preview).allowsHitTesting(mode != .preview)
+            if mode == .split { Divider().padding(.horizontal, WritingLayout.gap) }
+            if mode != .edit {
+                WritingPreview(text: session.input.body, live: mode == .split)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var attachments: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: WritingLayout.gap) {
+                ForEach(session.original.sources) { storedAttachment($0) }
+                ForEach(session.input.files, id: \.self) { file in
+                    Button {
+                        session.input.files.removeAll { $0 == file }
+                    } label: { Label(file.lastPathComponent, systemImage: "xmark.circle") }
+                    .buttonStyle(.plain).help("移除此待导入文件")
+                }
+            }.font(.callout)
+        }.frame(height: WritingLayout.stripHeight)
+    }
+
+    private func storedAttachment(_ source: Source) -> some View {
+        let removed = session.input.removedIDs.contains(source.id)
+        return HStack(spacing: WritingLayout.compact) {
+            Button { previewSource = source } label: {
+                Label { Text(source.name).strikethrough(removed).lineLimit(1) } icon: {
+                    Image(systemName: source.attachmentKind.symbol)
+                }
+            }.foregroundStyle(removed ? Ink.secondary : Ink.accent).help("预览已保存的原件")
+            Button {
+                if removed { session.input.removedIDs.remove(source.id) } else { session.input.removedIDs.insert(source.id) }
+            } label: { Image(systemName: removed ? "arrow.uturn.backward.circle" : "xmark.circle") }
+                .disabled(removed && session.available <= 0)
+                .help(removed ? "撤销移除" : "保存时从文档移除")
+                .accessibilityLabel((removed ? "撤销移除" : "移除") + source.name)
+        }.buttonStyle(.plain)
+    }
+
+    private var problem: String? {
+        if !session.error.isEmpty { return session.error }
+        if !session.draftIssue.isEmpty { return "\(WritingPolicy.notStaged) · \(session.draftIssue)" }
+        if let issue = AttributeDraft.issue(session.input.attributes) { return "打开“属性”修正。\(issue)" }
+        if session.input.title.clean.count > Policy.maxName { return "标题最多 \(Policy.maxName) 个字符。" }
+        if target == nil { return WritingPolicy.stale.message }
+        return nil
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if let problem {
+            Text(problem).font(.callout).foregroundStyle(.red).lineLimit(WritingLayout.messageLines)
+                .textSelection(.enabled).help(problem)
+        }
+        if session.input.needsAttachmentReview {
+            HStack {
+                Text(WritingPolicy.recoveredAttachments).font(.callout).foregroundStyle(Ink.accent)
+                Button("核对附件…") { reviewingFiles = true }.popover(isPresented: $reviewingFiles) { fileReminder }
+            }
+        } else if !session.input.removedIDs.isEmpty {
+            Text(session.attachmentCount == 0 && session.input.body.clean.isEmpty ? "移除全部资料后，需要填写正文才能保存。" :
+                "保存后移除 \(session.input.removedIDs.count) 份资料，导入前的文件不变。点击回转箭头可撤销。")
+                .font(.caption).foregroundStyle(Ink.accent)
+        }
+    }
+
+    private var fileReminder: some View {
+        VStack(alignment: .leading, spacing: WritingLayout.gap) {
+            Text("上次未保存的资料变动").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: WritingLayout.compact) {
+                    if !session.input.pendingFiles.isEmpty {
+                        Text("待添加　" + session.input.pendingFiles.joined(separator: LibraryTags.separator))
+                    }
+                    if !session.input.pendingRemovals.isEmpty {
+                        Text("待移除　" + session.input.pendingRemovals.joined(separator: LibraryTags.separator))
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }.frame(height: WritingLayout.attachmentListHeight)
+            Text("这里只保留了名称。确认后可在编辑器中重新添加或移除资料。").foregroundStyle(.secondary)
+            Button("已核对，清除提醒") {
+                reviewingFiles = false
+                session.input.pendingFiles = []
+                session.input.pendingRemovals = []
+            }
+        }.padding(WritingLayout.inset).frame(width: WritingLayout.reviewWidth)
+    }
+
+    private var actions: some View {
+        HStack {
+            Button { append(FilePanels.documents()) } label: { Label("添加资料", systemImage: "paperclip") }
+                .disabled(session.available <= 0)
+            Text("资料 \(session.attachmentCount) / \(Policy.maxFiles) · 文本、PDF、图片、Office")
+                .font(.caption).foregroundStyle(.secondary).help(AttachmentFormat.supported)
+            Spacer()
+            if busy { ProgressView().controlSize(.small) }
+            Button("存为草稿") { finish(.keep) }.disabled(!session.canKeep)
+                .help(WritingPolicy.newAttachment)
+            Button("取消") { session.needsDecision ? (deciding = true) : finish(.discard) }
+                .keyboardShortcut(.cancelAction)
+            Button("保存") { finish(.save) }.themedPrimary()
+                .keyboardShortcut("s").disabled(!session.ready || target == nil)
+        }
+    }
+
+    private func finish(_ action: EditorSession.Action) {
+        Task { await session.finish(action) }
+    }
+
+    private func append(_ addition: DocumentAddition, in library: Library) throws {
+        if case .personal(let pattern) = addition {
+            var state = session.input
+            let input = Document(title: state.title, body: state.body, tags: try LibraryTags.parse(state.tags),
+                                 attributes: try AttributeDraft.fields(state.attributes))
+            let output = try pattern.applying(to: input)
+            state.title = output.title
+            state.body = output.body
+            state.tags = output.tags.joined(separator: LibraryTags.separator)
+            state.attributes = AttributeDraft.rows(output.attributes)
+            session.input = state
+        } else {
+            session.input.body = try addition.appending(to: session.input.body, from: session.original, in: library)
+        }
+        if mode == .preview { mode = .edit }
+    }
+
+    private func append(_ urls: [URL]) {
+        guard !urls.isEmpty, !busy else { return }
+        guard urls.count <= Policy.maxBatchFiles else { session.error = "一次选择的文件过多。"; return }
+        var seen = Set(session.input.files)
+        let selection = urls.filter { seen.insert($0).inserted }
+        guard selection.count <= session.available, selection.allSatisfy({
+            $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased())
+        }) else { session.error = AttachmentFormat.supported + "每篇最多 \(Policy.maxFiles) 份。"; return }
+        session.input.files += selection
+        if session.input.title.clean.isEmpty {
+            session.input.title = selection.first?.deletingPathExtension().lastPathComponent ?? ""
+        }
+    }
+}
+
+/// Keep parsing off the input path during continuous typing. Each preview is
+/// derived solely from the unsaved Markdown, with no URL fetching or script execution.
+struct WritingPreview: View {
+    let text: String
+    let live: Bool
+    @UIState private var blocks = [Paragraph]()
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: WritingLayout.gap) {
+                if text.clean.isEmpty {
+                    Text("暂无正文").foregroundStyle(.secondary)
+                }
+                ForEach(blocks) { block in
+                    if let quoted = block.blockQuote {
+                        Text(quoted.styled).foregroundStyle(Ink.secondary)
+                            .padding(.leading, WritingLayout.gap)
+                            .overlay(alignment: .leading) { Divider() }
+                    } else {
+                        Text(block.styled)
+                            .font(block.role == .heading ? WritingLayout.headingFont : block.role == .code ? .body.monospaced() : .body)
+                            .lineSpacing(WritingLayout.lineSpacing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.padding(.vertical, WritingLayout.compact).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: text) {
+            if live { try? await Task.sleep(for: WritingLayout.previewDelay) }
+            guard !Task.isCancelled else { return }
+            let next = await Task.detached(priority: .userInitiated) { [text] in Paragraph.parse(text) }.value
+            if !Task.isCancelled { blocks = next }
+        }
+    }
+}

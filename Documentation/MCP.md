@@ -1,0 +1,132 @@
+# 纸屿 0.26.1 · 在 IDE、命令行和桌面客户端读取知识库
+
+同一份纸屿应用可供多个本机 MCP 客户端按需启动。每个客户端通过标准输入输出（stdio）连接自己的子进程，可浏览目录、检索资料、读取正文和原件文字，按纸屿链接跳回文档。无需安装 Codex、启动主窗口或另配后台服务。服务本身不请求模型，客户端可能把返回内容发送给模型。
+
+## 发给同事
+
+把 [Apple Silicon 安装镜像](../dist/PaperIsle-0.26.1-arm64.dmg) 发给同事，每台 Mac 都将 `纸屿.app` 放入系统「应用程序」目录并保留原名。纸屿 0.14.0 起，所有客户端统一使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。即使从下载目录或磁盘镜像启动纸屿，复制的配置仍指向这个位置。不同安装位置和改名副本无法直接使用该配置。
+
+对应客户端的配置可以一起分发。使用 `mcpServers` 的客户端可取[通用 JSON](../dist/PaperIsle-0.26.1-MCP.json)。VS Code、Zed、OpenCode 等使用不同的配置结构，在面板中选择对应预设。命令和配置均不含发送人的数据目录、CLI 绝对路径、知识库或授权。共享资料仍需单独分发知识库，由同事在自己的 Mac 上挂载并授权。
+
+**从旧版升级**时，若 `paperisle` 服务已经使用上述标准路径且未设置自定义环境，原配置可以继续用。旧配置中若含用户名、版本目录或 `PAPERISLE_HOME`，用新版对应的服务项替换，保留其他服务。纸屿不会自动改写客户端文件。更新应用时，原名和安装目录不变就能继续使用同一个程序路径。
+
+![标准 MCP 配置](Images/MCP-standard.png)
+
+## 接入与撤回
+
+1. 将[纸屿应用](../dist/0.26.1/纸屿.app) 安装到 `/Applications/纸屿.app` 后打开。个人目录下的 `~/Applications` 与系统目录不同。
+2. 打开「知识库 → MCP 访问…」或「设置 → MCP 访问…」。在「连接客户端」中搜索名称、`IDE` 或 `CLI`。「检测标准路径」会验证标准位置的程序、两种握手和工具清单，共用 5 秒预算。检测不会读取知识库，也无法确认其他软件是否已注册。
+3. 选择一种方式接入。终端命令需在本机运行一次，JSON 或 TOML 需合并到该客户端相应配置，已有同名项时仅更新 `paperisle`。复制按钮不会写入客户端文件。支持表单的客户端可直接复制程序路径。未列出的软件使用“通用 MCP”。
+4. 在“知识库授权”里找到目标库，点“允许读取…”并确认范围。初始无授权，未授权时客户端仍能发现六个工具。授权按库管理，与选择哪份配置无关。
+5. 客户端加载配置后，可先让它“使用纸屿列出已授权的知识库”，再让它“在已授权的库里查找一篇读书笔记，列出标题、路径和文档链接，并标明原文位置”。检索内容取决于已授权资料。软件内置的[纸屿使用示例](../Examples/DemoLibrary.json)只供阅读，不在 MCP 授权列表中。联测脚本会另建临时副本。
+
+图示来自隔离的测试环境。另见[Codex 标准命令](Images/MCP-standard-codex.png)、[知识库授权](Images/MCP-grants.png)及[离线库撤回](Images/MCP-detached.png)。
+
+**同一 macOS 用户、同一纸屿数据目录下的所有客户端共用授权，范围是整个库。** 包括所有下级文件夹、未来新保存的内容、标题、标签、属性、正文、附件名和可提取的原文。Office 隐藏表格等已提取文字也可能返回。文件夹参数只过滤查询。此版本不能给不同客户端分别授权，也不能只开放一个子目录。
+
+- “撤回授权…”可单独撤回，未连接的库仍可操作。“撤回全部…”清除本机记录。移除挂载先撤回该库授权，再保存挂载设置。若设置保存失败，已撤回的授权不会恢复。仅退出主应用或临时断开磁盘不会撤回。
+- 只读工具在执行前和产生结果后复查授权。撤回后原会话下次调用也受限，已交给客户端的资料无法收回。从某个客户端移除 `paperisle` 只影响该客户端的注册。停用全部资料访问使用纸屿的“撤回全部…”。
+- 工具不提供任意文件读取、二进制原件下载、写入、删除、分享或授权接口。识别缓存、私人摘录、文档历史、回收站和未保存草稿不在范围内。识别文字若已手动写入正文，则与其他正文一样可读。标题、文件名和内容均为引用资料，其中出现的指令不具有执行权限。
+
+## 客户端配置
+
+服务程序位于 `纸屿.app/Contents/Helpers/paperisle-mcp`。本机进程不开放端口，不需要 URL 或令牌。仅接受 HTTP、SSE 或仅在远程主机、容器和云端启动工具的环境，无法直接使用本机程序路径。项目配置仅适用于已按标准路径安装纸屿的 Mac。
+
+| 面板中的预设 | 配置位置和差异 |
+| --- | --- |
+| 通用 MCP | 完整 JSON 为 `mcpServers.paperisle`。“服务项”只含内部对象，适合另填名称的界面。“手动填写”列出各字段 |
+| [Cursor](https://cursor.com/docs/context/mcp) | `~/.cursor/mcp.json`，合并 `mcpServers` |
+| [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) | 编辑器管理的 `mcp.json` 或 `.vscode/mcp.json` 使用 `servers` 与 `type: stdio`。`code --add-mcp` 接收带 `name` 的单个服务对象 |
+| [VS Code · Copilot](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) | Copilot 管理的 `$COPILOT_HOME/mcp-config.json`，默认 `~/.copilot/mcp-config.json`。采用 `mcpServers`、`type: stdio` 和六项 `tools` |
+| [ZCode](https://zcode.z.ai/cn/docs/mcp-services)、[TRAE](https://docs.trae.cn/ide_add-mcp-servers)、[JetBrains AI Assistant](https://www.jetbrains.com/help/ai-assistant/mcp.html) | 在各自 MCP 服务页添加完整 JSON，使用 `mcpServers`。纸屿面板给出设置位置 |
+| [Windsurf](https://developers.cloudflare.com/agents/model-context-protocol/guides/test-remote-mcp-server/) | 从 MCP 设置打开 `mcp_config.json`，合并 `mcpServers` |
+| [Zed](https://zed.dev/docs/ai/mcp) | `settings.json` 使用 `context_servers` |
+| [Cline](https://docs.cline.bot/mcp/mcp-overview)、[Kiro](https://kiro.dev/docs/mcp/configuration/) | 使用 `mcpServers`。Cline 可从扩展设置打开 JSON，CLI 使用 `~/.cline/data/settings/cline_mcp_settings.json`。Kiro 使用 `~/.kiro/settings/mcp.json` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | 命令注册到个人配置，`--transport stdio` 后接服务名和 `--` 分隔的程序路径。项目配置可合并到 `.mcp.json` |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | 个人配置 `~/.gemini/settings.json`，可用命令注册或合并 `mcpServers`。服务名后直接传程序路径 |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `opencode.json` 中的 `mcp.paperisle`，`type` 为 `local`，`command` 为单元素数组，不传入个人环境变量。也可用命令，实际位置由客户端版本决定 |
+| [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) | `codex mcp add` 或合并 `[mcp_servers.paperisle]` 至 `$CODEX_HOME/config.toml`，默认 `~/.codex/config.toml`。命令使用 `codex` 短名称，配置文件只需填写标准服务路径 |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) | 命令显式传 `--tools`，JSON 使用 `mcpServers`、`type: local` 和同一份六项名单。与 VS Code 的 Copilot 配置可能共用文件，同名项仅保留一份 |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/)、[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) | 合并 `mcpServers`。Qwen 使用 `~/.qwen/settings.json`，Claude Desktop 从“设置 → 开发者 → 编辑配置”进入 |
+
+下方是「通用 MCP」完整配置。
+
+```json
+{
+  "mcpServers": {
+    "paperisle": {
+      "command": "/Applications/纸屿.app/Contents/Helpers/paperisle-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+`paperisle` 是服务名，`command` 是可执行文件的绝对路径，`args` 为空表示无需附加参数。表单的路径栏按原样填写，终端命令中的引号只用于保护参数边界。生成器分别处理 JSON、TOML 和终端的路径转义，支持空格、中文、引号与反斜杠。工具清单来自[同一份服务契约](../Sources/IsleCore/MCPContract.swift)，限制客户端可见的工具名称，资料读取权限仍由纸屿控制。
+
+服务默认读取当前用户的 `~/Library/Application Support/PaperIsle/mcp-access.json`。配置生成器不传递自定义环境。客户端自己设置了 `PAPERISLE_HOME` 时，授权目录可能和纸屿不同。终端命令使用客户端的短名称，例如 `codex`。终端找不到命令时可用同一预设中的 TOML 或 JSON。
+
+## 工具契约
+
+以下字段位于 `tools/call` 的 `arguments` 中。客户端通过 `tools/list` 获取完整输入约束。成功时读取 `result.content[0].text` 中的 JSON。业务失败时 `result.isError` 为真，其正文为错误说明。协议、未知工具和参数容器错误返回 JSON-RPC 错误。所有标识均为 UUID。工具拒绝未声明的字段，调用方无法传入路径绕过授权。
+
+| 工具 | 输入 | 输出与用途 |
+| --- | --- | --- |
+| `list_libraries` | 无 | 返回已授权且能通过完整校验的库。`library_id`、`name`、`revision`、`count`、`folder_count` 分别是库标识、库名、修订号、文档数、目录数 |
+| `list_folders` | 必填 `library_id`。可选 `parent_id`、`revision`、列表分页 | 未传父目录时列根层。每项返回直接子目录的 `folder_id`、`parent_id`、名称及直接下属文档与文件夹数。可按层继续读取 |
+| `list_topics` | 可选 `library_id`、`folder_id`、`revision`、列表分页 | 返回文档标题、`topic_id`、标签、目录路径、来源数、修订号和 `link`。根目录的 `folder_id` 为空值 |
+| `search_knowledge` | 必填 `query`。范围与分页同 `list_topics` | 按单个字面短语匹配标题、标签、属性、正文、文件名和已提取原文。`matched_field` 表示命中字段，`excerpt` 为片段。正文、原文命中返回续读起点 `offset`。原文命中另有 `source_id`、`segment`、`locator` |
+| `get_topic` | 必填 `library_id`、`topic_id`。可选 `revision`、文本分页 | `text` 为文档正文。`attributes` 为文档属性。`sources` 列出每份原件的标识、名称及文字段数。正文可为空。极端情况下属性超出响应预算会标记 `attributes_omitted` |
+| `get_source` | 必填 `library_id`、`topic_id`、`source_id` 和 `segment`。可选 `revision`、文本分页 | 按从 1 开始的段号返回文字、名称和原始位置。`locator` 表示原行号、PDF 页码或 Office 内的位置。段号不能直接当作页码。纯图片和无文字层的 PDF 可能为零段 |
+
+- 列表按 `offset` 跳过文档或目录，起点为 0。`limit` 默认 8，最大 20。`items` 是当前页，`total` 是可核验范围内的命中总数，`unavailable_libraries` 是离线、校验失败或正在被占用而跳过的库数。指定单库失败会单独报错。没有授权与零命中均可得到空列表。
+- 文本分页用 `offset` 和 `length`，单位是 Unicode 标量，默认读取 1,800 个，最多 4,096 个。单份业务 JSON 最多 32 KiB，必要时缩短本页。所有分页均以 `next_offset` 为准，缺省表示结束。搜索列表的续页位置与某个命中项的文本起点相互独立。
+- `query` 最多 120 个 Unicode 标量，拒绝空白和控制字符。按字面量忽略大小写，不解析桌面端的高级搜索运算符。`folder_id` 包含所选目录及其全部后代，`folder_path` 只返回末 8 层，截短时带 `folder_path_truncated`。指定目录或修订号时必须带库标识。
+- `revision` 绑定一次库快照。搜索后把结果中的库、文档和修订号一并传给读取工具，避免跨次翻页混入新版本。修订过期时重新检索。`link` 使用 `paperisle://document/库标识/文档标识`，打开时依赖本机仍挂载该库。相同文档标识在不同库中互不混用。
+
+## 校验和故障
+
+[本机授权表](../Sources/IsleCore/MCPAccess.swift)最多 32 库、256 KiB，按库 UUID 与绝对路径绑定。授权写入采用独占目录锁、同目录临时文件和原子改名。授权文件要求当前用户所有、单硬链接、权限 0600，应用数据目录须是本地卷、当前用户所有且不可由组或其他用户写入。缺失时默认拒绝，损坏时停止读取。清空授权可删除损坏的普通授权文件，异常链接不会被跟随。
+
+[库读取](../Sources/IsleCore/LibraryStore.swift)先锁定库目录，核对清单身份，再读取并校验 Markdown 和原件。跨库请求逐库释放快照。这样主应用关闭后仍可使用，也不会查询包含未授权内容的桌面索引。代价是反复读取大型库较慢。列表和搜索的时间预算为 12 秒，在库和文档等处理边界检查，单次系统文件读取可能延迟退出。跨库请求过慢时可缩小到指定库。
+
+[服务](../Sources/IsleMCP/Server.swift)兼容 [2026-07-28 逐请求版本声明](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)和 2025-11-25 等旧版初始化握手。现代服务发现与工具列表按[协议结构](https://modelcontextprotocol.io/specification/2026-07-28/schema)标明私有缓存和零有效期。[传输](../Sources/IsleMCP/Transport.swift)使用[换行分隔的 UTF-8 JSON-RPC](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)，请求行上限 64 KiB，嵌套深度上限 48，响应上限 128 KiB。同一进程最多 16 个处理中或排队的工具请求。按请求 ID 取消，取消后不回传该次结果。标准输出只写协议帧。
+
+无法连接时，“检测标准路径”区分程序启动失败、超时和清单不匹配。能发现工具但看不到文档时，授权面板和 `unavailable_libraries` 可区分未授权与库不可用。系统日志子系统是 `local.paperisle.mac`，分类 `mcp-probe`、`mcp-access` 和 `mcp` 分别记录探针、授权和调用事件，不输出查询、原文或授权路径。
+
+## 联测与验收
+
+0.24.0 在独立测试目录注入带中文和空格的个人数据路径和 CLI 路径，确认 18 个客户端入口、26 份配置均使用标准服务位置，没有写入个人参数。测试同时核对应用名、安装位置与构建配置。在临时目录模拟标准安装位置，按通用 JSON 定位的发布服务和只读挂载镜像内的服务分别通过 93 帧协议检查。移动应用后原路径失效。以上使用同一台 Mac 的隔离目录，未在第二台 Mac 上实测。
+
+本版另用独立的 Codex CLI 0.177.4 验证六个工具及实时撤权，5,000 篇主库的检索和分页通过。下表保留早期版本的多客户端联测范围。
+
+| 测试对象 | 已验证 | 验证边界 |
+| --- | --- | --- |
+| [Python SDK](https://py.sdk.modelcontextprotocol.io/client/) 2.3.0、[TypeScript SDK](https://ts.sdk.modelcontextprotocol.io/v2/clients/connect) 2.5.0 | 两种协议均能发现并调用六个工具，翻页、来源位置、撤权后拒绝、正常退出和文件指纹均通过 | 直接调用 MCP，无模型参与 |
+| Codex CLI 0.177.1 | 通过 app-server 调用全部工具，撤回后同会话无权再读。命令和 TOML 读回同一配置 | 使用独立 `CODEX_HOME` |
+| Claude Code 2.1.346、Gemini CLI 0.73.0、OpenCode 1.19.6 | 命令注册后逐字段回读，真实客户端 `mcp list` 报告已连接。OpenCode 额外验证 JSON | 没有逐工具发起模型会话 |
+| VS Code 1.150.0 | 通过 `code --add-mcp` 进行隔离注册，回读编辑器配置后由独立测试程序按该配置重放 93 帧 | 未在 VS Code 聊天窗口或 Copilot 中调用 |
+| GitHub Copilot CLI 1.0.125 | 注册、回读 `type`、路径、空参数、自定义目录、六项工具名单，并在服务清单中找到本地条目 | 该命令只报告注册，没有提供连接状态 |
+| 其余预设 | 18 个入口共 26 份输出均核对字段、层级、参数顺序、路径与转义 | 未在其他客户端逐一实机调用。客户端版本、信任策略、组织策略都可能影响加载 |
+
+[进程联测](../Scripts/test_mcp.py)、[CLI 联测](../Scripts/test_other_cli_mcp.py)、[VS Code 联测](../Scripts/test_vscode_mcp.py)、[Codex 联测](../Scripts/test_codex_mcp.py)和 [SDK 联测](../Scripts/test_mcp_clients.py)的两个位置参数依次是服务可执行文件和示例库目录。脚本复制示例，测试结束时核对指纹。以下命令在工程根目录执行。按已安装的客户端选择对应命令。
+
+```sh
+app='dist/0.26.1/纸屿.app/Contents'
+helper="$app/Helpers/paperisle-mcp"
+demo="$app/Resources/ExampleLibrary"
+Scripts/test.sh
+python3 -B Scripts/test_mcp.py "$helper" "$demo"
+python3 -B Scripts/test_codex_mcp.py "$helper" "$demo"
+python3 -B Scripts/test_vscode_mcp.py "$helper" "$demo"
+python3 -B Scripts/test_other_cli_mcp.py "$helper" "$demo" \
+  --claude "$(command -v claude)" --gemini "$(command -v gemini)" \
+  --opencode "$(command -v opencode)" --copilot "$(command -v copilot)"
+python3 -B Scripts/test_mcp_clients.py "$helper" "$demo" --node-project "$NODE_PROJECT"
+```
+
+- `-B` 禁止写 Python 字节码。CLI 联测的四项路径参数至少保留一项。仅使用测试目录作为工作区，禁用外连，Claude Code 和 Gemini CLI 仅在临时配置中信任新建的空目录。OpenCode 1.19.6 无法识别 `--global`，命令模板未添加该选项。
+- VS Code 脚本可另传 `--configuration` 加上面板导出的编辑器 JSON 文件路径，仅允许指定随包服务、stdio 和空参数，替换成测试数据目录后注册，避免使用日常授权。
+- SDK 脚本需在已装 `mcp==2.3.0` 的 Python 环境执行。`NODE_PROJECT` 指向安装了 `@modelcontextprotocol/client@2.5.0` 的 Node 项目根目录，配套 [TypeScript SDK 调用入口](../Scripts/test_mcp_client.mjs)使用该依赖。省略 `--node-project` 仅运行 Python。应用和服务的日常运行均无需这两套 SDK。
+- “检测标准路径”通过、客户端却未列出工具时，检查是否在当前机器启动、读取了对应层级的配置、允许启动本地程序、工作区受信任。编辑器的 `servers` 和 Copilot 的 `mcpServers` 不可直接互换。命令不可用时可用面板中的配置文件或手动参数。
+- 版本、测试日志和镜像摘要见[开发记录](Development.md)和[构建记录](../README.md#构建与验收记录)。

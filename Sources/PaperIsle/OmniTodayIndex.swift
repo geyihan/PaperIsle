@@ -1,0 +1,237 @@
+import Foundation
+import IsleCore
+
+/// A read-only projection of one validated snapshot. The full catalog remains
+/// authoritative for write permissions, including parents and past occurrences.
+struct OmniTodayIndex: Sendable {
+    enum Group: String, CaseIterable, Identifiable, Sendable {
+        case overdue = "已逾期", dueToday = "今日截止", planned = "今日计划", completed = "今日完成"
+        var id: Self { self }
+        var label: String { rawValue }
+    }
+
+    enum Project: Hashable, Sendable { case all, inbox, project(String) }
+    enum Tag: Hashable, Sendable { case all, untagged, tag(String) }
+
+    struct Filter: Hashable, Sendable {
+        var query = ""
+        var project: Project = .all
+        var tag: Tag = .all
+
+        fileprivate func includes(_ item: PlanItem) -> Bool {
+            switch project {
+            case .all: break
+            case .inbox: guard item.project == nil else { return false }
+            case .project(let id): guard item.project?.id == id else { return false }
+            }
+            switch tag {
+            case .all: return true
+            case .untagged: return item.tags.isEmpty
+            case .tag(let id): return item.tags.contains { $0.id == id }
+            }
+        }
+    }
+
+    struct Row: Identifiable, Sendable {
+        var id: UUID { item.id }
+        let item: PlanItem
+        let group: Group
+        let parentTitle: String?
+        let hasChildren: Bool
+        let plannedTime: Date?
+        var planned: Date? { plannedTime ?? item.planned }
+
+        fileprivate static func earlier(_ lhs: Row, _ rhs: Row) -> Bool {
+            switch lhs.group {
+            case .overdue, .dueToday:
+                (lhs.item.due ?? .distantFuture) < (rhs.item.due ?? .distantFuture)
+            case .planned:
+                (lhs.plannedTime ?? .distantFuture) < (rhs.plannedTime ?? .distantFuture)
+            case .completed:
+                (lhs.item.completed ?? .distantPast) > (rhs.item.completed ?? .distantPast)
+            }
+        }
+    }
+
+    struct Page: Sendable {
+        fileprivate let groups: [Group: [Row]]
+        fileprivate let projectChoices: Choices
+        fileprivate let tagChoices: Choices
+        let projectUnavailable: Bool
+        let tagUnavailable: Bool
+        let nextRefresh: Date
+
+        var completed: Int { rows(in: .completed).count }
+        var pending: Int { rows(in: .overdue).count + rows(in: .dueToday).count + rows(in: .planned).count }
+        var projects: [PlanFacet] { projectChoices.options }
+        var tags: [PlanFacet] { tagChoices.options }
+
+        func rows(in group: Group) -> [Row] { groups[group] ?? [] }
+        func group(containing id: UUID) -> Group? {
+            Group.allCases.first { rows(in: $0).contains { $0.id == id } }
+        }
+        func projectLabel(_ id: String) -> String? { projectChoices.labels[id] }
+        func tagLabel(_ id: String) -> String? { tagChoices.labels[id] }
+    }
+
+    private enum Policy {
+        static let query = "今日任务搜索词"
+        static let inbox = "收件箱"
+        // An item due exactly at now is still due today. Wake strictly after it.
+        static let afterDeadline: TimeInterval = 1
+    }
+
+    fileprivate struct Choices: Sendable {
+        let options: [PlanFacet]
+        let labels: [String: String]
+
+        init(_ facets: [PlanFacet]) throws {
+            // Existing picker validation rejects duplicate IDs and disambiguates
+            // identical display paths without changing the source names.
+            let list = try OmniFacetList(facets)
+            labels = Dictionary(uniqueKeysWithValues: list.entries.map { ($0.id, $0.label) })
+            options = try facets.sorted { lhs, rhs in
+                try Task.checkCancellation()
+                return lhs.path.lexicographicallyPrecedes(rhs.path) {
+                    $0.localizedStandardCompare($1) == .orderedAscending
+                }
+            }
+        }
+
+        func unavailable(_ id: String) throws -> Bool {
+            guard TaskLinkPolicy.validID(id) else { throw PlanArchivePolicy.invalidSync }
+            return labels[id] == nil
+        }
+
+        func matching(_ term: String) throws -> Set<String> {
+            guard !term.isEmpty else { return [] }
+            var ids = Set<String>()
+            for option in options {
+                try Task.checkCancellation()
+                if option.fullName.localizedCaseInsensitiveContains(term) { ids.insert(option.id) }
+            }
+            return ids
+        }
+    }
+
+    private struct Entry: Sendable {
+        let item: PlanItem
+        let parentTitle: String?
+        let hasChildren: Bool
+        let exact: Date?
+
+        func group(at now: Date, day: DateInterval) -> Group? {
+            // DateInterval.contains includes the end. Use half-open local days.
+            if item.status == .done {
+                guard let date = item.completed, date >= day.start, date < day.end else { return nil }
+                return .completed
+            }
+            if let due = item.due {
+                if due < now { return .overdue }
+                if due < day.end { return .dueToday }
+            }
+            guard let local = item.planned, local >= day.start, local < day.end else { return nil }
+            return .planned
+        }
+
+        func row(in group: Group) -> Row {
+            // A local override may move or clear the day. An old time must not
+            // leak onto the new date, even if the computer changed time zone.
+            let time: Date?
+            if let local = item.planned, local == item.remotePlan, let exact,
+               PlanPolicy.calendar.isDate(local, inSameDayAs: exact) {
+                time = exact
+            } else {
+                time = nil
+            }
+            return Row(item: item, group: group, parentTitle: parentTitle, hasChildren: hasChildren, plannedTime: time)
+        }
+    }
+
+    private let entries: [Entry]
+    private let projects: Choices
+    private let tags: Choices
+
+    init(catalog: OmniCatalog, items: [PlanItem]) throws {
+        try Task.checkCancellation()
+        try catalog.validate(items: items)
+        var positions = [String: Int](), ids = Set<UUID>()
+        for (offset, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {
+            try Task.checkCancellation()
+            try item.validate()
+            guard let id = item.remoteID, ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+            if item.status.countsAsWork { positions[id] = offset }
+        }
+
+        // Catalog validation has bounded parent chains and excluded cycles.
+        // Preserve relationships even if relatives fall outside today's filter.
+        var parents = [String: String]()
+        for id in positions.keys {
+            try Task.checkCancellation()
+            var parent = catalog.parents[id]
+            while let key = parent, positions[key] == nil { parent = catalog.parents[key] }
+            parents[id] = parent
+        }
+        let groups = Set(parents.values)
+        var legacyTags = [PlanFacet](), legacyPaths = [String: [String]]()
+        entries = try catalog.taskIDs.compactMap { id -> Entry? in
+            try Task.checkCancellation()
+            guard let offset = positions[id] else { return nil }
+            // Legacy snapshots have no tag directory. Preserve the first
+            // occurrence in catalog order, even for identical display paths.
+            if catalog.tags == nil {
+                for tag in items[offset].tags {
+                    if let path = legacyPaths[tag.id] {
+                        guard path == tag.path else { throw PlanArchivePolicy.invalidSync }
+                    } else {
+                        guard legacyTags.count < OmniCatalog.maxTags else { throw PlanArchivePolicy.invalidSync }
+                        legacyPaths[tag.id] = tag.path
+                        legacyTags.append(tag)
+                    }
+                }
+            }
+            let title = parents[id].flatMap { positions[$0] }.map { items[$0].title }
+            return Entry(item: items[offset], parentTitle: title, hasChildren: groups.contains(id),
+                         exact: catalog.plannedDates?[id])
+        }
+        projects = try Choices(catalog.projectFacets())
+        tags = try Choices(catalog.tags ?? legacyTags)
+    }
+
+    func page(now: Date, filter: Filter = .init()) throws -> Page {
+        try Task.checkCancellation()
+        try PlanPolicy.validateDate(now)
+        try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
+        let day = PlanFilter(scope: .day, focus: now).interval
+        guard day.end > now else { throw PlanPolicy.invalid }
+        var projectUnavailable = false, tagUnavailable = false
+        if case .project(let id) = filter.project { projectUnavailable = try projects.unavailable(id) }
+        if case .tag(let id) = filter.tag { tagUnavailable = try tags.unavailable(id) }
+
+        let term = filter.query.clean
+        let foundProjects = try projects.matching(term), foundTags = try tags.matching(term)
+        let includeInbox = Policy.inbox.localizedCaseInsensitiveContains(term)
+        var groups = [Group: [Row]](), next = day.end
+        for entry in entries {
+            try Task.checkCancellation()
+            guard let group = entry.group(at: now, day: day) else { continue }
+            let item = entry.item
+            if group == .dueToday, let due = item.due {
+                next = min(next, due.addingTimeInterval(Policy.afterDeadline))
+            }
+            guard !projectUnavailable, !tagUnavailable, filter.includes(item) else { continue }
+            guard term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
+                || entry.parentTitle?.localizedCaseInsensitiveContains(term) == true
+                || (item.project.map { foundProjects.contains($0.id) } ?? includeInbox)
+                || item.tags.contains(where: { foundTags.contains($0.id) }) else { continue }
+            groups[group, default: []].append(entry.row(in: group))
+        }
+        // Stable sort retains catalog order when timestamps tie or are absent.
+        for group in Group.allCases {
+            try Task.checkCancellation()
+            groups[group]?.sort(by: Row.earlier)
+        }
+        return Page(groups: groups, projectChoices: projects, tagChoices: tags,
+                    projectUnavailable: projectUnavailable, tagUnavailable: tagUnavailable, nextRefresh: next)
+    }
+}

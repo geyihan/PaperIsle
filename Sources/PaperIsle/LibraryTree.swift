@@ -1,0 +1,214 @@
+import SwiftUI
+import IsleCore
+
+struct FolderActions: View {
+    @ObservedObject var model: Workspace
+    let shelf: Shelf
+    let folderID: UUID?
+
+    var body: some View {
+        let library = shelf.library
+        Button(OCRLayout.menu) { model.panel = .recognition(.place(shelf.id, folderID)) }
+            .disabled(model.inProgress)
+        Button("文档看板…") { model.panel = .board(shelf, folderID) }
+            .disabled(model.inProgress)
+        if let folderID, let folder = model.indexes[shelf.id]?.byID[folderID] {
+            let key = Scope.folder(shelf.id, folderID)
+            Button(model.local.pinned?.contains(key) == true ? "取消置顶" : "置顶到侧栏") { model.togglePin(key) }
+            Button("复制目录路径") {
+                FilePanels.copy(shelf.displayName + " / " + library.folderPath(folderID))
+                model.notify("已复制目录路径")
+            }
+            if shelf.mode.writable {
+                Button("编辑文件夹首页…") { model.panel = .folderInfo(library, folder) }
+            }
+            Divider()
+        }
+        if shelf.mode.writable {
+            PublicationButton(model: model, shelf: shelf, folderID: folderID)
+            Button("同步访达文件夹…") { model.panel = .folderSync(library, folderID) }
+            Button("新建子文件夹…") { model.panel = .organize(library, .create(parentID: folderID)) }
+            if let folderID {
+                Button("重命名…") { model.panel = .organize(library, .renameFolder(folderID)) }
+                Button("移动文件夹…") { model.panel = .organize(library, .moveFolder(folderID)) }
+            } else {
+                Button("重命名知识库…") { model.panel = .organize(library, .renameLibrary) }
+            }
+            Divider()
+        }
+        if let folderID {
+            Button("分享文件夹…") { model.shareFolder(library, folderID: folderID) }
+            if shelf.mode.writable, let folder = model.indexes[shelf.id]?.byID[folderID] {
+                Button("移入回收站…", role: .destructive) { model.panel = .trashFolder(library, folder) }
+            }
+        } else {
+            if shelf.mode == .readOnly {
+                Button("查看订阅更新…") { model.panel = .subscription(shelf) }
+            }
+            Button("导出知识库副本…") { model.panel = .export(library) }
+            Button("管理标签…") { model.panel = .tags(shelf) }
+            Button("健康检查…") { model.panel = .health(shelf) }
+            Button("重复资料…") { model.panel = .duplicates(shelf) }
+            Button(BackupLayout.menu) { model.panel = .backup(shelf) }.disabled(model.inProgress)
+            Button("校验库文件…") { model.panel = .audit(shelf) }
+            Button("知识库用量…") { model.panel = .usage(library) }
+            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([library.root]) }
+            Button("管理知识库…") { model.panel = .settings }
+        }
+    }
+}
+
+struct LibraryBranch: View {
+    @ObservedObject var model: Workspace
+    let shelf: Shelf
+
+    var body: some View {
+        if let index = model.indexes[shelf.id] {
+            BranchRow(model: model, shelf: shelf, line: nil, canExpand: !shelf.library.folders.isEmpty)
+            let rows = index.visible(in: shelf.id, expanded: model.expanded)
+            if !rows.isEmpty {
+                LazyVStack(spacing: SidebarLayout.rowSpacing) {
+                    ForEach(rows) { row in
+                        BranchRow(model: model, shelf: shelf, line: row, canExpand: row.hasChildren)
+                            .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: row.id)) {
+                                Label(row.folder.name, systemImage: "folder").padding(8).background(.regularMaterial)
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct BranchRow: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.paperStyle) private var paperStyle
+    let shelf: Shelf
+    let line: FolderLine?
+    let canExpand: Bool
+    @UIState private var targeted = false
+    @UIState private var hover = false
+
+    private var key: Scope { .place(shelf.id, line?.id) }
+    private var title: String { line?.folder.name ?? shelf.displayName }
+    private var icon: String {
+        if let line { return line.folder.profile?.icon.rawValue ?? "folder" }
+        switch shelf.mode {
+        case .local: return "book.closed"
+        case .editor: return "books.vertical"
+        case .readOnly: return "lock"
+        case .example: return "book"
+        }
+    }
+    private var details: String {
+        if let line {
+            let path = model.indexes[shelf.id]?.compactPath(to: line.id) ?? line.folder.name
+            return shelf.displayName + " / " + path + " · 第 \(line.level) 层"
+        }
+        return shelf.library.name + " · " + shelf.mode.label + "\n" + shelf.library.root.path
+    }
+
+    var body: some View {
+        let selected = key == model.scope
+        let emphasized = selected && paperStyle == .plain
+        let detailInk = emphasized ? Ink.accent : Ink.secondary
+        let expanded = model.expanded.contains(key)
+        HStack(spacing: SidebarLayout.disclosureGap) {
+            if canExpand {
+                Button {
+                    if expanded { model.expanded.remove(key) } else { model.expanded.insert(key) }
+                } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold)).frame(width: SidebarLayout.disclosureWidth, height: SidebarLayout.rowHeight).contentShape(Rectangle())
+                }.accessibilityLabel((expanded ? "收起" : "展开") + title).foregroundStyle(detailInk)
+            } else { Color.clear.frame(width: SidebarLayout.disclosureWidth) }
+            Button { model.openFolder(key) } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: icon).frame(width: 15).font(.system(size: 13))
+                        .foregroundStyle(line?.folder.profile?.color.ink ?? (selected ? Ink.accent : Ink.secondary))
+                    Text(title).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(emphasized ? Ink.accent : Ink.primary)
+                        .fontWeight(emphasized ? .semibold : .regular)
+                    Spacer(minLength: 0)
+                    if !hover {
+                        if line == nil, let changes = model.subscriptionCounts[shelf.id], changes > 0 {
+                            Text("+\(changes)").font(.caption.monospacedDigit()).foregroundStyle(Ink.accent)
+                                .help("订阅内容有变化")
+                        } else if line == nil, let badge = shelf.badge {
+                            Text(badge).font(.caption).foregroundStyle(detailInk).fixedSize()
+                        } else {
+                            Text("\(line?.count ?? shelf.library.documents.count)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(detailInk)
+                        }
+                    }
+                }.frame(height: SidebarLayout.rowHeight).contentShape(Rectangle())
+            }.accessibilityAddTraits(selected ? .isSelected : []).help(details)
+            if hover {
+                Menu {
+                    FolderActions(model: model, shelf: shelf, folderID: line?.id)
+                } label: { Image(systemName: "ellipsis").frame(width: 18, height: 24) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(title + "操作")
+            }
+        }.buttonStyle(.plain)
+            .padding(.leading, CGFloat(min(line?.level ?? 0, BrowserLayout.visibleLevels)) * BrowserLayout.indent)
+            .padding(.trailing, SidebarLayout.inset)
+            .background(targeted || selected ? Ink.selected : (hover ? Ink.wash : .clear), in: RoundedRectangle(cornerRadius: SidebarLayout.selectionRadius))
+            .onHover { hover = $0 }
+            .contextMenu { FolderActions(model: model, shelf: shelf, folderID: line?.id) }
+            .dropDestination(for: DocumentTransfer.self) { items, _ in
+                model.drop(items, on: shelf, folder: line?.id)
+            } isTargeted: { targeted = $0 }
+    }
+}
+
+struct TagSidebar: View {
+    @ObservedObject var model: Workspace
+    @UIState private var open = true
+    @UIState private var query = ""
+    private static let searchThreshold = 10
+
+    var body: some View {
+        let tags = model.scopedIndex?.tags ?? LibraryIndex.combineTags(model.shelves.compactMap { model.indexes[$0.id]?.tags })
+        if !tags.isEmpty {
+            HStack {
+                Button { open.toggle() } label: {
+                    HStack {
+                        Text("标签").font(SidebarLayout.heading)
+                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2)
+                    }
+                }.buttonStyle(.plain)
+                Spacer()
+                if let shelf = model.scopedShelf {
+                    Button("管理") { model.panel = .tags(shelf) }
+                        .buttonStyle(.plain).font(.caption).disabled(model.inProgress)
+                        .help("管理当前知识库的所有标签").accessibilityLabel("管理标签")
+                } else {
+                    Menu {
+                        ForEach(model.shelves) { shelf in
+                            Button(shelf.displayName) { model.panel = .tags(shelf) }
+                        }
+                    } label: { Text("管理").font(.caption) }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(model.inProgress)
+                    .help("选择要管理标签的知识库").accessibilityLabel("管理标签")
+                }
+                if model.filters.tag != nil { Button("清除") { model.filters.tag = nil }.buttonStyle(.plain).font(.caption) }
+            }.frame(height: ControlLayout.height).padding(.horizontal, SidebarLayout.inset)
+                .padding(.top, SidebarLayout.sectionGap).foregroundStyle(Ink.secondary)
+            if open {
+                if tags.count > Self.searchThreshold {
+                    TextField("查找标签", text: $query).textFieldStyle(.roundedBorder)
+                        .onChange(of: query) { _, value in if value.count > Policy.maxTagName { query = String(value.prefix(Policy.maxTagName)) } }
+                }
+                LazyVStack(spacing: SidebarLayout.rowSpacing) {
+                    ForEach(tags.filter { tags.count <= Self.searchThreshold || query.clean.isEmpty || $0.name.localizedCaseInsensitiveContains(query.clean) }) { item in
+                        let active = model.filters.tag == item.name
+                        Button { model.chooseTag(item.name) } label: {
+                            SidebarLabel(title: item.name, symbol: "number", active: active, count: item.count)
+                        }.buttonStyle(.plain).help("在当前范围筛选，数字为库内总篇数")
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+}

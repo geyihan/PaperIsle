@@ -1,0 +1,398 @@
+import SwiftUI
+import IsleCore
+
+struct PlanForm {
+    var item: PlanItem
+    var project: String
+    var tags = ""
+    var reason = ""
+    let projects: [PlanFacet]
+    let labels: [PlanFacet]
+
+    init(_ item: PlanItem, choices: [PlanItem]) {
+        self.item = item
+        project = item.project?.fullName ?? ""
+        projects = PlanWorkflow.facets(choices, group: .project)
+        labels = PlanWorkflow.facets(choices, group: .tag)
+    }
+
+    func hasChanges(since saved: PlanItem?) -> Bool {
+        item != saved || project != (saved?.project?.fullName ?? "") ||
+        !tags.isEmpty || !reason.isEmpty
+    }
+
+    mutating func addTags() throws {
+        guard tags.utf8.count <= PlanPolicy.maxTagsText * MemoryLayout<Unicode.Scalar>.size,
+              tags.count <= PlanPolicy.maxTagsText, tags.rangeOfCharacter(from: PlanPolicy.singleLine) == nil else {
+            throw Problem("标签输入过长或含控制字符。")
+        }
+        guard !tags.clean.isEmpty else { return }
+        let parts = tags.components(separatedBy: PlanPolicy.tagSeparator)
+        guard parts.count + item.tags.count <= PlanPolicy.maxTags else {
+            throw Problem("每条计划最多 \(PlanPolicy.maxTags) 个标签。")
+        }
+        var next = item.tags
+        for part in parts {
+            let tag = try PlanWorkflow.facet(part, among: labels)
+            guard !next.contains(where: { $0.id == tag.id }) else { throw Problem("该标签已选中。") }
+            next.append(tag)
+        }
+        item.tags = next
+        tags = ""
+    }
+
+    func checked(now: Date = .now) throws -> PlanItem {
+        var draft = self
+        if item.origin != .omniFocus {
+            try PlanPolicy.checkInput(item.title, "任务名称", limit: PlanPolicy.maxTitle)
+            try draft.addTags()
+            if project != (item.project?.fullName ?? "") {
+                try PlanPolicy.checkInput(project, "项目", limit: PlanPolicy.maxFacet)
+                draft.item.project = project.clean.isEmpty ? nil : try PlanWorkflow.facet(project, among: projects)
+            }
+            draft.item.title = item.title.clean
+            if let completed = item.completed, completed > now { throw PlanWorkflow.pastCompletion }
+        }
+        try draft.item.validate()
+        return draft.item
+    }
+}
+
+struct PlanEditor: View {
+    private typealias Layout = PlannerLayout
+    private enum UI {
+        static let noteHeight: CGFloat = 64
+        static let panelWidth: CGFloat = 350
+        static let optionsHeight: CGFloat = 252
+        static let titleLines = 3
+        static let nextDay = 1
+        static let revealBlocked = "还有未保存的复盘文字或排期，请先处理草稿再打开原文。"
+        static let reveal = "打开原文"
+    }
+    private let model: Workspace
+    private let original: PlanItem?
+    private let canReveal: Bool
+    private let write: ((OmniEditTarget) -> Void)?
+    private let commit: (PlanItem?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @UIState private var form: PlanForm
+    @UIState private var error: String?
+    @UIState private var deletion = false
+    @UIState private var confirmReveal = false
+    @UIState private var picker: PlanGroup?
+    @UIState private var query = ""
+
+    init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
+         write: ((OmniEditTarget) -> Void)? = nil, commit: @escaping (PlanItem?) -> Void) {
+        self.model = model
+        self.original = original
+        self.canReveal = canReveal
+        self.write = write
+        self.commit = commit
+        _form = State(initialValue: PlanForm(item, choices: model.plans.items))
+    }
+
+    private var item: PlanItem { form.item }
+    private var remote: Bool { item.origin == .omniFocus }
+    private var changedDay: Bool {
+        guard let before = original?.planned else { return false }
+        guard let after = item.planned else { return true }
+        return !Layout.calendar.isDate(before, inSameDayAs: after)
+    }
+
+    var body: some View {
+        VStack(spacing: .zero) {
+            HStack {
+                Label(original == nil ? "加入计划" : "任务详情", systemImage: PlanPolicy.symbol)
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
+            }.padding(Layout.margin)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: Layout.gap) {
+                    if remote, let write, model.omniEnabled, !item.missing, item.status != .cancelled {
+                        field("OmniFocus") {
+                            if model.omniRefresh.requiresRefresh {
+                                Text(OmniWritePolicy.pending.message).foregroundStyle(Ink.secondary)
+                            } else if let catalog = model.plans.catalog, catalog.supportsWriting, let id = item.remoteID {
+                                if catalog.displayOnly?.contains(id) == true {
+                                    Text(OmniWritePolicy.protectedTitle.message).foregroundStyle(Ink.secondary)
+                                } else {
+                                    Button("编辑并同步…") { write(.edit(item)) }
+                                    if item.status != .done {
+                                        Button("新建子任务…") { write(.child(item)) }
+                                    }
+                                    if form.hasChanges(since: original) {
+                                        Text("请先保存本机更改").font(.callout).foregroundStyle(Ink.secondary)
+                                    }
+                                }
+                            } else {
+                                Text(OmniWritePolicy.refresh.message).foregroundStyle(Ink.secondary)
+                            }
+                        }.disabled(form.hasChanges(since: original))
+                        Divider()
+                    }
+                    field("任务名称") {
+                        if remote { Text(verbatim: item.title).textSelection(.enabled) }
+                        else { TextField("任务名称", text: $form.item.title) }
+                    }
+                    field("状态") {
+                        if remote {
+                            Text(item.missing ? "来源未找到" : item.status.label)
+                            if item.status == .done {
+                                Text(item.completed?.formatted(TaskPanelLayout.date) ?? "完成时间未知")
+                                    .foregroundStyle(Ink.secondary)
+                            }
+                        } else {
+                            Picker("任务状态", selection: Binding(get: { item.status }, set: { value in
+                                perform { form.item = try PlanWorkflow.updating(item, status: value) }
+                            })) {
+                                ForEach(PlanStatus.allCases) { Text($0.label).tag($0) }
+                            }.labelsHidden().pickerStyle(.segmented)
+                        }
+                        Spacer(minLength: MistLayout.gap)
+                        Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")
+                    }
+                    if !remote && item.status == .done {
+                        field("实际完成") {
+                            if item.completed != nil {
+                                datePicker($form.item.completed, time: true)
+                            } else {
+                                Text("原文未记录时间").foregroundStyle(Ink.secondary)
+                                Button("补录时间") { form.item.completed = .now }
+                            }
+                        }
+                    }
+                    field("计划日") {
+                        Toggle("安排日期", isOn: Binding(get: { item.planned != nil }, set: { enabled in
+                            form.item.planned = enabled ? (original?.planned ?? Layout.calendar.startOfDay(for: .now)) : nil
+                        })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                        if item.planned != nil {
+                            datePicker($form.item.planned, time: false)
+                            Button("今天") { form.item.planned = Layout.calendar.startOfDay(for: .now) }
+                            Button("明天") { form.item.planned = Layout.calendar.date(byAdding: .day, value: UI.nextDay, to: .now) }
+                        } else { Text("未排期").foregroundStyle(Ink.secondary) }
+                    }
+                    .disabled(item.moves.count >= PlanPolicy.maxMoves)
+                    if item.moves.count >= PlanPolicy.maxMoves {
+                        Text(PlanArchivePolicy.historyFull.message).font(.callout).foregroundStyle(Ink.secondary)
+                    }
+                    if changedDay {
+                        field("改期原因") {
+                            TextField("记录改期原因，复盘时可查看", text: $form.reason)
+                        }
+                    }
+                    field("截止时间") {
+                        if remote {
+                            Text(item.due?.formatted(TaskPanelLayout.date) ?? "无截止时间")
+                        } else {
+                            Toggle("设置截止时间", isOn: Binding(get: { item.due != nil }, set: {
+                                form.item.due = $0 ? (original?.due ?? TaskPanelLayout.defaultDue) : nil
+                            })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                            if item.due != nil { datePicker($form.item.due, time: true) }
+                            else { Text("不设置").foregroundStyle(Ink.secondary) }
+                        }
+                    }
+                    Divider()
+                    classifications
+                    source
+                    field("本机备注") {
+                        TextEditor(text: $form.item.note)
+                            .scrollContentBackground(.hidden)
+                            .padding(MistLayout.verticalInset).frame(height: UI.noteHeight)
+                            .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+                            .overlay { RoundedRectangle(cornerRadius: ControlLayout.radius).strokeBorder(Ink.edge) }
+                    }
+                    history
+                }
+                .textFieldStyle(.roundedBorder).padding(Layout.margin)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.paper)
+            Divider()
+            HStack(spacing: MistLayout.interval) {
+                if let original, original.origin != .omniFocus {
+                    Button("移除", role: .destructive) { deletion = true }
+                }
+                Text(error ?? hint).font(.callout).foregroundStyle(error == nil ? Ink.secondary : Color.red)
+                    .lineLimit(UI.titleLines).help(error ?? hint)
+                Spacer(minLength: .zero)
+                Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(remote ? "保存到本机" : "保存") {
+                    perform {
+                        let next = try form.checked()
+                        try model.plans.save(next, replacing: original, reason: form.reason)
+                        commit(next)
+                    }
+                }.mistPrimaryAction().disabled(item.title.clean.isEmpty || (changedDay && form.reason.clean.isEmpty))
+            }.padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
+        }
+        .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
+        .mistSheet().foregroundStyle(Ink.primary)
+        .interactiveDismissDisabled()
+        .alert("放弃未保存的计划更改并打开原文？", isPresented: $confirmReveal) {
+            Button(Layout.cancel, role: .cancel) {}
+            Button("放弃更改并打开", role: .destructive) { perform { try model.revealPlan(item) } }
+        }
+        .confirmationDialog("移除本机计划？", isPresented: $deletion, titleVisibility: .visible) {
+            Button("移除计划", role: .destructive) {
+                guard let original else { return }
+                perform {
+                    try model.plans.remove(original)
+                    commit(nil)
+                }
+            }
+            Button(Layout.cancel, role: .cancel) {}
+        } message: { Text("将一并移除本机改期记录和备注，来源文档保持原样。") }
+    }
+
+    private var hint: String {
+        switch item.origin {
+        case .omniFocus: "只修改本机排期、临时标记和备注。外部计划日变化时跟随更新。"
+        case .markdown: "本机独立跟踪进度。勾选和改期不会改写 Markdown 原文。"
+        case .local: "临时工作的完成量单列，不计入计划完成率。"
+        }
+    }
+
+    @ViewBuilder private var classifications: some View {
+        field("项目") {
+            if remote { Text(verbatim: item.project?.fullName ?? "无项目") }
+            else {
+                TextField("输入项目或从已有项目选择", text: $form.project)
+                choose(.project).disabled(form.projects.isEmpty)
+            }
+        }
+        if !remote {
+            field("标签") {
+                TextField("中英文逗号分隔，保存时自动添加", text: $form.tags)
+                    .onSubmit { perform { try form.addTags() } }
+                IconButton("plus", "添加标签") { perform { try form.addTags() } }.disabled(form.tags.clean.isEmpty)
+                choose(.tag).disabled(form.labels.isEmpty)
+            }
+        }
+        if !item.tags.isEmpty || remote {
+            field(remote ? "标签" : "已选") {
+                if item.tags.isEmpty { Text("无标签") }
+                else {
+                    VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
+                        ForEach(item.tags) { tag in
+                            HStack(spacing: MistLayout.gap) {
+                                Image(systemName: "tag").foregroundStyle(Ink.accent)
+                                Text(verbatim: tag.fullName).lineLimit(2).help(tag.fullName)
+                                if !remote {
+                                    Button { form.item.tags.removeAll { $0.id == tag.id } } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                    }.buttonStyle(.plain).accessibilityLabel("移除标签 " + tag.name)
+                                }
+                            }.font(.callout)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var source: some View {
+        if let key = item.key {
+            field("来源") {
+                let library = model.shelves.first { $0.id == key.library }
+                let doc = library?.library.documents.first { $0.id == key.document }
+                Text(verbatim: [library?.displayName ?? item.libraryName, doc?.title ?? item.anchor?.documentTitle]
+                    .compactMap { $0 }.joined(separator: PlanPolicy.separator))
+                    .lineLimit(2).truncationMode(.middle)
+                Spacer()
+                Button(UI.reveal) {
+                    if form.hasChanges(since: original) { confirmReveal = true }
+                    else { perform { try model.revealPlan(item) } }
+                }.disabled(doc == nil || !canReveal).help(canReveal ? UI.reveal : UI.revealBlocked)
+            }
+            if !canReveal { Text(UI.revealBlocked).font(.callout).foregroundStyle(Ink.secondary) }
+            if let text = item.anchor?.quote ?? item.markdown?.text {
+                Text(verbatim: text).font(.callout).foregroundStyle(Ink.secondary)
+                    .lineLimit(UI.titleLines).textSelection(.enabled)
+            }
+        }
+        if remote && model.omniEnabled {
+            field("外部任务") {
+                Button("在 OmniFocus 打开") {
+                    Task {
+                        do { try await model.openOmni(item) }
+                        catch let failure { error = failure.localizedDescription }
+                    }
+                }.disabled(item.missing)
+                if let date = item.remotePlan { Text("外部计划日 " + date.formatted(Desktop.dateFormat)) }
+            }
+        }
+    }
+
+    @ViewBuilder private var history: some View {
+        if !item.moves.isEmpty {
+            Divider()
+            Text("改期记录").font(.headline)
+            LazyVStack(alignment: .leading, spacing: Layout.gap) {
+                ForEach(item.moves.indices.reversed(), id: \.self) { index in
+                    let move = item.moves[index]
+                    HStack(alignment: .top) {
+                        Text(dateLabel(move.from) + " → " + dateLabel(move.to)).fixedSize()
+                        Text(verbatim: move.reason).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(move.at.formatted(TaskPanelLayout.date)).foregroundStyle(Ink.secondary)
+                    }.font(.callout)
+                }
+            }
+        }
+    }
+
+    private func dateLabel(_ date: Date?) -> String { date?.formatted(Desktop.dateFormat) ?? "未排期" }
+
+    private func datePicker(_ date: Binding<Date?>, time: Bool) -> some View {
+        DatePicker("日期", selection: Binding(get: { date.wrappedValue ?? .now }, set: { date.wrappedValue = $0 }),
+                   in: PlanPolicy.earliest...PlanPolicy.latest,
+                   displayedComponents: time ? [.date, .hourAndMinute] : [.date])
+            .labelsHidden().fixedSize()
+    }
+
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: MistLayout.interval) {
+            Text(label).frame(width: Layout.fieldWidth, alignment: .leading).foregroundStyle(Ink.secondary)
+            content()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func choose(_ group: PlanGroup) -> some View {
+        Button("选择…") { query = ""; picker = group }
+            .popover(isPresented: Binding(get: { picker == group }, set: { if !$0 { picker = nil } })) {
+                VStack(alignment: .leading) {
+                    TextField("搜索" + group.label + "或上级路径", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                    let list = group == .project ? form.projects : form.labels
+                    let search = String(query.prefix(Policy.maxQuery)).clean
+                    let choices = list.lazy.filter {
+                        search.isEmpty || $0.fullName.localizedCaseInsensitiveContains(search)
+                    }.prefix(PlanWorkflow.maxChoices)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
+                            ForEach(Array(choices)) { choice in
+                                Button {
+                                    if group == .project {
+                                        form.project = choice.fullName
+                                        form.item.project = choice
+                                    } else if !item.tags.contains(where: { $0.id == choice.id }) {
+                                        form.item.tags.append(choice)
+                                    }
+                                    picker = nil
+                                } label: {
+                                    Text(verbatim: choice.fullName).lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.vertical, MistLayout.verticalInset).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }.padding(Layout.margin).frame(width: UI.panelWidth, height: UI.optionsHeight)
+            }
+    }
+
+    private func perform(_ operation: () throws -> Void) {
+        error = nil
+        do { try operation() } catch let failure { error = failure.localizedDescription }
+    }
+}

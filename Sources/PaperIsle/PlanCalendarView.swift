@@ -1,0 +1,329 @@
+import SwiftUI
+import IsleCore
+
+enum PlanCalendarLayout {
+    static let daysPerWeek = PlanPolicy.weekDays
+    static let weekPreview = 50
+    static let titleLines = 3
+    static let secondaryLines = 1
+    static let monthDayHeight: CGFloat = 62
+    static let monthBarHeight: CGFloat = 30
+    static let dayNumber: CGFloat = 23
+    static let dayTitle: CGFloat = 13
+    enum Plain {
+        static let dayNumber: CGFloat = 25
+        static let dayTitle: CGFloat = 14
+        static let dayTint = 0.24
+        static let tagTint = 0.68
+        static let taskGap: CGFloat = 7
+        static let rowGap: CGFloat = 16
+        static let addSize: CGFloat = 22
+        static let addIcon: CGFloat = 12
+        static let newTask = "添加任务"
+    }
+    static let statusSize: CGFloat = 15
+    static let timeSize: CGFloat = 11
+    static let progressHeight: CGFloat = 4
+    static let agendaInset: CGFloat = 16
+    static let columnInset: CGFloat = 10
+    static let rowGap: CGFloat = 14
+    static let taskGap: CGFloat = 5
+    static let selectedTint = 0.38
+    static let frameRadius: CGFloat = 12
+    static let secondaryInset: CGFloat = 4
+    static let weekDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+    static let separator = " · "
+    static let valueMissing = "—"
+    static let add = "新建任务"
+    static let details = "查看任务详情"
+    static let running = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.61, green: 0.78, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 0.17, green: 0.36, blue: 0.58, alpha: 1)
+    })
+    static let amber = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.94, green: 0.74, blue: 0.44, alpha: 1)
+            : NSColor(srgbRed: 0.54, green: 0.33, blue: 0.04, alpha: 1)
+    })
+
+    static func weekday(_ date: Date) -> String {
+        let position = PlanPolicy.calendar.component(.weekday, from: date) - 1
+        return weekDays.indices.contains(position) ? weekDays[position] : valueMissing
+    }
+
+    static func progress(finished: Int, total: Int) -> CGFloat {
+        guard total > .zero, finished > .zero else { return .zero }
+        return CGFloat(min(finished, total)) / CGFloat(total)
+    }
+
+    static func monthRows(_ days: [PlanDay]) -> [ArraySlice<PlanDay>] {
+        stride(from: days.startIndex, to: days.endIndex, by: daysPerWeek).map {
+            days[$0..<min(days.endIndex, $0 + daysPerWeek)]
+        }
+    }
+}
+
+/// The caller owns filtering, date assignment and writes. Calendar rows send
+/// completion requests through the same callback across all time scopes.
+struct PlanCalendarView: View {
+    @Environment(\.paperStyle) private var paperStyle
+    let scope: PlanScope
+    let days: [PlanDay]
+    let focus: Date
+    let today: Date
+    let group: PlanGroup
+    let selectDay: (Date) -> Void
+    let add: (Date?) -> Void
+    let edit: (PlanItem) -> Void
+    let toggle: (PlanItem) -> Void
+    let reveal: (PlanItem) -> Void
+    var omniEnabled = false
+    var completion: OmniCompletionAccess = .disabled
+
+    private typealias Layout = PlanCalendarLayout
+    private var plain: Bool { paperStyle == .plain }
+    private var dayTint: Double { plain ? Layout.Plain.dayTint : Layout.selectedTint }
+    private var calendar: Calendar { PlanPolicy.calendar }
+    private func isToday(_ date: Date) -> Bool { calendar.isDate(date, inSameDayAs: today) }
+
+    var body: some View {
+        let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
+        Group {
+            if let first = days.first {
+                switch scope {
+                case .review where days.count == 1: agenda(first, scheduled: true).id(first.date)
+                case .week, .review: week.id(first.date)
+                case .month: month.id(first.date)
+                case .day: agenda(first, scheduled: true).id(first.date)
+                case .unscheduled: agenda(first, scheduled: false)
+                }
+            } else {
+                BlankState(symbol: "calendar", title: "暂无计划", detail: "当前范围内没有任务。")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .foregroundStyle(Ink.primary)
+        .background(Ink.sheet)
+        .clipShape(frame)
+        .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+    }
+
+    private var week: some View {
+        VStack(spacing: .zero) {
+            HStack(spacing: .zero) {
+                ForEach(days, id: \.date) { day in
+                    weekHeader(day)
+                        .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if !plain { Rectangle().fill(Ink.edge).frame(height: MistLayout.separator) }
+            ScrollView {
+                HStack(alignment: .top, spacing: .zero) {
+                    ForEach(days, id: \.date) { day in
+                        weekItems(day)
+                            .frame(minWidth: .zero, maxWidth: .infinity, alignment: .topLeading)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .background {
+            HStack(spacing: .zero) {
+                ForEach(days, id: \.date) { day in
+                    Rectangle().fill(isToday(day.date) ? Ink.selected.opacity(dayTint) : Color.clear)
+                        .overlay(alignment: .leading) {
+                            if day.date != days.first?.date {
+                                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+                            }
+                        }
+                }
+            }.allowsHitTesting(false)
+        }
+    }
+
+    private func weekHeader(_ day: PlanDay) -> some View {
+        let current = isToday(day.date)
+        return Button { selectDay(day.date) } label: {
+            VStack(alignment: .leading, spacing: MistLayout.compact) {
+                HStack(spacing: Layout.taskGap) {
+                    Text(Layout.weekday(day.date)).font(.callout).foregroundStyle(Ink.secondary)
+                    if current {
+                        Text("今天").font(.caption).foregroundStyle(Ink.sheet)
+                            .padding(.vertical, MistLayout.separator).padding(.horizontal, MistLayout.gap)
+                            .background(plain ? Ink.primary : Ink.accent, in: Capsule())
+                    }
+                }
+                .frame(height: ControlLayout.iconSize + Layout.secondaryInset)
+                Text(String(calendar.component(.day, from: day.date)))
+                    .font(.system(size: plain ? Layout.Plain.dayNumber : Layout.dayNumber, weight: current ? .semibold : .medium))
+                    .monospacedDigit().foregroundStyle(current ? Ink.accent : (plain ? Ink.secondary : Ink.primary))
+                dayProgress(day.stats)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Layout.columnInset).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("查看 \(day.date.formatted(Desktop.dateFormat)) 的计划")
+        .overlay(alignment: .topTrailing) {
+            if plain {
+                Button { add(day.date) } label: {
+                    Image(systemName: "plus").font(.system(size: Layout.Plain.addIcon))
+                        .frame(width: Layout.Plain.addSize, height: Layout.Plain.addSize)
+                        .foregroundStyle(Ink.secondary).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(day.date.formatted(Desktop.dateFormat) + Layout.separator + Layout.Plain.newTask)
+                .help("在 \(day.date.formatted(Desktop.dateFormat)) 新建任务")
+                .padding([.top, .trailing], MistLayout.gap)
+            }
+        }
+    }
+
+    private func dayProgress(_ stats: PlanStats) -> some View {
+        let value = Layout.progress(finished: stats.finished, total: stats.total)
+        let label = stats.total > .zero ? "\(stats.finished)/\(stats.total)" : Layout.valueMissing
+        return HStack(spacing: Layout.secondaryInset) {
+            GeometryReader { geometry in
+                Capsule().fill(Ink.completionTrack)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(Ink.completion).frame(width: geometry.size.width * value)
+                    }
+            }
+            .frame(height: Layout.progressHeight).accessibilityHidden(true)
+            Text(label).foregroundStyle(Ink.secondary).lineLimit(Layout.secondaryLines).layoutPriority(1)
+            if stats.extras > .zero {
+                Text("+\(stats.extras)").foregroundStyle(Layout.amber).lineLimit(Layout.secondaryLines)
+            }
+        }
+        .font(.system(size: Layout.timeSize)).monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("计划完成 \(stats.finished) 项，共 \(stats.total) 项，临时完成 \(stats.extras) 项")
+    }
+
+    private func weekItems(_ day: PlanDay) -> some View {
+        VStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
+            ForEach(day.items.prefix(Layout.weekPreview)) { item in
+                card(item, compact: true)
+            }
+            if day.items.count > Layout.weekPreview {
+                Button("查看全部 \(day.items.count) 项") { selectDay(day.date) }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent).font(.callout)
+            }
+            if !plain {
+                Button { add(day.date) } label: {
+                    HStack(spacing: Layout.taskGap) {
+                        Image(systemName: "plus").frame(width: Layout.statusSize)
+                        Text("添加").lineLimit(Layout.secondaryLines)
+                    }
+                    .font(.callout).foregroundStyle(Ink.secondary)
+                    .frame(maxWidth: .infinity, minHeight: ControlLayout.height, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("在 \(day.date.formatted(Desktop.dateFormat)) 新建任务")
+            }
+        }
+        .padding(.horizontal, Layout.columnInset).padding(.vertical, plain ? Layout.secondaryInset : Layout.rowGap)
+    }
+
+    private var month: some View {
+        let rows = Layout.monthRows(days)
+        return VStack(spacing: .zero) {
+            HStack(spacing: .zero) {
+                ForEach(days.prefix(Layout.daysPerWeek), id: \.date) { day in
+                    Text(Layout.weekday(day.date)).font(.callout).foregroundStyle(Ink.secondary)
+                        .frame(minWidth: .zero, maxWidth: .infinity)
+                }
+            }
+            .frame(height: Layout.monthBarHeight).background(plain ? Ink.sheet : Ink.chrome)
+            GeometryReader { area in
+                let height = max(Layout.monthDayHeight, area.size.height / CGFloat(max(rows.count, 1)))
+                ScrollView {
+                    VStack(spacing: .zero) {
+                        ForEach(rows.indices, id: \.self) { row in
+                            HStack(spacing: .zero) {
+                                ForEach(rows[row], id: \.date) { day in
+                                    monthCell(day)
+                                        .frame(minWidth: .zero, maxWidth: .infinity)
+                                        .frame(height: height)
+                                        .overlay(alignment: .leading) {
+                                            if day.date != rows[row].first?.date {
+                                                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+                                            }
+                                        }
+                                }
+                            }.overlay(alignment: .top) {
+                                Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func monthCell(_ day: PlanDay) -> some View {
+        let inside = calendar.isDate(day.date, equalTo: focus, toGranularity: .month)
+        let current = isToday(day.date)
+        let date = calendar.component(.day, from: day.date)
+        return Button { selectDay(day.date) } label: {
+            VStack(alignment: .leading, spacing: Layout.secondaryInset) {
+                HStack(spacing: Layout.secondaryInset) {
+                    Text(String(date)).font(.headline).monospacedDigit()
+                        .foregroundStyle(current ? Ink.sheet : (inside ? Ink.primary : Ink.secondary))
+                        .frame(width: ControlLayout.height, height: ControlLayout.height)
+                        .background(current ? Ink.accent : Color.clear, in: Circle())
+                    Spacer(minLength: .zero)
+                    if !day.items.isEmpty {
+                        Text("\(day.items.count) 项").font(.caption).foregroundStyle(Ink.secondary)
+                            .lineLimit(Layout.secondaryLines)
+                    }
+                }
+                dayProgress(day.stats)
+            }
+            .padding(.horizontal, Layout.columnInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(current ? Ink.selected.opacity(dayTint) : (inside ? Ink.sheet : Ink.chrome))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(day.date.formatted(Desktop.dateFormat)) · \(day.items.count) 项任务")
+    }
+
+    @ViewBuilder private func agenda(_ day: PlanDay, scheduled: Bool) -> some View {
+        let value = scheduled ? day.date : nil
+        if day.items.isEmpty {
+            VStack(spacing: .zero) {
+                BlankState(symbol: scheduled ? "calendar" : "tray", title: scheduled ? "当天没有任务" : "没有未排期任务",
+                           detail: "可新建任务，或调整筛选范围。")
+                let create = Button(Layout.add) { add(value) }
+                if plain { create.paperAction() }
+                else { create.mistPrimaryAction() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: .zero) {
+                    ForEach(day.items) { item in
+                        card(item, compact: false)
+                            .padding(.vertical, Layout.columnInset)
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
+                            }
+                    }
+                    Button { add(value) } label: { Label(Layout.add, systemImage: "plus") }
+                        .buttonStyle(.plain).foregroundStyle(Ink.accent)
+                        .padding(.vertical, Layout.agendaInset)
+                }
+                .padding(.horizontal, Layout.agendaInset)
+            }
+        }
+    }
+
+    private func card(_ item: PlanItem, compact: Bool) -> some View {
+        PlanCalendarTaskRow(item: item, today: today, group: group, compact: compact, review: scope == .review,
+                            edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+                            omniEnabled: omniEnabled, completion: completion)
+    }
+}

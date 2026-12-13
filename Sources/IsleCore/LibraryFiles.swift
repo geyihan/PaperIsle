@@ -1,0 +1,304 @@
+import Darwin
+import Foundation
+
+/// Open every entry relative to a locked root. Only generated, relative paths enter these methods.
+/// O_NOFOLLOW_ANY also rejects links in intermediate directories such as Wiki or Sources.
+final class LibraryFiles {
+    private enum Mode {
+        static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        static let directory = directoryFlags | O_NOFOLLOW
+        static let directDirectory = directoryFlags | O_NOFOLLOW_ANY
+        static let read = O_RDONLY | O_CLOEXEC | O_NONBLOCK
+        static let create = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
+        static let filePermissions = mode_t(S_IRUSR | S_IWUSR)
+        static let directoryPermissions = mode_t(S_IRWXU)
+        static let finderMetadata = ".DS_Store"
+        static let currentEntry = ".", parentEntry = ".."
+        static let directoryUnreadable = Problem("无法检查目标目录，请确认读取权限。")
+        static let systemAliases = ["/tmp/", "/var/", "/etc/"]
+        static let privateRoot = "/private"
+    }
+
+    struct Identity: Equatable, Sendable {
+        let volume: dev_t
+        let inode: ino_t
+
+        init(_ info: stat) {
+            volume = info.st_dev
+            inode = info.st_ino
+        }
+
+        static func file(_ fd: Int32) throws -> Self {
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { throw LibraryFormat.changed }
+            return Self(info)
+        }
+
+        func matches(_ parent: Int32, name: String) -> Bool {
+            var now = stat()
+            return fstatat(parent, name, &now, AT_SYMLINK_NOFOLLOW) == 0 && self == Self(now)
+        }
+    }
+
+    private struct Pending {
+        let parent: Int32
+        var name: String
+        let flags: Int32
+        let identity: Identity
+
+        func discardIfOwned() {
+            if identity.matches(parent, name: name), unlinkat(parent, name, flags) != 0 {
+                Policy.logger.warning("Incomplete rollback, unreferenced files may remain")
+            }
+        }
+    }
+
+    private let rootFD: Int32
+    private let rootPath: String
+    private var ownsLock = false
+    private var pending: [Pending] = []
+    private var directories: [String: Int32] = [:]
+
+    convenience init(_ root: URL, writing: Bool = false, fresh: Bool = false) throws {
+        try self.init(root, writing: writing, fresh: fresh, publishing: false, expected: nil)
+    }
+
+    /// A publication always addresses an existing directory. A preview takes a
+    /// shared lock only; a commit must still see the exact directory inspected.
+    convenience init(publication root: URL, empty: Bool = false, updating expected: Identity? = nil) throws {
+        try self.init(root, writing: expected != nil, fresh: empty, publishing: true, expected: expected)
+    }
+
+    private init(_ root: URL, writing: Bool, fresh: Bool, publishing: Bool, expected: Identity?) throws {
+        try Self.checkURL(root)
+        rootPath = publishing ? Self.directPath(root) : root.path
+        let createRoot = fresh && !publishing
+        let madeRoot = createRoot && mkdir(rootPath, Mode.directoryPermissions) == 0
+        if createRoot, !madeRoot, errno != EEXIST {
+            throw Problem("无法建立知识库目录，请检查目标路径和写入权限。")
+        }
+        let fd = open(rootPath, publishing ? Mode.directDirectory : Mode.directory)
+        guard fd >= 0 else { throw Problem("目录不可访问或为符号链接。") }
+        rootFD = fd
+        if madeRoot {
+            pending.append(Pending(parent: AT_FDCWD, name: rootPath, flags: AT_REMOVEDIR, identity: try .file(fd)))
+        }
+        let lock = writing ? LOCK_EX : LOCK_SH
+        guard flock(fd, lock | LOCK_NB) == 0 else {
+            let code = errno
+            Policy.logger.warning("Library lock unavailable, errno \(code)")
+            throw Problem("知识库正忙或磁盘不支持目录锁，请稍后重试或复制到本机磁盘。")
+        }
+        ownsLock = true
+        if let expected {
+            guard try identity() == expected else { throw LibraryFormat.changed }
+        }
+        if fresh {
+            try Self.requireEmpty(fd)
+            if publishing && !writing { return }
+        }
+        for name in [LibraryFormat.wiki, Policy.originals] {
+            if fresh {
+                guard mkdirat(fd, name, Mode.directoryPermissions) == 0 else {
+                    throw Problem("无法创建知识库子目录。")
+                }
+            }
+            let child = openat(fd, name, Mode.directory)
+            guard child >= 0 else { throw Problem("知识库目录缺失或为符号链接。") }
+            directories[name] = child
+            if fresh {
+                pending.append(Pending(parent: fd, name: name, flags: AT_REMOVEDIR, identity: try .file(child)))
+            }
+        }
+    }
+
+    deinit {
+        for item in pending.reversed() { item.discardIfOwned() }
+        for fd in directories.values { close(fd) }
+        // A concurrent fork may briefly hold this same file description until exec.
+        // Unlock after rollback; do not rely on our close being the last close.
+        if ownsLock, flock(rootFD, LOCK_UN) != 0 {
+            let code = errno
+            Policy.logger.warning("Library unlock failed, errno \(code)")
+        }
+        close(rootFD)
+    }
+
+    /// Read from the locked directory, stopping at the first unexpected name.
+    /// A large existing directory must never be collected in memory for a preview.
+    private static func requireEmpty(_ fd: Int32) throws {
+        let child = openat(fd, Mode.currentEntry, Mode.directory)
+        guard child >= 0 else { throw Mode.directoryUnreadable }
+        guard let stream = fdopendir(child) else {
+            close(child)
+            throw Mode.directoryUnreadable
+        }
+        defer { closedir(stream) }
+        while true {
+            errno = 0
+            guard let row = readdir(stream) else {
+                guard errno == 0 else { throw Mode.directoryUnreadable }
+                return
+            }
+            let length = Int(row.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &row.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+            if name == Mode.currentEntry || name == Mode.parentEntry { continue }
+            var info = stat()
+            guard name == Mode.finderMetadata, fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+                throw Problem("目标目录已有文件，请选择空目录。")
+            }
+        }
+    }
+
+    private static func checkURL(_ url: URL) throws {
+        guard url.isFileURL, url.path != "/", url.path.hasPrefix("/"), url.path.utf8.count < Int(PATH_MAX),
+              url.host == nil || url.host == "" || url.host == "localhost",
+              url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
+              url.path.rangeOfCharacter(from: .controlCharacters) == nil, !url.pathComponents.contains(Mode.parentEntry),
+              !url.pathComponents.contains(Mode.currentEntry) else { throw Problem("请选择有效的本地路径。") }
+    }
+
+    static func requireSeparateDestination(_ destination: URL, outside root: URL) throws {
+        try checkURL(destination)
+        try checkURL(root)
+        let manager = FileManager.default
+        let library = root.standardizedFileURL.resolvingSymlinksInPath()
+        // The destination may not exist yet. Its parent must already exist.
+        let parent = destination.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        var relation = FileManager.URLRelationship.other
+        try manager.getRelationship(&relation, ofDirectoryAt: library, toItemAt: parent)
+        guard relation == .other, destination.standardizedFileURL.path != library.path else {
+            throw Problem("请把备份或分享副本保存在当前知识库之外。")
+        }
+    }
+
+    private static func data(fd: Int32, limit: Int, internalFile: Bool) throws -> Data {
+        guard fd >= 0 else { throw Problem("文件丢失、无读取权限或路径含有符号链接。") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        defer { try? file.close() }
+        var attributes = stat()
+        guard fstat(fd, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG,
+              !internalFile || attributes.st_nlink == 1 else {
+            throw Problem("仅接受普通文件，库内不支持硬链接。")
+        }
+        guard attributes.st_size > 0, attributes.st_size <= limit else {
+            throw Problem("文件为空或超出可读大小上限（\(limit) 字节）。")
+        }
+        guard let content = try file.read(upToCount: Int(attributes.st_size) + 1),
+              content.count == Int(attributes.st_size) else {
+            throw Problem("读取时文件发生变化，请重试。")
+        }
+        return content
+    }
+
+    private static func directPath(_ url: URL) -> String {
+        // macOS uses fixed aliases for temporary locations. Never resolve user-controlled symlinks.
+        Mode.systemAliases.contains(where: { url.path.hasPrefix($0) }) ? Mode.privateRoot + url.path : url.path
+    }
+
+    static func readImport(_ url: URL) throws -> Data {
+        try checkURL(url)
+        return try data(fd: open(directPath(url), Mode.read | O_NOFOLLOW_ANY), limit: Policy.maxBytes, internalFile: false)
+    }
+
+    func read(_ path: String, limit: Int) throws -> Data {
+        try Self.data(fd: openat(rootFD, path, Mode.read | O_NOFOLLOW_ANY), limit: limit, internalFile: true)
+    }
+
+    func byteCount(_ path: String, limit: Int) throws -> Int {
+        let fd = openat(rootFD, path, Mode.read | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw LibraryFormat.changed }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, info.st_size > 0, info.st_size <= limit else { throw LibraryFormat.changed }
+        return Int(info.st_size)
+    }
+
+    /// A completed blob left after interruption can be reused, but never replaced.
+    func addBlob(_ data: Data, to path: String) throws {
+        if let current = try? read(path, limit: Policy.maxBytes), current == data { return }
+        try add(data, to: path)
+    }
+
+    /// Staged files become visible under their final names only after all bytes are written.
+    func add(_ data: Data, to path: String) throws {
+        let parent = try directory(for: path)
+        let name = (path as NSString).lastPathComponent
+        let temporary = "." + UUID().uuidString
+        let fd = openat(parent, temporary, Mode.create, Mode.filePermissions)
+        guard fd >= 0 else { throw Problem("写入失败，请检查目录权限和同名文件。") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let index = pending.count
+        pending.append(Pending(parent: parent, name: temporary, flags: 0, identity: try .file(fd)))
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        try file.close()
+        guard pending[index].identity.matches(parent, name: temporary),
+              renameatx_np(parent, temporary, parent, name, UInt32(RENAME_EXCL)) == 0 else {
+            throw Problem("无法写入，目录中可能已有同名文件。未覆盖已有内容。")
+        }
+        pending[index].name = name
+    }
+
+    func identity() throws -> Identity { try Identity.file(rootFD) }
+
+    func verifyDirectories() throws {
+        guard try identity().matches(AT_FDCWD, name: rootPath) else { throw LibraryFormat.changed }
+        for (name, fd) in directories {
+            guard try Identity.file(fd).matches(rootFD, name: name) else { throw LibraryFormat.changed }
+        }
+    }
+
+    func verify(_ contents: [String: StoredFile]) throws {
+        try verifyDirectories()
+        for (path, file) in contents {
+            try Task.checkCancellation()
+            _ = try file.checkedRead(path, from: self)
+        }
+    }
+
+    private func directory(for path: String) throws -> Int32 {
+        let name = (path as NSString).deletingLastPathComponent
+        if name.isEmpty { return rootFD }
+        guard let fd = directories[name] else { throw Problem("未识别的文件目录。") }
+        return fd
+    }
+
+    /// The manifest is the commit point. Readers see only entries from the published revision.
+    func publish(_ data: Data, replacing prior: Data?) throws {
+        let staging = "." + UUID().uuidString
+        try add(data, to: staging)
+        if let prior {
+            guard try read(Policy.manifest, limit: Policy.maxManifest) == prior else {
+                throw Problem("清单已被修改，请重新加载知识库。")
+            }
+        }
+        let flags = prior == nil ? UInt32(RENAME_EXCL) : 0
+        guard renameatx_np(rootFD, staging, rootFD, Policy.manifest, flags) == 0 else {
+            throw Problem("无法提交新版知识库清单。")
+        }
+        pending.removeAll()
+    }
+
+    /// Keep the backup locked and its staged files eligible for rollback until
+    /// the original library's manifest has committed. A crash may leave a copy,
+    /// but cannot publish a deletion before the recovery files are present.
+    func withPreparedBackup(_ manifest: Data, contents: [String: StoredFile], commit: () throws -> Void) throws {
+        try add(manifest, to: Policy.manifest)
+        try verify(contents)
+        guard try read(Policy.manifest, limit: Policy.maxManifest) == manifest else { throw LibraryFormat.changed }
+        try commit()
+        pending.removeAll()
+    }
+
+    func retire(_ path: String, ifMatching previous: StoredFile) {
+        guard let parent = try? directory(for: path),
+              (try? previous.checkedRead(path, from: self)) != nil,
+              unlinkat(parent, (path as NSString).lastPathComponent, 0) == 0 else {
+            Policy.logger.warning("Old resource retained after manifest publication")
+            return
+        }
+    }
+}

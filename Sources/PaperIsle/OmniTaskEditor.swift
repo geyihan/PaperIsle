@@ -1,0 +1,309 @@
+import SwiftUI
+import IsleCore
+
+private enum OmniEditorUI {
+    static let add = "新建任务", child = "新建子任务", edit = "编辑任务"
+    static let submit = "写入 OmniFocus", saving = "正在写入并核对…", close = "关闭"
+    static let confirmation = "确认写入 OmniFocus？"
+    static let detail = "仅提交这项任务的更改，然后读取最新的项目、标签和任务。本机备注与复盘不会发送。"
+    static let hint = "确认后写入 OmniFocus 并刷新计划。"
+    static let local = "本机排期与外部计划日不同。这里显示 OmniFocus 的时间，修改外部计划日后本机将跟随更新。"
+    static let group = "这里可修改父任务的名称、标签和时间。完成或重开请点列表中的圆圈，移动请在 OmniFocus 中操作。"
+    static let repeating = "请点列表中的圆圈完成本次重复。历史实例仅供查看。"
+    static let recurring = "请在列表中勾选，完成当次重复。"
+    static let inheritedChild = "此子任务随上级重复。新建后可在列表勾选完成。"
+    static let recurrence = "重复", removed = "移除重复规则，保留当前日期。"
+    static let preserve = "保留 OmniFocus 中的原重复规则。"
+    static let anchor = "重复基准", line = "\n", separator = " · "
+    static let task = "任务名称", project = "项目", parent = "父任务", tags = "标签"
+    static let status = "状态", done = "已完成"
+    static let none = "不设置", root = "无父任务", select = "选择父任务", query = "在当前项目或收件箱内搜索"
+    static let empty = "当前范围没有可选的父任务"
+    static let parentIcon = "arrow.turn.down.right", chevron = "chevron.up.chevron.down", check = "checkmark"
+    static let popover = CGSize(width: 380, height: 300)
+    static let titleHeight: CGFloat = 36
+    static let lines = 3
+}
+
+/// The external editor has no access to the local form's mutable draft.
+/// Dismissal, timer ticks, and a lost receipt never send a second mutation.
+struct OmniTaskEditor: View {
+    private typealias UI = OmniEditorUI
+    private typealias Layout = PlannerLayout
+    let model: Workspace
+    @ObservedObject private var sync: OmniRefreshController
+    let finish: (OmniWriteback.Outcome) -> Void
+    private let writer: OmniTaskWriter
+    private let reader: OmniPlanReader
+    @Environment(\.dismiss) private var dismiss
+    @UIState private var form: OmniEditDraft
+    @UIState private var choosing = false
+    @UIState private var confirming = false
+    @UIState private var saving = false
+    @UIState private var problem: String?
+    @UIState private var unconfirmed: String?
+
+    init(model: Workspace, draft: OmniEditDraft, writer: OmniTaskWriter = OmniTaskWriter(),
+         reader: OmniPlanReader = OmniPlanReader(), finish: @escaping (OmniWriteback.Outcome) -> Void) {
+        self.model = model
+        self.sync = model.omniRefresh
+        self.finish = finish
+        self.writer = writer
+        self.reader = reader
+        _form = State(initialValue: draft)
+    }
+
+    private var title: String {
+        if form.id != nil { return UI.edit }
+        return form.values.parentID == nil ? UI.add : UI.child
+    }
+
+    private var project: Binding<[String]> {
+        Binding(get: { form.values.projectID.map { [$0] } ?? [] }, set: { form.selectProject($0.first) })
+    }
+
+    private var statusNotice: String? {
+        if form.isHistorical { return OmniCompletionAccess.history.message }
+        if form.id == nil && form.inheritsRecurrence {
+            return form.values.completed ? OmniWritePolicy.openChild.message : UI.inheritedChild
+        }
+        if form.values.recurrence != nil { return UI.recurring }
+        if form.recurrenceChanged { return UI.removed }
+        if form.isRepeating || form.inheritsRecurrence { return UI.repeating }
+        return form.hasChildren ? UI.group : nil
+    }
+
+    private var confirmation: String {
+        var lines = [form.values.title]
+        if let rule = form.values.recurrence {
+            lines.append(rule.summary)
+            let date = rule.anchor == .planned ? form.values.planned : form.values.due
+            if let date { lines.append(rule.anchor.label + UI.separator + date.formatted(TaskPanelLayout.date)) }
+        } else if form.recurrenceChanged {
+            lines.append(UI.removed)
+        } else if form.isRepeating || form.inheritsRecurrence {
+            lines.append(UI.preserve)
+        }
+        lines.append(UI.detail)
+        return lines.joined(separator: UI.line)
+    }
+
+    private var canSend: Bool {
+        !sync.requiresRefresh && !form.isHistorical && !saving && unconfirmed == nil &&
+            form.changed && !form.values.title.clean.isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: .zero) {
+            HStack {
+                Text(title).font(.title3.weight(.semibold))
+                Spacer()
+                Text(PlanOrigin.omniFocus.label).font(.callout).foregroundStyle(Ink.secondary)
+            }
+            .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: Layout.gap) {
+                    TextField(UI.task, text: $form.values.title)
+                        .textFieldStyle(.plain).font(.title3.weight(.medium))
+                        .frame(height: UI.titleHeight)
+                    Divider()
+                    field(UI.project) {
+                        OmniFacetPicker(options: form.projects, selected: project, kind: .project,
+                                        limit: TaskFacetSelection.projectLimit)
+                    }.disabled(form.hasChildren)
+                    field(UI.parent) { parentPicker }.disabled(form.hasChildren)
+                    field(UI.tags) {
+                        OmniFacetPicker(options: form.tags, selected: $form.values.tagIDs,
+                                        kind: .tag, limit: PlanPolicy.maxTags)
+                    }
+                    Divider()
+                    date(.planned, $form.values.planned, original: form.before?.planned,
+                         fallback: Layout.calendar.dateInterval(of: .minute, for: .now)?.start ?? .now)
+                    date(.due, $form.values.due, original: form.before?.due, fallback: TaskPanelLayout.defaultDue)
+                    field(UI.recurrence) {
+                        OmniRepeatPicker(values: $form.values, editable: form.canEditRecurrence,
+                                         repeating: form.isRepeating, historical: form.isHistorical,
+                                         inherited: form.inheritsRecurrence, repeatingChild: form.hasRepeatingDescendant,
+                                         changed: form.recurrenceChanged)
+                    }
+                    field(UI.status) {
+                        // A user can check Done before picking the parent. Keep
+                        // the control available to clear that conflicting value.
+                        let canClear = form.id == nil && form.inheritsRecurrence && form.values.completed
+                        Toggle(UI.done, isOn: $form.values.completed).disabled(statusNotice != nil && !canClear)
+                        if let statusNotice { notice(statusNotice) }
+                    }
+                    if form.localDayDiffers { notice(UI.local) }
+                }.padding(Layout.margin)
+            }
+            .disabled(form.isHistorical || saving || unconfirmed != nil)
+            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.paper)
+            Divider()
+            footer
+        }
+        .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
+        .mistSheet().foregroundStyle(Ink.primary)
+        .interactiveDismissDisabled()
+        .alert(UI.confirmation, isPresented: $confirming) {
+            Button(Layout.cancel, role: .cancel) {}
+            Button(UI.submit) { save() }.disabled(!canSend)
+        } message: {
+            Text(verbatim: confirmation)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: MistLayout.interval) {
+            if saving { ProgressView().controlSize(.small) }
+            let notice = sync.requiresRefresh ? OmniWritePolicy.pending.message : nil
+            let status = unconfirmed ?? problem ?? notice ?? (saving ? UI.saving : UI.hint)
+            Text(status).font(.callout).lineLimit(UI.lines).help(status)
+                .foregroundStyle(unconfirmed == nil && problem == nil ? Ink.secondary : .red)
+            Spacer(minLength: .zero)
+            if let unconfirmed {
+                Button(UI.close) { finish(.needsRefresh(unconfirmed)) }.keyboardShortcut(.cancelAction)
+            } else {
+                Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button(UI.submit) {
+                    do {
+                        try PlanPolicy.checkInput(form.values.title, UI.task, limit: PlanPolicy.maxTitle)
+                        form.values.title = form.values.title.clean
+                        _ = try form.change()
+                        problem = nil
+                        confirming = true
+                    } catch { problem = error.localizedDescription }
+                }.mistPrimaryAction().disabled(!canSend)
+            }
+        }.padding(.horizontal, Layout.margin).frame(height: TaskPanelLayout.footerHeight)
+    }
+
+    private var parentPicker: some View {
+        Button { choosing = true } label: {
+            HStack(spacing: MistLayout.gap) {
+                Image(systemName: UI.parentIcon).foregroundStyle(Ink.secondary)
+                Text(verbatim: form.parentTitle ?? UI.root).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(form.parentTitle == nil ? Ink.secondary : Ink.primary)
+                Spacer(minLength: MistLayout.gap)
+                Image(systemName: UI.chevron).font(.caption).foregroundStyle(Ink.secondary)
+            }
+            .padding(.horizontal, MistLayout.interval).frame(minHeight: TaskPanelLayout.rowHeight)
+            .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+            .overlay { RoundedRectangle(cornerRadius: ControlLayout.radius).strokeBorder(Ink.edge) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(form.parentTitle ?? UI.select).accessibilityLabel(UI.select)
+        .popover(isPresented: $choosing) {
+            OmniParentPicker(draft: form) { parent in
+                form.values.parentID = parent
+                choosing = false
+            }
+        }
+    }
+
+    private func notice(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: MistLayout.interval) {
+            Text(title).frame(width: Layout.fieldWidth, alignment: .leading).foregroundStyle(Ink.secondary)
+            content()
+        }.frame(maxWidth: .infinity, minHeight: TaskPanelLayout.rowHeight, alignment: .leading)
+    }
+
+    private func date(_ anchor: OmniRepeatRule.Anchor, _ value: Binding<Date?>, original: Date?, fallback: Date) -> some View {
+        let title = anchor.label
+        let required = form.values.recurrence?.anchor == anchor
+        return field(title) {
+            Toggle(title, isOn: Binding(get: { value.wrappedValue != nil }, set: {
+                value.wrappedValue = $0 ? (original ?? fallback) : nil
+            })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                .disabled(required && value.wrappedValue != nil)
+            if value.wrappedValue != nil {
+                DatePicker(title, selection: Binding(get: { value.wrappedValue ?? fallback }, set: { value.wrappedValue = $0 }),
+                           in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden().fixedSize()
+                if required { Text(UI.anchor).font(.caption).foregroundStyle(Ink.accent) }
+            } else { Text(UI.none).foregroundStyle(Ink.secondary) }
+        }
+    }
+
+    private func save() {
+        guard canSend else { return }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                let result = try await model.omniWrites.apply(form, store: model.plans, sync: sync,
+                    preferences: { model.extensions }, writer: writer, reader: reader) {
+                    model.taskLinks.reload()
+                    if let issue = model.taskLinks.issue { throw Problem(issue) }
+                    return model.taskLinks.items
+                }
+                switch result {
+                case .saved: finish(result)
+                case .needsRefresh(let message): unconfirmed = message
+                }
+            } catch { problem = error.localizedDescription }
+        }
+    }
+}
+
+private struct OmniParentPicker: View {
+    private typealias UI = OmniEditorUI
+    let draft: OmniEditDraft
+    let choose: (String?) -> Void
+    @UIState private var query = ""
+    @UIState private var rows = [PlanItem]()
+    @UIState private var repeated = Set<String>()
+    @UIState private var issue: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MistLayout.interval) {
+            TextField(UI.query, text: $query).textFieldStyle(.roundedBorder)
+            Button(UI.root) { choose(nil) }.disabled(draft.values.parentID == nil)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: MistLayout.compact) {
+                    if let issue { Text(issue).foregroundStyle(.red) }
+                    else if rows.isEmpty { Text(UI.empty).foregroundStyle(Ink.secondary) }
+                    ForEach(rows) { item in
+                        if let id = item.remoteID {
+                            Button { choose(id) } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: MistLayout.compact) {
+                                        Text(verbatim: item.title).lineLimit(1).truncationMode(.middle)
+                                        if let name = draft.parentContext(for: id) {
+                                            Label(name, systemImage: UI.parentIcon).lineLimit(1)
+                                                .font(.caption).foregroundStyle(Ink.secondary)
+                                        }
+                                    }
+                                    Spacer(minLength: MistLayout.gap)
+                                    if repeated.contains(item.title) {
+                                        Text(verbatim: id).font(.caption.monospaced()).foregroundStyle(Ink.secondary)
+                                    }
+                                    if draft.values.parentID == id {
+                                        Image(systemName: UI.check).foregroundStyle(Ink.accent)
+                                    }
+                                }
+                                .frame(minHeight: PlannerLayout.stripHeight).contentShape(Rectangle())
+                            }.help(item.title).buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(PlannerLayout.gap).frame(width: UI.popover.width, height: UI.popover.height)
+        .background(Ink.paper).foregroundStyle(Ink.primary)
+        .task(id: query) {
+            do {
+                rows = try draft.parentOptions(query: query)
+                var seen = Set<String>()
+                repeated = Set(rows.compactMap { seen.insert($0.title).inserted ? nil : $0.title })
+                issue = nil
+            }
+            catch { issue = error.localizedDescription; rows = [] }
+        }
+    }
+}

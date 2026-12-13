@@ -1,0 +1,130 @@
+import Combine
+import Foundation
+import IsleCore
+import OSLog
+
+/// Reservation is durable before the external call. A crash or ambiguous reply
+/// leaves a recoverable record. Only a proven pre-write rejection rolls it back.
+@MainActor
+final class TaskTransfer: ObservableObject {
+    private let store: TaskLinkStore
+    private let destination: any TaskDestination
+    private let canAccess: @MainActor () -> Bool
+    @Published private(set) var busy = false
+    var editing = false
+
+    init(store: TaskLinkStore, destination: any TaskDestination,
+         canAccess: @escaping @MainActor () -> Bool) {
+        self.canAccess = canAccess
+        self.store = store
+        self.destination = destination
+    }
+
+    private func begin() throws {
+        guard canAccess() else { throw ExtensionPreferences.unavailable }
+        guard !busy else { throw Problem("正在等待任务结果，请稍后再操作。") }
+        if let message = store.issue { throw Problem(message) }
+        try Task.checkCancellation()
+        busy = true
+    }
+
+    func submit(_ draft: TaskDraft) async throws {
+        try begin()
+        defer { busy = false }
+        let request = try draft.submission()
+        let route = draft.route
+        try store.reserve(id: route.id, key: route.key, anchor: draft.anchor, title: request.title)
+        let receipt: TaskReceipt
+        do {
+            receipt = try await destination.create(request)
+        } catch let error as TaskNotCreated {
+            do { try store.remove(id: route.id) }
+            catch {
+                TaskLinkPolicy.log.error("Preflight rejected, local reservation could not be removed")
+                throw Problem("未创建任务。本机记录清理失败，请重新载入并移除待核对记录。")
+            }
+            throw error
+        } catch {
+            TaskLinkPolicy.log.error("No reliable task receipt, retained reservation")
+            throw Problem(TaskLinkPolicy.confirmUnknown)
+        }
+        do { try store.bind(id: route.id, remoteID: receipt.id) }
+        catch {
+            TaskLinkPolicy.log.error("Task receipt could not be committed")
+            throw Problem("任务已提交，关联未保存。请重新载入并粘贴 OmniFocus 任务链接，勿重复创建。")
+        }
+    }
+
+    func refresh(_ key: EntryKey) async throws {
+        try begin()
+        defer { busy = false }
+        let ids = store.items.filter { $0.key == key }.compactMap(\.remoteID)
+        guard !ids.isEmpty else { throw Problem("本文还没有可刷新的任务。") }
+        let statuses = try await destination.statuses(ids)
+        try store.refresh(key: key, statuses: statuses)
+    }
+
+    func recover(_ item: TaskLink, pasted: String) async throws {
+        try begin()
+        defer { busy = false }
+        guard item.remoteID == nil, store.items.contains(item) else { throw TaskLinkArchivePolicy.stale }
+        let id = try TaskLinkPolicy.taskID(pasted)
+        guard !store.items.contains(where: { $0.remoteID == id }) else { throw TaskLinkArchivePolicy.duplicateID }
+        let reply = try await destination.statuses([id])
+        guard reply.count == 1, let status = reply[id], status != .missing else {
+            throw Problem("未找到此任务，请核对链接和当前 OmniFocus 数据库。")
+        }
+        try store.bind(id: item.id, remoteID: id, status: status)
+    }
+}
+
+enum ReadingDestination: Equatable {
+    case document(EntryKey)
+    case task(TaskBacklink)
+
+    init?(_ url: URL) {
+        if let link = TaskBacklink.parse(url) { self = .task(link) }
+        else if let key = Desktop.destination(url) { self = .document(key) }
+        else { return nil }
+    }
+}
+
+extension Workspace {
+    func showTaskLinks(_ entry: Entry, anchor: Clipping? = nil) {
+        guard omniEnabled, panel == nil, !inProgress, !taskTransfer.busy else { return }
+        guard isTaskSourceCurrent(entry), anchor == nil ||
+            (anchor?.key == entry.id && anchor?.modified == entry.doc.modified) else {
+            notify("文档已变化，请重新打开。")
+            return
+        }
+        taskLinks.reload()
+        plans.reload()
+        panel = .taskLinks(entry, anchor)
+    }
+
+    func isTaskSourceCurrent(_ entry: Entry) -> Bool {
+        guard let shelf = shelves.first(where: { $0.id == entry.library.id }),
+              shelf.mode == entry.mode, shelf.library.revision == entry.library.revision else { return false }
+        return shelf.library.documents.contains { $0.id == entry.doc.id && $0.modified == entry.doc.modified }
+    }
+
+    /// Opening a backlink never invokes the external destination or edits the library.
+    func follow(_ target: ReadingDestination) {
+        clippingTarget = nil
+        switch target {
+        case let .document(key):
+            navigate(key)
+        case let .task(link):
+            navigate(link.key)
+            guard omniEnabled, containsDocument(link.key) else { return }
+            taskLinks.reload()
+            guard let item = taskLinks.items.first(where: { $0.id == link.id && $0.key == link.key }) else {
+                notify(taskLinks.issue ?? "本机没有这条关联，已打开来源文档。")
+                return
+            }
+            guard let anchor = item.anchor else { return }
+            do { clippingTarget = try ClippingTarget(anchor, in: shelves) }
+            catch { notify("原文已变化或有多处匹配，已打开文档，未标记段落。") }
+        }
+    }
+}

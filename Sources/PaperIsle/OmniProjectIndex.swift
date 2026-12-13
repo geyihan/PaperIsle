@@ -1,0 +1,250 @@
+import Foundation
+import IsleCore
+
+/// The two outlines are flattened in source order once. Every directory node owns
+/// a contiguous range in both the project list and the task outline, including
+/// empty ranges. Raw names never participate in identity or aggregation.
+struct OmniProjectIndex: Sendable {
+    enum Key: Hashable, Sendable {
+        case inbox
+        case folder(String)
+        case project(String)
+    }
+
+    enum Scope: String, CaseIterable, Sendable {
+        case all = "全部", today = "今日待办", completed = "今日完成", week = "本周计划"
+        case cancelled = "已取消"
+    }
+
+    struct Node: Identifiable, Sendable {
+        let id: Key
+        let name: String
+        fileprivate let ancestors: [String]
+        let hasChildren: Bool
+        fileprivate(set) var count: Int
+
+        var depth: Int { ancestors.count }
+        var path: String { (ancestors + [name]).joined(separator: PlanPolicy.separator) }
+    }
+
+    struct Row: Identifiable, Sendable {
+        var id: UUID { item.id }
+        let item: PlanItem
+        fileprivate(set) var depth: Int
+        fileprivate(set) var hasChildren: Bool
+        let editable: Bool
+        let canAddChild: Bool
+    }
+
+    struct Page: Sendable {
+        let rows: [Row]
+        let projectIDs: [String]
+        let total: Int
+        let finished: Int
+        let counts: [Scope: Int]
+
+        var hasCancelled: Bool { counts[.cancelled, default: .zero] > .zero }
+
+        func scopes(selected: Scope) -> [Scope] {
+            Scope.allCases.filter { $0 != .cancelled || hasCancelled || selected == .cancelled }
+        }
+    }
+
+    private struct Span: Sendable {
+        let projects: Range<Int>
+        let tasks: Range<Int>
+    }
+
+    private enum Labels {
+        static let query = "项目搜索词"
+        static let inbox = "收件箱"
+    }
+
+    let nodes: [Node]
+    private let projects: [String]
+    private let tasks: [Row]
+    private let spans: [Key: Span]
+    private let allProjects: Span
+
+    init(catalog: OmniCatalog, items: [PlanItem]) throws {
+        try Task.checkCancellation()
+        // Also bounds both graph depths, rejects cycles and cross-project edges.
+        try catalog.validate(items: items)
+        var offsets = [String: Int](), ids = Set<UUID>()
+        for (index, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {
+            try Task.checkCancellation()
+            try item.validate()
+            guard let remote = item.remoteID, ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+            offsets[remote] = index
+        }
+        var children = [String: [Int]](), roots = [Key: [Int]]()
+        for id in catalog.taskIDs {
+            try Task.checkCancellation()
+            guard let offset = offsets[id] else { throw PlanArchivePolicy.invalidSync }
+            if let parent = catalog.parents[id] {
+                children[parent, default: []].append(offset)
+            } else {
+                let key = items[offset].project.map { Key.project($0.id) } ?? .inbox
+                roots[key, default: []].append(offset)
+            }
+        }
+
+        let folders = Dictionary(grouping: catalog.folders, by: \.parentID)
+        let assignments = Dictionary(grouping: catalog.projects, by: \.folderID)
+        var nodes = [Node](), projects = [String](), tasks = [Row](), spans = [Key: Span]()
+        let writable = catalog.supportsWriting
+
+        // Keep the full source outline for the cancelled filter and permissions.
+        // Only the display tree skips cancelled rows. A surviving descendant
+        // belongs under its nearest visible ancestor, even in an older snapshot.
+        var visibleCount = Int.zero
+        func appendTasks(_ indices: [Int], depth: Int = .zero, visibleDepth: Int = .zero) throws {
+            for offset in indices {
+                try Task.checkCancellation()
+                let item = items[offset]
+                guard let id = item.remoteID else { throw PlanArchivePolicy.invalidSync }
+                let next = children[id] ?? []
+                let visible = item.status.countsAsWork
+                let editable = writable && visible && catalog.displayOnly?.contains(id) == false
+                let canAddChild = editable && (item.status == .todo || item.status == .doing)
+                    && depth + 1 < PlanPolicy.maxDepth
+                let position = tasks.count
+                tasks.append(Row(item: item, depth: visibleDepth, hasChildren: false,
+                                 editable: editable, canAddChild: canAddChild))
+                if visible { visibleCount += 1 }
+                if !next.isEmpty {
+                    let initial = visibleCount
+                    try appendTasks(next, depth: depth + 1, visibleDepth: visible ? visibleDepth + 1 : visibleDepth)
+                    tasks[position].hasChildren = visibleCount > initial
+                }
+            }
+        }
+
+        func visit(_ parent: String?, path: [String]) throws {
+            for folder in folders[parent] ?? [] {
+                try Task.checkCancellation()
+                let key = Key.folder(folder.id)
+                let start = nodes.count, firstProject = projects.count, firstTask = tasks.count
+                let initial = visibleCount
+                nodes.append(Node(id: key, name: folder.name, ancestors: path,
+                                  hasChildren: folders[folder.id] != nil || assignments[folder.id] != nil, count: .zero))
+                try visit(folder.id, path: path + [folder.name])
+                nodes[start].count = visibleCount - initial
+                spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count)
+            }
+            for project in assignments[parent] ?? [] {
+                try Task.checkCancellation()
+                let key = Key.project(project.id)
+                let firstProject = projects.count, firstTask = tasks.count, initial = visibleCount
+                projects.append(project.id)
+                try appendTasks(roots[key] ?? [])
+                nodes.append(Node(id: key, name: project.name, ancestors: path,
+                                  hasChildren: false, count: visibleCount - initial))
+                spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count)
+            }
+        }
+
+        // Inbox is a separate root even when empty. Its rows must never enter
+        // the project rollup or acquire an artificial project/document ID.
+        try appendTasks(roots[.inbox] ?? [])
+        nodes.append(Node(id: .inbox, name: Labels.inbox, ancestors: [], hasChildren: false, count: visibleCount))
+        spans[.inbox] = Span(projects: projects.indices, tasks: tasks.indices)
+        let firstProjectTask = tasks.count
+        try visit(nil, path: [])
+        guard tasks.count == catalog.taskIDs.count else { throw PlanArchivePolicy.invalidSync }
+        self.allProjects = Span(projects: projects.indices, tasks: firstProjectTask..<tasks.count)
+        self.nodes = nodes
+        self.projects = projects
+        self.tasks = tasks
+        self.spans = spans
+    }
+
+    func visibleNodes(collapsed: Set<Key>, query: String) throws -> [Node] {
+        try Task.checkCancellation()
+        try PlanPolicy.checkInput(query, Labels.query, limit: PlannerLayout.filterLimit)
+        let term = query.clean
+        if term.isEmpty {
+            if collapsed.isEmpty { return nodes }
+            var cutoff = Int.max
+            return try nodes.filter { node in
+                try Task.checkCancellation()
+                guard node.depth <= cutoff else { return false }
+                cutoff = collapsed.contains(node.id) ? node.depth : .max
+                return true
+            }
+        }
+
+        // In reverse preorder the next shallower row is a matched node's
+        // ancestor. Ignore folding while searching, without changing the folds.
+        var matches = [Node](), ancestorDepth: Int?
+        for node in nodes.reversed() {
+            try Task.checkCancellation()
+            if node.depth == ancestorDepth || node.path.localizedCaseInsensitiveContains(term) {
+                matches.append(node)
+                ancestorDepth = node.depth == .zero ? nil : node.depth - 1
+            }
+        }
+        return matches.reversed()
+    }
+
+    func page(selection: Key?, scope: Scope, collapsed: Set<UUID>, now: Date) throws -> Page {
+        try Task.checkCancellation()
+        try PlanPolicy.validateDate(now)
+        let span: Span
+        if let selection {
+            guard let selected = spans[selection] else { throw PlanArchivePolicy.stale }
+            span = selected
+        } else {
+            span = allProjects
+        }
+        let day = PlanFilter(scope: .day, focus: now).interval
+        let week = PlanFilter(scope: .week, focus: now).interval
+        func contains(_ date: Date?, in interval: DateInterval) -> Bool {
+            guard let date else { return false }
+            return date >= interval.start && date < interval.end
+        }
+
+        var rows = [Row](), cutoff = Int.max
+        var total = 0, finished = 0
+        var counts = Dictionary(uniqueKeysWithValues: Scope.allCases.map { ($0, Int.zero) })
+        func appendFlat(_ row: Row) {
+            // Filtering changes display depth only. Write permissions still
+            // depend on the original depth in the OmniFocus outline.
+            var flat = row
+            flat.depth = .zero
+            flat.hasChildren = false
+            rows.append(flat)
+        }
+        for row in tasks[span.tasks] {
+            try Task.checkCancellation()
+            let item = row.item
+            guard item.status.countsAsWork else {
+                counts[.cancelled, default: .zero] += 1
+                if scope == .cancelled { appendFlat(row) }
+                continue
+            }
+            counts[.all, default: .zero] += 1
+            // A parent represents its children. Counting both would inflate
+            // project progress. Folding and date filters never change this rate.
+            if !row.hasChildren && !item.extra {
+                total += 1
+                if item.status == .done { finished += 1 }
+            }
+            let today = (item.status == .todo || item.status == .doing) && contains(item.planned, in: day)
+            let completed = item.status == .done && contains(item.completed, in: day)
+            let planned = contains(item.planned, in: week)
+            if today { counts[.today, default: .zero] += 1 }
+            if completed { counts[.completed, default: .zero] += 1 }
+            if planned { counts[.week, default: .zero] += 1 }
+            if scope == .all {
+                guard row.depth <= cutoff else { continue }
+                rows.append(row)
+                cutoff = collapsed.contains(row.id) ? row.depth : .max
+            } else if (scope == .today && today) || (scope == .completed && completed) || (scope == .week && planned) {
+                appendFlat(row)
+            }
+        }
+        return Page(rows: rows, projectIDs: Array(projects[span.projects]),
+                    total: total, finished: finished, counts: counts)
+    }
+}

@@ -1,0 +1,414 @@
+import SwiftUI
+import AppKit
+import OSLog
+import IsleCore
+
+private enum MarkdownLayout {
+    static let gap: CGFloat = 6
+    static let inset: CGFloat = 5
+    static let dividerHeight: CGFloat = 16
+    static let pointSize: CGFloat = 15
+    static let lineGap: CGFloat = 6
+    static let highlightOpacity: CGFloat = 0.55
+    static let find: KeyEquivalent = "f"
+    static let next: KeyEquivalent = "g"
+    static let bold: KeyEquivalent = "b"
+    static let italic: KeyEquivalent = "i"
+    static let historyKey = "z"
+    static let historyModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+    static let undoName = "正文修改"
+    static let formatName = "Markdown 格式"
+    static let replaceName = "替换正文"
+    static let log = Logger(subsystem: Policy.subsystem, category: "editor")
+}
+
+struct MarkdownComposer: View {
+    @Binding var text: String
+    let placeholder: String
+    let active: Bool
+    @StateObject private var session = MarkdownSession()
+    @FocusState private var findFocus: Field?
+    @UIState private var confirm = false
+
+    private enum Field { case query, replacement }
+    private typealias Layout = MarkdownLayout
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Layout.gap) {
+            if active {
+                controls
+                if session.finding { searchBar }
+                if let issue = session.issue {
+                    Text(issue).font(.callout).foregroundStyle(Ink.accent)
+                        .lineLimit(2).help(issue)
+                }
+            }
+            MarkdownCanvas(text: $text, session: session, active: active)
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty && !session.composing {
+                        Text(placeholder).font(.system(size: Layout.pointSize))
+                            .foregroundStyle(.secondary).padding(Layout.inset).allowsHitTesting(false)
+                    }
+                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: active) { _, visible in
+            if !visible { findFocus = nil; confirm = false }
+        }
+        .confirmationDialog("替换当前正文中的全部 \(session.count) 处匹配？",
+                            isPresented: $confirm, titleVisibility: .visible) {
+            Button(session.replacement.isEmpty ? "全部删除" : "全部替换", role: .destructive) {
+                session.replace(all: true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅修改当前文档的 Markdown 正文，包含链接和代码。保存前可用 ⌘Z 撤销。")
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: .zero) {
+            Menu {
+                Button("一级标题") { session.format(.title) }
+                Button("二级标题") { session.format(.section) }
+                Button("三级标题") { session.format(.subsection) }
+            } label: { Text("标题") }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help("设置当前行或所选行的标题层级，再选同一项可取消")
+            Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
+            IconButton("bold", "加粗 ⌘B") { session.format(.bold) }.keyboardShortcut(Layout.bold)
+            IconButton("italic", "斜体 ⌘I") { session.format(.italic) }.keyboardShortcut(Layout.italic)
+            IconButton("chevron.left.forwardslash.chevron.right", "行内代码") { session.format(.code) }
+            Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
+            IconButton("text.quote", "引用") { session.format(.quote) }
+            IconButton("list.bullet", "无序列表") { session.format(.list) }
+            IconButton(Workbench.checklistSymbol, "将当前行或所选行设为任务，保留已有勾选状态") {
+                session.format(.task)
+            }
+            Divider().frame(height: MarkdownLayout.dividerHeight).padding(.horizontal, MarkdownLayout.gap)
+            IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
+            IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
+            Spacer(minLength: .zero)
+            IconButton("magnifyingglass", "在正文中查找与替换 ⌘F", active: session.finding) {
+                openSearch()
+            }.keyboardShortcut(Layout.find)
+        }
+    }
+
+    private func openSearch() {
+        session.startSearch()
+        findFocus = .query
+    }
+
+    private func closeSearch() {
+        findFocus = nil
+        session.endSearch()
+    }
+
+    private var searchBar: some View {
+        VStack(spacing: Layout.gap) {
+            HStack(spacing: Layout.gap) {
+                TextField("查找当前正文", text: $session.query)
+                    .focused($findFocus, equals: .query)
+                    .onSubmit { session.step(forward: true) }
+                    .onExitCommand { closeSearch() }
+                Text(session.counter).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Button("Aa") { session.matchCase.toggle() }
+                    .foregroundStyle(session.matchCase ? Ink.accent : Ink.secondary)
+                    .help("区分大小写").accessibilityLabel("区分大小写")
+                    .accessibilityValue(session.matchCase ? "开" : "关")
+                Button { session.step(forward: false) } label: { Image(systemName: "chevron.up") }
+                    .disabled(session.count == 0).help("上一处 ⇧⌘G").accessibilityLabel("上一处")
+                    .keyboardShortcut(Layout.next, modifiers: [.command, .shift])
+                Button { session.step(forward: true) } label: { Image(systemName: "chevron.down") }
+                    .disabled(session.count == 0).help("下一处 ⌘G").accessibilityLabel("下一处")
+                    .keyboardShortcut(Layout.next)
+                Button { closeSearch() } label: { Image(systemName: "xmark") }
+                    .help("结束查找").accessibilityLabel("结束查找")
+            }
+            HStack(spacing: Layout.gap) {
+                TextField("替换为（留空删除）", text: $session.replacement)
+                    .focused($findFocus, equals: .replacement)
+                    .onExitCommand { closeSearch() }
+                Button("替换") { session.replace(all: false) }.disabled(session.count == 0)
+                    .help("替换当前匹配并定位下一处")
+                Button("全部替换…") { confirm = true }.disabled(session.count == 0)
+            }
+        }.controlSize(.small)
+    }
+}
+
+@MainActor private final class MarkdownTextView: NSTextView {
+    private let history = UndoManager()
+    override var undoManager: UndoManager? { history }
+    override var acceptsFirstResponder: Bool { isEditable && super.acceptsFirstResponder }
+    var didUnmark: (() -> Void)?
+    var updatingMark = false
+
+    // The sheet's Edit menu can be disabled even when the text view owns
+    // undoable edits. Route only the first responder's own history shortcuts.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(MarkdownLayout.historyModifiers)
+        if window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == MarkdownLayout.historyKey,
+           modifiers == .command || modifiers == [.command, .shift] {
+            performHistory(redo: modifiers.contains(.shift))
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func performHistory(redo: Bool) {
+        guard isEditable, !hasMarkedText(), !updatingMark else { return }
+        window?.makeFirstResponder(self)
+        breakUndoCoalescing()
+        if redo {
+            guard history.canRedo else { return }
+            history.redo()
+        } else {
+            guard history.canUndo else { return }
+            history.undo()
+        }
+        (delegate as? MarkdownSession)?.commit()
+        scrollRangeToVisible(selectedRange())
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        updatingMark = true
+        defer { updatingMark = false }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        didUnmark?()
+    }
+}
+
+private struct MarkdownCanvas: NSViewRepresentable {
+    @Binding var text: String
+    let session: MarkdownSession
+    let active: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    func makeCoordinator() -> MarkdownSession { session }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        let view = MarkdownTextView(frame: .zero)
+        view.isRichText = false
+        view.importsGraphics = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.allowsUndo = true
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.lineFragmentPadding = .zero
+        view.textContainerInset = NSSize(width: MarkdownLayout.inset, height: MarkdownLayout.inset)
+        view.drawsBackground = false
+        view.font = .systemFont(ofSize: MarkdownLayout.pointSize)
+        view.textColor = .labelColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = MarkdownLayout.lineGap
+        view.defaultParagraphStyle = paragraph
+        view.setAccessibilityLabel("Markdown 正文")
+        view.string = text
+        view.delegate = context.coordinator
+        view.didUnmark = { [weak session] in session?.commit() }
+        scroll.documentView = view
+        context.coordinator.view = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.update(binding: $text, active: active && enabled)
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
+        coordinator.view?.delegate = nil
+        coordinator.view?.didUnmark = nil
+        coordinator.view = nil
+    }
+}
+
+@MainActor private final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
+    weak var view: MarkdownTextView?
+    private var binding: Binding<String>?
+    private var updating = false
+    private var lookup: MarkdownLookup?
+    @Published private(set) var composing = false
+    @Published private(set) var finding = false
+    @Published private(set) var issue: String?
+    @Published private var index = 0
+    @Published var query = "" { didSet { search() } }
+    @Published var matchCase = false { didSet { search() } }
+    @Published var replacement = ""
+
+    var count: Int { lookup?.hits.count ?? 0 }
+    var counter: String { count == 0 ? "0" : "\(index + 1)/\(count)" }
+
+    func update(binding: Binding<String>, active: Bool) {
+        guard let view else { return }
+        self.binding = binding
+        if !active && view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
+        defer { if view.isEditable != active { view.isEditable = active } }
+        guard !view.hasMarkedText(), !view.updatingMark,
+              !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
+        let full = NSRange(location: 0, length: view.string.utf16.count)
+        let next = binding.wrappedValue
+        let end = NSRange(location: next.utf16.count, length: 0)
+        updating = true
+        defer { updating = false }
+        let edit = MarkdownEdit(range: full, replacement: next, selection: end)
+        if !view.isEditable { view.isEditable = true }
+        do {
+            try apply(edit, label: MarkdownLayout.undoName, focus: false)
+        } catch {
+            view.undoManager?.removeAllActions()
+            view.string = next
+            view.setSelectedRange(end)
+        }
+        DispatchQueue.main.async { [weak self] in self?.search(scroll: false) }
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString string: String?) -> Bool {
+        guard !updating, let view, !view.updatingMark, !view.hasMarkedText(), let string else { return true }
+        do {
+            let body = textView.string as NSString
+            guard range.location >= 0, range.location <= body.length, range.length >= 0,
+                  range.length <= body.length - range.location, string.utf8.count <= Policy.maxRecord
+            else { throw MarkdownPolicy.limit }
+            try MarkdownPolicy.validate(body.replacingCharacters(in: range, with: string))
+            return true
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected invalid editor input")
+            return false
+        }
+    }
+
+    func textDidChange(_ notification: Notification) { commit() }
+
+    func commit() {
+        guard let view, let binding, !updating else { return }
+        let marked = view.hasMarkedText() || view.updatingMark
+        if composing != marked { composing = marked }
+        guard !marked, !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
+        do {
+            try MarkdownPolicy.validate(view.string)
+            issue = nil
+            binding.wrappedValue = view.string
+            if finding { search(scroll: false) }
+        } catch {
+            updating = true
+            defer { updating = false }
+            view.undoManager?.removeAllActions()
+            view.string = binding.wrappedValue
+            issue = error.localizedDescription
+        }
+    }
+
+    func format(_ item: MarkdownFormat) {
+        guard let view, view.isEditable else { return }
+        do {
+            guard view.selectedRanges.count == 1 else { throw MarkdownPolicy.stale }
+            let change = try item.edit(in: view.string, selection: view.selectedRange())
+            if !(view.string as NSString).substring(with: change.range).utf8.elementsEqual(change.replacement.utf8) {
+                try apply(change, label: MarkdownLayout.formatName)
+            } else {
+                issue = nil
+            }
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func apply(_ edit: MarkdownEdit, label: String, focus: Bool = true) throws {
+        guard let view, view.isEditable, let storage = view.textStorage else { throw MarkdownPolicy.stale }
+        guard !view.hasMarkedText(), !view.updatingMark else { throw MarkdownPolicy.composition }
+        if focus { view.window?.makeFirstResponder(view) }
+        view.breakUndoCoalescing()
+        guard view.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { throw MarkdownPolicy.stale }
+        storage.replaceCharacters(in: edit.range, with: edit.replacement)
+        view.didChangeText()
+        view.setSelectedRange(edit.selection)
+        view.scrollRangeToVisible(edit.selection)
+        view.undoManager?.setActionName(label)
+        view.breakUndoCoalescing()
+    }
+
+    func startSearch() {
+        guard let view else { return }
+        finding = true
+        let selection = view.selectedRange()
+        if selection.length > 0, selection.length <= MarkdownPolicy.fieldBytes,
+           (try? MarkdownPolicy.check(selection, in: view.string)) != nil {
+            let value = (view.string as NSString).substring(with: selection)
+            if (try? MarkdownPolicy.field(value)) != nil { query = value; return }
+        }
+        search()
+    }
+
+    func endSearch() {
+        finding = false
+        clearHighlight()
+        issue = nil
+        view?.window?.makeFirstResponder(view)
+    }
+
+    func step(forward: Bool) {
+        guard count > 0 else { return }
+        index = (index + (forward ? 1 : count - 1)) % count
+        highlight(scroll: true)
+    }
+
+    func replace(all: Bool) {
+        guard let view, let lookup, view.isEditable else { return }
+        do {
+            let change = try lookup.replace(in: view.string, at: all ? nil : index, with: replacement)
+            try apply(change, label: MarkdownLayout.replaceName)
+            search()
+            let total = all ? lookup.hits.count : 1
+            MarkdownLayout.log.info("Replaced editor matches: \(total, privacy: .public)")
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func search(scroll: Bool = true) {
+        guard finding, let view else { return }
+        clearHighlight()
+        issue = nil
+        lookup = nil
+        index = 0
+        guard !query.isEmpty else { return }
+        do {
+            let result = try MarkdownLookup(in: view.string, query: query, matchCase: matchCase)
+            lookup = result
+            index = result.first(atOrAfter: view.selectedRange().location)
+            highlight(scroll: scroll)
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func clearHighlight() {
+        guard let view, let manager = view.layoutManager else { return }
+        manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: view.string.utf16.count))
+    }
+
+    private func highlight(scroll: Bool) {
+        guard let view, let lookup, lookup.hits.indices.contains(index) else { return }
+        let hit = lookup.hits[index]
+        guard !view.hasMarkedText(), (try? MarkdownPolicy.check(hit, in: view.string)) != nil else { return }
+        clearHighlight()
+        let color = NSColor.systemOrange.withAlphaComponent(MarkdownLayout.highlightOpacity)
+        view.layoutManager?.addTemporaryAttribute(.backgroundColor, value: color,
+                                                   forCharacterRange: hit)
+        if scroll { view.scrollRangeToVisible(hit) }
+    }
+}

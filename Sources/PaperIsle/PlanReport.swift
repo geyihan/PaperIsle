@@ -1,0 +1,194 @@
+import Foundation
+import IsleCore
+
+/// One immutable export shared by calendar reports and saved weekly reviews.
+struct PlanReport: Sendable {
+    let title: String
+    let body: String
+    let markdown: String
+    var filename: String { title }
+
+    enum Format {
+        static let empty = Problem("当前范围没有可生成报告的任务。")
+        static let stale = Problem("报告范围与当前计划不一致，请重新打开报告。")
+        static let large = Problem("报告超过 \(Policy.maxNote) 字，请缩短时段或缩小筛选范围。")
+        static let maxPath = PlanPolicy.maxDepth * (PlanPolicy.maxFacet + PlanPolicy.separator.count)
+        static let separator = " · ", union = "、", newline = "\n", paragraph = "\n\n"
+        static let scope = "全部来源", all = "全部", heading = "# ", subheading = "### ", space = " "
+        enum Section: String, CaseIterable {
+            case planned = "\n## 计划内任务\n\n"
+            case extra = "\n## 临时工作\n\n"
+            case cancelled = "\n## 已取消任务\n\n"
+
+            func includes(_ item: PlanItem) -> Bool {
+                guard !item.missing else { return false }
+                guard item.status.countsAsWork else { return self == .cancelled }
+                return self == (item.extra ? .extra : .planned)
+            }
+        }
+        static let monthPattern = "%04d-%02d", dayPattern = "%04d-%02d-%02d", timePattern = " %02d:%02d"
+
+        static func date(_ value: Date, month: Bool = false, time: Bool = false) -> String {
+            let cal = PlanPolicy.calendar
+            let year = cal.component(.year, from: value), number = cal.component(.month, from: value)
+            if month { return String(format: monthPattern, year, number) }
+            let day = String(format: dayPattern, year, number, cal.component(.day, from: value))
+            guard time else { return day }
+            return day + String(format: timePattern, cal.component(.hour, from: value), cal.component(.minute, from: value))
+        }
+
+        static func name(_ filter: PlanFilter) throws -> String {
+            switch filter.scope {
+            case .day: return "日报" + separator + date(filter.focus)
+            case .month: return "月报" + separator + date(filter.focus, month: true)
+            case .unscheduled: return "未排期清单" + separator + date(.now)
+            case .week, .review:
+                if filter.isDailyReview { return "单日复盘" + separator + date(filter.focus) }
+                let days = filter.dates
+                guard let first = days.first, let last = days.last else { throw stale }
+                let kind = filter.scope == .review ? "整周复盘" : "周报"
+                return kind + separator + date(first) + " 至 " + date(last)
+            }
+        }
+
+        static func summary(_ stats: PlanStats, scope: PlanScope) -> String {
+            var lines = [String]()
+            if scope == .review { lines.append("按最初计划日归档，状态以当前记录为准。\n") }
+            let progress = stats.total > .zero ? "计划内完成 \(stats.finished)/\(stats.total) 项" : "暂无计划内任务"
+            lines.append(progress + separator + "计划完成率 \(stats.rate)\n")
+            if stats.total > .zero {
+                lines.append("- 进行中 \(stats.running) 项 · 未开始 \(stats.waiting) 项")
+                lines.append("- 按时完成 \(stats.onTime) 项 · 晚完成 \(stats.late) 项 · 时间未知 \(stats.unknownTime) 项")
+            }
+            let extras = stats.unplanned > .zero ? "临时完成 \(stats.extras)/\(stats.unplanned) 项" : "暂无临时工作"
+            lines.append("- \(extras) · 改期 \(stats.postponed) 次")
+            if stats.cancelled > .zero { lines.append("- 已取消 \(stats.cancelled) 项，不计入完成率、临时工作和改期次数") }
+            if stats.missing > .zero { lines.append("- 来源未找到 \(stats.missing) 项，已从统计和明细中排除") }
+            return lines.joined(separator: newline) + newline
+        }
+
+        static func task(_ item: PlanItem, includeReasons: Bool) -> String {
+            var fields = ["- **\(item.status.label)**", ClippingMarkdown.literal(item.title)]
+            if let original = item.original,
+               item.planned.map({ PlanPolicy.calendar.isDate(original, inSameDayAs: $0) }) != true {
+                fields.append("原定 " + date(original))
+                fields.append(item.planned.map { "改至 " + date($0) } ?? "移回未排期")
+            }
+            if let due = item.due { fields.append("截止 " + date(due, time: true)) }
+            if item.status == .done {
+                fields.append(item.completed.map { "完成 " + date($0) } ?? "完成时间未知")
+            }
+            if includeReasons, let move = item.moves.last(where: { $0.from != nil }) {
+                fields.append("最近改期原因 " + ClippingMarkdown.literal(move.reason))
+            }
+            return fields.joined(separator: separator) + newline
+        }
+    }
+
+    /// Bound intermediate allocations as well as the final Markdown document.
+    struct Writer {
+        private var text = ""
+        private var count = 0
+        private let overflow: Problem
+
+        init(overflow: Problem = Format.large) {
+            self.overflow = overflow
+        }
+
+        mutating func append(_ value: String) throws {
+            count += value.count
+            guard count <= Policy.maxNote, text.utf8.count + value.utf8.count <= Policy.maxRecord else {
+                throw overflow
+            }
+            text.append(value)
+        }
+
+        func finish(title: String) throws -> PlanReport {
+            try Task.checkCancellation()
+            try PlanPolicy.check(title, "报告标题", limit: Policy.maxName)
+            let body = text.clean
+            let markdown = Format.heading + title + Format.paragraph + body
+            guard markdown.count <= Policy.maxNote, markdown.utf8.count <= Policy.maxRecord else { throw overflow }
+            try MarkdownPolicy.validate(markdown)
+            return PlanReport(title: title, body: body, markdown: markdown)
+        }
+
+        mutating func header(page: PlanProjection, filter: PlanFilter, group: PlanGroup) throws {
+            try append((filter.source?.label ?? Format.scope) + Format.separator)
+            if page.selected.isEmpty {
+                try append(Format.all + group.label)
+            } else {
+                try append(group.label + Format.space)
+                var seen = Set<String>()
+                for bucket in page.buckets where page.selected.contains(bucket.id) {
+                    try Task.checkCancellation()
+                    try PlanPolicy.check(bucket.path, group.label, limit: Format.maxPath)
+                    if !seen.isEmpty { try append(Format.union) }
+                    guard seen.insert(bucket.id).inserted else { throw Format.stale }
+                    try append(ClippingMarkdown.literal(bucket.path))
+                }
+                guard seen == page.selected else { throw Format.stale }
+            }
+            try append(Format.paragraph + Format.summary(page.stats, scope: filter.scope))
+        }
+
+        mutating func section(_ days: [PlanDay], kind: Format.Section, scheduled: Bool, includeReasons: Bool) throws {
+            var wroteHeading = false
+            var firstDay = true
+            for day in days {
+                var started = false
+                for item in day.items where kind.includes(item) {
+                    try Task.checkCancellation()
+                    if !wroteHeading {
+                        try append(kind.rawValue)
+                        wroteHeading = true
+                    }
+                    if !started && scheduled {
+                        if !firstDay { try append(Format.newline) }
+                        try append(Format.subheading + Format.date(day.date) + Format.paragraph)
+                        started = true
+                        firstDay = false
+                    }
+                    try append(Format.task(item, includeReasons: includeReasons))
+                }
+            }
+        }
+    }
+
+    static func make(page: PlanProjection, filter: PlanFilter, group: PlanGroup,
+                     includeReasons: Bool = false) throws -> PlanReport {
+        try Task.checkCancellation()
+        try PlanPolicy.validateDate(filter.focus)
+        guard page.includesCancelled == filter.includesCancelled,
+              page.rows.count <= PlanPolicy.maxItems, page.days.map(\.date) == filter.dates,
+              page.selected == filter.selected, page.days.lazy.flatMap(\.items).elementsEqual(page.rows)
+        else { throw Format.stale }
+        let span = filter.interval, scheduled = filter.scope != .unscheduled
+        var ids = Set<UUID>()
+        for day in page.days {
+            for item in day.items {
+                try Task.checkCancellation()
+                try item.validate()
+                guard item.status.countsAsWork || filter.includesCancelled,
+                      ids.insert(item.id).inserted, filter.source == nil || filter.source == item.origin else {
+                    throw Format.stale
+                }
+                let date = filter.scope == .review ? item.original ?? item.planned : item.planned
+                if let date {
+                    guard scheduled, date >= span.start, date < span.end,
+                          PlanPolicy.calendar.isDate(day.date, inSameDayAs: date) else { throw Format.stale }
+                } else if scheduled { throw Format.stale }
+            }
+        }
+        let stats = page.stats
+        guard stats == PlanStats(page.rows) else { throw Format.stale }
+        guard stats.hasReportRows else { throw Format.empty }
+        let title = try Format.name(filter)
+        var output = Writer()
+        try output.header(page: page, filter: filter, group: group)
+        for kind in Format.Section.allCases {
+            try output.section(page.days, kind: kind, scheduled: scheduled, includeReasons: includeReasons)
+        }
+        return try output.finish(title: title)
+    }
+}

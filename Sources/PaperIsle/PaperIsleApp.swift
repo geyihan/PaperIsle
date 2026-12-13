@@ -1,0 +1,581 @@
+import SwiftUI
+import IsleCore
+
+enum Workbench {
+    static let quickKey: KeyEquivalent = "p"
+    static let checklistKey: KeyEquivalent = "j"
+    static let boardKey: KeyEquivalent = "b"
+    static let modifiers: EventModifiers = [.shift, .command]
+    static let quickSymbol = "doc.text.magnifyingglass"
+    static let quickHelp = "快速打开文档、文件夹或知识库 ⇧⌘P"
+    static let checklistSymbol = "checklist"
+    static let checklistHelp = "查看所有文档中的任务 ⇧⌘J"
+    static let boardSymbol = "rectangle.split.3x1"
+    static let boardHelp = "按状态查看当前目录和所有子文件夹的文档 ⇧⌘B"
+}
+
+@main
+struct PaperIsleApp: App {
+    @StateObject private var model = Workspace()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
+    var body: some Scene {
+        Window(Policy.displayName, id: Policy.app) {
+            RootView(model: model)
+                .preferredColorScheme(model.appearance.tone.scheme)
+                .frame(minWidth: Desktop.minSize.width, minHeight: Desktop.minSize.height)
+                .task {
+                    delegate.workspace = model
+                    delegate.reopen = { [openWindow] in openWindow(id: Policy.app) }
+                    model.launch()
+                }
+                .onOpenURL { url in model.openURL(url) }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: Desktop.launchSize.width, height: Desktop.launchSize.height)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建笔记") { model.newDocument() }.keyboardShortcut("n")
+                Button("草稿箱…") { model.panel = .drafts(nil) }
+                    .keyboardShortcut("d", modifiers: [.command, .shift]).disabled(model.panel != nil || model.inProgress)
+                Button("模板中心…") { model.panel = .templates(nil) }
+                    .keyboardShortcut("n", modifiers: [.command, .option]).disabled(model.panel != nil || model.inProgress)
+                Button("导入资料…") { model.browseFiles() }.keyboardShortcut("o")
+                Button("导入普通文件夹…") { model.browseDirectory() }
+                    .keyboardShortcut("o", modifiers: [.command, .option])
+                Button("同步访达文件夹…") {
+                    if let shelf = model.scopedShelf { model.panel = .folderSync(shelf.library, model.currentFolderID) }
+                }.disabled(model.panel != nil || model.inProgress || model.scopedShelf?.mode.writable != true)
+                Button("新建文件夹…") { model.startFolder() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .disabled(model.panel != nil || model.scopedShelf?.mode.writable == false)
+                Divider()
+                Button("新建知识库…") { model.panel = .create }
+                Button("挂载知识库…") { model.mountExisting() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("知识库用量…") {
+                    if let shelf = model.scopedShelf { model.panel = .usage(shelf.library) }
+                }.disabled(model.panel != nil || model.scopedShelf == nil)
+                Button("导出知识库副本…") {
+                    if let library = model.active?.library { model.panel = .export(library) }
+                }.disabled(model.active == nil)
+                Button("回收站…") { model.panel = .recovery }
+                Button("新建智能文件夹…") { model.panel = .smart(SmartRule()) }
+                Button("跳转文件夹…") { model.panel = .jump }.keyboardShortcut("p")
+                    .disabled(model.panel != nil)
+            }
+            CommandGroup(after: .toolbar) {
+                Menu(PaperStyle.label) {
+                    Picker(PaperStyle.label, selection: $model.appearance.style) {
+                        ForEach(PaperStyle.allCases, id: \.self) { option in Text(option.title).tag(option) }
+                    }.pickerStyle(.inline)
+                    if model.appearance.style == .plain {
+                        Divider()
+                        Toggle(PaperStyle.outline, isOn: $model.appearance.outline)
+                    }
+                }
+                    .disabled(model.inProgress || model.panel != nil)
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") { model.panel = .settings }.keyboardShortcut(",")
+                    .disabled(model.panel != nil || model.inProgress)
+            }
+            CommandMenu("知识库") {
+                Button("快速打开…") { model.panel = .quickOpen }
+                    .keyboardShortcut(Workbench.quickKey, modifiers: Workbench.modifiers)
+                    .disabled(model.panel != nil || model.inProgress)
+                Button(PlanPolicy.groupLabel + "…") { model.showPlans() }
+                    .keyboardShortcut(KeyEquivalent(PlanPolicy.key), modifiers: Workbench.modifiers)
+                    .disabled(model.panel != nil || model.inProgress)
+                if model.omniEnabled {
+                    Button(OmniTodayUI.title) { model.showPlans(startToday: true) }
+                        .disabled(model.panel != nil || model.inProgress)
+                }
+                Button("任务清单…") { model.panel = .checklist(nil) }
+                    .keyboardShortcut(Workbench.checklistKey, modifiers: Workbench.modifiers)
+                    .disabled(model.panel != nil || model.inProgress)
+                Button("文档看板…") {
+                    if let shelf = model.scopedShelf { model.panel = .board(shelf, model.currentFolderID) }
+                }.keyboardShortcut(Workbench.boardKey, modifiers: Workbench.modifiers)
+                    .disabled(model.panel != nil || model.inProgress || model.scopedShelf == nil)
+                Divider()
+                if let shelf = model.scopedShelf, shelf.mode.writable {
+                    PublicationButton(model: model, shelf: shelf, folderID: model.currentFolderID)
+                }
+                Button("管理发布…") { model.panel = .publications }
+                    .disabled(model.panel != nil || model.inProgress)
+                Button("订阅更新…") { model.panel = .subscriptions }
+                    .disabled(model.panel != nil || model.inProgress)
+                Button(MCPPanel.menu) { model.panel = .mcp }
+                    .disabled(model.panel != nil || model.inProgress)
+                Divider()
+                Menu("管理标签") {
+                    ForEach(model.shelves) { shelf in
+                        Button(shelf.displayName) { model.panel = .tags(shelf) }
+                    }
+                }.disabled(model.panel != nil || model.inProgress || model.shelves.isEmpty)
+                Button("健康检查…") { if let shelf = model.active { model.panel = .health(shelf) } }
+                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
+                Button("重复资料…") { if let shelf = model.active { model.panel = .duplicates(shelf) } }
+                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
+                Divider()
+                Button(OCRLayout.menu) { model.panel = .recognition(model.recognitionScope) }
+                    .keyboardShortcut(OCRLayout.shortcut, modifiers: [.option, .command])
+                    .disabled(model.panel != nil || model.inProgress)
+                Button(BackupLayout.menu) { model.panel = .backup(model.scopedShelf ?? model.writable.first) }
+                    .keyboardShortcut(BackupLayout.key, modifiers: [.option, .command])
+                    .disabled(model.panel != nil || model.inProgress)
+                Button("校验当前库文件…") { if let shelf = model.active { model.panel = .audit(shelf) } }
+                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
+                Button("选择知识库文件夹校验…") {
+                    if let url = FilePanels.directory("选择纸屿知识库，校验不会写入或挂载。", action: "校验") {
+                        model.panel = .auditFolder(url, nil)
+                    }
+                }.disabled(model.panel != nil || model.inProgress)
+            }
+            CommandMenu("阅读") {
+                Button("知识库目录") { model.showDirectory() }.keyboardShortcut("1").disabled(model.panel != nil)
+                Button("打开阅读") { if let key = model.readingDestination { model.choose(key) } }
+                    .keyboardShortcut("2").disabled(model.readingDestination == nil || model.busySearching || model.panel != nil)
+                Divider()
+                Button("摘录所选文字…") { model.captureSelection.send() }
+                    .keyboardShortcut("h", modifiers: [.shift, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                if model.omniEnabled {
+                    Button(TaskLinkPolicy.menu) {
+                        if let entry = model.selected { model.showTaskLinks(entry) }
+                    }.disabled(model.browsing || model.selected == nil || model.panel != nil || model.inProgress)
+                }
+                Button("我的摘录…") { model.panel = .clippings(nil) }
+                    .keyboardShortcut("l", modifiers: [.shift, .command]).disabled(model.panel != nil)
+                Divider()
+                Button("搜索当前范围") { model.beginSearch() }.keyboardShortcut("k").disabled(model.panel != nil)
+                Button("搜索全部知识库") { model.beginSearch(global: true) }
+                    .keyboardShortcut("k", modifiers: [.shift, .command]).disabled(model.panel != nil)
+                Button("高级搜索…") { model.panel = .advancedSearch }
+                    .keyboardShortcut("f", modifiers: [.option, .command]).disabled(model.panel != nil)
+                Button("保存当前搜索…") { model.panel = .saveSearch }
+                    .disabled(!model.hasConditions || model.busySearching || model.queryIssue != nil || model.panel != nil)
+                Button("最近访问") { model.showRecent() }.keyboardShortcut("3").disabled(model.panel != nil)
+                Button("刷新知识库") { model.refresh() }.keyboardShortcut("r")
+                Button("文内查找") { model.readingActions.send(.find) }.keyboardShortcut("f")
+                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Button("查找下一处") { model.readingActions.send(.next) }.keyboardShortcut("g")
+                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Button("查找上一处") { model.readingActions.send(.previous) }
+                    .keyboardShortcut("g", modifiers: [.shift, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Button("目录与原文") { model.readingActions.send(.outline) }
+                    .keyboardShortcut("t", modifiers: [.option, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Button("回到开头") { model.readingActions.send(.start) }
+                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Divider()
+                Button("上一篇") { model.chooseOffset(-1) }.keyboardShortcut(.upArrow, modifiers: .command)
+                    .disabled(model.browsing || model.panel != nil || model.busySearching)
+                Button("下一篇") { model.chooseOffset(1) }.keyboardShortcut(.downArrow, modifiers: .command)
+                    .disabled(model.browsing || model.panel != nil || model.busySearching)
+                Button(model.focus ? "退出专注阅读" : "专注阅读") { model.preferFocus(!model.focus) }
+                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                Button("编辑当前文档") { if let entry = model.selected { model.edit(entry) } }
+                    .keyboardShortcut("e").disabled(model.browsing || model.selected?.mode.writable != true || model.panel != nil)
+                Button("版本历史…") { if let entry = model.selected { model.panel = .history(entry) } }
+                    .disabled(model.browsing || model.selected?.mode == .example || model.selected == nil || model.panel != nil)
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var workspace: Workspace?
+    var reopen: (() -> Void)?
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    @objc private func didWake(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.workspace?.updateOmniRefresh() }
+    }
+    func applicationDidBecomeActive(_ notification: Notification) { workspace?.updateOmniRefresh() }
+    func applicationDidResignActive(_ notification: Notification) { workspace?.updateOmniRefresh() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag, workspace?.extensions.background == true, let reopen else { return true }
+        reopen()
+        return false
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        workspace?.extensions.background != true
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        workspace?.omniRefresh.stop()
+        workspace?.finishReading()
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = workspace else { return .terminateNow }
+        if model.inProgress || model.omniWrites.busy { NSSound.beep(); return .terminateCancel }
+        switch model.panel {
+        case .taskLinks where model.taskTransfer.busy: NSSound.beep(); return .terminateCancel
+        case .clippings where !model.writingClipping: return .terminateNow
+        case .templates where !model.editingTemplate: return .terminateNow
+        case .edit, .continueDraft:
+            guard let session = model.editorSession else { return .terminateCancel }
+            return session.requestTermination(sender)
+        case .taskLinks where !model.taskTransfer.editing: return .terminateNow
+        case .planner where !model.editingPlan: return .terminateNow
+        case .summary, .capture, .clippings, .templates, .taskLinks, .planner:
+            let prompt = NSAlert()
+            prompt.messageText = "文档仍在编辑中"
+            prompt.informativeText = "退出会丢失尚未保存的内容。"
+            prompt.addButton(withTitle: "继续编辑")
+            prompt.addButton(withTitle: "放弃并退出")
+            return prompt.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        default: return .terminateNow
+        }
+    }
+}
+
+extension Workspace {
+    func browseFiles() {
+        let urls = FilePanels.documents(oneTopic: false)
+        if !urls.isEmpty { receive(urls) }
+    }
+    func browseDirectory() {
+        guard let folder = FilePanels.directory("选择普通资料文件夹。纸屿会先列出将导入的文件。", action: "预览导入") else { return }
+        receive([folder])
+    }
+}
+
+struct RootView: View {
+    @ObservedObject var model: Workspace
+    @UIState private var targeted = false
+    @Environment(\.accessibilityReduceTransparency) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var plain: Bool { model.appearance.style == .plain }
+
+    private var material: MistMaterial {
+        MistMaterial.resolve(enabled: !plain && model.appearance.glass, reduced: reduced,
+                             increasedContrast: contrast == .increased)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar(model: model)
+            if !model.focus && !plain {
+                Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
+            }
+            HStack(spacing: 0) {
+                if !model.focus {
+                    Sidebar(model: model).frame(width: plain ? PaperLayout.sideWidth : Desktop.sidebarWidth)
+                    if !plain { Rectangle().fill(Ink.edge).frame(width: MistLayout.separator) }
+                    if !model.browsing {
+                        DocumentList(model: model).frame(width: Desktop.listWidth)
+                        Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+                    }
+                }
+                Group {
+                    if model.browsing {
+                        if model.showingRecent { RecentDocuments(model: model) }
+                        else { LibraryBrowser(model: model) }
+                    } else if let entry = model.selected {
+                        Reader(model: model, entry: entry).id(ReadingRevision(entry))
+                    } else if model.inProgress || model.busySearching {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        empty
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(model.focus ? Ink.paper : Ink.sheet)
+            }
+        }
+        .background(plain ? Ink.sheet : Ink.chrome)
+        .ignoresSafeArea(.container, edges: .top)
+        .foregroundStyle(Ink.primary).paperTint()
+        .overlay(alignment: .bottom) {
+            if let status = model.status {
+                Text(status).font(.callout).padding(.horizontal, 14).padding(.vertical, 7)
+                    .mistCapsule().padding(.bottom)
+            }
+        }
+        .environment(\.mistMaterial, material)
+        .overlay { if targeted { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.accent, lineWidth: 2) } }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard model.panel == nil, !urls.isEmpty, urls.allSatisfy({ $0.isFileURL }) else { return false }
+            model.receive(urls)
+            return true
+        } isTargeted: { targeted = $0 }
+        .sheet(item: $model.panel) { panel in
+            sheet(panel).paperPanel(model.appearance.style).environmentObject(model)
+                .preferredColorScheme(model.appearance.tone.scheme)
+        }
+        .confirmationDialog("从知识库移除文档？", isPresented: Binding(get: { model.removal != nil },
+                            set: { if !$0 { model.removal = nil } }), titleVisibility: .visible, presenting: model.removal) { item in
+            Button("移除文档", role: .destructive) {
+                Task { do { try await model.removeDocument(item) } catch { model.report(error) } }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("「\(item.doc.title)」及其独占的原件副本将移出当前库。本机会在回收站保留副本，导入前的原文件保持不变。")
+        }
+        .alert("纸屿", isPresented: Binding(get: { model.errorMessage != nil && model.panel == nil },
+                                          set: { if !$0 { model.errorMessage = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(model.errorMessage ?? "") }
+        .environment(\.paperStyle, model.appearance.style)
+    }
+
+    @ViewBuilder private func sheet(_ panel: Panel) -> some View {
+        switch panel {
+        case let .edit(library, document, files): EditorSheet(library: library, document: document, files: files)
+        case let .continueDraft(library, original, record, copy):
+            EditorSheet(library: library, document: original, files: [], recovered: record, asCopy: copy)
+        case .drafts(let preferred): DraftCenter(model: model, preferred: preferred)
+        case .tags(let shelf): TagCenter(model: model, shelf: shelf)
+        case .quickOpen: QuickOpenSheet(model: model)
+        case .planner(let seed, let today): PlanCenter(model: model, seed: seed, startToday: today)
+        case .checklist(let key): ChecklistCenter(model: model, startingAt: key)
+        case let .board(shelf, folder): BoardSheet(model: model, shelf: shelf, folderID: folder)
+        case .templates(let source): TemplateCenter(model: model, source: source)
+        case .health(let shelf): LibraryHealthSheet(model: model, shelf: shelf)
+        case .duplicates(let shelf): DuplicateSheet(model: model, shelf: shelf)
+        case .audit(let shelf): AuditSheet(root: shelf.library.root, expectedID: shelf.id, revision: shelf.library.revision)
+        case let .auditFolder(root, id): AuditSheet(root: root, expectedID: id, revision: nil)
+        case .settings: Preferences()
+        case .mcp: MCPPanel(model: model)
+        case .advancedSearch: SearchSheet(model: model)
+        case .saveSearch: SaveSearchSheet(model: model)
+        case .recovery: RecoverySheet()
+        case .backup(let shelf): BackupSheet(model: model, shelf: shelf)
+        case .recognition(let scope): OCRSheet(model: model, scope: scope)
+        case let .folderInfo(library, folder): FolderProfileSheet(library: library, folder: folder)
+        case let .trashFolder(library, folder): TrashFolderSheet(library: library, folder: folder)
+        case .jump: FolderJump()
+        case .smart(let rule): SmartFolderSheet(rule)
+        case .shortcut(let entry): ShortcutSheet(entry: entry)
+        case .relations(let entry): DocumentRelations(entry: entry)
+        case .subscription(let shelf): SubscriptionSheet(shelf: shelf)
+        case .subscriptions: SubscriptionCenter(model: model)
+        case .publications: PublicationsCenter(model: model)
+        case let .publication(shelf, folder): PublicationSheet(model: model, shelf: shelf, folderID: folder)
+        case .history(let entry): DocumentHistorySheet(entry: entry)
+        case let .folderSync(library, folderID): FolderSyncSheet(library: library, folderID: folderID)
+        case .usage(let library): LibraryUsageSheet(library: library)
+        case let .taskLinks(entry, anchor):
+            if model.omniEnabled { TaskLinkSheet(model: model, entry: entry, anchor: anchor) }
+        case .capture(let item): ClippingEditor(item: item, store: model.clippings)
+        case .clippings(let key): ClippingNotebook(store: model.clippings, current: model.current, filter: key)
+        case .create: FolderSheet(library: nil)
+        case let .selection(library, ids, label): FolderSheet(library: library, selectedIDs: ids, selectionName: label)
+        case let .branch(library, folder):
+            FolderSheet(library: library, selectedIDs: library.documentIDs(in: folder.id),
+                        selectionName: folder.name, branchID: folder.id)
+        case let .organize(library, action): OrganizationSheet(library: library, action: action)
+        case let .importPreview(urls): ImportPreview(urls: urls)
+        case .export(let library, let selected): FolderSheet(library: library, selected: selected)
+        case let .source(entry, source, query): SourceSheet(entry: entry, source: source, query: query)
+        case .summary(let entry): SummarySheet(entry: entry)
+        }
+    }
+    @ViewBuilder private var empty: some View {
+        if !model.query.isEmpty {
+            BlankState(symbol: "magnifyingglass", title: "没有匹配的文档", detail: "当前范围为「\(model.scopeTitle)」。")
+        } else if model.scope == .saved {
+            BlankState(symbol: "bookmark", title: "还没有收藏", detail: "文档右上角的书签会保存在本机。")
+        } else if model.active?.mode.writable == false {
+            BlankState(symbol: "folder", title: "此库暂无文档", detail: "当前为只读模式，刷新可获取文件夹中的更新。")
+        } else {
+            VStack(spacing: 4) {
+                BlankState(symbol: "doc.on.doc", title: "从第一份资料开始", detail: AttachmentFormat.supported)
+                HStack {
+                    Button("导入资料…") { model.browseFiles() }
+                    Button("新建笔记") { model.newDocument() }.themedPrimary()
+                }
+            }
+        }
+    }
+}
+
+private struct TopBar: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.mistMaterial) private var material
+    @Environment(\.paperStyle) private var style
+    private var plain: Bool { style == .plain }
+
+    var body: some View {
+        HStack(spacing: MistLayout.interval) {
+            if model.focus, let entry = model.selected {
+                let back = Button { model.showDirectory() } label: {
+                    Label("目录", systemImage: "sidebar.left")
+                        .padding(.horizontal, MistLayout.buttonInset)
+                        .frame(height: MistLayout.menuWidth).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(MistLayout.back)
+                    .fixedSize()
+                if plain { back.foregroundStyle(Ink.accent) } else { back.mistTools() }
+                brand
+                Image(systemName: "chevron.right").font(.caption2)
+                FocusSwitcher(model: model, entry: entry)
+            } else {
+                brand
+                Divider().frame(height: MistLayout.typeSize)
+                if model.browsing {
+                    BrowserPath(model: model)
+                } else if let entry = model.selected {
+                    IconButton("chevron.left", MistLayout.back) { model.showDirectory() }
+                    Image(systemName: "books.vertical")
+                    Text(model.active?.displayName ?? entry.library.name).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.caption2)
+                    Text(entry.doc.folderID.map { model.indexes[entry.library.id]?.byID[$0]?.name ?? "文件夹" }
+                         ?? (entry.doc.sources.isEmpty ? "笔记" : "专题")).lineLimit(1)
+                } else { Text(model.scopeTitle).lineLimit(1) }
+            }
+            Spacer(minLength: MistLayout.gap)
+            if model.inProgress { ProgressView().controlSize(.small) }
+            if model.browsing {
+                if plain {
+                    BrowserCommands(model: model).frame(height: PaperLayout.commandHeight)
+                } else {
+                    BrowserCommands(model: model).padding(.horizontal, MistLayout.interval)
+                        .frame(height: MistLayout.menuWidth).mistTools()
+                }
+            } else if let entry = model.selected {
+                ReaderTools(model: model, entry: entry)
+            }
+        }
+        .padding(.leading, MistLayout.lightsClearance).padding(.trailing, MistLayout.toolbarInset)
+        .font(.system(size: MistLayout.toolbarFont)).foregroundStyle(Ink.primary)
+        .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.controlHeight : Desktop.toolbarHeight))
+        .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.barHeight : Desktop.toolbarHeight), alignment: .top)
+        .background {
+            if plain { Ink.sheet }
+            else if model.focus {
+                Ink.paper.overlay(alignment: .top) {
+                    if material != .solid {
+                        // Fade the ridge inside the header. No moving artwork behind scrolled text.
+                        MistCoast().frame(height: MistLayout.coastHeight)
+                            .frame(height: MistLayout.barHeight, alignment: .top)
+                            .mask(LinearGradient(colors: [.black, .clear],
+                                startPoint: UnitPoint(x: UnitPoint.center.x, y: MistLayout.fadeStart),
+                                endPoint: .bottom))
+                    }
+                }
+            } else { Ink.chrome }
+        }
+    }
+
+    private var brand: some View {
+        Text(Policy.displayName).font(plain ? PaperLayout.brand : .system(size: MistLayout.brandSize, weight: .semibold))
+            .tracking(MistLayout.brandTracking).fixedSize()
+    }
+}
+
+private struct ReaderTools: View {
+    @ObservedObject var model: Workspace
+    let entry: Entry
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.paperStyle) private var style
+    private var plain: Bool { style == .plain }
+
+    var body: some View {
+        if plain {
+            HStack(spacing: MistLayout.gap) {
+                navigation
+                Divider().frame(height: MistLayout.typeSize)
+                tools
+            }.fixedSize()
+        } else {
+            navigation.fixedSize().mistTools()
+            tools.fixedSize().mistTools()
+        }
+    }
+
+    private var navigation: some View {
+        HStack(spacing: MistLayout.compact) {
+            if model.focus {
+                IconButton("chevron.left", "上一篇") { model.chooseOffset(-1) }
+                IconButton("chevron.right", "下一篇") { model.chooseOffset(1) }
+            }
+            IconButton("list.bullet.indent", "目录与原文 ⌥⌘T") { model.readingActions.send(.outline) }
+            IconButton("magnifyingglass", "文内查找 ⌘F") { model.readingActions.send(.find) }
+            if !model.focus && !plain {
+                IconButton("link", "属性与双向链接") { model.panel = .relations(entry) }
+                IconButton(Workbench.checklistSymbol, "查看本文任务") { model.panel = .checklist(entry.id) }
+                    .disabled(model.inProgress)
+                IconButton("highlighter", "查看本文摘录") { model.panel = .clippings(entry.id) }
+            }
+        }
+    }
+
+    private var tools: some View {
+        HStack(spacing: MistLayout.compact) {
+            if entry.mode.writable { IconButton("pencil", "编辑文档 ⌘E") { model.edit(entry) } }
+            let saved = model.local.favorites.contains(entry.id)
+            IconButton(saved ? "bookmark.fill" : "bookmark", saved ? "取消收藏" : "收藏文档", active: saved) {
+                model.toggleStar(entry.id)
+            }
+            typography.disabled(model.inProgress || model.panel != nil)
+            if !plain {
+                let dark = scheme == .dark
+                IconButton(dark ? MistLayout.sunlight : MistLayout.moon, dark ? MistLayout.toLight : MistLayout.toDark) {
+                    model.appearance.tone = dark ? .light : .dark
+                }.disabled(model.inProgress || model.panel != nil)
+            }
+            IconButton(model.focus ? "rectangle.split.3x1" : "rectangle.center.inset.filled",
+                       model.focus ? "三栏浏览 ⇧⌘F" : "专注阅读 ⇧⌘F", active: model.focus) { model.preferFocus(!model.focus) }
+            operations
+        }
+    }
+
+    private var typography: some View {
+        Menu {
+            Toggle("宋体阅读", isOn: $model.serif)
+            Picker("字号", selection: Binding(get: { model.local.size }, set: { value in model.update { $0.size = value } })) {
+                ForEach(ReadingSize.allCases, id: \.self) { value in Text("\(value.rawValue) pt").tag(value) }
+            }
+            Divider()
+            Picker(MistLayout.title, selection: $model.appearance.tone) {
+                ForEach(MistAppearance.Tone.allCases, id: \.self) { tone in Text(tone.title).tag(tone) }
+            }
+            PaperStyleOptions(model: model)
+            if !plain { Toggle(MistLayout.glass, isOn: $model.appearance.glass) }
+        } label: {
+            Text("Aa").font(.system(size: MistLayout.typeSize, design: .serif)).frame(width: MistLayout.menuWidth)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("阅读排版与外观")
+            .accessibilityLabel("阅读排版与外观")
+    }
+
+    private var operations: some View {
+        Menu {
+            if model.focus || plain {
+                Button("属性与双向链接…") { model.panel = .relations(entry) }
+                Button("查看本文任务…") { model.panel = .checklist(entry.id) }.disabled(model.inProgress)
+                Button("查看本文摘录…") { model.panel = .clippings(entry.id) }
+                Divider()
+            }
+            Button(PlanPolicy.planSelection) { model.planDocument(entry) }.disabled(model.inProgress)
+            if model.omniEnabled { Button(TaskLinkPolicy.menu) { model.showTaskLinks(entry) }.disabled(model.inProgress) }
+            if entry.doc.sources.contains(where: \.supportsRecognition) {
+                Button(OCRLayout.menu) { model.panel = .recognition(.document(entry.id)) }
+            }
+            DocumentPinButton(model: model, key: entry.id)
+            Button("存为模板…") { model.panel = .templates(entry) }
+            Button("复制文档链接") {
+                FilePanels.copy(entry.id.link)
+                model.notify("已复制纸屿回链")
+            }
+            Button("复制正文") { FilePanels.copy(entry.doc.body); model.notify("已复制正文") }.disabled(entry.doc.body.isEmpty)
+            if entry.mode != .example { Button("版本历史…") { model.panel = .history(entry) } }
+            if entry.mode.writable { Button("用 Codex 整理摘要…") { model.panel = .summary(entry) } }
+            Divider()
+            Button("分享文档或知识库…") { model.panel = .export(entry.library, selected: entry.doc.id) }
+            Button("在访达中显示知识库") { NSWorkspace.shared.activateFileViewerSelecting([entry.library.root]) }
+            Button("设置…") { model.panel = .settings }
+            if entry.mode.writable {
+                Divider()
+                Button("移除文档…", role: .destructive) { model.removal = entry }
+            }
+        } label: { Image(systemName: "ellipsis.circle").frame(width: MistLayout.menuWidth) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("文档操作").accessibilityLabel("文档操作")
+    }
+}

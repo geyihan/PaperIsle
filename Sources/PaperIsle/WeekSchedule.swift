@@ -1,0 +1,194 @@
+import CoreTransferable
+import Foundation
+import IsleCore
+import UniformTypeIdentifiers
+
+/// Only open tasks from these two calendar weeks are eligible. The same index
+/// validates the preview and the store's final transaction.
+struct WeekSchedule: Sendable {
+    struct Row: Identifiable, Sendable {
+        let id: UUID
+        let title: String
+        let day: Date
+        let origin: PlanOrigin
+        let status: PlanStatus
+        let extra: Bool
+        let locked: Bool
+    }
+
+    struct Preview {
+        var waiting = [Row]()
+        var selectable = Set<UUID>()
+        var byDay = [Date: [Row]]()
+        var changed = [Row]()
+    }
+
+    private enum Rules {
+        static let invalidWeek = Problem("周起点无效，或下周已超出可排期范围。")
+        static let invalidTarget = Problem("只能改到下周的有效日期。")
+        static let empty = Problem("还没有安排需要改期的任务。")
+        static let unchanged = Problem("目标日期与现有计划日相同。")
+        static let otherSelection = Problem("还有选中任务未安排。请选择日期或清除选择。")
+    }
+
+    let start: Date
+    let days: [Date]
+    private let rows: [Row]
+    private let byID: [UUID: Row]
+    private let next: Date
+
+    init(items: [PlanItem], start: Date) throws {
+        let calendar = PlanPolicy.calendar
+        try PlanPolicy.validateDate(start)
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard let interval = calendar.dateInterval(of: .weekOfYear, for: start), interval.start == start,
+              let following = calendar.dateInterval(of: .weekOfYear, for: interval.end) else {
+            throw Rules.invalidWeek
+        }
+        let dates = try (0..<PlanPolicy.weekDays).map { offset -> Date in
+            guard let value = calendar.date(byAdding: .day, value: offset, to: following.start) else {
+                throw Rules.invalidWeek
+            }
+            let date = calendar.startOfDay(for: value)
+            try PlanPolicy.validateDate(date)
+            guard date < following.end else { throw Rules.invalidWeek }
+            return date
+        }
+        guard Set(dates).count == PlanPolicy.weekDays else { throw Rules.invalidWeek }
+
+        var seen = Set<UUID>(), rows = [Row](), byID = [UUID: Row]()
+        for item in items {
+            try Task.checkCancellation()
+            guard seen.insert(item.id).inserted else { throw PlanArchivePolicy.stale }
+            guard let planned = item.planned else { continue }
+            try PlanPolicy.validateDate(planned)
+            guard planned >= start, planned < following.end, !item.missing,
+                  item.status == .todo || item.status == .doing else { continue }
+            try item.validate()
+            let row = Row(id: item.id, title: item.title, day: calendar.startOfDay(for: planned),
+                          origin: item.origin, status: item.status, extra: item.extra,
+                          locked: item.moves.count >= PlanPolicy.maxMoves)
+            rows.append(row)
+            byID[item.id] = row
+        }
+        self.start = start
+        self.next = following.start
+        self.days = dates
+        self.rows = rows.sorted { $0.day < $1.day }
+        self.byID = byID
+    }
+
+    static func checkReason(_ value: String) throws {
+        guard value.utf8.count <= PlanPolicy.maxReason * MemoryLayout<Unicode.Scalar>.size,
+              value.count <= PlanPolicy.maxReason,
+              value.rangeOfCharacter(from: PlanPolicy.singleLine) == nil else { throw PlanArchivePolicy.reason }
+    }
+
+    private func movable(_ id: UUID) throws -> Row {
+        guard let row = byID[id] else { throw PlanArchivePolicy.stale }
+        guard !row.locked else { throw PlanArchivePolicy.historyFull }
+        return row
+    }
+
+    private func checkChanges(_ changes: [UUID: Date]) throws {
+        guard changes.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        for (id, target) in changes {
+            try Task.checkCancellation()
+            let row = try movable(id)
+            guard days.contains(target) else { throw Rules.invalidTarget }
+            guard target != row.day else { throw Rules.unchanged }
+        }
+    }
+
+    /// Returns the single-line reason used for every move. Check the original
+    /// text before trimming so pasted line breaks cannot be silently accepted.
+    func validate(changes: [UUID: Date], reason: String) throws -> String {
+        guard !changes.isEmpty else { throw Rules.empty }
+        try Self.checkReason(reason)
+        let cleaned = reason.clean
+        guard !cleaned.isEmpty else { throw PlanArchivePolicy.reason }
+        try checkChanges(changes)
+        return cleaned
+    }
+
+    func preview(_ draft: WeekScheduleDraft) throws -> Preview {
+        try checkChanges(draft.changes)
+        var result = Preview()
+        for row in rows {
+            let date = draft.changes[row.id] ?? row.day
+            if date < next {
+                result.waiting.append(row)
+                if !row.locked { result.selectable.insert(row.id) }
+            } else {
+                result.byDay[date, default: []].append(row)
+            }
+        }
+        guard draft.selected.isSubset(of: result.selectable) else { throw PlanArchivePolicy.stale }
+        for day in days {
+            result.changed.append(contentsOf: (result.byDay[day] ?? []).filter { draft.changes[$0.id] != nil })
+        }
+        return result
+    }
+
+    /// If a staged task is dragged back to its original day, drop the change.
+    func assigning(_ ids: Set<UUID>, to day: Date, draft: WeekScheduleDraft) throws -> WeekScheduleDraft {
+        guard days.contains(day) else { throw Rules.invalidTarget }
+        guard !ids.isEmpty, ids.count <= PlanPolicy.maxItems else { throw Rules.empty }
+        var updated = draft
+        for id in ids {
+            let row = try movable(id)
+            updated.changes[id] = row.day == day ? nil : day
+        }
+        updated.selected.subtract(ids)
+        return updated
+    }
+
+    func drop(_ payloads: [WeekScheduleTransfer], session: UUID, on day: Date,
+              draft: WeekScheduleDraft) throws -> WeekScheduleDraft {
+        guard payloads.count == WeekScheduleTransfer.single, let payload = payloads.first,
+              payload.session == session else { throw PlanArchivePolicy.stale }
+        let row = try movable(payload.task)
+        guard (draft.changes[row.id] ?? row.day) == payload.from else { throw PlanArchivePolicy.stale }
+        let ids: Set<UUID> = draft.selected.contains(row.id) ? draft.selected : [row.id]
+        return try assigning(ids, to: day, draft: draft)
+    }
+
+    func apply(_ draft: inout WeekScheduleDraft, commit: ([UUID: Date], String) throws -> Void) throws {
+        guard draft.selected.isEmpty else { throw Rules.otherSelection }
+        guard !draft.reasonRejected else { throw PlanArchivePolicy.reason }
+        let reason = try validate(changes: draft.changes, reason: draft.reason)
+        try commit(draft.changes, reason)
+        draft = WeekScheduleDraft()
+    }
+}
+
+struct WeekScheduleDraft: Equatable, Sendable {
+    var selected = Set<UUID>()
+    var changes = [UUID: Date]()
+    var reason = ""
+    var reasonRejected = false
+    func contains(_ id: UUID) -> Bool { selected.contains(id) || changes[id] != nil }
+    var dirty: Bool { !selected.isEmpty || !changes.isEmpty || !reason.isEmpty || reasonRejected }
+    var canApply: Bool { !changes.isEmpty && selected.isEmpty && !reasonRejected && !reason.clean.isEmpty }
+
+    // Keep rejected input separate from recoverable drag and write errors.
+    mutating func editReason(_ value: String) {
+        do {
+            try WeekSchedule.checkReason(value)
+            reason = value
+            reasonRejected = false
+        } catch { reasonRejected = true }
+    }
+}
+
+/// No task contents or personal paths are placed on the dragging pasteboard.
+struct WeekScheduleTransfer: Codable, Transferable {
+    private static let type = UTType(exportedAs: "local.paperisle.mac.plan-schedule", conformingTo: .data)
+    static let single = 1
+    let session: UUID
+    let task: UUID
+    let from: Date
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: type).visibility(.ownProcess)
+    }
+}

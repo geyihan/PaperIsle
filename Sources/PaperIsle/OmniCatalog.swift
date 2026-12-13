@@ -1,0 +1,225 @@
+import Foundation
+import IsleCore
+
+/// A single read returns both the directory (including empty nodes) and its tasks.
+/// IDs belong to their own namespaces. Names and paths are display data only.
+struct OmniSnapshot: Sendable {
+    let items: [OmniPlanRecord]
+    let catalog: OmniCatalog
+}
+
+struct OmniCatalog: Codable, Equatable, Sendable {
+    struct Folder: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        let name: String
+        let parentID: String?
+    }
+
+    struct Project: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        let name: String
+        let folderID: String?
+    }
+
+    /// Preserve the exact Omni Automation revision, including sub-second changes.
+    /// A null revision is distinct from a missing field in a partial snapshot.
+    struct CompletionState: Codable, Equatable, Sendable {
+        private enum CodingKeys: CodingKey { case repeating, past, modified, recurrence }
+        private static let millisecondsPerSecond: TimeInterval = 1_000
+        let repeating: Bool
+        let past: Bool
+        let modified: Int64?
+        /// A repeating task without a supported rule is still a series.
+        /// Its original rule stays in OmniFocus and cannot be edited here.
+        let recurrence: OmniRepeatRule?
+
+        init(repeating: Bool, past: Bool, modified: Int64?, recurrence: OmniRepeatRule? = nil) {
+            self.repeating = repeating
+            self.past = past
+            self.modified = modified
+            self.recurrence = recurrence
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            repeating = try fields.decode(Bool.self, forKey: .repeating)
+            past = try fields.decode(Bool.self, forKey: .past)
+            modified = try fields.decode(Int64?.self, forKey: .modified)
+            if fields.contains(.recurrence), try !fields.decodeNil(forKey: .recurrence) {
+                guard repeating else { throw PlanArchivePolicy.invalidSync }
+                // Preserve the row on unsupported or malformed rule details.
+                // Never keep unvalidated rule strings in the local archive.
+                recurrence = try? fields.decode(OmniRepeatRule.self, forKey: .recurrence)
+            } else {
+                recurrence = nil
+            }
+            try validate()
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(repeating, forKey: .repeating)
+            try fields.encode(past, forKey: .past)
+            try fields.encode(modified, forKey: .modified)
+            try fields.encode(recurrence, forKey: .recurrence)
+        }
+
+        func validate() throws {
+            if let recurrence {
+                guard repeating else { throw PlanArchivePolicy.invalidSync }
+                try recurrence.validate()
+            }
+            try Self.validateRevision(modified)
+        }
+
+        static func validateRevision(_ modified: Int64?) throws {
+            guard let modified else { return }
+            guard modified >= .zero else { throw PlanArchivePolicy.invalidSync }
+            try PlanPolicy.validateDate(Date(timeIntervalSince1970: TimeInterval(modified) / Self.millisecondsPerSecond))
+        }
+    }
+
+    let folders: [Folder]
+    let projects: [Project]
+    /// Source order also determines sibling order. Project root tasks are excluded.
+    let taskIDs: [String]
+    let parents: [String: String]
+    // Pre-writeback v3 archives lack all three. An empty collection means the
+    // property was read successfully and no matching values exist.
+    var tags: [PlanFacet]? = nil
+    var plannedDates: [String: Date]? = nil
+    /// These titles were normalized for display. Never edit them using the
+    /// display text as an optimistic concurrency token for the original name.
+    var displayOnly: Set<String>? = nil
+    /// Legacy catalogs omit these fields. A new catalog covers every live task.
+    var completionStates: [String: CompletionState]? = nil
+
+    static let maxFolders = PlanPolicy.maxRemote
+    static let maxProjects = PlanPolicy.maxRemote
+    static let maxTags = PlanPolicy.maxRemote
+    static let unnamedTask = "未命名任务"
+
+    private typealias TaskInfo = (id: String, project: PlanFacet?, tags: [PlanFacet], planned: Date?)
+
+    /// Live sync rows and the on-disk plan cache must describe the same graph.
+    /// Previously removed tasks retained for review are outside the live directory.
+    func validate(items: [PlanItem]) throws {
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        try validate(tasks: items.compactMap { item in
+            guard item.origin == .omniFocus, !item.missing else { return nil }
+            guard let id = item.remoteID else { throw PlanArchivePolicy.invalidSync }
+            return (id, item.project, item.tags, item.remotePlan)
+        }, exactDates: false)
+    }
+
+    func validate(records: [OmniPlanRecord]) throws {
+        guard records.count <= PlanPolicy.maxRemote else { throw PlanArchivePolicy.invalidSync }
+        try validate(tasks: records.map { ($0.id, $0.project, $0.tags, $0.planned) }, exactDates: true)
+    }
+
+    /// Build choices directly from the catalog, including projects without
+    /// tasks. A display path can be shared by two distinct project IDs.
+    func projectFacets() throws -> [PlanFacet] {
+        let invalid = PlanArchivePolicy.invalidSync
+        guard folders.count <= Self.maxFolders, projects.count <= Self.maxProjects else { throw invalid }
+
+        var folderIndex = [String: Folder]()
+        for folder in folders {
+            guard TaskLinkPolicy.validID(folder.id),
+                  folderIndex.updateValue(folder, forKey: folder.id) == nil else { throw invalid }
+            try PlanPolicy.check(folder.name, "文件夹名称", limit: PlanPolicy.maxFacet)
+        }
+        // Walk bounded chains even for folders with no children to reject cycles
+        // and orphaned subtrees before handing the graph to a recursive view.
+        func path(_ id: String?, suffix: [String]) throws -> [String] {
+            var current = id
+            var parts = suffix
+            while let key = current {
+                guard parts.count < PlanPolicy.maxDepth, let node = folderIndex[key] else { throw invalid }
+                parts.append(node.name)
+                current = node.parentID
+            }
+            return parts.reversed()
+        }
+        for folder in folders { _ = try path(folder.id, suffix: []) }
+        var projectIDs = Set<String>()
+        return try projects.map { project in
+            guard TaskLinkPolicy.validID(project.id), projectIDs.insert(project.id).inserted else { throw invalid }
+            try PlanPolicy.check(project.name, "项目名称", limit: PlanPolicy.maxFacet)
+            return PlanFacet(id: project.id, path: try path(project.folderID, suffix: [project.name]))
+        }
+    }
+
+    static func tagPaths(_ tags: [PlanFacet]) throws -> [String: [String]] {
+        let invalid = PlanArchivePolicy.invalidSync
+        guard tags.count <= maxTags else { throw invalid }
+        var paths = [String: [String]](), unique = Set<[String]>()
+        for tag in tags {
+            try tag.validate()
+            guard paths.updateValue(tag.path, forKey: tag.id) == nil,
+                  unique.insert(tag.path).inserted else { throw invalid }
+        }
+        for tag in tags where tag.path.count > 1 {
+            guard unique.contains(Array(tag.path.dropLast())) else { throw invalid }
+        }
+        return paths
+    }
+
+    private func validate(tasks: [TaskInfo], exactDates: Bool) throws {
+        let invalid = PlanArchivePolicy.invalidSync
+        guard taskIDs.count <= PlanPolicy.maxRemote, taskIDs.count == tasks.count,
+              parents.count <= tasks.count, (tags == nil) == (plannedDates == nil),
+              (tags == nil) == (displayOnly == nil),
+              (plannedDates?.count ?? .zero) <= tasks.count,
+              (displayOnly?.count ?? .zero) <= tasks.count else { throw invalid }
+        let projects = try projectFacets()
+        let paths = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.path) })
+        let knownTags = try tags.map(Self.tagPaths)
+
+        let ids = Set(taskIDs)
+        guard ids.count == taskIDs.count, ids.isSuperset(of: parents.keys) else { throw invalid }
+        if let displayOnly { guard displayOnly.isSubset(of: ids) else { throw invalid } }
+        if let completionStates {
+            guard tags != nil, completionStates.count == ids.count,
+                  ids.isSuperset(of: completionStates.keys) else { throw invalid }
+            for state in completionStates.values { try state.validate() }
+        }
+        if let plannedDates {
+            guard ids.isSuperset(of: plannedDates.keys) else { throw invalid }
+            for date in plannedDates.values { try PlanPolicy.validateDate(date) }
+        }
+        var seen = Set<String>(), memberships = [String: String]()
+        for task in tasks {
+            guard TaskLinkPolicy.validID(task.id), ids.contains(task.id), seen.insert(task.id).inserted else {
+                throw invalid
+            }
+            // Before history IDs were supported, legacy readers could not
+            // accept these tasks at all. Never downgrade one to a live action.
+            if TaskLinkPolicy.isOccurrenceID(task.id), completionStates?[task.id]?.past != true {
+                throw invalid
+            }
+            if let project = task.project {
+                guard paths[project.id] == project.path else { throw invalid }
+                memberships[task.id] = project.id
+            }
+            if let knownTags, let plannedDates {
+                guard task.tags.allSatisfy({ knownTags[$0.id] == $0.path }) else { throw invalid }
+                let exact = plannedDates[task.id]
+                // remotePlan in a local archive is midnight in the zone where
+                // it was imported. Never re-normalize it in today's time zone.
+                guard (task.planned == nil) == (exact == nil),
+                      !exactDates || exact == task.planned else { throw invalid }
+            }
+        }
+        for child in parents.keys {
+            var current = child
+            var depth = 1
+            while let parent = parents[current] {
+                guard depth < PlanPolicy.maxDepth, ids.contains(parent),
+                      memberships[child] == memberships[parent] else { throw invalid }
+                current = parent
+                depth += 1
+            }
+        }
+    }
+}

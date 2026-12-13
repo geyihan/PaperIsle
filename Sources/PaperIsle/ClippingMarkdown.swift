@@ -1,0 +1,108 @@
+import Foundation
+import IsleCore
+
+/// Builds the same plain Markdown for the pasteboard and the save panel.
+/// Only the generated link may navigate to another document.
+enum ClippingMarkdown {
+    private enum Format {
+        static let collection = "# 阅读摘录"
+        static let title = "# "
+        static let section = "## "
+        static let numberSuffix = ". "
+        static let separator = " · "
+        static let documentLink = "[在纸屿中打开]"
+        static let quote = "> "
+        static let note = "**批注**　"
+        static let newline = "\n"
+        static let paragraph = "\n\n"
+        static let lineBreak = "  \n"
+        static let escapes = CharacterSet(charactersIn: "\\\u{60}*_[]()~|#:@$")
+        static let entities: [Unicode.Scalar: String] = ["&": "&amp;", "<": "&lt;", ">": "&gt;"]
+        static let bareWebsite = #"(?i)\b(www)\."#
+        static let websiteReplacement = "$1&#46;"
+        static let blockMarkers = CharacterSet(charactersIn: "-+=.)")
+        static let blockPrefix = CharacterSet.decimalDigits.union(.whitespaces)
+    }
+
+    /// Only canonical local note addresses are actionable. The reader never opens arbitrary destinations.
+    static func reference(in paragraph: String) -> (title: String, key: EntryKey)? {
+        let marker = Format.separator + Format.documentLink + "("
+        guard !paragraph.contains(Format.newline), paragraph.hasSuffix(")"),
+              let split = paragraph.range(of: marker, options: .backwards) else { return nil }
+        let raw = String(paragraph[split.upperBound...].dropLast())
+        guard let url = URL(string: raw), let key = Desktop.destination(url), key.link == raw else { return nil }
+        let label = String(paragraph[..<split.lowerBound]).clean
+        guard !label.isEmpty else { return nil }
+        return (label + "　›", key)
+    }
+
+    /// The native note already has its own title.
+    static func removingHeading(_ text: String) -> String {
+        guard text.hasPrefix(Format.title), let split = text.range(of: Format.paragraph) else { return text }
+        return String(text[split.upperBound...])
+    }
+
+    static func render(_ items: [Clipping], includeNotes: Bool) throws -> String {
+        guard !items.isEmpty, items.count <= ClippingPolicy.maxItems else {
+            throw Problem("请选择 1 至 \(ClippingPolicy.maxItems) 条摘录。")
+        }
+        var seen = Set<UUID>()
+        let multiple = items.count > 1
+        var document = multiple ? Format.collection : ""
+        for (index, item) in items.enumerated() {
+            try item.validate()
+            guard seen.insert(item.id).inserted else { throw Problem("导出列表包含重复摘录。") }
+            let heading = multiple ? Format.section + String(index + 1) + Format.numberSuffix : Format.title
+            var blocks = [heading + literal(item.documentTitle), attribution(item),
+                          lines(item.quote, prefix: Format.quote)]
+            if includeNotes, !item.note.clean.isEmpty {
+                blocks.append(Format.note + lines(item.note, prefix: ""))
+            }
+            let section = blocks.joined(separator: Format.paragraph)
+            let divider = document.isEmpty ? "" : Format.paragraph
+            guard document.utf8.count + divider.utf8.count + section.utf8.count + Format.newline.utf8.count
+                    <= ClippingPolicy.maxFileBytes else {
+                throw Problem("导出内容超过容量上限，请分批导出。")
+            }
+            document += divider + section
+        }
+        return document + Format.newline
+    }
+
+    private static func attribution(_ item: Clipping) -> String {
+        let filename = item.sourceName.map {
+            ($0.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        }
+        var labels = [item.libraryName, filename, item.locator].compactMap { $0 }.map(literal)
+        labels.append("\(Format.documentLink)(\(item.key.link))")
+        return labels.joined(separator: Format.separator)
+    }
+
+    private static func lines(_ value: String, prefix: String) -> String {
+        value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { prefix + literal(String($0)) }
+            .joined(separator: Format.lineBreak)
+    }
+
+    static func literal(_ value: String) -> String {
+        var escaped = ""
+        var atPrefix = true
+        for scalar in value.unicodeScalars {
+            if CharacterSet.newlines.contains(scalar) {
+                escaped.append(" ")
+            } else if let entity = Format.entities[scalar] {
+                escaped.append(entity)
+            } else {
+                if Format.escapes.contains(scalar) || (atPrefix && Format.blockMarkers.contains(scalar)) {
+                    escaped.append("\\")
+                }
+                escaped.unicodeScalars.append(scalar)
+            }
+            atPrefix = atPrefix && Format.blockPrefix.contains(scalar)
+        }
+        // A bare www link needs no Markdown punctuation to become clickable in GFM.
+        guard escaped.contains(".") else { return escaped }
+        return escaped.replacingOccurrences(of: Format.bareWebsite, with: Format.websiteReplacement,
+                                            options: .regularExpression)
+    }
+}

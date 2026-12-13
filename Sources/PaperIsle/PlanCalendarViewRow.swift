@@ -1,0 +1,246 @@
+import SwiftUI
+
+/// Keep day differences in the same local calendar as the summary, including
+/// across daylight-saving transitions. A due time is distinct from a work day.
+struct PlanCalendarMark {
+    private typealias Layout = PlanCalendarLayout
+    let item: PlanItem
+    let today: Date
+    var completion: OmniCompletionAccess = .disabled
+
+    private var calendar: Calendar { PlanPolicy.calendar }
+
+    var marker: OmniCompletionAccess.Marker? { completion.marker(item) }
+    var isPending: Bool { item.origin == .omniFocus && completion.pending == item.id }
+    var canToggle: Bool {
+        if item.origin == .omniFocus { return completion.allows(item) }
+        return item.status != .cancelled && !item.missing
+    }
+    var canReveal: Bool { item.key != nil || (item.remoteID != nil && !item.missing) }
+    var glyph: String {
+        if item.missing { return "questionmark.circle" }
+        switch item.status {
+        case .todo: return "circle"
+        case .doing: return "circle.lefthalf.filled"
+        case .done: return "checkmark.circle.fill"
+        case .cancelled: return "minus.circle"
+        }
+    }
+
+    var symbolTone: Color {
+        guard !item.missing else { return Layout.amber }
+        switch item.status {
+        case .todo, .cancelled: return Ink.secondary
+        case .doing: return Layout.running
+        case .done: return Ink.completion
+        }
+    }
+
+    var stateLabel: String { item.missing ? "来源未找到" : item.status.label }
+    var toggleLabel: String {
+        if item.origin == .omniFocus { return completion.hint(item) }
+        if !canToggle { return Layout.details }
+        return item.status == .done ? "重新打开任务" : "标为已完成"
+    }
+    var statusHelp: String {
+        let status = [marker?.rawValue, stateLabel, toggleLabel].compactMap { $0 }.joined(separator: Layout.separator)
+        guard item.origin == .omniFocus, !canToggle, !isPending else { return status }
+        return status + Layout.separator + Layout.details
+    }
+    var sourceLabel: String {
+        if item.key != nil { return "打开来源文档" }
+        return "在 OmniFocus 中打开"
+    }
+
+    func category(_ group: PlanGroup) -> String? {
+        switch group {
+        case .tag:
+            guard let first = item.tags.first else { return nil }
+            return item.tags.count > 1 ? "\(first.name) +\(item.tags.count - 1)" : first.name
+        case .project: return item.project?.name
+        case .library: return item.libraryName
+        }
+    }
+
+    func path(_ group: PlanGroup) -> String {
+        switch group {
+        case .tag: return item.tags.map(\.fullName).joined(separator: "、")
+        case .project: return item.project?.fullName ?? group.unassigned
+        case .library: return item.libraryName ?? group.unassigned
+        }
+    }
+
+    func movement(review: Bool) -> String? {
+        guard let original = item.original else { return nil }
+        if let current = item.planned {
+            guard !calendar.isDate(original, inSameDayAs: current) else { return nil }
+            if review { return "改至 " + current.formatted(Desktop.dateFormat) }
+        } else if review { return "移回未排期" }
+        return "原定 " + original.formatted(Desktop.dateFormat)
+    }
+
+    var lateDays: Int? {
+        guard !item.missing, item.status == .done, let completion = item.completed,
+              let original = item.original ?? item.planned else { return nil }
+        return max(.zero, calendar.dateComponents([.day], from: calendar.startOfDay(for: original),
+                                                  to: calendar.startOfDay(for: completion)).day ?? .zero)
+    }
+
+    var warning: String? {
+        if item.missing { return stateLabel }
+        switch item.status {
+        case .done:
+            if item.completed == nil { return "完成时间未知" }
+            if let lateDays, lateDays > .zero { return "晚 \(lateDays) 天" }
+            if let due = item.due, let completed = item.completed, completed > due { return "逾期完成" }
+        case .todo, .doing:
+            if let due = item.due, due < today { return "已逾期" }
+        case .cancelled: return nil
+        }
+        return nil
+    }
+}
+
+/// Keep the action and its feedback identical in calendar, project and inbox rows.
+struct PlanTaskStatusButton: View {
+    private typealias Layout = PlanCalendarLayout
+    let mark: PlanCalendarMark
+    let edit: () -> Void
+    let toggle: () -> Void
+
+    var body: some View {
+        let help = mark.statusHelp
+        Button(action: mark.canToggle ? toggle : edit) {
+            Group {
+                if mark.isPending {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: mark.glyph)
+                        .font(.system(size: Layout.statusSize))
+                        .foregroundStyle(mark.symbolTone)
+                }
+            }
+            .frame(width: Layout.statusSize, height: Layout.statusSize + Layout.secondaryInset)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(mark.isPending)
+        .accessibilityLabel(help + Layout.separator + mark.item.title)
+        .help(help)
+    }
+}
+
+struct PlanCalendarTaskRow: View {
+    private typealias Layout = PlanCalendarLayout
+    @Environment(\.paperStyle) private var paperStyle
+    let item: PlanItem
+    let today: Date
+    let group: PlanGroup
+    let compact: Bool
+    let review: Bool
+    let edit: () -> Void
+    let toggle: () -> Void
+    let reveal: () -> Void
+    var omniEnabled = false
+    var completion: OmniCompletionAccess = .disabled
+    private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
+    @UIState private var hovered = false
+    private var plain: Bool { paperStyle == .plain }
+    private var mark: PlanCalendarMark {
+        PlanCalendarMark(item: item, today: today, completion: omniEnabled ? completion : .disabled)
+    }
+
+    var body: some View {
+        let gap = plain ? Layout.Plain.taskGap : Layout.taskGap
+        HStack(alignment: compact ? .top : .center, spacing: compact ? gap : Layout.columnInset) {
+            PlanTaskStatusButton(mark: mark, edit: edit, toggle: toggle)
+            Button(action: edit) {
+                VStack(alignment: .leading, spacing: Layout.secondaryInset) {
+                    Text(verbatim: item.title)
+                        .font(.system(size: plain ? Layout.Plain.dayTitle : Layout.dayTitle))
+                        .foregroundStyle(hovered ? Ink.accent : titleTone)
+                        .multilineTextAlignment(.leading)
+                        .strikethrough(item.status == .cancelled && !item.missing)
+                        .lineLimit(Layout.titleLines)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if compact { compactLabels }
+                    else { listLabels }
+                }
+                .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help(item.title + Layout.separator + item.origin.label)
+            if !compact {
+                if let due = item.due {
+                    Text(due.formatted(TaskPanelLayout.date) + " 截止")
+                        .font(.callout).foregroundStyle(Ink.secondary).fixedSize()
+                }
+                if canReveal {
+                    IconButton("arrow.up.right.square", mark.sourceLabel, action: reveal)
+                }
+                IconButton("ellipsis.circle", Layout.details, action: edit)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(Layout.details, action: edit)
+            if mark.canToggle { Button(mark.toggleLabel, action: toggle) }
+            if canReveal { Button(mark.sourceLabel, action: reveal) }
+        }
+    }
+
+    private var titleTone: Color {
+        item.status == .done || item.status == .cancelled ? Ink.secondary : Ink.primary
+    }
+
+    @ViewBuilder private var category: some View {
+        if let name = mark.category(group) {
+            Text(verbatim: name).foregroundStyle(Ink.accent)
+                .lineLimit(Layout.secondaryLines)
+                .padding(.horizontal, Layout.secondaryInset)
+                .padding(.vertical, MistLayout.separator)
+                .background(plain ? Ink.selected.opacity(Layout.Plain.tagTint) : Ink.selected,
+                            in: RoundedRectangle(cornerRadius: Layout.secondaryInset))
+                .help(mark.path(group))
+        }
+    }
+
+    @ViewBuilder private var flags: some View {
+        if let marker = mark.marker { Text(marker.rawValue).foregroundStyle(Ink.secondary) }
+        if item.extra { Text("临时").foregroundStyle(Layout.amber) }
+        if item.status == .doing && !item.missing {
+            Text(item.status.label).foregroundStyle(Layout.running)
+        } else if item.status == .cancelled && !item.missing {
+            Text(item.status.label).foregroundStyle(Ink.secondary)
+        }
+        if let warning = mark.warning { Text(warning).foregroundStyle(Layout.amber) }
+    }
+
+    private var compactLabels: some View {
+        VStack(alignment: .leading, spacing: MistLayout.compact) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Layout.secondaryInset) { category; flags }.fixedSize()
+                VStack(alignment: .leading, spacing: MistLayout.compact) {
+                    category
+                    flags
+                }
+            }
+            if let note = mark.movement(review: review) { Text(note).foregroundStyle(Ink.secondary) }
+        }
+        .font(.system(size: Layout.timeSize))
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var listLabels: some View {
+        HStack(spacing: Layout.taskGap) {
+            Text(item.origin.label).foregroundStyle(Ink.secondary)
+            category.layoutPriority(-1)
+            flags
+            if let note = mark.movement(review: review) { Text(note).foregroundStyle(Ink.secondary) }
+        }
+        .lineLimit(Layout.secondaryLines).font(.callout)
+    }
+}

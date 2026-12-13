@@ -1,0 +1,282 @@
+import Foundation
+import IsleCore
+import Testing
+@testable import PaperIsle
+
+@Suite("OmniFocus 今日任务")
+struct OmniTodayIndexTests {
+    private typealias Index = OmniTodayIndex
+
+    private enum Sample {
+        static let second: TimeInterval = 1, hour: TimeInterval = 3_600
+        static let day = PlanFilter(scope: .day, focus: Date(timeIntervalSinceReferenceDate: 800_000_000)).interval
+        static let today = day.start, tomorrow = day.end, now = today.addingTimeInterval(hour)
+        static let yesterday = today.addingTimeInterval(-second), soon = now.addingTimeInterval(hour)
+        static let last = tomorrow.addingTimeInterval(-second)
+        static let folder = OmniCatalog.Folder(id: "customer", name: "东区客户", parentID: nil)
+        static let first = OmniCatalog.Project(id: "first", name: "项目2", folderID: folder.id)
+        static let same = OmniCatalog.Project(id: "same", name: first.name, folderID: folder.id)
+        static let empty = OmniCatalog.Project(id: "empty", name: "项目11", folderID: folder.id)
+        static let project = PlanFacet(id: first.id, path: [folder.name, first.name])
+        static let twin = PlanFacet(id: same.id, path: project.path)
+        static let category = PlanFacet(id: "work", path: ["工作"])
+        static let tag = PlanFacet(id: "remote", path: category.path + ["远程"])
+        static let another = PlanFacet(id: "other", path: category.path + ["其他"])
+        static let source = "cycle", occurrence = "cycle.1", absent = "gone", inboxDone = "inboxDone"
+        static let privateNote = "本机备注"
+
+        static func task(_ id: String, status: PlanStatus = .todo, planned: Date? = nil, due: Date? = nil,
+                         completed: Date? = nil, project: PlanFacet? = nil, tags: [PlanFacet] = [],
+                         remote: Date? = nil, missing: Bool = false) -> PlanItem {
+            PlanItem(title: id, origin: .omniFocus, status: status, planned: planned, completed: completed,
+                     due: due, project: project, tags: tags, remoteID: id, missing: missing, remotePlan: remote)
+        }
+
+        static func catalog(_ tasks: [PlanItem], parents: [String: String] = [:],
+                            times: [String: Date]? = [:]) -> OmniCatalog {
+            let live = tasks.filter { $0.origin == .omniFocus && !$0.missing }
+            return OmniCatalog(folders: [folder], projects: [empty, same, first], taskIDs: live.compactMap(\.remoteID),
+                               parents: parents, tags: times == nil ? nil : [tag, category, another],
+                               plannedDates: times, displayOnly: times == nil ? nil : [])
+        }
+
+        static func index(_ tasks: [PlanItem], parents: [String: String] = [:],
+                          times: [String: Date]? = [:]) throws -> Index {
+            try Index(catalog: catalog(tasks, parents: parents, times: times), items: tasks.reversed())
+        }
+    }
+
+    private typealias S = Sample
+
+    private func draft(_ selection: Index.Filter, at date: Date = S.now) throws -> OmniEditDraft {
+        try OmniEditDraft(target: selection.newTask(at: date), catalog: S.catalog([]),
+                          items: [], version: UUID())
+    }
+
+    @Test func creationUsesSelectedIdentifiersAndMinuteOnlyAndLeavesTitleEditable() throws {
+        let filter = Index.Filter(query: S.privateNote, project: .project(S.same.id), tag: .tag(S.tag.id))
+        var draft = try draft(filter, at: S.now.addingTimeInterval(S.second))
+        #expect(draft.before == nil && draft.id == nil && !draft.changed)
+        #expect(draft.values.title.isEmpty && draft.values.planned == S.now)
+        #expect(draft.values.projectID == S.same.id && draft.values.tagIDs == [S.tag.id])
+        #expect(draft.values.due == nil && !draft.values.completed && draft.values.parentID == nil)
+        #expect(throws: Problem.self) { try draft.change() }
+        draft.values.title = S.source
+        let change = try draft.change()
+        #expect(change.note == nil && change.after.title == S.source && change.after.projectID == S.same.id)
+    }
+
+    @Test func allAndUnassignedCreateInInboxWithoutTagsAndOtherViewsKeepUnplannedDefault() throws {
+        for filter in [Index.Filter(), .init(project: .inbox, tag: .untagged)] {
+            let values = try draft(filter).values
+            #expect(values.planned == S.now && values.projectID == nil && values.tagIDs.isEmpty)
+        }
+        let standard = try OmniEditDraft(target: .create(project: nil), catalog: S.catalog([]),
+                                         items: [], version: UUID())
+        #expect(standard.values.planned == nil)
+    }
+
+    @Test func creationRejectsRemovedSelectionAndInvalidDatesBeforeWriting() throws {
+        #expect(throws: Problem.self) { try draft(.init(project: .project(S.absent))) }
+        #expect(throws: Problem.self) { try draft(.init(tag: .tag(S.absent))) }
+        #expect(throws: Problem.self) { try draft(.init(), at: Date(timeIntervalSince1970: .nan)) }
+        #expect(throws: Problem.self) { try draft(.init(), at: PlanPolicy.earliest.addingTimeInterval(-S.second)) }
+    }
+
+    @Test func scopeCountsAndDestinationUseFilteredResultsAndStableIdentity() throws {
+        let open = S.task(S.source, planned: S.today, due: S.yesterday, project: S.project)
+        let done = S.task(S.inboxDone, status: .done, completed: S.today)
+        let index = try S.index([open, done])
+        let page = try index.page(now: S.now)
+        #expect(OmniTodayScope.all.count(in: page) == Index.Group.allCases.filter {
+            OmniTodayScope.all.includes($0)
+        }.flatMap { page.rows(in: $0) }.count)
+        #expect(OmniTodayScope.pending.count(in: page) == 1 && OmniTodayScope.completed.count(in: page) == 1)
+        #expect(page.group(containing: open.id) == .overdue && page.group(containing: done.id) == .completed)
+        #expect(!OmniTodayScope.pending.includes(.completed) && !OmniTodayScope.completed.includes(.planned))
+        let inbox = try index.page(now: S.now, filter: .init(project: .inbox))
+        #expect(inbox.group(containing: open.id) == nil && inbox.group(containing: done.id) == .completed)
+    }
+
+    @Test func priorityExclusionsAndHalfOpenLocalDay() throws {
+        let rows = [
+            S.task("today", planned: S.today, due: S.today),
+            S.task("earlier", status: .doing, due: S.yesterday),
+            S.task("later", due: S.last),
+            S.task("exact", planned: S.today, due: S.now),
+            S.task("local", planned: S.today, due: S.tomorrow),
+            S.task("latePlan", planned: S.last),
+            S.task("next", planned: S.tomorrow, due: S.tomorrow),
+            S.task("unplanned"),
+            S.task("finished", status: .done, planned: S.yesterday, due: S.yesterday, completed: S.today),
+            S.task("extra", status: .done, completed: S.last),
+            S.task("older", status: .done, planned: S.today, completed: S.yesterday),
+            S.task("future", status: .done, planned: S.today, completed: S.tomorrow),
+            S.task("unknown", status: .done, planned: S.today, due: S.yesterday),
+            S.task("cancelled", status: .cancelled, planned: S.today, due: S.today),
+            S.task("missing", planned: S.today, missing: true),
+            PlanItem(title: "本机", planned: S.today),
+            PlanItem(title: "文档", origin: .markdown, planned: S.today)
+        ]
+        let page = try S.index(rows).page(now: S.now)
+        #expect(page.rows(in: .overdue).map(\.item.title) == ["earlier", "today"])
+        #expect(page.rows(in: .dueToday).map(\.item.title) == ["exact", "later"])
+        #expect(page.rows(in: .planned).map(\.item.title) == ["local", "latePlan"])
+        #expect(page.rows(in: .completed).map(\.item.title) == ["extra", "finished"])
+        let ids = Index.Group.allCases.flatMap { page.rows(in: $0).map(\.id) }
+        #expect(page.pending == 6 && page.completed == 2)
+        #expect(Set(ids).count == page.pending + page.completed && ids.count == Set(ids).count)
+    }
+
+    @Test func planSortUsesOnlyCurrentExactTimeAndStableSourceOrder() throws {
+        let rows = [
+            S.task("moved", planned: S.today, remote: S.yesterday),
+            S.task("later", planned: S.today, remote: S.today),
+            S.task("first", planned: S.today, remote: S.today),
+            S.task("second", planned: S.today, remote: S.today),
+            S.task("movedOut", planned: S.tomorrow, remote: S.today),
+            S.task("cleared", remote: S.today),
+            S.task("untimed", planned: S.today),
+            S.task("zone", planned: S.today, remote: S.today)
+        ]
+        let times = ["moved": S.yesterday, "later": S.soon, "first": S.now, "second": S.now,
+                     "movedOut": S.now, "cleared": S.now, "zone": S.tomorrow]
+        let page = try S.index(rows, times: times).page(now: S.now)
+        let planned = page.rows(in: .planned)
+        #expect(planned.map(\.item.title) == ["first", "second", "later", "moved", "untimed", "zone"])
+        #expect(planned.compactMap(\.plannedTime) == [S.now, S.now, S.soon])
+        #expect(planned.compactMap(\.planned) == [S.now, S.now, S.soon, S.today, S.today, S.today])
+    }
+
+    @Test func deadlineTimerAdvancesAtEqualityAndRollsOverAtLocalMidnight() throws {
+        let rows = [S.task("due", due: S.now), S.task("later", due: S.soon),
+                    S.task("next", due: S.tomorrow), S.task("plan", planned: S.today),
+                    S.task("cancelled", status: .cancelled, due: S.last),
+                    S.task("done", status: .done, due: S.last, completed: S.today)]
+        let index = try S.index(rows)
+        let exact = try index.page(now: S.now, filter: .init(query: "无结果"))
+        #expect(exact.pending == 0 && exact.nextRefresh > S.now && exact.nextRefresh < S.soon)
+        let after = try index.page(now: exact.nextRefresh)
+        #expect(after.rows(in: .overdue).map(\.item.title) == ["due"])
+        #expect(after.nextRefresh > S.soon && after.nextRefresh < S.tomorrow)
+        let evening = try index.page(now: after.nextRefresh)
+        #expect(evening.nextRefresh == S.tomorrow)
+        let tomorrow = try index.page(now: evening.nextRefresh)
+        #expect(tomorrow.rows(in: .dueToday).map(\.item.title) == ["next"])
+        #expect(tomorrow.pending == 3 && tomorrow.completed == 0 && tomorrow.nextRefresh > S.tomorrow)
+        let almostMidnight = S.tomorrow.addingTimeInterval(-S.second / 2)
+        let last = try S.index([S.task("edge", due: almostMidnight)]).page(now: almostMidnight)
+        #expect(last.nextRefresh == S.tomorrow)
+        #expect(try S.index([]).page(now: S.now).nextRefresh == S.tomorrow)
+    }
+
+    @Test func projectAndTagSelectionsUseIndependentIDsAndNeverBroadenOnRemoval() throws {
+        let rows = [S.task("first", planned: S.today, project: S.project, tags: [S.tag, S.another]),
+                    S.task("same", planned: S.today, project: S.twin, tags: [S.tag]),
+                    S.task("inbox", planned: S.today), S.task("plain", planned: S.today, project: S.project)]
+        let index = try S.index(rows)
+        let all = try index.page(now: S.now)
+        #expect(all.projects.map(\.id) == [S.same.id, S.first.id, S.empty.id])
+        #expect(all.tags.first == S.category && all.tags.count == 3)
+        #expect(all.projectLabel(S.first.id)?.contains(S.first.id) == true)
+        #expect(all.projectLabel(S.same.id) != all.projectLabel(S.first.id))
+        #expect(all.tagLabel(S.tag.id) == S.tag.fullName)
+        let chosen = try index.page(now: S.now, filter: .init(project: .project(S.project.id), tag: .tag(S.tag.id)))
+        #expect(chosen.rows(in: .planned).map(\.item.title) == ["first"])
+        #expect(chosen.projects == all.projects && chosen.tags == all.tags)
+        let inbox = try index.page(now: S.now, filter: .init(project: .inbox, tag: .untagged))
+        #expect(inbox.rows(in: .planned).map(\.item.title) == ["inbox"])
+        #expect(try index.page(now: S.now, filter: .init(tag: .untagged)).pending == 2)
+        #expect(try index.page(now: S.now, filter: .init(tag: .tag(S.category.id))).pending == 0)
+        let empty = try index.page(now: S.now, filter: .init(project: .project(S.empty.id)))
+        #expect(empty.pending == 0 && !empty.projectUnavailable)
+        let lost = try index.page(now: S.now, filter: .init(project: .project(S.absent), tag: .tag(S.absent)))
+        #expect(lost.pending == 0 && lost.completed == 0 && lost.tagUnavailable && lost.projectUnavailable)
+        let lostTag = try index.page(now: S.now, filter: .init(project: .inbox, tag: .tag(S.absent)))
+        #expect(lostTag.pending == 0 && lostTag.tagUnavailable && !lostTag.projectUnavailable)
+    }
+
+    @Test func searchUsesVisibleParentAndPathsWithoutLosingOffscreenChildren() throws {
+        var child = S.task("clientAPI", planned: S.today, project: S.project, tags: [S.tag])
+        child.note = S.privateNote
+        let rows = [S.task("release", project: S.project), S.task("hidden", status: .cancelled, project: S.project),
+                    child, S.task("outside", planned: S.tomorrow, project: S.project),
+                    S.task("inbox", planned: S.today), S.task("dropped", status: .cancelled)]
+        let index = try S.index(rows, parents: ["hidden": "release", "clientAPI": "hidden",
+                                                "outside": "clientAPI", "dropped": "inbox"])
+        for term in ["  api ", "RELEASE", S.folder.name, S.project.fullName, S.category.name, S.tag.fullName] {
+            let page = try index.page(now: S.now, filter: .init(query: term))
+            let row = try #require(page.rows(in: .planned).first)
+            #expect(page.pending == 1 && row.id == child.id && row.parentTitle == "release" && row.hasChildren)
+        }
+        let inbox = try index.page(now: S.now, filter: .init(query: "收件箱"))
+        #expect(inbox.rows(in: .planned).first?.hasChildren == false)
+        for term in [S.privateNote, "hidden"] {
+            #expect(try index.page(now: S.now, filter: .init(query: term)).pending == 0)
+        }
+    }
+
+    @Test func completedOccurrenceDoesNotCollapseIntoOpenSeries() throws {
+        let live = S.task(S.source, planned: S.today)
+        var occurrence = S.task(S.occurrence, status: .done, completed: S.now)
+        occurrence.reviewID = live.id
+        occurrence.title = live.title
+        let rows = [live, occurrence]
+        var catalog = S.catalog(rows)
+        catalog.completionStates = [S.source: .init(repeating: true, past: false, modified: nil),
+                                    S.occurrence: .init(repeating: false, past: true, modified: nil)]
+        let page = try Index(catalog: catalog, items: rows).page(now: S.now)
+        #expect(page.rows(in: .completed).map(\.id) == [occurrence.id])
+        #expect(page.rows(in: .planned).map(\.id) == [live.id])
+        #expect(page.pending == 1 && page.completed == 1)
+    }
+
+    @Test func legacyTagsComeFromLiveTasksAndDateOnlySchedulesHaveNoClockTime() throws {
+        let legacy = S.task("old", planned: S.today, tags: [S.tag], remote: S.today)
+        let stale = S.task("missing", planned: S.today, tags: [S.another], missing: true)
+        let index = try S.index([legacy, stale], times: nil)
+        let page = try index.page(now: S.now, filter: .init(tag: .tag(S.tag.id)))
+        #expect(page.tags == [S.tag] && page.pending == 1)
+        let row = try #require(page.rows(in: .planned).first)
+        #expect(row.plannedTime == nil && row.planned == S.today)
+        let duplicate = PlanFacet(id: "matching", path: S.tag.path)
+        let other = S.task("second", planned: S.today, tags: [duplicate])
+        let samePath = try S.index([legacy, other], times: nil).page(now: S.now)
+        #expect(samePath.tags == [S.tag, duplicate])
+        #expect(samePath.tagLabel(S.tag.id) != samePath.tagLabel(duplicate.id))
+        let conflict = S.task("other", tags: [PlanFacet(id: S.tag.id, path: S.another.path)])
+        #expect(throws: Problem.self) { try S.index([legacy, conflict], times: nil) }
+    }
+
+    @Test func invalidCatalogInputsAndCancellationFailClosed() async throws {
+        let item = S.task("task", planned: S.today)
+        let index = try S.index([item])
+        for filter in [Index.Filter(query: "a\nb"), .init(query: String(repeating: "字", count: PlannerLayout.filterLimit + 1)),
+                       .init(project: .project("")), .init(tag: .tag("../"))] {
+            #expect(throws: Problem.self) { try index.page(now: S.now, filter: filter) }
+        }
+        let badDate = Date(timeIntervalSince1970: .nan)
+        #expect(throws: Problem.self) { try index.page(now: badDate) }
+        #expect(throws: Problem.self) { try S.index([S.task("bad", due: badDate)]) }
+        #expect(throws: Problem.self) { try S.index([item], parents: ["task": "task"]) }
+        #expect(throws: Problem.self) { try S.index([item, S.task("task")]) }
+        #expect(throws: Problem.self) { try S.index([item, S.task(S.occurrence)]) }
+        var duplicate = item
+        duplicate.remoteID = "another"
+        #expect(throws: Problem.self) { try S.index([item, duplicate]) }
+        let cancelled = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try index.page(now: S.now)
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+    }
+
+    @Test func maximumCatalogIsNotTruncatedAndEqualTimesStayInSourceOrder() throws {
+        let rows = (0..<PlanPolicy.maxRemote).map { S.task("item\($0)", due: S.now) }
+        let index = try S.index(rows)
+        let page = try index.page(now: S.now, filter: .init(query: "ITEM"))
+        #expect(page.pending == PlanPolicy.maxRemote && page.rows(in: .dueToday).map(\.id) == rows.map(\.id))
+        let tooMany = rows + [S.task("extra")]
+        #expect(throws: Problem.self) { try S.index(tooMany) }
+    }
+}

@@ -1,0 +1,257 @@
+import Foundation
+import CryptoKit
+import IsleCore
+
+enum PlanPolicy {
+    static let maxDepth = 32, maxTags = 64, maxTitle = 512
+    static let maxRemote = 10_000, maxItems = 20_000, maxMoves = 100, maxReason = 256
+    // Manual history stays bounded. Imported moves after that point each carry
+    // the sync reason, so even this upper bound cannot fit in the archive.
+    // The actual encoded byte limit is enforced for the whole commit.
+    static func moveLimit(for origin: PlanOrigin) -> Int {
+        guard origin == .omniFocus else { return maxMoves }
+        return maxMoves + PlanArchivePolicy.maxBytes / PlanArchivePolicy.remoteMove.utf8.count
+    }
+    static let maxFacet = 256, maxNote = 4_096, maxPreferences = 512
+    static let separator = " › "
+    static let tagSeparator = CharacterSet(charactersIn: ",，")
+    static let maxTagsText = (maxFacet + 1) * maxTags
+    static let maxMarkdownLine = Policy.maxNote
+    static let localPrefix = "local_"
+    static let monday = 2
+    static let weekDays = 7
+    static let percent = 100
+    static let maxGrid = weekDays * 6
+    static let maxYear = 4000
+    static let minYear = 1900
+    static let calendar: Calendar = {
+        var result = Calendar(identifier: .gregorian)
+        result.timeZone = .autoupdatingCurrent
+        result.firstWeekday = monday
+        return result
+    }()
+    static let earliest = calendar.date(from: DateComponents(year: minYear)) ?? .distantPast
+    static let latest = calendar.date(from: DateComponents(year: maxYear, month: 12, day: 31)) ?? .distantFuture
+    static let invalid = Problem("计划记录含有无效字段或来源信息。")
+    static let unknown = "未归类"
+    static let groupLabel = "计划中心"
+    static let symbol = "calendar"
+    static let key: Character = "y"
+    static let help = "查看周计划、未排期和历史复盘 ⇧⌘Y"
+    static let planSelection = "加入计划…"
+    static let noQuote = "来源位置已变化，已打开文档。"
+    static let singleLine = CharacterSet.controlCharacters.union(.newlines)
+    static let multiline = CharacterSet.controlCharacters.subtracting(.init(charactersIn: "\t\r\n"))
+    static func validateDate(_ date: Date?) throws {
+        guard let date else { return }
+        guard date.timeIntervalSinceReferenceDate.isFinite, (earliest...latest).contains(date) else {
+            throw Problem("计划日期超出可用范围。")
+        }
+    }
+
+    static func checkInput(_ value: String, _ field: String, limit: Int) throws {
+        guard value.utf8.count <= limit * MemoryLayout<Unicode.Scalar>.size,
+              value.count <= limit, value.rangeOfCharacter(from: singleLine) == nil else {
+            throw Problem("\(field)须为单行文字，最多 \(limit) 字。")
+        }
+    }
+
+    static func check(_ value: String, _ field: String, limit: Int, lines: Bool = false, empty: Bool = false) throws {
+        guard value.utf8.count <= limit * MemoryLayout<Unicode.Scalar>.size,
+              value.count <= limit, empty || !value.clean.isEmpty,
+              lines || value == value.clean,
+              value.rangeOfCharacter(from: lines ? multiline : singleLine) == nil else {
+            throw Problem("\(field)格式无效，最多 \(limit) 字。")
+        }
+    }
+}
+
+enum PlanScope: String, CaseIterable, Identifiable, Sendable {
+    case day = "日", week = "周", month = "月", unscheduled = "未排期", review = "复盘"
+    var id: Self { self }
+}
+
+enum PlanGroup: String, Codable, CaseIterable, Identifiable, Sendable {
+    case tag, project, library
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .tag: "标签"
+        case .project: "项目"
+        case .library: "知识库"
+        }
+    }
+    var unassigned: String {
+        switch self {
+        case .tag: "无标签"
+        case .project: "无项目"
+        case .library: "未关联知识库"
+        }
+    }
+    var unavailable: String { "已选\(label)（暂无匹配）" }
+}
+
+enum PlanOrigin: String, Codable, CaseIterable, Identifiable, Sendable {
+    case local, markdown, omniFocus
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .local: "纸屿本地"
+        case .markdown: "Markdown 待办"
+        case .omniFocus: "OmniFocus"
+        }
+    }
+}
+
+enum PlanStatus: String, Codable, CaseIterable, Identifiable, Sendable {
+    case todo, doing, done, cancelled
+    var id: Self { self }
+    /// Cancelled records stay available for review and recovery. Visibility
+    /// should never change whether a record contributes to workload.
+    var countsAsWork: Bool { self != .cancelled }
+    var label: String {
+        switch self {
+        case .todo: "未开始"
+        case .doing: "进行中"
+        case .done: "已完成"
+        case .cancelled: "已取消"
+        }
+    }
+}
+
+struct PlanFacet: Codable, Hashable, Sendable, Identifiable {
+    let id: String
+    let path: [String]
+    var name: String { path.last ?? PlanPolicy.unknown }
+    var fullName: String { path.joined(separator: PlanPolicy.separator) }
+
+    static func local(_ name: String) throws -> Self {
+        try PlanPolicy.check(name, "分类名称", limit: PlanPolicy.maxFacet)
+        let digest = SHA256.hash(data: Data(Organization.key(name).utf8))
+        return Self(id: PlanPolicy.localPrefix + digest.map { String(format: "%02x", $0) }.joined(), path: [name])
+    }
+
+    func validate() throws {
+        guard TaskLinkPolicy.validID(id), !path.isEmpty, path.count <= PlanPolicy.maxDepth else { throw PlanPolicy.invalid }
+        for part in path { try PlanPolicy.check(part, "项目或标签", limit: PlanPolicy.maxFacet) }
+    }
+}
+
+struct PlanPreferences: Codable, Equatable, Sendable {
+    var group: PlanGroup = .tag
+    var pinned: [String] = []
+    var hidden: Set<String> = []
+    var collapsed: Set<String> = []
+    var hideEmpty = true
+
+    func validate() throws {
+        let error = Problem("标签显示设置无效或超过 \(PlanPolicy.maxPreferences) 项。")
+        guard max(pinned.count, hidden.count, collapsed.count) <= PlanPolicy.maxPreferences,
+              Set(pinned).count == pinned.count, hidden.isDisjoint(with: pinned),
+              pinned.allSatisfy(TaskLinkPolicy.validID), hidden.allSatisfy(TaskLinkPolicy.validID),
+              collapsed.allSatisfy(TaskLinkPolicy.validID) else { throw error }
+    }
+}
+
+struct PlanMarkdown: Codable, Hashable, Sendable {
+    let line: Int
+    let text: String
+    let heading: String?
+    var modified: Date? = nil
+    var unique = false
+}
+
+struct PlanMove: Codable, Hashable, Sendable {
+    let from: Date?
+    let to: Date?
+    let reason: String
+    let at: Date
+}
+
+struct PlanItem: Identifiable, Codable, Equatable, Sendable {
+    var id = UUID()
+    // The active OmniFocus task keeps its ID, links and notes when it advances.
+    // Weekly reviews follow the occurrence that owned the schedule instead.
+    var reviewID: UUID?
+    var reviewIdentity: UUID { reviewID ?? id }
+    var title: String
+    var origin: PlanOrigin = .local
+    var status: PlanStatus = .todo
+    var planned: Date?
+    var original: Date?
+    var completed: Date?
+    var due: Date?
+    var extra = false
+    var key: EntryKey?
+    var libraryName: String?
+    var project: PlanFacet?
+    var tags: [PlanFacet] = []
+    var remoteID: String?
+    var missing = false
+    var remotePlan: Date?
+    var anchor: Clipping?
+    var markdown: PlanMarkdown?
+    var note = ""
+    var moves: [PlanMove] = []
+
+    func validate() throws {
+        typealias P = PlanPolicy
+        try P.check(title, "任务名", limit: P.maxTitle)
+        try P.check(note, "计划备注", limit: P.maxNote, lines: true, empty: true)
+        for date in [planned, original, completed, due, remotePlan] { try P.validateDate(date) }
+        guard moves.count <= P.moveLimit(for: origin), tags.count <= P.maxTags,
+              Set(tags.map(\.id)).count == tags.count,
+              status == .done || completed == nil,
+              origin == .omniFocus || (remoteID == nil && !missing && remotePlan == nil && reviewID == nil),
+              origin == .markdown || markdown == nil else { throw P.invalid }
+        try project?.validate()
+        for tag in tags { try tag.validate() }
+        for (index, move) in moves.enumerated() {
+            guard index < P.maxMoves || move.reason == PlanArchivePolicy.remoteMove else { throw P.invalid }
+            try P.check(move.reason, "改期原因", limit: P.maxReason)
+            try P.validateDate(move.from)
+            try P.validateDate(move.to)
+            try P.validateDate(move.at)
+        }
+        if let name = libraryName {
+            guard key != nil else { throw P.invalid }
+            try P.check(name, "知识库", limit: ClippingPolicy.maxLibraryName)
+        }
+        if let anchor {
+            try anchor.validate()
+            guard anchor.key == key else { throw P.invalid }
+        }
+        switch origin {
+        case .omniFocus:
+            guard let remoteID, TaskLinkPolicy.validID(remoteID) else { throw P.invalid }
+        case .markdown:
+            guard let markdown, key != nil, anchor == nil, (1...P.maxMarkdownLine).contains(markdown.line) else {
+                throw P.invalid
+            }
+            try P.validateDate(markdown.modified)
+            try P.check(markdown.text, "待办原文", limit: P.maxMarkdownLine, lines: true)
+            if let heading = markdown.heading { try P.check(heading, "待办标题", limit: P.maxMarkdownLine, lines: true) }
+        case .local:
+            guard status != .done || completed != nil else { throw P.invalid }
+        }
+    }
+}
+
+struct OmniPlanRecord: Codable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let project: PlanFacet?
+    let tags: [PlanFacet]
+    let planned: Date?
+    let due: Date?
+    let completed: Date?
+    let status: TaskLinkStatus
+
+    func validate() throws {
+        guard status != .missing, status == .completed || completed == nil else { throw PlanPolicy.invalid }
+        let snapshot = PlanItem(title: title, origin: .omniFocus, status: status == .completed ? .done : .todo,
+                                planned: planned, completed: completed, due: due,
+                                project: project, tags: tags, remoteID: id)
+        try snapshot.validate()
+    }
+}
