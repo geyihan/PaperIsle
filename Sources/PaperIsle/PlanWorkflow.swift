@@ -98,7 +98,7 @@ enum PlanWorkflow {
         return try PlanFacet.local(text)
     }
 
-    static func facets(_ items: [PlanItem], group: PlanGroup) -> [PlanFacet] {
+    static func facets(_ items: [PlanItem], group: PlanGroup, catalogTags: [PlanFacet] = []) -> [PlanFacet] {
         var seen = [String: PlanFacet]()
         for item in items {
             if group == .project {
@@ -107,7 +107,14 @@ enum PlanWorkflow {
                 for tag in item.tags { seen[tag.id] = tag }
             }
         }
-        return seen.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+        // Local copies can still carry the path from before an OmniFocus rename.
+        if group == .tag {
+            for tag in catalogTags { seen[tag.id] = tag }
+        }
+        return seen.values.sorted {
+            let order = $0.fullName.localizedStandardCompare($1.fullName)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
     }
 
 }

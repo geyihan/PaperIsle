@@ -173,6 +173,87 @@ struct PlanProjectionTests {
         #expect(visible.buckets.first { $0.id == PlanProjection.unassigned }?.count == 1)
     }
 
+    @Test("未使用的目录标签可在空周选择，且不会改变快捷栏、任务或统计")
+    func catalogTagsCanBeSelectedWithoutTasks() throws {
+        let parent = PlanFacet(id: "work", path: ["工作"])
+        let directory = [parent, dev, ops]
+        let catalog = OmniCatalog(folders: [], projects: [], taskIDs: [], parents: [:],
+                                  tags: directory, plannedDates: [:], displayOnly: [])
+        let day = try date(2026, 12, 10)
+        var filter = PlanFilter(focus: day)
+        let empty = try PlanProjection.make(items: [], preferences: .init(), filter: filter, catalog: catalog)
+        #expect(empty.buckets.isEmpty && empty.count == .zero && empty.stats.total == .zero)
+        #expect(Set(empty.tree.tags) == Set(directory))
+        #expect(Set(empty.chooserBuckets.map(\.id)) == Set(directory.map(\.id)))
+        #expect(empty.chooserBuckets.allSatisfy { $0.count == .zero })
+        let rows = [PlanItem(title: "其他工作", planned: day, tags: [urgent])]
+        filter.selected = [ops.id]
+        let selected = try PlanProjection.make(items: rows, preferences: .init(), filter: filter, catalog: catalog)
+        let choice = try #require(selected.buckets.first { $0.id == ops.id })
+        #expect(choice.path == ops.fullName && choice.label == ops.name && choice.count == .zero)
+        #expect(selected.selected == filter.selected && selected.count == 1)
+        #expect(selected.rows.isEmpty && selected.stats.total == .zero)
+        filter.source = .omniFocus
+        let remote = try PlanProjection.make(items: rows, preferences: .init(), filter: filter, catalog: catalog)
+        #expect(Set(remote.chooserBuckets.map(\.id)) == Set(directory.map(\.id)))
+        filter.source = .local
+        filter.selected = []
+        let local = try PlanProjection.make(items: rows, preferences: .init(), filter: filter, catalog: catalog)
+        #expect(local.chooserBuckets.map(\.id) == [urgent.id])
+    }
+
+    @Test("直接传入无效目录时拒绝重复标识、重复路径、非法标识及缺失父级")
+    func invalidDirectoryDoesNotGetSilentlyMerged() throws {
+        let duplicateID = PlanFacet(id: urgent.id, path: ["不同路径"])
+        let duplicatePath = PlanFacet(id: "other", path: urgent.path)
+        let malformed = PlanFacet(id: "invalid/id", path: ["异常"])
+        for tags in [[urgent, duplicateID], [urgent, duplicatePath], [malformed], [dev]] {
+            let catalog = OmniCatalog(folders: [], projects: [], taskIDs: [], parents: [:],
+                                      tags: tags, plannedDates: [:], displayOnly: [])
+            #expect(throws: Problem.self) {
+                try PlanProjection.make(items: [], preferences: .init(), filter: .init(), catalog: catalog)
+            }
+        }
+    }
+
+    @Test("标签按标识合并，目录路径优先并保留隐藏、置顶、折叠和旧版回退")
+    func catalogTagVisibilityAndLocalEditorShareIdentities() throws {
+        let parent = PlanFacet(id: "work", path: ["工作"])
+        let old = PlanFacet(id: dev.id, path: ["旧标签"])
+        let directory = [parent, dev, ops]
+        var catalog = OmniCatalog(folders: [], projects: [], taskIDs: [], parents: [:],
+                                  tags: directory, plannedDates: [:], displayOnly: [])
+        let day = try date(2026, 12, 10)
+        let rows = [PlanItem(title: "同步前的本地任务", planned: day, tags: [old, parent, urgent])]
+        let filter = PlanFilter(focus: day)
+        var preferences = PlanPreferences(pinned: [ops.id], hidden: [parent.id])
+        let page = try PlanProjection.make(items: rows, preferences: preferences, filter: filter, catalog: catalog)
+        #expect(Set(page.tree.tags) == Set(directory + [urgent]))
+        #expect(Set(page.buckets.map(\.id)) == [dev.id, urgent.id])
+        #expect(page.chooserBuckets.first?.id == ops.id && page.chooserBuckets.first?.pinned == true)
+        #expect(!page.chooserBuckets.contains { $0.id == parent.id })
+        #expect(page.buckets.first { $0.id == dev.id }?.path == dev.fullName)
+        preferences.hideEmpty = false
+        let shown = try PlanProjection.make(items: rows, preferences: preferences, filter: filter, catalog: catalog)
+        #expect(shown.buckets.first?.id == ops.id && shown.buckets.first?.count == .zero)
+        let branch = try #require(page.tree.parent[ops.id])
+        preferences.hidden.removeAll()
+        preferences.collapsed = [branch]
+        let folded = try PlanProjection.make(items: rows, preferences: preferences, filter: filter, catalog: catalog)
+        #expect(Set(folded.chooserBuckets.map(\.id)) == [branch, urgent.id])
+        #expect(folded.buckets.first { $0.id == branch }?.count == 1)
+        var form = PlanForm(PlanItem(title: "本地任务"), choices: rows, catalogTags: directory)
+        #expect(form.labels == page.tree.tags)
+        form.tags = ops.fullName
+        #expect(try form.checked().tags == [ops])
+        catalog.tags = nil
+        catalog.plannedDates = nil
+        catalog.displayOnly = nil
+        let legacy = try PlanProjection.make(items: rows, preferences: .init(), filter: filter, catalog: catalog)
+        #expect(Set(legacy.tree.tags) == Set(rows.flatMap(\.tags)))
+        #expect(legacy.tree.tags == PlanForm(rows[0], choices: rows).labels)
+    }
+
     @Test func pinnedOrderingAndCollapsedSubtreeCountDistinctTasksByID() throws {
         let day = try date(2026, 12, 10)
         let nested = PlanFacet(id: "child", path: ["工作", "运维", "值班"])

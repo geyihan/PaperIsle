@@ -12,6 +12,7 @@ private enum OmniEditorUI {
     static let repeating = "请点列表中的圆圈完成本次重复。历史实例仅供查看。"
     static let recurring = "请在列表中勾选，完成当次重复。"
     static let inheritedChild = "此子任务随上级重复。新建后可在列表勾选完成。"
+    static let inheritedPlan = "计划时间跟随 OmniFocus 上级任务。打开开关可单独设置这项任务的计划时间。"
     static let recurrence = "重复", removed = "移除重复规则，保留当前日期。"
     static let preserve = "保留 OmniFocus 中的原重复规则。"
     static let anchor = "重复基准", line = "\n", separator = " · "
@@ -225,6 +226,8 @@ struct OmniTaskEditor: View {
                            in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: [.date, .hourAndMinute])
                     .labelsHidden().fixedSize()
                 if required { Text(UI.anchor).font(.caption).foregroundStyle(Ink.accent) }
+            } else if anchor == .planned, let schedule = form.inheritedSchedule {
+                Text(verbatim: schedule.label).foregroundStyle(Ink.secondary).help(UI.inheritedPlan)
             } else { Text(UI.none).foregroundStyle(Ink.secondary) }
         }
     }

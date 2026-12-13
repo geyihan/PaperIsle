@@ -9,11 +9,11 @@ struct PlanForm {
     let projects: [PlanFacet]
     let labels: [PlanFacet]
 
-    init(_ item: PlanItem, choices: [PlanItem]) {
+    init(_ item: PlanItem, choices: [PlanItem], catalogTags: [PlanFacet] = []) {
         self.item = item
         project = item.project?.fullName ?? ""
         projects = PlanWorkflow.facets(choices, group: .project)
-        labels = PlanWorkflow.facets(choices, group: .tag)
+        labels = PlanWorkflow.facets(choices, group: .tag, catalogTags: catalogTags)
     }
 
     func hasChanges(since saved: PlanItem?) -> Bool {
@@ -66,6 +66,8 @@ struct PlanEditor: View {
         static let optionsHeight: CGFloat = 252
         static let titleLines = 3
         static let nextDay = 1
+        static let independent = "开启后单独安排日期，关闭后继续随上级。"
+        static let externalPlan = "外部计划日 "
         static let revealBlocked = "还有未保存的复盘文字或排期，请先处理草稿再打开原文。"
         static let reveal = "打开原文"
         static let source = "来源"
@@ -85,6 +87,7 @@ struct PlanEditor: View {
     private let commit: (PlanItem?) -> Void
     @Environment(\.dismiss) private var dismiss
     @UIState private var form: PlanForm
+    @UIState private var parentPlan: OmniPlanSchedule?
     @UIState private var error: String?
     @UIState private var deletion = false
     @UIState private var confirmReveal = false
@@ -102,7 +105,8 @@ struct PlanEditor: View {
         self.write = write
         self.navigate = navigate
         self.commit = commit
-        _form = State(initialValue: PlanForm(item, choices: model.plans.items))
+        let catalogTags = model.omniEnabled ? model.plans.catalog?.tags : nil
+        _form = State(initialValue: PlanForm(item, choices: model.plans.items, catalogTags: catalogTags ?? []))
     }
 
     private var item: PlanItem { form.item }
@@ -173,7 +177,8 @@ struct PlanEditor: View {
                         Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")
                     }
                     if remote, model.omniEnabled, !item.missing, let original {
-                        OmniTaskFamilyView(store: model.plans, item: original, unsaved: unsaved, navigate: navigate)
+                        OmniTaskFamilyView(store: model.plans, item: original, unsaved: unsaved, navigate: navigate,
+                                           parentPlan: $parentPlan)
                     }
                     if !remote && item.status == .done {
                         field("实际完成") {
@@ -187,13 +192,15 @@ struct PlanEditor: View {
                     }
                     field("计划日") {
                         Toggle("安排日期", isOn: Binding(get: { item.planned != nil }, set: { enabled in
-                            form.item.planned = enabled ? (original?.planned ?? Layout.calendar.startOfDay(for: .now)) : nil
+                            form.item.planned = enabled ? (original?.planned ?? parentPlan?.day ?? Layout.calendar.startOfDay(for: .now)) : nil
                         })).toggleStyle(.switch).labelsHidden().controlSize(.small)
                         if item.planned != nil {
                             datePicker($form.item.planned, time: false)
                             Button("今天") { form.item.planned = Layout.calendar.startOfDay(for: .now) }
                             Button("明天") { form.item.planned = Layout.calendar.date(byAdding: .day, value: UI.nextDay, to: .now) }
-                        } else { Text("未排期").foregroundStyle(Ink.secondary) }
+                        } else if let parentPlan {
+                            Text(parentPlan.fullLabel).foregroundStyle(Ink.secondary).help(UI.independent)
+                        } else { Text(PlanScope.unscheduled.rawValue).foregroundStyle(Ink.secondary) }
                     }
                     .disabled(item.moves.count >= PlanPolicy.maxMoves)
                     if item.moves.count >= PlanPolicy.maxMoves {
@@ -376,7 +383,10 @@ struct PlanEditor: View {
                         catch let failure { error = failure.localizedDescription }
                     }
                 }.disabled(item.missing)
-                if let date = item.remotePlan { Text("外部计划日 " + date.formatted(Desktop.dateFormat)) }
+                if let date = item.remotePlan {
+                    let exact = item.remoteID.flatMap { model.plans.catalog?.plannedDates?[$0] }
+                    Text(UI.externalPlan + OmniPlanSchedule.own(day: date, external: date, instant: exact).label)
+                }
             }
         }
     }
@@ -422,12 +432,13 @@ struct PlanEditor: View {
                         .textFieldStyle(.roundedBorder)
                     let list = group == .project ? form.projects : form.labels
                     let search = String(query.prefix(Policy.maxQuery)).clean
-                    let choices = list.lazy.filter {
-                        search.isEmpty || $0.fullName.localizedCaseInsensitiveContains(search)
-                    }.prefix(PlanWorkflow.maxChoices)
+                    let matches = search.isEmpty ? list : list.filter {
+                        $0.fullName.localizedCaseInsensitiveContains(search)
+                    }
+                    let choices = group == .tag ? matches : Array(matches.prefix(PlanWorkflow.maxChoices))
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
-                            ForEach(Array(choices)) { choice in
+                            ForEach(choices) { choice in
                                 Button {
                                     if group == .project {
                                         form.project = choice.fullName
@@ -440,7 +451,7 @@ struct PlanEditor: View {
                                     Text(verbatim: choice.fullName).lineLimit(2)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.vertical, MistLayout.verticalInset).contentShape(Rectangle())
-                                }.buttonStyle(.plain)
+                                }.buttonStyle(.plain).help(choice.fullName)
                             }
                         }
                     }

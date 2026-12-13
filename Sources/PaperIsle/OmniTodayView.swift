@@ -369,6 +369,9 @@ struct OmniTodayView: View {
         if row.group == .planned, let due = row.item.due {
             parts.append(UI.dueLabel + UI.separator + due.formatted(UI.dateTime))
         }
+        if row.group == .dueToday || row.group == .overdue, let schedule = row.schedule, schedule.inherited {
+            parts.append(UI.plannedLabel + UI.separator + schedule.label)
+        }
         return parts.joined(separator: UI.separator)
     }
 
@@ -381,11 +384,13 @@ struct OmniTodayView: View {
         case .planned: instant = row.plannedTime; label = UI.plannedLabel
         }
         let sameDay = instant.map { PlanPolicy.calendar.isDate($0, inSameDayAs: date) } ?? false
-        let text = instant?.formatted(sameDay ? UI.time : UI.dateTime) ?? PlanCalendarLayout.valueMissing
+        let plan = row.group == .planned ? row.schedule : nil
+        let text = plan?.clockLabel ?? instant?.formatted(sameDay ? UI.time : UI.dateTime) ?? PlanCalendarLayout.valueMissing
+        let detail = plan?.inherited == true ? plan?.label : instant?.formatted(UI.full)
         return Text(verbatim: text).monospacedDigit().font(.callout)
             .foregroundStyle(row.group.tint).lineLimit(UI.line)
             .frame(width: UI.timestampWidth, alignment: .trailing)
-            .help(label + UI.separator + (instant?.formatted(UI.full) ?? date.formatted(Desktop.dateFormat)))
+            .help(label + UI.separator + (detail ?? date.formatted(Desktop.dateFormat)))
     }
 
     @ViewBuilder private func actions(_ item: PlanItem, mark: PlanCalendarMark) -> some View {

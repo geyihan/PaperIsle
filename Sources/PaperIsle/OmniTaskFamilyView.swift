@@ -25,6 +25,7 @@ struct OmniTaskFamilyView: View {
     let item: PlanItem
     let unsaved: Bool
     let navigate: ((PlanItem) -> Void)?
+    @Binding var parentPlan: OmniPlanSchedule?
     @UIState private var snapshot: Snapshot?
     @UIState private var rendered: UUID?
     @UIState private var offset = Int.zero
@@ -57,10 +58,15 @@ struct OmniTaskFamilyView: View {
                                                                onCancel: { work.cancel() })
             guard !Task.isCancelled, store.generation == version else { return }
             snapshot = result
+            if current.remotePlan == nil, current.status.countsAsWork,
+               let parent = result.parent, parent.status.countsAsWork {
+                parentPlan = result.tree.schedules[parent]?.following
+            } else { parentPlan = nil }
         } catch {
             guard !Task.isCancelled, store.generation == version else { return }
             PlanArchivePolicy.log.error("Task detail hierarchy could not be loaded")
             snapshot = nil
+            parentPlan = nil
         }
         offset = .zero
         rendered = version
@@ -121,7 +127,7 @@ struct OmniTaskFamilyView: View {
             if count > .zero { Text(UI.nested(count)).font(.caption).foregroundStyle(Ink.secondary).fixedSize() }
             Text(relative.status.label).font(.callout)
                 .foregroundStyle(relative.status == .done ? Ink.completion : Ink.secondary).fixedSize()
-            Text(relative.planned?.formatted(Desktop.dateFormat.year()) ?? UI.unscheduled)
+            Text(tree.schedules[relative]?.fullLabel ?? UI.unscheduled)
                 .font(.callout).foregroundStyle(Ink.secondary).fixedSize()
             if navigate != nil { Image(systemName: UI.open).font(.caption).foregroundStyle(Ink.secondary) }
         }.contentShape(Rectangle()).help(relative.title)

@@ -10,7 +10,7 @@ enum PlanCalendarLayout {
         static let expand = "chevron.right", collapse = "chevron.down"
         static let expandLabel = "展开", collapseLabel = "收起"
         static let unscheduled = PlanScope.unscheduled.rawValue
-        static let contextHelp = "随父任务显示，未单独排期，不增加当天的计划数。"
+        static let contextHelp = "跟随最近有计划的上级任务，不增加当天的计划数。"
         static func children(_ count: Int) -> String { "子任务 \(count)" }
         static func all(_ count: Int) -> String { "查看全部 \(count) 项" }
     }
@@ -351,7 +351,7 @@ struct PlanCalendarView: View {
             PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
                                 edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
-                                isContext: row.isContext, hasDisclosure: row.childCount > .zero)
+                                isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero)
             if row.childCount > .zero {
                 let label = Outline.children(row.childCount)
                 let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label

@@ -19,6 +19,8 @@ enum PlannerLayout {
     static let projectLabelWidth: CGFloat = 275
     static let projectDisplayHelp = "更改筛选和任务上的项目名称，保留当前选择。自动模式在重名时补充上级路径。"
     static let unionHint = " · 多选取并集"
+    static let tagChooser = "全部标签"
+    static let tagChooserHelp = "按名称或完整路径查找标签，包括当前范围内没有任务的标签。"
     static let compactLabelLength = 5
     static let editorHeight: CGFloat = 504
     static let fieldWidth: CGFloat = 72
@@ -274,12 +276,7 @@ struct PlanCenter: View {
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
                 if viewingCalendar && (old == nil || old?.planned != saved.planned) {
-                    filter.selected.removeAll()
-                    if filter.source != saved.origin { filter.source = nil }
-                    if let date = saved.planned {
-                        filter.focus = date
-                        if filter.scope == .unscheduled || filter.scope == .review { filter.scope = .week }
-                    } else { filter.scope = .unscheduled }
+                    filter.revealSchedule(of: saved, catalog: model.omniEnabled ? store.catalog : nil, items: store.items)
                 }
                 if saved.origin == .omniFocus, old?.key != saved.key {
                     feedback = saved.key == nil ? Layout.unlinked : Layout.linked
@@ -303,13 +300,10 @@ struct PlanCenter: View {
                             todayFilter.query = ""
                             createdToday = item.id
                         }
-                    } else if draft.id == nil || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] }) {
+                    } else if draft.id == nil || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] }) ||
+                                draft.before?.parentID != item.remoteID.flatMap({ store.catalog?.parents[$0] }) {
                         filter.source = nil
-                        filter.selected.removeAll()
-                        if let when = item.planned {
-                            filter.focus = when
-                            if filter.scope == .unscheduled || filter.scope == .review { filter.scope = .week }
-                        } else { filter.scope = .unscheduled }
+                        filter.revealSchedule(of: item, catalog: store.catalog, items: store.items)
                     }
                     feedback = "已写入 OmniFocus 并核对最新任务。"
                 case .needsRefresh(let message):
@@ -542,10 +536,13 @@ struct PlanCenter: View {
             .accessibilityLabel(Text(verbatim: choice.displayPath))
             .accessibilityValue(Text(String(choice.count)))
         }
-        if page.buckets.count > limit {
+        let showTags = group == .tag && !page.chooserBuckets.isEmpty
+        if showTags || page.buckets.count > limit {
             let others = page.selected.subtracting(visible.map(\.id))
-            Button(others.isEmpty ? "更多…" : "更多 · \(others.count)") { dialog = .groups(page.buckets) }
+            let title = showTags ? Layout.tagChooser : "更多"
+            Button(others.isEmpty ? "\(title)…" : "\(title) · \(others.count)") { dialog = .groups(page.chooserBuckets) }
                 .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain).fixedSize()
+                .help(showTags ? Layout.tagChooserHelp : title)
         }
     }
 

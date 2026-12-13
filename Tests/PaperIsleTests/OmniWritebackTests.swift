@@ -203,6 +203,32 @@ struct OmniWritebackTests {
         }
     }
 
+    @Test func inheritedPlanPreviewTracksParentSelectionAndIgnoresPrivateRescheduling() async throws {
+        try await isolated { store, _, _ in
+            let parent = try item(Sample.leaf, in: store)
+            var local = parent
+            local.planned = PlanPolicy.calendar.startOfDay(for: Sample.due)
+            try store.save(local, replacing: parent, reason: Sample.note)
+
+            var create = try draft(.create(project: Sample.project), in: store)
+            create.values.title = Sample.created
+            create.values.parentID = Sample.branch
+            #expect(create.inheritedSchedule == nil)
+            create.values.parentID = Sample.leaf
+            #expect(create.inheritedSchedule?.time == Sample.planned)
+            #expect(create.inheritedSchedule?.inherited == true)
+            #expect(try create.change().after.planned == nil)
+
+            create.values.planned = Sample.due
+            #expect(create.inheritedSchedule == nil)
+            #expect(try create.change().after.planned == Sample.due)
+            create.values.planned = nil
+            #expect(create.inheritedSchedule?.time == Sample.planned)
+            create.selectProject(Sample.other)
+            #expect(create.inheritedSchedule == nil)
+        }
+    }
+
     @Test func newChildUsesParentProjectAndRequiresMatchingReceiptAndTags() async throws {
         try await isolated { store, service, remote in
             let parent = try item(Sample.leaf, in: store)
@@ -212,12 +238,18 @@ struct OmniWritebackTests {
             let change = try edit.change()
             #expect(change.id == nil && change.before == nil)
             #expect(change.after.projectID == Sample.project && change.after.parentID == Sample.leaf)
+            #expect(edit.inheritedSchedule?.time == Sample.planned && change.after.planned == nil)
             let result = try await service.apply(edit, store: store, sync: remote.sync, preferences: { Sample.enabled },
                                                  writer: remote.writer(id: Sample.created),
                                                  reader: remote.reader(Sample.snapshot(added: true)), links: { [] })
             guard case .saved(let child) = result else { throw Problem("未能核实新子任务") }
             #expect(child.remoteID == Sample.created && child.tags.map(\.id) == [Sample.unused])
             #expect(store.catalog?.parents[Sample.created] == Sample.leaf)
+            var rename = try draft(.edit(child), in: store)
+            #expect(!rename.changed && rename.inheritedSchedule?.time == Sample.planned)
+            rename.values.title = Sample.edited
+            let renamed = try rename.change()
+            #expect(renamed.before?.planned == nil && renamed.after.planned == nil)
             #expect(remote.calls == [.write, .read])
         }
     }

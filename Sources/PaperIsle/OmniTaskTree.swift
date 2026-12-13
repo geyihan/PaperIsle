@@ -3,6 +3,7 @@ import Foundation
 /// A display-only index over the full snapshot. A date filter can omit a
 /// task's relatives, and the local archive can have a different sibling order.
 struct OmniTaskTree: Sendable {
+    let schedules: OmniPlanSchedules
     private let items: [PlanItem]
     private var positions = [String: Int]()
     private var parentPositions = [String: Int]()
@@ -12,10 +13,12 @@ struct OmniTaskTree: Sendable {
         try Task.checkCancellation()
         guard let catalog else {
             self.items = []
+            schedules = OmniPlanSchedules()
             return
         }
         // Validate even hidden branches before following any parent links.
         try catalog.validate(items: items)
+        schedules = try OmniPlanSchedules(validated: catalog, items: items)
         self.items = items
         var identities = Set<UUID>()
         for (offset, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {

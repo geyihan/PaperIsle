@@ -33,6 +33,7 @@ struct PlanCalendarOutlineTests {
         #expect(rows.map(\.depth) == [0, 1, 1, 2, 2])
         #expect(rows.map(\.childCount) == [2, 0, 2, 0, 0])
         #expect(rows.map(\.isContext) == [false, true, true, true, true])
+        #expect(rows.dropFirst().allSatisfy { $0.schedule?.day == date && $0.schedule?.clockLabel == "随上级" })
         #expect(rows.dropFirst().allSatisfy { $0.item.planned == nil && $0.item.moves.isEmpty })
         #expect(page.rows == [tasks[0]] && day.items == page.rows && page.count == 1)
         #expect(page.stats.total == 1 && day.stats.total == 1 && page.buckets.first?.count == 1)
@@ -121,18 +122,75 @@ struct PlanCalendarOutlineTests {
         #expect(hidden.stats == all.stats && all.stats.total == 1 && all.stats.finished == 0)
     }
 
-    @Test func unscheduledKeepsItsOwnRowsAndReviewsAndMonthDoNotAcquireUnscheduledWork() throws {
+    @Test func unscheduledExcludesFollowersAndReviewsAndMonthKeepOnlyAssignments() throws {
         let date = try WeekPolicy.decode(S.monday)
-        let tasks = S.tasks(date)
-        let queue = try project(tasks, .init(scope: .unscheduled, focus: date))
-        #expect(Set(queue.rows.map(\.id)) == Set(tasks.dropFirst().map(\.id)))
-        let rows = queue.days.flatMap(\.outline.rows)
-        #expect(rows.count == 4 && rows.allSatisfy { !$0.isContext })
-        #expect(rows.filter { $0.depth == 1 }.map(\.item) == Array(tasks.suffix(2)))
+        var tasks = S.tasks(date)
+        let unscheduled = PlanFilter(scope: .unscheduled, focus: date)
+        let queue = try project(tasks, unscheduled)
+        #expect(queue.rows.isEmpty && queue.count == 0)
         for scope in [PlanScope.month, .review] {
             let page = try project(tasks, .init(scope: scope, focus: date))
             #expect(page.days.flatMap(\.outline.rows).map(\.item) == [tasks[0]])
         }
+        tasks[0].planned = nil
+        tasks[0].due = date
+        let rows = try project(tasks, unscheduled).days.flatMap(\.outline.rows)
+        #expect(rows.map(\.item) == tasks)
+        #expect(rows.allSatisfy { !$0.isContext && $0.schedule == nil })
+        #expect(rows.filter { $0.depth == 2 }.map(\.item) == Array(tasks.suffix(2)))
+    }
+
+    @Test func inheritedClockFollowsChangesWithoutModifyingTheChild() throws {
+        let calendar = PlanPolicy.calendar
+        let date = try WeekPolicy.decode(S.monday)
+        let morning = try #require(calendar.date(bySettingHour: 9, minute: 15, second: 0, of: date))
+        let afternoon = try #require(calendar.date(bySettingHour: 14, minute: 30, second: 0, of: date))
+        let next = PlanFilter(scope: .day, focus: date).interval.end
+        var tasks = S.tasks(date)
+        tasks[0].remotePlan = date
+        var catalog = S.catalog
+        catalog.tags = []
+        catalog.displayOnly = []
+        catalog.plannedDates = [S.root: morning]
+        func outline() throws -> [PlanCalendarOutline.Row] {
+            try PlanProjection.make(items: tasks.reversed(), preferences: .init(),
+                                    filter: .init(focus: date), catalog: catalog).days.flatMap(\.outline.rows)
+        }
+        let initial = try outline()
+        #expect(initial.first?.schedule?.time == morning)
+        #expect(initial.dropFirst().allSatisfy { $0.schedule?.time == morning && $0.schedule?.inherited == true })
+        catalog.plannedDates?[S.root] = afternoon
+        #expect(try outline().last?.schedule?.time == afternoon)
+        tasks[2].planned = next
+        let split = try outline()
+        #expect(split.last?.schedule?.day == next && split.last?.schedule?.time == nil)
+        #expect(split.first(where: { $0.item == tasks[1] })?.schedule?.time == afternoon)
+        #expect(tasks.last?.planned == nil && tasks.last?.remotePlan == nil && tasks.last?.moves.isEmpty == true)
+        tasks[2].planned = nil
+        tasks[2].remotePlan = date
+        catalog.plannedDates?[S.group] = morning
+        let cleared = try outline()
+        #expect(cleared.suffix(3).allSatisfy { $0.schedule == nil })
+        tasks[2].remotePlan = nil
+        catalog.plannedDates?[S.group] = nil
+        tasks[2].status = .cancelled
+        let hidden = try outline()
+        #expect(hidden.suffix(2).allSatisfy { $0.schedule == nil })
+    }
+
+    @Test func locatingSavedChildUsesNearestDayAndRevealsTheOutline() throws {
+        let date = try WeekPolicy.decode(S.monday)
+        var tasks = S.tasks(date)
+        for scope in [PlanScope.unscheduled, .review, .month, .day, .week] {
+            var filter = PlanFilter(scope: scope, source: .local, selected: [S.tag.id])
+            filter.revealSchedule(of: tasks[3], catalog: S.catalog, items: tasks)
+            #expect(filter.focus == date && filter.scope == (scope == .day ? .day : .week))
+            #expect(filter.source == nil && filter.selected.isEmpty)
+        }
+        var filter = PlanFilter(scope: .month)
+        tasks[0].planned = nil
+        filter.revealSchedule(of: tasks[3], catalog: S.catalog, items: tasks)
+        #expect(filter.scope == .unscheduled)
     }
 
     @Test func longestValidChainSpansPreviewLimitWithoutDroppingScheduledRoots() throws {

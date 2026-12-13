@@ -28,6 +28,7 @@ struct OmniProjectsView: View {
         static let local = "本地详情…", sync = "编辑并同步…", child = "新建子任务…"
         static let refresh = "先刷新再编辑", protected = "已简化的标题仅供查看"
         static let end = " 完成", planned = " 计划", due = " 截止", unscheduled = "未排期"
+        static let lineBreak = "\n"
         static let expand = "展开", collapse = "收起", progress = "项目进度"
         static let calculation = "排除取消项后，进度统计非临时的末级任务，包含未排期任务。分类数字也包含父任务。"
         static let unavailable = "项目无法显示", noProgress = "—"
@@ -325,6 +326,7 @@ struct OmniProjectsView: View {
     private func taskRow(_ row: Index.Row) -> some View {
         let item = row.item
         let title = item.title
+        let timing = timestamp(row)
         let mark = PlanCalendarMark(item: item, today: rendered?.day ?? .now,
                                     completion: toggleTask == nil ? .disabled : completion)
         return HStack(spacing: MistLayout.verticalInset) {
@@ -349,11 +351,13 @@ struct OmniProjectsView: View {
                         }
                     }
                     Spacer()
-                    Text(timestamp(item)).font(.callout).foregroundStyle(Ink.secondary).fixedSize()
+                    Text(verbatim: timing).font(.callout).foregroundStyle(Ink.secondary)
+                        .multilineTextAlignment(.trailing).fixedSize()
                 }
                 .padding(.vertical, MistLayout.interval)
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).help(title).accessibilityLabel(title + PlanPolicy.separator + item.status.label)
+                .accessibilityValue(timing)
             Menu { taskActions(row, mark: mark) } label: { Image(systemName: UI.menu) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help(UI.actions).accessibilityLabel(title + PlanPolicy.separator + UI.actions)
@@ -384,11 +388,16 @@ struct OmniProjectsView: View {
         }
     }
 
-    private func timestamp(_ item: PlanItem) -> String {
+    private func timestamp(_ row: Index.Row) -> String {
+        let item = row.item
         if item.status == .cancelled { return item.status.label }
         if item.status == .done { return item.completed.map { $0.formatted(Desktop.dateFormat) + UI.end } ?? item.status.label }
-        if let date = item.planned { return date.formatted(Desktop.dateFormat) + UI.planned }
-        return item.due.map { $0.formatted(Desktop.dateFormat) + UI.due } ?? UI.unscheduled
+        let due = item.due.map { $0.formatted(Desktop.dateFormat) + UI.due }
+        guard let schedule = row.schedule else { return due ?? UI.unscheduled }
+        if schedule.inherited {
+            return [due, schedule.label].compactMap { $0 }.joined(separator: UI.lineBreak)
+        }
+        return schedule.label + UI.planned
     }
 
     private func load(_ request: Request, catalog: OmniCatalog) async {

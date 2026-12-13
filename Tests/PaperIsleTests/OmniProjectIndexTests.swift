@@ -178,6 +178,42 @@ struct OmniProjectIndexTests {
         #expect(completed.total == page.total && completed.finished == page.finished)
     }
 
+    @Test func inheritedPlanOrdersOpenTasksWithoutChangingOutlineOrProgress() throws {
+        let day = try Sample.sunday(), next = try WeekPolicy.decode(Sample.next)
+        let laterTime = try #require(PlanPolicy.calendar.date(byAdding: .hour, value: 1, to: day))
+        var parent = Sample.item(Sample.parentID, planned: day)
+        var later = Sample.item("later", planned: day)
+        parent.remotePlan = day
+        later.remotePlan = day
+        let child = Sample.item(Sample.childID, status: .doing)
+        let nested = Sample.item(Sample.grandchildID)
+        let own = Sample.item("own", planned: next)
+        let done = Sample.item("done", status: .done, completed: day)
+        let cancelled = Sample.item("cancelled", status: .cancelled)
+        let tasks = [later, parent, child, nested, own, done, cancelled]
+        let parents = [Sample.childID: Sample.parentID, Sample.grandchildID: Sample.childID,
+                       "own": Sample.parentID, "done": Sample.parentID, "cancelled": Sample.parentID]
+        var catalog = Sample.catalog(tasks, parents: parents)
+        catalog.tags = []
+        catalog.displayOnly = []
+        catalog.plannedDates = [Sample.parentID: day, "later": laterTime]
+        let index = try Index(catalog: catalog, items: tasks.reversed())
+        let project = Index.Key.project(Sample.first.id)
+        let all = try index.page(selection: project, scope: .all, collapsed: [], now: day)
+        #expect(all.rows.map(\.item) == [later, parent, child, nested, own, done])
+        #expect(all.counts == [.all: 6, .today: 4, .completed: 1, .week: 4, .cancelled: 1])
+        #expect(all.total == 4 && all.finished == 1)
+        for scope in [Index.Scope.today, .week] {
+            let page = try index.page(selection: project, scope: scope, collapsed: [parent.id], now: day)
+            #expect(page.rows.map(\.item) == [parent, child, nested, later])
+            #expect(page.rows.compactMap { $0.schedule?.time } == [day, day, day, laterTime])
+            #expect(page.rows.compactMap { $0.schedule?.inherited } == [false, true, true, false])
+            #expect(page.counts == all.counts && page.total == all.total && page.finished == all.finished)
+        }
+        let following = try index.page(selection: project, scope: .week, collapsed: [], now: next)
+        #expect(following.rows.map(\.item) == [own])
+    }
+
     @Test func dailyAndWeeklyScopesSeparatePlanDateFromCompletionDateAcrossYearBoundary() throws {
         let day = try Sample.sunday(), monday = try WeekPolicy.decode(Sample.monday)
         let next = try WeekPolicy.decode(Sample.next)

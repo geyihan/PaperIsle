@@ -63,10 +63,12 @@ struct OmniEditDraft {
     private let catalog: OmniCatalog
     private let tasks: [String: PlanItem]
     private let parentIDs: Set<String>
+    private let schedules: OmniPlanSchedules
 
     init(target: OmniEditTarget, catalog: OmniCatalog?, items: [PlanItem], version: UUID) throws {
         guard let catalog, catalog.supportsWriting, let tags = catalog.tags else { throw Rule.refresh }
         try catalog.validate(items: items)
+        self.schedules = try OmniPlanSchedules(validated: catalog, items: items, remoteOnly: true)
         self.catalog = catalog
         self.version = version
         self.tags = tags
@@ -147,6 +149,16 @@ struct OmniEditDraft {
     }
 
     var parentTitle: String? { values.parentID.flatMap { tasks[$0]?.title } }
+
+    // Follow the current selection, even when the user moves a child. Keep the
+    // preview out of both the optimistic conflict check and the write payload.
+    var inheritedSchedule: OmniPlanSchedule? {
+        guard values.planned == nil, let parent = values.parentID,
+              before?.parentID == parent || parentIDs.contains(parent),
+              let task = tasks[parent], task.status.countsAsWork, task.project?.id == values.projectID else { return nil }
+        return schedules[remoteID: parent]?.following
+    }
+
     func parentContext(for id: String) -> String? {
         catalog.parents[id].flatMap { tasks[$0]?.title }
     }

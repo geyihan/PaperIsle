@@ -71,6 +71,26 @@ struct PlanFilter: Hashable, Sendable {
         else { scope = .day }
     }
 
+    /// The store has already checked this snapshot during the save/refresh.
+    /// Month cells only show independently scheduled tasks.
+    mutating func revealSchedule(of item: PlanItem, catalog: OmniCatalog?, items: [PlanItem]) {
+        selected.removeAll()
+        if source != item.origin { source = nil }
+        var day = item.planned
+        if day == nil, let catalog, let id = item.remoteID, catalog.parents[id] != nil {
+            do {
+                let schedules = try OmniPlanSchedules(validated: catalog, items: items)
+                day = schedules[item]?.day
+            } catch {
+                PlanArchivePolicy.log.error("Could not resolve saved task schedule")
+                return
+            }
+        }
+        guard let day else { scope = .unscheduled; return }
+        focus = day
+        if scope == .unscheduled || scope == .review || (scope == .month && item.planned == nil) { scope = .week }
+    }
+
     var unit: Calendar.Component {
         switch scope {
         case .day, .unscheduled: .day
@@ -147,12 +167,8 @@ struct PlanTagTree: Sendable {
     let parent: [String: String]
     static let treePrefix = "tree_"
 
-    init(_ items: [PlanItem]) {
-        var unique = [String: PlanFacet]()
-        for item in items {
-            for tag in item.tags { unique[tag.id] = tag }
-        }
-        tags = unique.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+    init(_ items: [PlanItem], catalogTags: [PlanFacet] = []) {
+        tags = PlanWorkflow.facets(items, group: .tag, catalogTags: catalogTags)
         let roots = Dictionary(grouping: tags, by: { $0.path.first ?? $0.name })
         var rows = [Root](), parents = [String: String]()
         for (name, nodes) in roots where nodes.contains(where: { $0.path.count > 1 }) {
@@ -170,6 +186,8 @@ struct PlanProjection: Sendable {
     static let unassigned = ".none"
     let days: [PlanDay]
     let buckets: [PlanBucket]
+    /// The chooser includes unused tags even when empty shortcuts are hidden.
+    let chooserBuckets: [PlanBucket]
     let projectLabels: PlanProjectLabels
     let stats: PlanStats
     let count: Int
@@ -190,7 +208,10 @@ struct PlanProjection: Sendable {
               filter.selected.allSatisfy({ $0 == Self.unassigned || TaskLinkPolicy.validID($0) }) else {
             throw PlanPolicy.invalid
         }
-        let tree = PlanTagTree(items)
+        let catalogTags = catalog?.tags ?? []
+        // Reject inconsistent paths before an ID merge can conceal duplicates.
+        _ = try OmniCatalog.tagPaths(catalogTags)
+        let tree = PlanTagTree(items, catalogTags: catalogTags)
         try Task.checkCancellation()
         let cal = PlanPolicy.calendar
         let span = filter.interval
@@ -219,6 +240,33 @@ struct PlanProjection: Sendable {
         var results = [(item: PlanItem, day: Date, keys: Set<String>)]()
         let unassigned = PlanBucket(id: unassigned, label: grouping.unassigned, path: grouping.unassigned, count: .zero)
 
+        // Establish the visible directory independently from the tasks in the
+        // date range. The same bucket ID is then used for selection and counting.
+        var tagGroups = [String: String]()
+        if grouping == .tag {
+            var scoped = Set<String>()
+            if let source = filter.source {
+                if source == .omniFocus { scoped.formUnion(catalogTags.lazy.map(\.id)) }
+                for item in items where item.origin == source {
+                    scoped.formUnion(item.tags.lazy.map(\.id))
+                }
+            }
+            for tag in tree.tags where !preferences.hidden.contains(tag.id) {
+                try Task.checkCancellation()
+                guard filter.source == nil || scoped.contains(tag.id) else { continue }
+                if let branch = tree.parent[tag.id], preferences.collapsed.contains(branch) {
+                    let label = tag.path.first ?? tag.name
+                    tagGroups[tag.id] = branch
+                    choices[branch] = .init(id: branch, label: label, path: label + "（含子标签）", count: .zero)
+                } else {
+                    tagGroups[tag.id] = tag.id
+                    choices[tag.id] = .init(id: tag.id, label: tag.name, path: tag.fullName,
+                                            count: .zero, pinned: pins[tag.id] != nil)
+                }
+            }
+            PlanArchivePolicy.log.debug("Plan tags: catalog=\(catalogTags.count), merged=\(tree.tags.count), groups=\(choices.count)")
+        }
+
         func keys(_ item: PlanItem, count: Bool) -> Set<String> {
             var values = Set<String>()
             func insert(_ entry: PlanBucket) {
@@ -240,30 +288,29 @@ struct PlanProjection: Sendable {
                 } else { insert(unassigned) }
             case .tag:
                 if item.tags.isEmpty { insert(unassigned) }
-                for tag in item.tags where !preferences.hidden.contains(tag.id) {
-                    if let branch = tree.parent[tag.id], preferences.collapsed.contains(branch) {
-                        let label = tag.path.first ?? tag.name
-                        insert(.init(id: branch, label: label, path: label + "（含子标签）", count: .zero))
-                    } else {
-                        insert(.init(id: tag.id, label: tag.name, path: tag.fullName, count: .zero, pinned: pins[tag.id] != nil))
-                    }
+                for tag in item.tags {
+                    if let id = tagGroups[tag.id], let entry = choices[id] { insert(entry) }
                 }
             }
             return values
         }
 
-        let useHierarchy = catalog?.parents.isEmpty == false && filter.scope != .month &&
+        let showsPlanTime = filter.scope == .day || filter.scope == .week
+        let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
+            filter.scope != .month &&
             (filter.source == nil || filter.source == .omniFocus)
         let hierarchy = useHierarchy
             ? try OmniTaskTree(catalog: catalog, items: items, includeCancelled: filter.includesCancelled) : nil
-        let showContext = hierarchy != nil && (filter.scope == .day || filter.scope == .week)
+        let showContext = hierarchy != nil && showsPlanTime
         var context = Set<UUID>()
 
         // No item is expanded into several rows. Multiple selected tags mean OR.
         for item in items where filter.source == nil || item.origin == filter.source {
             try Task.checkCancellation()
             let planned = filter.scope == .review ? (item.original ?? item.planned) : item.planned
-            let inRange = filter.scope == .unscheduled ? planned == nil :
+            // A follower is visible under its parent, but never becomes a
+            // separate daily assignment or an entry in the unscheduled queue.
+            let inRange = filter.scope == .unscheduled ? planned == nil && hierarchy?.schedules[item] == nil :
                 planned.map { $0 >= span.start && $0 < span.end } ?? false
             let inView = inRange && (item.status.countsAsWork || filter.includesCancelled)
             let canNest = showContext && item.origin == .omniFocus && !item.missing && item.planned == nil &&
@@ -302,14 +349,17 @@ struct PlanProjection: Sendable {
             let displayed = days.reduce(Int.zero) { $0 + $1.outline.rows.count }
             PlanArchivePolicy.log.debug("Calendar hierarchy built, assigned=\(all.count), displayed=\(displayed)")
         }
-        let buckets = choices.values.sorted { a, b in
+        let chooserBuckets = choices.values.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }
             if a.pinned && b.pinned { return (pins[a.id] ?? .max) < (pins[b.id] ?? .max) }
             if a.count != b.count { return a.count > b.count }
             let result = a.path.localizedStandardCompare(b.path)
             return result == .orderedSame ? a.id < b.id : result == .orderedAscending
         }
-        return Self(days: days, buckets: buckets, projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
+        let buckets = grouping == .tag && preferences.hideEmpty
+            ? chooserBuckets.filter { $0.count > .zero || selected.contains($0.id) } : chooserBuckets
+        return Self(days: days, buckets: buckets, chooserBuckets: chooserBuckets,
+                    projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
                     hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all)
     }

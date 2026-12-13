@@ -38,8 +38,9 @@ struct OmniTodayIndex: Sendable {
         let group: Group
         let parentTitle: String?
         let hasChildren: Bool
-        let plannedTime: Date?
-        var planned: Date? { plannedTime ?? item.planned }
+        let schedule: OmniPlanSchedule?
+        var plannedTime: Date? { schedule?.time }
+        var planned: Date? { plannedTime ?? schedule?.day }
 
         fileprivate static func earlier(_ lhs: Row, _ rhs: Row) -> Bool {
             switch lhs.group {
@@ -118,7 +119,7 @@ struct OmniTodayIndex: Sendable {
         let item: PlanItem
         let parentTitle: String?
         let hasChildren: Bool
-        let exact: Date?
+        let schedule: OmniPlanSchedule?
 
         func group(at now: Date, day: DateInterval) -> Group? {
             // DateInterval.contains includes the end. Use half-open local days.
@@ -130,21 +131,12 @@ struct OmniTodayIndex: Sendable {
                 if due < now { return .overdue }
                 if due < day.end { return .dueToday }
             }
-            guard let local = item.planned, local >= day.start, local < day.end else { return nil }
+            guard let local = schedule?.day, local >= day.start, local < day.end else { return nil }
             return .planned
         }
 
         func row(in group: Group) -> Row {
-            // A local override may move or clear the day. An old time must not
-            // leak onto the new date, even if the computer changed time zone.
-            let time: Date?
-            if let local = item.planned, local == item.remotePlan, let exact,
-               PlanPolicy.calendar.isDate(local, inSameDayAs: exact) {
-                time = exact
-            } else {
-                time = nil
-            }
-            return Row(item: item, group: group, parentTitle: parentTitle, hasChildren: hasChildren, plannedTime: time)
+            Row(item: item, group: group, parentTitle: parentTitle, hasChildren: hasChildren, schedule: schedule)
         }
     }
 
@@ -163,6 +155,7 @@ struct OmniTodayIndex: Sendable {
             if item.status.countsAsWork { positions[id] = offset }
         }
 
+        let schedules = try OmniPlanSchedules(validated: catalog, items: items)
         // Catalog validation has bounded parent chains and excluded cycles.
         // Preserve relationships even if relatives fall outside today's filter.
         var parents = [String: String]()
@@ -192,7 +185,7 @@ struct OmniTodayIndex: Sendable {
             }
             let title = parents[id].flatMap { positions[$0] }.map { items[$0].title }
             return Entry(item: items[offset], parentTitle: title, hasChildren: groups.contains(id),
-                         exact: catalog.plannedDates?[id])
+                         schedule: schedules[items[offset]])
         }
         projects = try Choices(catalog.projectFacets())
         tags = try Choices(catalog.tags ?? legacyTags)

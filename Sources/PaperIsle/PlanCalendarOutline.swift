@@ -9,6 +9,7 @@ struct PlanCalendarOutline: Sendable {
         let item: PlanItem
         let depth: Int
         let isContext: Bool
+        let schedule: OmniPlanSchedule?
         fileprivate(set) var childCount: Int = .zero
         var id: UUID { item.id }
     }
@@ -16,7 +17,7 @@ struct PlanCalendarOutline: Sendable {
     let rows: [Row]
 
     init(flat items: [PlanItem]) {
-        rows = items.map { Row(item: $0, depth: .zero, isContext: false) }
+        rows = items.map { Row(item: $0, depth: .zero, isContext: false, schedule: nil) }
     }
 
     init(items: [PlanItem], tree: OmniTaskTree, context: Set<UUID>) throws {
@@ -44,7 +45,7 @@ struct PlanCalendarOutline: Sendable {
             guard depth < PlanPolicy.maxDepth, visited.insert(item.id).inserted,
                   !inherited || item.planned == nil else { throw PlanArchivePolicy.invalidSync }
             let position = output.count
-            output.append(Row(item: item, depth: depth, isContext: inherited))
+            output.append(Row(item: item, depth: depth, isContext: inherited, schedule: tree.schedules[item]))
             for child in tree.children(of: item) where scheduled.contains(child.id) || context.contains(child.id) {
                 output[position].childCount += 1
                 try append(child, depth: depth + 1)

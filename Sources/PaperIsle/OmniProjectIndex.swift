@@ -30,10 +30,20 @@ struct OmniProjectIndex: Sendable {
     struct Row: Identifiable, Sendable {
         var id: UUID { item.id }
         let item: PlanItem
+        let schedule: OmniPlanSchedule?
         fileprivate(set) var depth: Int
         fileprivate(set) var hasChildren: Bool
         let editable: Bool
         let canAddChild: Bool
+
+        // A completed task keeps its own historical plan even if its parent moves.
+        fileprivate var plannedDay: Date? { item.status == .done ? item.planned : schedule?.day }
+
+        fileprivate static func earlier(_ lhs: Row, _ rhs: Row) -> Bool {
+            let left = lhs.plannedDay ?? .distantFuture, right = rhs.plannedDay ?? .distantFuture
+            if left != right { return left < right }
+            return (lhs.schedule?.time ?? .distantFuture) < (rhs.schedule?.time ?? .distantFuture)
+        }
     }
 
     struct Page: Sendable {
@@ -77,6 +87,7 @@ struct OmniProjectIndex: Sendable {
             guard let remote = item.remoteID, ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
             offsets[remote] = index
         }
+        let schedules = try OmniPlanSchedules(validated: catalog, items: items)
         var children = [String: [Int]](), roots = [Key: [Int]]()
         for id in catalog.taskIDs {
             try Task.checkCancellation()
@@ -109,7 +120,7 @@ struct OmniProjectIndex: Sendable {
                 let canAddChild = editable && (item.status == .todo || item.status == .doing)
                     && depth + 1 < PlanPolicy.maxDepth
                 let position = tasks.count
-                tasks.append(Row(item: item, depth: visibleDepth, hasChildren: false,
+                tasks.append(Row(item: item, schedule: schedules[item], depth: visibleDepth, hasChildren: false,
                                  editable: editable, canAddChild: canAddChild))
                 if visible { visibleCount += 1 }
                 if !next.isEmpty {
@@ -230,9 +241,9 @@ struct OmniProjectIndex: Sendable {
                 total += 1
                 if item.status == .done { finished += 1 }
             }
-            let today = (item.status == .todo || item.status == .doing) && contains(item.planned, in: day)
+            let today = (item.status == .todo || item.status == .doing) && contains(row.plannedDay, in: day)
             let completed = item.status == .done && contains(item.completed, in: day)
-            let planned = contains(item.planned, in: week)
+            let planned = contains(row.plannedDay, in: week)
             if today { counts[.today, default: .zero] += 1 }
             if completed { counts[.completed, default: .zero] += 1 }
             if planned { counts[.week, default: .zero] += 1 }
@@ -244,6 +255,8 @@ struct OmniProjectIndex: Sendable {
                 appendFlat(row)
             }
         }
+        // Only the flat plan scopes are chronological. Equal times retain outline order.
+        if scope == .today || scope == .week { rows.sort(by: Row.earlier) }
         return Page(rows: rows, projectIDs: Array(projects[span.projects]),
                     total: total, finished: finished, counts: counts)
     }

@@ -7,7 +7,8 @@ private enum PlanChoiceLayout {
     static let searchHint = "搜索名称或完整路径"
     static let maxQueryBytes = PlannerLayout.filterLimit * MemoryLayout<Unicode.Scalar>.size
     static let invalidSearch = "请使用不超过 \(PlannerLayout.filterLimit) 字的单行关键词。"
-    static let tagHint = "隐藏只影响筛选入口，任务和统计保留。置顶与隐藏互斥。"
+    static let tagHint = "空分组仅在快捷栏隐藏，仍可从「\(PlannerLayout.tagChooser)」选择。单独隐藏的标签不参与筛选，不影响任务和统计。"
+    static let emptyTags = "刷新 OmniFocus 或为本地任务添加标签后，可在这里管理。"
     static let parentHint = "折叠后按父标签筛选，包含所有可见子标签。展开后恢复原置顶顺序。"
 
     static func valid(_ query: String) -> Bool {
@@ -209,7 +210,7 @@ struct PlanTagSettings: View {
         switch section {
         case .tags:
             let tags = term.isEmpty ? tree.tags : tree.tags.filter { $0.fullName.localizedCaseInsensitiveContains(term) }
-            PlanChoiceList(valid: valid, empty: tags.isEmpty, hint: term.isEmpty ? "为任务添加标签后，可在这里管理。" : "可搜索标签名称或上级路径。") {
+            PlanChoiceList(valid: valid, empty: tags.isEmpty, hint: term.isEmpty ? PlanChoiceLayout.emptyTags : "可搜索标签名称或上级路径。") {
                 ForEach(tags) { tag in tagRow(tag) }
             }
         case .parents:

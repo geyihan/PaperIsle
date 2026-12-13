@@ -148,6 +148,45 @@ struct OmniTodayIndexTests {
         #expect(planned.compactMap(\.planned) == [S.now, S.now, S.soon, S.today, S.today, S.today])
     }
 
+    @Test func inheritedPlanUsesAncestorTimeWithoutReplacingDeadlineOrCompletion() throws {
+        let parent = S.task("parent", planned: S.today, remote: S.today)
+        let child = S.task("child", status: .doing)
+        let nested = S.task("nested", tags: [S.tag])
+        let own = S.task("own", planned: S.tomorrow)
+        let due = S.task("due", due: S.soon)
+        let late = S.task("late", due: S.yesterday)
+        let done = S.task("done", status: .done, completed: S.now)
+        let cancelled = S.task("cancelled", status: .cancelled)
+        let later = S.task("later", planned: S.today, remote: S.today)
+        let rows = [later, parent, child, nested, own, due, late, done, cancelled]
+        let parents = ["child": "parent", "nested": "child", "own": "parent", "due": "parent",
+                       "late": "parent", "done": "parent", "cancelled": "parent"]
+        let index = try S.index(rows, parents: parents, times: ["parent": S.now, "later": S.soon])
+        let page = try index.page(now: S.now)
+        let planned = page.rows(in: .planned)
+        #expect(planned.map(\.item) == [parent, child, nested, later])
+        #expect(planned.compactMap(\.plannedTime) == [S.now, S.now, S.now, S.soon])
+        #expect(planned.compactMap { $0.schedule?.inherited } == [false, true, true, false])
+        #expect(page.rows(in: .dueToday).map(\.item) == [due])
+        #expect(page.rows(in: .overdue).map(\.item) == [late])
+        #expect(page.rows(in: .completed).map(\.item) == [done])
+        #expect(page.pending == 6 && page.completed == 1)
+        let filtered = try index.page(now: S.now, filter: .init(tag: .tag(S.tag.id)))
+        #expect(filtered.rows(in: .planned).map(\.item) == [nested])
+        #expect(filtered.rows(in: .planned).first?.plannedTime == S.now)
+        #expect(try index.page(now: S.tomorrow).rows(in: .planned).map(\.item) == [own])
+    }
+
+    @Test func movedParentPassesTheDayWithoutAnObsoleteTime() throws {
+        let parent = S.task("parent", planned: S.today, remote: S.yesterday)
+        let child = S.task("child")
+        let index = try S.index([parent, child], parents: ["child": "parent"], times: ["parent": S.yesterday])
+        let page = try index.page(now: S.now)
+        let row = try #require(page.rows(in: .planned).first { $0.id == child.id })
+        #expect(row.schedule?.inherited == true && row.planned == S.today && row.plannedTime == nil)
+        #expect(row.item.planned == nil && row.item.remotePlan == nil)
+    }
+
     @Test func deadlineTimerAdvancesAtEqualityAndRollsOverAtLocalMidnight() throws {
         let rows = [S.task("due", due: S.now), S.task("later", due: S.soon),
                     S.task("next", due: S.tomorrow), S.task("plan", planned: S.today),

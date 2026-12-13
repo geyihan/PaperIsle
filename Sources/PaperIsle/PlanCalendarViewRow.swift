@@ -145,6 +145,7 @@ struct PlanCalendarTaskRow: View {
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
     var isContext = false
+    var schedule: OmniPlanSchedule?
     var hasDisclosure = false
     private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
     @UIState private var hovered = false
@@ -196,6 +197,7 @@ struct PlanCalendarTaskRow: View {
 
     private var rowHelp: String {
         var parts = [item.title, item.origin.label]
+        if !review, let schedule { parts.append(schedule.fullLabel) }
         if group == .project, item.project != nil { parts.append(mark.path(group, projectLabels: projectLabels)) }
         return parts.joined(separator: Layout.separator)
     }
@@ -219,8 +221,11 @@ struct PlanCalendarTaskRow: View {
     }
 
     @ViewBuilder private var flags: some View {
-        if isContext {
-            Text(Layout.Outline.unscheduled).foregroundStyle(Ink.secondary).help(Layout.Outline.contextHelp)
+        if !review, let label = schedule?.clockLabel {
+            Text(label).monospacedDigit().foregroundStyle(Ink.secondary)
+                .help(isContext ? Layout.Outline.contextHelp : schedule?.fullLabel ?? label)
+        } else if isContext {
+            Text(Layout.Outline.unscheduled).foregroundStyle(Ink.secondary)
         }
         if let marker = mark.marker, marker != .group || !hasDisclosure {
             Text(marker.rawValue).foregroundStyle(Ink.secondary)

@@ -103,6 +103,41 @@ struct OmniCatalogStoreTests {
         }
     }
 
+    @Test func catalogOnlyChangesReachTheCalendarAfterReloadWithoutReschedulingChildren() throws {
+        try isolated { store, home, _ in
+            let calendar = PlanPolicy.calendar
+            let start = try #require(calendar.date(from: Sample.monday))
+            let original = try #require(calendar.date(byAdding: Sample.planned, to: start))
+            let changed = try #require(calendar.date(byAdding: Sample.changed, to: start))
+            let source = sample()
+            @MainActor func refresh(_ instant: Date, tags: [PlanFacet]) throws {
+                var catalog = source.catalog
+                catalog.tags = tags
+                catalog.plannedDates = [Sample.parent: instant]
+                catalog.displayOnly = []
+                let records = source.items.map { row in
+                    OmniPlanRecord(id: row.id, title: row.title, project: row.project, tags: [],
+                                   planned: row.id == Sample.parent ? instant : nil, due: nil,
+                                   completed: nil, status: .open)
+                }
+                try store.mergeSnapshot(.init(items: records, catalog: catalog), links: [])
+            }
+            try refresh(original, tags: [])
+            let prior = store.items
+            try refresh(changed, tags: [Sample.group, Sample.unusedTag])
+            let reopened = PlanStore(home: home)
+            #expect(reopened.items == prior)
+            let page = try PlanProjection.make(items: reopened.items, preferences: .init(), filter: .init(focus: start),
+                                               catalog: reopened.catalog)
+            let tag = try #require(page.chooserBuckets.first { $0.id == Sample.unusedTag.id })
+            #expect(tag.count == 0 && tag.path == Sample.unusedTag.fullName)
+            let child = try #require(page.days.first?.outline.rows.first { $0.item.remoteID == Sample.child })
+            #expect(child.isContext && child.schedule?.time == changed && child.schedule?.inherited == true)
+            #expect(child.item.planned == nil && child.item.remotePlan == nil && child.item.moves.isEmpty)
+            #expect(page.stats.total == 1 && page.stats.postponed == 0)
+        }
+    }
+
     @Test func fullCatalogPreservesExactTimesUnusedTagsAndProtectedTitlesAcrossReloads() throws {
         try isolated { store, home, file in
             let calendar = PlanPolicy.calendar
