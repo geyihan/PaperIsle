@@ -80,6 +80,7 @@ private enum PlanDialog: Identifiable {
     case settings(PlanTagTree)
     case groups([PlanBucket])
     case report(PlanProjection, PlanRequest, PlanGroup)
+    case workDay(WorkDayInput)
     case week(Date)
     case syncDetails(showMissing: Bool)
 
@@ -90,6 +91,7 @@ private enum PlanDialog: Identifiable {
         case .settings: "plan-settings"
         case .groups: "plan-filter"
         case .report: "plan-report"
+        case .workDay: WorkDayUI.dialog
         case .week: "week-center"
         case .syncDetails: "omni-sync-details"
         }
@@ -320,6 +322,8 @@ struct PlanCenter: View {
         case let .report(snapshot, input, grouping):
             PlanReportSheet(model: model, page: snapshot, filter: input.filter, group: grouping,
                             version: input.version, onNote: acceptReportDraft)
+        case .workDay(let input):
+            PlanReportSheet(model: model, workDay: input, onNote: acceptReportDraft)
         }
     }
 
@@ -551,6 +555,23 @@ struct PlanCenter: View {
         .help(reportPage == nil ? Layout.emptyReport : Layout.reportHint)
     }
 
+    private var workDayButton: some View {
+        let ready = store.catalog != nil && store.lastSync != nil
+        return Button {
+            perform {
+                guard viewingToday, !importing, !writes.busy, !sync.requiresRefresh else {
+                    throw WorkDayInput.unavailable
+                }
+                dialog = .workDay(try WorkDayInput(store: store, filter: todayFilter, shelves: model.shelves))
+            }
+        } label: {
+            Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
+        }
+        .fixedSize()
+        .disabled(!ready || importing || writes.busy || sync.requiresRefresh || store.issue != nil)
+        .help(ready && !sync.requiresRefresh ? WorkDayUI.entryHelp : WorkDayInput.unavailable.message)
+    }
+
     private var footer: some View {
         HStack(spacing: MistLayout.interval) {
             if model.omniEnabled && !viewingProjects {
@@ -606,6 +627,7 @@ struct PlanCenter: View {
                 Text(compact && model.omniEnabled ? Layout.compactHint : Layout.calendarHint)
             }
             Spacer(minLength: .zero)
+            if viewingToday { workDayButton }
             if model.omniEnabled {
                 Button { dialog = .syncDetails(showMissing: false) } label: {
                     if let date = store.lastSync, !compact, !importing {

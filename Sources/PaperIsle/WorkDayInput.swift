@@ -1,0 +1,126 @@
+import Foundation
+import IsleCore
+
+/// A report uses a single plan revision and the filters that were active at
+/// entry. The pending/completed tab only controls the list, never the report.
+struct WorkDayInput: Sendable {
+    static let unavailable = Problem("请先在计划中心完整读取 OmniFocus，再生成工作日报。")
+    private let items: [PlanItem]
+    private let catalog: OmniCatalog
+    private let shelves: [Shelf]
+    let filter: OmniTodayIndex.Filter
+    let version: UUID
+    let synced: Date
+    let opened: Date
+    private let zone = TimeZone.current
+
+    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, shelves: [Shelf], now: Date = .now) throws {
+        guard let catalog = store.catalog, let synced = store.lastSync else { throw Self.unavailable }
+        try PlanPolicy.validateDate(now)
+        try PlanPolicy.validateDate(synced)
+        try store.checkRevision(store.generation)
+        self.items = store.items
+        self.catalog = catalog
+        self.shelves = shelves
+        self.filter = filter
+        self.version = store.generation
+        self.synced = synced
+        self.opened = now
+    }
+
+    func load(date: Date) throws -> WorkDayPage {
+        guard zone == TimeZone.current else { throw PlanReport.Format.stale }
+        let day = try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date, now: opened)
+        return try WorkDayPage(day: day, shelves: shelves)
+    }
+
+    @MainActor func verifyOutput(store: PlanStore, page: WorkDayPage, draft: WorkDayDraft, current: [Shelf]) throws {
+        guard page.day.date == draft.date, page.day.filter == filter, zone == TimeZone.current
+        else { throw PlanReport.Format.stale }
+        try store.checkRevision(version)
+        if draft.options.includeLinks {
+            try verifyLinks(store: store, day: page.day, current: current)
+        }
+    }
+
+    /// A rename, unmount or new mount cannot silently substitute titles when
+    /// the user is about to copy the preview. Unrelated libraries are ignored.
+    @MainActor func verifyLinks(store: PlanStore, day: WorkDay, current: [Shelf]) throws {
+        try store.taskLinks.checkRevision()
+        let ids = Set(day.completed.compactMap { $0.key?.library })
+        for id in ids {
+            let before = shelves.first { $0.id == id }
+            let after = current.first { $0.id == id }
+            guard before?.mount == after?.mount, before?.library.revision == after?.library.revision
+            else { throw ExistingTaskLink.staleDocument }
+        }
+    }
+}
+
+/// Keep the expensive index independent of the text being edited. Only
+/// resolve completed items by the exact library/document ID pair.
+struct WorkDayPage: Sendable {
+    let day: WorkDay
+    let documents: [EntryKey: WorkDayReport.DocumentReference]
+
+    init(day: WorkDay, shelves: [Shelf]) throws {
+        self.day = day
+        let keys = Set(day.completed.compactMap(\.key))
+        let ids = Set(keys.map(\.library))
+        var references = [EntryKey: WorkDayReport.DocumentReference]()
+        for shelf in shelves where ids.contains(shelf.id) {
+            for document in shelf.library.documents {
+                try Task.checkCancellation()
+                let key = EntryKey(library: shelf.id, document: document.id)
+                guard keys.contains(key) else { continue }
+                guard references[key] == nil, let url = URL(string: key.link) else { throw PlanPolicy.invalid }
+                references[key] = .init(title: document.title, url: url)
+            }
+        }
+        documents = references
+    }
+
+    func report(for draft: WorkDayDraft) throws -> PlanReport {
+        guard day.date == draft.date else { throw PlanReport.Format.stale }
+        let input = WorkDayReport(day: day, documents: draft.options.includeLinks ? documents : [:],
+                                  summary: draft.summary)
+        return try input.make(options: draft.options)
+    }
+}
+
+struct WorkDayDraft: Equatable, Sendable {
+    var date: Date
+    var options = WorkDayOptions()
+    var summary = ""
+
+    struct Edits: Equatable {
+        let summary: String
+        let upcomingNote: String
+        let excluded: Set<UUID>
+    }
+
+    var edits: Edits {
+        Edits(summary: summary, upcomingNote: options.upcomingNote, excluded: options.excludedUpcoming)
+    }
+
+    func needsConfirmation(saved: Edits?) -> Bool {
+        let current = edits
+        guard !current.summary.isEmpty || !current.upcomingNote.isEmpty || !current.excluded.isEmpty
+        else { return false }
+        return current != saved
+    }
+
+    // A file saved without the optional plan did not preserve any changes
+    // to that plan. Keep warning before discarding these edits.
+    var exportedEdits: Edits {
+        options.includeUpcoming ? edits : Edits(summary: summary, upcomingNote: "", excluded: [])
+    }
+
+    func moving(to date: Date) -> WorkDayDraft {
+        var next = WorkDayDraft(date: PlanPolicy.calendar.startOfDay(for: date))
+        next.options.groupByProject = options.groupByProject
+        next.options.showTime = options.showTime
+        next.options.showExtra = options.showExtra
+        return next
+    }
+}

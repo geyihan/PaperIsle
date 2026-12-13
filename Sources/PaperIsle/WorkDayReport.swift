@@ -1,0 +1,199 @@
+import Foundation
+import IsleCore
+
+struct WorkDayOptions: Equatable, Sendable {
+    var groupByProject = true
+    var showTime = true
+    var showExtra = true
+    var includeLinks = false
+    var includeNotes = false
+    var includeUpcoming = false
+    var excludedUpcoming = Set<UUID>()
+    var upcomingNote = ""
+}
+
+/// Build the preview, Markdown and draft from the same filtered snapshot.
+/// Never look up other tasks, unsaved documents or the private clipping text.
+struct WorkDayReport: Sendable {
+    struct DocumentReference: Sendable {
+        let title: String
+        let url: URL
+    }
+
+    let day: WorkDay
+    let documents: [EntryKey: DocumentReference]
+    let summary: String
+    static let summaryLimit = PlanPolicy.maxNote
+
+    private typealias Format = PlanReport.Format
+    private typealias Writer = PlanReport.Writer
+    private enum Section { case completed, upcoming }
+
+    private enum Copy {
+        static let title = "工作日报", summary = "工作总结", completed = "已完成"
+        static let upcoming = "下一工作日计划", manual = "补充待办", noPlans = "暂无待办。"
+        static let scope = "日报范围", note = "备注", temporary = "临时"
+        static let document = "关联文档", open = "[在\(Policy.displayName)中打开]"
+        static let continuation = "  \n  ", indent = "  ", hardBreak = "  \n"
+        static let namedInbox = "（项目）"
+        static let scopeLimit = Format.maxPath + Format.maxPath + PlanPolicy.maxFacet
+        static let empty = Problem("所选日期和筛选范围内没有实际完成的任务，填写工作总结后可生成日报。")
+        static let changed = Problem("下一工作日的待办已变化，请重新核对选择。")
+        static let invalidLink = Problem("关联文档链接与当前文档不符，请重新载入或关闭文档链接。")
+        static let large = Problem("日报超过 \(Policy.maxNote) 字，请缩小筛选范围或减少附加内容。")
+
+        static func totals(_ items: [PlanItem], options: WorkDayOptions) -> String {
+            let projects = Set(items.compactMap { $0.project?.id })
+            let inbox = items.lazy.filter { $0.project == nil }.count
+            var fields = ["实际完成 \(items.count) 项", "涉及 \(projects.count) 个项目"]
+            if inbox > .zero { fields.append(OmniSyncUI.inbox + " \(inbox) 项") }
+            if options.showExtra { fields.append("临时完成 \(items.lazy.filter(\.extra).count) 项") }
+            return fields.joined(separator: Format.separator)
+        }
+
+        static func clock(_ date: Date) -> String {
+            let calendar = PlanPolicy.calendar
+            return String(format: Format.timePattern, calendar.component(.hour, from: date),
+                          calendar.component(.minute, from: date)).clean
+        }
+
+        static func text(_ value: String, separator: String = hardBreak) -> String {
+            value.clean.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                .map { ClippingMarkdown.literal(String($0)) }.joined(separator: separator)
+        }
+
+        static func duplicate(_ position: Int) -> String { "（同名项目 \(position)）" }
+    }
+
+    static func validateSummary(_ text: String) throws {
+        try PlanPolicy.check(text, Copy.summary, limit: summaryLimit, lines: true, empty: true)
+    }
+
+    static func validateUpcomingNote(_ text: String) throws {
+        try PlanPolicy.check(text, Copy.upcoming, limit: summaryLimit, lines: true, empty: true)
+    }
+
+    func make(options: WorkDayOptions) throws -> PlanReport {
+        try Task.checkCancellation()
+        try Self.validateSummary(summary)
+        try PlanPolicy.check(day.scope, Copy.scope, limit: Copy.scopeLimit)
+        let hasSummary = !summary.clean.isEmpty
+        guard hasSummary || !day.completed.isEmpty else { throw Copy.empty }
+        let upcoming = try selectedUpcoming(options)
+        let labels = try projectLabels(day.completed + upcoming)
+        var writer = Writer(overflow: Copy.large)
+        try writer.append(ClippingMarkdown.literal(day.scope))
+        try writer.append(Format.paragraph + Copy.totals(day.completed, options: options))
+        if hasSummary {
+            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.summary)
+            try writer.append(Format.paragraph + Copy.text(summary))
+        }
+        if !day.completed.isEmpty {
+            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.completed)
+            try write(day.completed, section: .completed, labels: labels, options: options, to: &writer)
+        }
+        if options.includeUpcoming {
+            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.upcoming +
+                              Format.separator + Format.date(day.nextDate))
+            try write(upcoming, section: .upcoming, labels: labels, options: options, to: &writer)
+            if !options.upcomingNote.clean.isEmpty {
+                try writer.append(Format.paragraph + Format.subheading + Copy.manual)
+                try writer.append(Format.newline)
+                for line in options.upcomingNote.split(whereSeparator: \.isNewline) {
+                    let value = String(line).clean
+                    if !value.isEmpty {
+                        try writer.append(Format.newline + MarkdownFormat.list.rawValue + ClippingMarkdown.literal(value))
+                    }
+                }
+            } else if upcoming.isEmpty {
+                try writer.append(Format.paragraph + Copy.noPlans)
+            }
+        }
+        return try writer.finish(title: Copy.title + Format.separator + Format.date(day.date))
+    }
+
+    private func selectedUpcoming(_ options: WorkDayOptions) throws -> [PlanItem] {
+        guard options.includeUpcoming else { return [] }
+        try Self.validateUpcomingNote(options.upcomingNote)
+        guard options.excludedUpcoming.count <= day.upcoming.count,
+              options.excludedUpcoming.isSubset(of: Set(day.upcoming.map(\.id))) else { throw Copy.changed }
+        return day.upcoming.filter { !options.excludedUpcoming.contains($0.id) }
+    }
+
+    /// Different project IDs may have identical paths. Number only the visible
+    /// collisions, in first-seen order, so neither IDs nor omitted rows leak.
+    private func projectLabels(_ items: [PlanItem]) throws -> [String: String] {
+        var names = [String: String](), order = [String](), counts = [String: Int]()
+        for item in items {
+            try Task.checkCancellation()
+            guard let project = item.project, names[project.id] == nil else { continue }
+            let name = project.fullName
+            names[project.id] = name
+            order.append(project.id)
+            counts[name, default: .zero] += 1
+        }
+        var positions = [String: Int]()
+        for id in order {
+            guard let name = names[id] else { throw Format.stale }
+            var label = ClippingMarkdown.literal(name)
+            if counts[name, default: .zero] > 1 {
+                positions[name, default: .zero] += 1
+                label += Copy.duplicate(positions[name, default: .zero])
+            } else if name == OmniSyncUI.inbox { label += Copy.namedInbox }
+            names[id] = label
+        }
+        return names
+    }
+
+    private func write(_ items: [PlanItem], section: Section, labels: [String: String], options: WorkDayOptions,
+                       to writer: inout Writer) throws {
+        guard !items.isEmpty else { return }
+        // First appearance sets group order. Preserve the upstream time order
+        // within each project and across all tasks in the ungrouped view.
+        var groups = [String?: [PlanItem]](), order = [String?]()
+        for item in items {
+            try Task.checkCancellation()
+            let id = options.groupByProject ? item.project?.id : nil
+            if groups[id] == nil { order.append(id) }
+            groups[id, default: []].append(item)
+        }
+        for id in order {
+            if options.groupByProject {
+                try writer.append(Format.paragraph + Format.subheading + (id.flatMap { labels[$0] } ?? OmniSyncUI.inbox))
+            }
+            var divider = Format.paragraph
+            for item in groups[id] ?? [] {
+                try Task.checkCancellation()
+                var fields = [String]()
+                if section == .completed, options.showTime, let completed = item.completed { fields.append(Copy.clock(completed)) }
+                fields.append(ClippingMarkdown.literal(item.title))
+                if options.showExtra, item.extra { fields.append(Copy.temporary) }
+                if !options.groupByProject { fields.append(item.project.flatMap { labels[$0.id] } ?? OmniSyncUI.inbox) }
+                try writer.append(divider + MarkdownFormat.list.rawValue + fields.joined(separator: Format.separator))
+                divider = Format.newline
+                // A future task may share a document with an already completed
+                // task. The export switches apply only to the completed section.
+                guard section == .completed else { continue }
+                if options.includeNotes, !item.note.clean.isEmpty {
+                    try writer.append(Copy.continuation + Copy.note + Format.separator +
+                                      Copy.text(item.note, separator: Copy.continuation))
+                }
+                if options.includeLinks, let key = item.key, let document = documents[key] {
+                    try writeLink(document, key: key, to: &writer)
+                    divider = Format.paragraph
+                }
+            }
+        }
+    }
+
+    private func writeLink(_ reference: DocumentReference, key: EntryKey, to writer: inout Writer) throws {
+        let url = reference.url
+        guard url.baseURL == nil, url.absoluteString == key.link, Desktop.destination(url) == key else {
+            throw Copy.invalidLink
+        }
+        try PlanPolicy.check(reference.title, Copy.document, limit: Policy.maxName)
+        // Keep this a standalone paragraph recognized by the native reader.
+        let label = Copy.document + Format.separator + ClippingMarkdown.literal(reference.title)
+        try writer.append(Format.paragraph + Copy.indent + label + Format.separator + Copy.open + "(" + key.link + ")")
+    }
+}
