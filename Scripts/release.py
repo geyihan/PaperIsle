@@ -96,6 +96,11 @@ def prepare(*, generate=True):
     mcp_asset(json_path, bundle, info["PaperIsleMCPExecutable"], generate)
     distribution = cfg["distribution"].format(minimum=info["LSMinimumSystemVersion"])
     notes += f"\n\n{distribution}\n\n{disk.name} SHA-256 \x60{sha256(disk)}\x60"
+    first_launch = cfg.get("firstLaunch")
+    require(isinstance(first_launch, list) and first_launch
+            and all(isinstance(part, str) and part.strip() for part in first_launch),
+            "首次打开说明为空或格式无效")
+    notes += "\n\n" + "\n\n".join(first_launch).format(app=INSTALL_DIR / bundle.name)
     return cfg, tag, f"{name} {version}", notes, (disk, json_path)
 
 
