@@ -89,6 +89,200 @@ struct MCPAccessTests {
         }
     }
 
+    @Test("旧授权原子收窄、改选、恢复整库，过期确认不能扩大权限或恢复已撤回的库")
+    func replaceRange() throws {
+        try isolated { store, root, file in
+            let first = LibraryFolder(name: "手册"), second = LibraryFolder(name: "指南")
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            book = try LibraryStore.organize(.create(first), in: book)
+            book = try LibraryStore.organize(.create(second), in: book)
+            try store.allow(book)
+            let whole = try #require(try store.grants().first)
+            #expect(whole.folderIDs == nil)
+            try store.allow(book, folderIDs: [first.id], replacing: whole)
+            let part = try #require(try Registry(home: store.home).grants().first)
+            #expect(part.folderIDs == [first.id])
+            let bytes = try Data(contentsOf: file)
+            #expect(throws: (any Error).self) { try JSONDecoder().decode([[String: String]].self, from: bytes) }
+            #expect(!String(decoding: bytes, as: UTF8.self).contains(first.name))
+            try store.allow(book, folderIDs: [first.id])
+            #expect(throws: Problem.self) { try store.allow(book) }
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [second.id], replacing: whole) }
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [], replacing: part) }
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [UUID()], replacing: part) }
+            #expect(try Data(contentsOf: file) == bytes)
+            try store.allow(book, folderIDs: [second.id], replacing: part)
+            let changed = try #require(try store.grants().first)
+            #expect(changed.folderIDs == [second.id])
+            try store.allow(book, replacing: changed)
+            #expect(try store.grants() == [whole])
+            try store.revoke(id: book.id)
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [first.id], replacing: whole) }
+            #expect(try store.grants().isEmpty)
+        }
+    }
+
+    @Test("按标识投影同名分支，隐藏上级、根文档、旁支及不可见引用")
+    func subtrees() throws {
+        try isolated { store, root, _ in
+            let left = LibraryFolder(name: "归档"), right = LibraryFolder(name: "个人")
+            let a = LibraryFolder(name: "笔记", parentID: left.id)
+            let b = LibraryFolder(name: a.name, parentID: right.id)
+            let child = LibraryFolder(name: "技术资料", parentID: a.id)
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            for folder in [left, right, a, b, child] { book = try LibraryStore.organize(.create(folder), in: book) }
+            let hidden = Document(title: "待整理", body: "根目录")
+            let outside = Document(title: "每日记录", body: "总结", folderID: right.id)
+            let topic = Document(title: "手册", body: "资料", folderID: b.id)
+            let guide = Document(title: "介绍", body: "[[手册]] [[每日记录]]", folderID: child.id)
+            for doc in [hidden, outside, topic, guide] { book = try LibraryStore.save(doc, in: book) }
+            let original = try #require(book.documents.first { $0.id == guide.id })
+            #expect(original.references[outside.title] == outside.id)
+            try store.allow(book, folderIDs: [a.id, b.id])
+            let view = try #require(try store.grants().first).load()
+            #expect(view.folders.map(\.id) == [a.id, b.id, child.id])
+            #expect(view.folders.map(\.parentID) == [nil, nil, a.id])
+            #expect(Set(view.documents.map(\.id)) == [topic.id, guide.id])
+            let visible = try #require(view.documents.first { $0.id == guide.id })
+            #expect(visible.references == [topic.title: topic.id])
+            #expect(visible.body == guide.body)
+            #expect(try LibraryStore.load(at: root).documents == book.documents)
+        }
+    }
+
+    @Test("确认时目录或文档位置与预览不一致，即使修订号未变也拒绝保存")
+    func staleMembership() throws {
+        try isolated { store, root, _ in
+            let folder = LibraryFolder(name: "可读资料")
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            book = try LibraryStore.organize(.create(folder), in: book)
+            book = try LibraryStore.save(Document(title: "日报", body: "本机记录"), in: book)
+            let url = root.appending(path: Policy.manifest)
+            var manifest = try LibraryFormat.Manifest.validated(Data(contentsOf: url))
+            manifest.documents[0].folderID = folder.id
+            try manifest.encoded().write(to: url)
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [folder.id]) }
+            manifest.documents[0].folderID = nil
+            manifest.folders?[0].name = "另一目录"
+            try manifest.encoded().write(to: url)
+            #expect(throws: Problem.self) { try store.allow(book, folderIDs: [folder.id]) }
+            #expect(try store.grants().isEmpty)
+        }
+    }
+
+    @Test("先划定范围再读正文和原件，范围外文件缺失不影响可读文档")
+    func skipPrivateFiles() throws {
+        try isolated { store, root, _ in
+            let fs = FileManager.default
+            let branch = LibraryFolder(name: "公开")
+            let file = store.home.appending(path: "内部.txt")
+            try Data("仅供个人使用".utf8).write(to: file)
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            book = try LibraryStore.organize(.create(branch), in: book)
+            let doc = Document(title: "手册", body: "公开正文", folderID: branch.id)
+            let report = Document(title: "日报", body: "个人记录")
+            book = try LibraryStore.save(doc, in: book)
+            book = try LibraryStore.save(report, in: book, importing: [file])
+            let manifest = try LibraryFormat.Manifest.validated(Data(contentsOf: root.appending(path: Policy.manifest)))
+            let hidden = try #require(manifest.documents.first { $0.id == report.id })
+            let source = try #require(hidden.sources.first)
+            try fs.removeItem(at: root.appending(path: source.path))
+            #expect(throws: Problem.self) { try store.allow(book) }
+            try store.allow(book, folderIDs: [branch.id])
+            let grant = try #require(try store.grants().first)
+            #expect(try grant.load().documents.map(\.id) == [doc.id])
+            try fs.removeItem(at: root.appending(path: hidden.path))
+            #expect(try grant.load().documents.map(\.id) == [doc.id])
+            let visible = try #require(manifest.documents.first { $0.id == doc.id })
+            try fs.removeItem(at: root.appending(path: visible.path))
+            #expect(throws: Problem.self) { try grant.load() }
+        }
+    }
+
+    @Test("新增与移入移出按最新目录，授权根改名或移动后保持，旧修订停止返回")
+    func followMembership() throws {
+        try isolated { store, root, _ in
+            let branch = LibraryFolder(name: "手册"), privateRoot = LibraryFolder(name: "个人")
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            book = try LibraryStore.organize(.create(branch), in: book)
+            try store.allow(book, folderIDs: [branch.id])
+            let grant = try #require(try store.grants().first)
+            try grant.verifyRevision(book.revision)
+            let child = LibraryFolder(name: "新建", parentID: branch.id)
+            for folder in [privateRoot, child] { book = try LibraryStore.organize(.create(folder), in: book) }
+            let doc = Document(title: "新文档", body: "内容", folderID: child.id)
+            book = try LibraryStore.save(doc, in: book)
+            book = try LibraryStore.organize(.moveFolder(branch.id, privateRoot.id), in: book)
+            book = try LibraryStore.organize(.rename(branch.id, "更新后的手册"), in: book)
+            let loaded = try grant.load()
+            #expect(loaded.folders.first?.parentID == nil)
+            #expect(loaded.documents.map(\.id) == [doc.id])
+            book = try LibraryStore.organize(.moveFolder(child.id, nil), in: book)
+            #expect(throws: Problem.self) { try grant.verifyRevision(loaded.revision) }
+            #expect(try grant.load().documents.isEmpty)
+            book = try LibraryStore.organize(.moveDocuments([doc.id], branch.id), in: book)
+            #expect(try grant.load().documents.map(\.id) == [doc.id])
+            book = try LibraryStore.organize(.moveDocuments([doc.id], nil), in: book)
+            #expect(try grant.load().documents.isEmpty)
+            try grant.verifyRevision(book.revision)
+            #expect(try store.grants() == [grant])
+        }
+    }
+
+    @Test("删除任一授权根会暂停整库，同名重建不继承，重新确认可恢复")
+    func removedFolder() throws {
+        try isolated { store, root, _ in
+            let first = LibraryFolder(name: "手册"), second = LibraryFolder(name: "记录")
+            var book = try LibraryStore.create(at: root, name: Fixture.name)
+            for folder in [first, second] { book = try LibraryStore.organize(.create(folder), in: book) }
+            try store.allow(book, folderIDs: [first.id, second.id])
+            let grant = try #require(try store.grants().first)
+            book = try LibraryStore.organize(.removeEmpty(first.id), in: book)
+            #expect(throws: Problem.self) { try grant.load() }
+            let replacement = LibraryFolder(name: first.name)
+            book = try LibraryStore.organize(.create(replacement), in: book)
+            #expect(throws: Problem.self) { try grant.load() }
+            try store.allow(book, folderIDs: [second.id], replacing: grant)
+            #expect(try store.grants().first?.load().folders == [second])
+        }
+    }
+
+    @Test("局部授权拒绝空值、重复标识、未知字段、错误格式和超限数组，不能降级为整库")
+    func invalidSelections() throws {
+        try isolated { store, root, file in
+            let library = try LibraryStore.create(at: root, name: Fixture.name)
+            let id = UUID().uuidString
+            let oversized = (0...MCPAccess.maxFolderRoots).map { _ in UUID().uuidString }
+            let invalid: [Any] = [NSNull(), [], id, [id, id.lowercased()], ["invalid"], [id, NSNull()], oversized]
+            let base: [String: Any] = ["id": library.id.uuidString, "path": root.path]
+            var cases = invalid.map { base.merging(["folderIDs": $0]) { _, next in next } }
+            cases.append(base.merging(["folders": [id]]) { _, next in next })
+            for entry in cases {
+                try JSONSerialization.data(withJSONObject: [entry]).write(to: file)
+                try FileManager.default.setAttributes([.posixPermissions: Fixture.permissions], ofItemAtPath: file.path)
+                #expect(throws: Problem.self) { try store.grants() }
+                #expect(throws: Problem.self) { try store.allow(library) }
+                try store.revokeAll()
+            }
+        }
+    }
+
+    @Test("深层目录乱序与父子重叠去重，拒绝断链、重号和成环")
+    func deepTree() throws {
+        var nodes = [LibraryFolder(name: "根")]
+        for index in 1...Policy.maxTopics {
+            nodes.append(LibraryFolder(name: String(index), parentID: nodes.last?.id))
+        }
+        let ids = Set(nodes.map(\.id))
+        let roots: Set<UUID> = [nodes[0].id, nodes[1].id]
+        #expect(try MCPAccess.visibleFolders(roots, in: nodes.reversed()) == ids)
+        #expect(throws: Problem.self) { try MCPAccess.visibleFolders(roots, in: nodes + [nodes[0]]) }
+        nodes[0].parentID = UUID()
+        #expect(throws: Problem.self) { try MCPAccess.visibleFolders(roots, in: nodes) }
+        nodes[0].parentID = nodes.last?.id
+        #expect(throws: Problem.self) { try MCPAccess.visibleFolders(roots, in: nodes) }
+    }
+
     @Test("拒绝同库换路径或同路径换库，支持离线撤回")
     func identity() throws {
         try isolated { store, root, _ in

@@ -24,6 +24,7 @@ LINE_BYTES = 64 * 1024
 RESPONSE_BYTES = 128 * 1024
 MAX_QUERY = 120
 AUTH_FILE = "mcp-access.json"
+FOLDER_IDS = "folderIDs"
 PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
 MANIFEST = "paperisle.json"
 TOOLS = {"list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source"}
@@ -114,7 +115,7 @@ class Client:
         text = content[0]["text"]
         if denied:
             assert text and PRIVATE_TERM not in text and SOURCE_TERM not in text
-            return
+            return text
         return json.loads(text)
 
     def close(self):
@@ -281,6 +282,84 @@ def nested_checks(client, manifest):
     client.invoke("get_source", {**topic, "source_id": scan["source_id"], "segment": 1}, denied=True)
 
 
+def folder_checks(client, grant, entry, manifest, topic, original, alternate, scans):
+    """Narrow both grants in the open session. The two libraries share a topic UUID."""
+    def hidden(name, args, field):
+        actual = client.invoke(name, args, denied=True)
+        absent = client.invoke(name, {**args, field: uid()}, denied=True)
+        assert actual == absent, "Hidden ID should be indistinguishable from an unknown ID"
+
+    parent, child, empty = scans["folders"]
+    scoped = {"library_id": scans["id"]}
+    scan = {**scoped, "topic_id": topic["topic_id"]}
+    root = next(d["folderID"] for d in manifest["documents"] if d["id"] == topic["topic_id"])
+    shown = {d["id"] for d in manifest["documents"] if d.get("folderID") == root}
+    manual = {**entry, FOLDER_IDS: [root]}
+    grant([manual, {**alternate, FOLDER_IDS: [child["id"]]}])
+    books = {b["library_id"]: b for b in client.invoke("list_libraries")["items"]}
+    assert books[entry["id"]]["count"] == len(shown) and books[entry["id"]]["folder_count"] == 1
+    assert books[scans["id"]]["count"] == books[scans["id"]]["folder_count"] == 1
+    folders = client.invoke("list_folders", scoped)
+    top, = folders["items"]
+    assert top["parent_id"] is None and top["folder_id"] == child["id"] and top["topic_count"] == 1
+    assert parent["name"] not in json.dumps(folders, ensure_ascii=False)
+    hidden("list_folders", {**scoped, "parent_id": parent["id"]}, "parent_id")
+    hidden("list_topics", {**scoped, "folder_id": empty["id"]}, "folder_id")
+    hidden("search_knowledge", {**scoped, "folder_id": parent["id"], "query": PRIVATE_TERM}, "folder_id")
+    assert client.invoke("search_knowledge", {"query": PRIVATE_TERM})["items"][0]["folder_path"] == [child["name"]]
+    assert client.invoke("get_topic", scan, modern=True)["folder_path"] == [child["name"]]
+    assert SOURCE_TERM in client.invoke("get_source", original)["text"]
+    page = client.invoke("list_topics", {"limit": 1})
+    assert page["total"] == len(shown) + 1 and page["next_offset"] == 1
+    rest = client.invoke("list_topics", {"offset": page["next_offset"]})
+    assert {(d["library_id"], d["topic_id"]) for d in page["items"] + rest["items"]} == (
+        {(entry["id"], item) for item in shown} | {(scans["id"], topic["topic_id"])})
+
+    # Keep the same paths and library IDs. Previously returned IDs and revision must not bypass a narrower scope.
+    other = next(f["id"] for f in manifest["folders"] if f["id"] != root)
+    grant([{**entry, FOLDER_IDS: [other]}, {**alternate, FOLDER_IDS: [empty["id"]]}])
+    hidden("get_topic", topic, "topic_id")
+    hidden("get_source", original, "topic_id")
+    hidden("get_topic", scan, "topic_id")
+    hidden("get_source", {**scan, "source_id": scans["documents"][0]["sources"][0]["id"], "segment": 1}, "topic_id")
+    for query in (PRIVATE_TERM, SOURCE_TERM):
+        assert client.invoke("search_knowledge", {"query": query})["total"] == 0
+    assert client.invoke("list_topics", scoped)["total"] == 0
+    client.invoke("list_topics", {**scoped, "offset": 1}, denied=True)
+    for invalid in (None, [], child["id"], ["bad"], [child["id"], child["id"]]):
+        grant([{**alternate, FOLDER_IDS: invalid}])
+        client.invoke("list_libraries", denied=True)
+
+
+def movement_checks(client, grant, entry, scans, path):
+    """Only the harness edits the synthetic fixture after its original fingerprint has been verified."""
+    def commit():
+        scans["revision"] = uid()
+        path.write_text(json.dumps(scans), encoding="utf-8")
+
+    parent, child, empty = scans["folders"]
+    library = {"library_id": scans["id"]}
+    topic = {**library, "topic_id": scans["documents"][0]["id"]}
+    grant([{**entry, FOLDER_IDS: [empty["id"]]}])
+    child["parentID"] = empty["id"]
+    commit()
+    assert client.invoke("get_topic", topic)["folder_path"] == [empty["name"], child["name"]]
+    child["parentID"] = parent["id"]
+    empty["name"] = child["name"]
+    commit()
+    client.invoke("get_topic", topic, denied=True)
+    assert client.invoke("list_libraries")["items"][0]["count"] == 0
+    grant([{**entry, FOLDER_IDS: [child["id"], empty["id"]]}])
+    roots = client.invoke("list_folders", library)["items"]
+    assert {f["folder_id"] for f in roots} == {child["id"], empty["id"]}
+    assert all(f["parent_id"] is None and f["name"] == child["name"] for f in roots)
+    empty["id"] = uid()
+    commit()
+    unavailable = client.invoke("list_libraries")
+    assert unavailable["unavailable_libraries"] == 1 and not unavailable["items"]
+    client.invoke("get_topic", topic, denied=True)
+
+
 def verify(client, fixture, home):
     registry = home / AUTH_FILE
 
@@ -309,6 +388,7 @@ def verify(client, fixture, home):
     assert client.invoke("list_libraries")["total"] == 2
     results = client.invoke("list_topics")["items"]
     assert {item["library_id"] for item in results if item["topic_id"] == first_id} == {entry["id"], alternate["id"]}
+    folder_checks(client, grant, entry, manifest, topic, original, alternate, scans)
     grant([alternate])
     client.invoke("get_topic", {"library_id": entry["id"], "topic_id": first_id}, denied=True)
     assert client.invoke("get_topic", other_topic, modern=True)["text"] == PRIVATE_BODY
@@ -320,6 +400,7 @@ def verify(client, fixture, home):
     registry.unlink()
     for root, expected in before.items():
         assert fingerprint(root) == expected, "MCP changed library contents or file metadata"
+    movement_checks(client, grant, alternate, scans, second / MANIFEST)
     grant([entry])
     registry.chmod(PRIVATE_MODE | stat.S_IRGRP)
     client.invoke("list_libraries", denied=True)
@@ -370,7 +451,7 @@ def main():
         finally:
             client.close()
         print(f"MCP stdio OK · {client.frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
-              "nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
+              "folder grants, scope changes, nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
               "identity and unchanged libraries")
 
 

@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
 <key>CFBundleExecutable</key><string>PaperIsle</string>
 <key>CFBundleIconFile</key><string>PaperIsle</string>
-<key>CFBundleShortVersionString</key><string>0.28.0</string>
-<key>CFBundleVersion</key><string>40</string>
+<key>CFBundleShortVersionString</key><string>0.29.0</string>
+<key>CFBundleVersion</key><string>41</string>
 <key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>local.paperisle.mac.library-documents</string>

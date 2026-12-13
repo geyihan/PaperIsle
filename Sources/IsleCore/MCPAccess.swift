@@ -6,6 +6,7 @@ import OSLog
 package enum MCPAccess {
     package static let filename = "mcp-access.json"
     package static let maxLibraries = 32
+    package static let maxFolderRoots = 256
     static let maxBytes = 256 * 1024
 
     private enum Mode {
@@ -23,7 +24,8 @@ package enum MCPAccess {
         static let blocked = Problem("无法安全访问本机 MCP 授权目录或文件，请检查位置、权限与链接。")
         static let busy = Problem("本机 MCP 授权正在变更，请重试。")
         static let conflict = Problem("库标识或目录与现有授权冲突。请先撤回原授权。")
-        static let changed = Problem("知识库已改变，请刷新后重新授权。")
+        static let selection = Problem("请选择 1 至 \(maxFolderRoots) 个不同的授权文件夹。")
+        static let missing = Problem("授权文件夹已失效，已暂停此库的 MCP 访问。请重新选择范围或撤回授权。")
         static let path = Problem("MCP 授权路径无效。请选择绝对路径，不能使用磁盘根目录或符号链接。")
         static let full = Problem("MCP 授权数量或记录大小达到上限，最多可授权 \(maxLibraries) 个知识库。")
         static let failed = Problem("本机 MCP 授权未能保存，请检查目录权限和磁盘空间。")
@@ -46,28 +48,90 @@ package enum MCPAccess {
         return physical
     }
 
+    /// nil is reserved for whole-library access. A missing root suspends this library,
+    /// even when the other roots are still present. Never follow a recycled folder name.
+    package static func visibleFolders(_ roots: Set<UUID>?, in folders: [LibraryFolder]) throws -> Set<UUID>? {
+        guard let roots else { return nil }
+        guard !roots.isEmpty, roots.count <= maxFolderRoots else { throw Mode.selection }
+        var children = [UUID?: [UUID]]()
+        var known = Set<UUID>()
+        for folder in folders {
+            try Task.checkCancellation()
+            guard known.insert(folder.id).inserted else { throw Mode.invalid }
+            children[folder.parentID, default: []].append(folder.id)
+        }
+        guard roots.isSubset(of: known) else { throw Mode.missing }
+        // Walk from the physical top in arbitrary manifest order, without recursion.
+        var pending = (children[nil] ?? []).map { ($0, false) }
+        var visible = Set<UUID>()
+        while let (id, inherited) = pending.popLast() {
+            try Task.checkCancellation()
+            known.remove(id)
+            let include = inherited || roots.contains(id)
+            if include { visible.insert(id) }
+            for child in children[id] ?? [] { pending.append((child, include)) }
+        }
+        guard known.isEmpty else { throw Mode.invalid }
+        return visible
+    }
+
     package struct Grant: Codable, Hashable, Sendable, Identifiable {
         package let id: UUID
         private let path: String
+        package let folderIDs: Set<UUID>?
         package var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
-        private enum CodingKeys: String, CodingKey, CaseIterable { case id, path }
+        // A fixed CodingKeys enum would silently discard unknown keys, including misspelled scopes.
+        private struct Field: CodingKey, Hashable {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+            static let id = Field(stringValue: "id"), path = Field(stringValue: "path")
+            static let folderIDs = Field(stringValue: "folderIDs")
+            static let allowed: Set<Self> = [.id, .path, .folderIDs]
+        }
 
-        fileprivate init(id: UUID, root: URL) throws {
+        fileprivate init(id: UUID, root: URL, folderIDs: Set<UUID>?) throws {
+            if let folderIDs, folderIDs.isEmpty || folderIDs.count > maxFolderRoots { throw Mode.selection }
             self.id = id
+            self.folderIDs = folderIDs
             _ = try direct(root)
             path = root.path
         }
 
+        private static func identifier(_ raw: String) throws -> UUID {
+            guard let id = UUID(uuidString: raw), id.uuidString == raw.uppercased() else { throw Mode.invalid }
+            return id
+        }
+
         package init(from decoder: Decoder) throws {
-            let fields = try decoder.singleValueContainer().decode([String: String].self)
-            guard fields.count == CodingKeys.allCases.count,
-                  let raw = fields[CodingKeys.id.rawValue], let id = UUID(uuidString: raw), id.uuidString == raw.uppercased(),
-                  let path = fields[CodingKeys.path.rawValue], path.hasPrefix(Mode.slash),
-                  path.utf8.count < Int(PATH_MAX) else { throw Mode.invalid }
+            let fields = try decoder.container(keyedBy: Field.self)
+            guard Field.allowed.isSuperset(of: fields.allKeys) else { throw Mode.invalid }
+            let id = try Self.identifier(fields.decode(String.self, forKey: .id))
+            let path = try fields.decode(String.self, forKey: .path)
+            guard path.hasPrefix(Mode.slash), path.utf8.count < Int(PATH_MAX) else { throw Mode.invalid }
             let root = URL(fileURLWithPath: path, isDirectory: true)
             guard root.path == path else { throw Mode.invalid }
-            try self.init(id: id, root: root)
+            var roots: Set<UUID>?
+            // Only an absent field is a legacy grant. Explicit null and [] are invalid.
+            if fields.contains(.folderIDs) {
+                let raw = try fields.decode([String].self, forKey: .folderIDs)
+                guard !raw.isEmpty, raw.count <= maxFolderRoots else { throw Mode.invalid }
+                let ids = try Set(raw.map(Self.identifier))
+                guard ids.count == raw.count else { throw Mode.invalid }
+                roots = ids
+            }
+            try self.init(id: id, root: root, folderIDs: roots)
+        }
+
+        package func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: Field.self)
+            try fields.encode(id, forKey: .id)
+            try fields.encode(path, forKey: .path)
+            if let folderIDs {
+                try fields.encode(folderIDs.map(\.uuidString).sorted(), forKey: .folderIDs)
+            }
         }
 
         package func matches(_ library: Library) -> Bool {
@@ -76,7 +140,12 @@ package enum MCPAccess {
         }
 
         package func load() throws -> Library {
-            try LibraryStore.loadAuthorized(at: url, id: id)
+            try LibraryStore.loadAuthorized(self)
+        }
+
+        package func verifyRevision(_ revision: UUID) throws {
+            guard folderIDs != nil else { return }
+            try LibraryStore.verifyAuthorized(self, revision: revision)
         }
     }
 
@@ -96,7 +165,9 @@ package enum MCPAccess {
     }
 
     package static func grants() throws -> [Grant] { try registry().grants() }
-    package static func allow(_ library: Library) throws { try registry().allow(library) }
+    package static func allow(_ library: Library, folderIDs: Set<UUID>? = nil, replacing previous: Grant? = nil) throws {
+        try registry().allow(library, folderIDs: folderIDs, replacing: previous)
+    }
     package static func revoke(id: UUID) throws { try registry().revoke(id: id) }
     package static func revokeAll() throws { try registry().revokeAll() }
 
@@ -130,14 +201,20 @@ package enum MCPAccess {
 
         func grants() throws -> [Grant] { try perform(.read) }
 
-        func allow(_ library: Library) throws {
-            let entry = try Grant(id: library.id, root: library.root)
-            // Read and validate the entire snapshot before taking the short
-            // registry lock. Other libraries can still be revoked during this.
-            guard try entry.load().revision == library.revision else { throw Mode.changed }
+        func allow(_ library: Library, folderIDs: Set<UUID>? = nil, replacing previous: Grant? = nil) throws {
+            let entry = try Grant(id: library.id, root: library.root, folderIDs: folderIDs)
+            if let previous, !previous.matches(library) { throw Mode.conflict }
+            // Check the preview and the selected files before taking the short registry lock.
+            _ = try LibraryStore.loadAuthorized(entry, preview: library)
             try Task.checkCancellation()
             try perform(.allow) { records in
-                if records.contains(where: { $0.matches(library) }) { return }
+                if let index = records.firstIndex(where: { $0.matches(library) }) {
+                    if previous == nil, records[index] == entry { return }
+                    guard records[index] == previous else { throw Mode.busy }
+                    records[index] = entry
+                    return
+                }
+                guard previous == nil else { throw Mode.busy }
                 let path = try direct(entry.url)
                 guard !records.contains(where: { $0.id == entry.id || (try? direct($0.url)) == path }) else {
                     throw Mode.conflict

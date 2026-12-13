@@ -489,9 +489,11 @@ struct OrganizationSheet: View {
             hint("修改知识库名称，磁盘上的文件夹名称保持不变。")
         case let .moveFolder(id):
             FolderPicker(library: library, selection: $destination, excluding: id)
+            MCPDestinationNotice(library: library, folderID: destination, placement: .movingFolder(id))
             hint("文档和子文件夹会一起移动。")
         case .moveDocuments:
             FolderPicker(library: library, selection: $destination)
+            MCPDestinationNotice(library: library, folderID: destination)
             hint("只改变所选文档在当前知识库中的归属，保留原文和回链。")
         case .removeFolder:
             if blocked {

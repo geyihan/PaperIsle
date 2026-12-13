@@ -8,14 +8,19 @@ struct ToolTests {
     private struct Grant: ToolGrant {
         let id: UUID
         let book: Library?
-        init(_ book: Library?, id: UUID? = nil) {
+        private let currentRevision: UUID?
+        init(_ book: Library?, id: UUID? = nil, currentRevision: UUID? = nil) {
             self.book = book
             self.id = id ?? book?.id ?? UUID()
+            self.currentRevision = currentRevision ?? book?.revision
         }
         static func == (a: Self, b: Self) -> Bool { a.id == b.id }
         func load() throws -> Library {
             guard let book else { throw Problem("离线库路径不应出现在回执中") }
             return book
+        }
+        func verifyRevision(_ revision: UUID) throws {
+            guard currentRevision == revision else { throw Problem("目录已变动，不能发送原结果") }
         }
     }
 
@@ -130,6 +135,83 @@ struct ToolTests {
         }
         #expect(reads == 2)
         #expect(try text(denied, error: true) == ToolFailure.changed.rawValue)
+    }
+
+    @Test("工具返回前复核每个已读库的修订，跨库分页也不返回移出授权目录前的结果")
+    func recheckSnapshots() throws {
+        let folder = LibraryFolder(name: "手册")
+        let attachment = Source(name: "说明.txt", digest: "ignored", segments: [Segment(locator: "第一段", text: "说明")])
+        let doc = Document(title: "说明", body: "不应返回", sources: [attachment], folderID: folder.id)
+        let stale = book([doc], folders: [folder])
+        let fresh = book([doc], folders: [folder])
+        let grants = [Grant(fresh), Grant(stale, currentRevision: UUID())]
+        let library: Object = ["library_id": stale.id.uuidString]
+        var topic = library
+        topic["topic_id"] = doc.id.uuidString
+        var source = topic
+        source["source_id"] = attachment.id.uuidString
+        source["segment"] = 1
+        let checks: [(LibraryTool, Object)] = [
+            (.libraries, [:]), (.folders, library), (.topics, ["limit": 1]),
+            (.search, ["query": "说明", "limit": 1]), (.topic, topic), (.source, source)
+        ]
+        for (tool, args) in checks {
+            let denied = tool.call(args) { grants }
+            #expect(try text(denied, error: true) == ToolFailure.unavailable.rawValue)
+        }
+        let single = try invoke(.topics, ["library_id": fresh.id.uuidString], grants)
+        #expect(single["total"] as? Int == 1)
+    }
+
+    @Test("同一知识库收窄授权必须丢弃旧结果，同名和同内容原件不可跨文档寻址")
+    func scopeReplacement() throws {
+        let files = FileManager.default
+        let work = files.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try files.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: work) }
+        let root = work.appending(path: "资料库", directoryHint: .isDirectory)
+        let folder = LibraryFolder(name: "使用手册")
+        var library = try LibraryStore.create(at: root, name: "资料库")
+        library = try LibraryStore.organize(.create(folder), in: library)
+        let shared = work.appending(path: "说明.txt"), privateName = work.appending(path: "仅内部.txt")
+        let excerpt = "公开片段"
+        try Data(excerpt.utf8).write(to: shared)
+        try Data(excerpt.utf8).write(to: privateName)
+        let manual = Document(title: "说明", body: "参考材料", folderID: folder.id)
+        library = try LibraryStore.save(manual, in: library, importing: [shared])
+        try Data("内部片段".utf8).write(to: shared)
+        let report = Document(title: "日报", body: "内部进度")
+        library = try LibraryStore.save(report, in: library, importing: [shared, privateName])
+        let visible = try #require(library.documents.first { $0.id == manual.id }?.sources.first)
+        let hidden = try #require(library.documents.first { $0.id == report.id }?.sources)
+        #expect(hidden.count == 2)
+        let full: Object = ["id": library.id.uuidString, "path": root.path]
+        var restricted = full
+        restricted["folderIDs"] = [folder.id.uuidString]
+        let old = try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONSerialization.data(withJSONObject: full))
+        let new = try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONSerialization.data(withJSONObject: restricted))
+        var reads = 0
+        let topic: Object = ["library_id": library.id.uuidString, "topic_id": report.id.uuidString]
+        let discarded = LibraryTool.topic.call(topic) {
+            reads += 1
+            return reads == 1 ? [old] : [new]
+        }
+        #expect(try text(discarded, error: true) == ToolFailure.changed.rawValue)
+        var args = topic
+        args["segment"] = 1
+        for source in hidden {
+            args["source_id"] = source.id.uuidString
+            for target in [report, manual] {
+                args["topic_id"] = target.id.uuidString
+                let rejected = LibraryTool.source.call(args) { [new] }
+                #expect(try text(rejected, error: true) == ToolFailure.unavailable.rawValue)
+            }
+        }
+        args["topic_id"] = manual.id.uuidString
+        args["source_id"] = visible.id.uuidString
+        let allowed = try text(LibraryTool.source.call(args) { [new] }, error: false)
+        #expect(allowed.contains(excerpt))
+        #expect(!allowed.contains(privateName.lastPathComponent))
     }
 
     @Test("修订绑定、越界位置和错误来源均不回传内容")

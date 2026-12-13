@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from test_mcp import AUTH_FILE, MANIFEST, PRIVATE_MODE, SOURCE_TERM, TOOLS, fingerprint
+from test_mcp import AUTH_FILE, FOLDER_IDS, MANIFEST, PRIVATE_MODE, SOURCE_TERM, TOOLS, fingerprint
 
 SERVER = "paperisle"
 DEADLINE = 30
@@ -70,9 +70,12 @@ class Codex:
         assert status[0]["name"] == SERVER and set(status[0]["tools"]) == TOOLS, status[0].get("toolsError")
         print("Codex discovered", len(TOOLS), "tools")
 
-        def call(tool, **arguments):
+        def call(tool, *, denied=False, **arguments):
             result = self.rpc("mcpServer/tool/call", {"threadId": key, "server": SERVER,
                                                       "tool": tool, "arguments": arguments})
+            if denied:
+                assert result.get("isError") and SOURCE_TERM not in result["content"][0]["text"]
+                return
             assert not result.get("isError"), result
             return json.loads(result["content"][0]["text"])
 
@@ -80,7 +83,8 @@ class Codex:
         grant = app_home / AUTH_FILE
         manifest = json.loads((root / MANIFEST).read_bytes())
         book = manifest["id"]
-        grant.write_text(json.dumps([{"id": book, "path": str(root)}]), encoding="utf-8")
+        entry = {"id": book, "path": str(root)}
+        grant.write_text(json.dumps([entry]), encoding="utf-8")
         grant.chmod(PRIVATE_MODE)
         assert call("list_libraries")["items"][0]["library_id"] == book
         roots = {f["id"] for f in manifest.get("folders", []) if not f.get("parentID")}
@@ -93,9 +97,21 @@ class Codex:
         assert note["link"] == hit["link"] and note["text"]
         source = call("get_source", **topic, source_id=hit["source_id"], segment=hit["segment"])
         assert SOURCE_TERM in source["text"] and source["locator"] == hit["locator"]
+        # Without restarting Codex, exclude a known topic and then grant just its folder.
+        branch = hit["folder_id"]
+        other = sorted(roots - {branch})
+        assert branch in roots and other
+        grant.write_text(json.dumps([{**entry, FOLDER_IDS: other}]), encoding="utf-8")
+        assert call("search_knowledge", query=SOURCE_TERM)["total"] == 0
+        assert {row["folder_id"] for row in call("list_folders", library_id=book)["items"]} == set(other)
+        call("get_topic", **topic, denied=True)
+        call("get_source", **topic, source_id=hit["source_id"], segment=hit["segment"], denied=True)
+        grant.write_text(json.dumps([{**entry, FOLDER_IDS: [branch]}]), encoding="utf-8")
+        assert call("list_libraries")["items"][0]["folder_count"] == 1
+        assert call("get_topic", **topic) == note
         grant.unlink()
         assert call("search_knowledge", query=SOURCE_TERM)["total"] == 0
-        print("Codex MCP calls OK · denied by default, discovery, scoped reading, citation, live revocation")
+        print("Codex MCP calls OK · default denial, discovery, citation, folder scope changes, old IDs, revocation")
 
     def close(self):
         self.proc.stdin.close()

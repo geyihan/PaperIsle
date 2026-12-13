@@ -23,7 +23,11 @@ struct DirectoryLine: View {
                         Text(profile.summary).font(.callout).lineLimit(1).foregroundStyle(Ink.secondary)
                     }
                     Spacer()
-                    Text("\(count) 篇").font(.callout.monospacedDigit()).foregroundStyle(Ink.secondary)
+                    if targeted && shelf.mode.writable {
+                        MCPDestinationNotice(library: shelf.library, folderID: folder.id, dropTarget: true)
+                    } else {
+                        Text("\(count) 篇").font(.callout.monospacedDigit()).foregroundStyle(Ink.secondary)
+                    }
                 }.contentShape(Rectangle()).frame(height: BrowserLayout.folderHeight)
             }.buttonStyle(.plain)
             .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: folder.id)) {

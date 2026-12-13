@@ -50,7 +50,7 @@ struct ImportPreview: View {
         VStack(alignment: .leading, spacing: ImportLayout.spacing) {
             header
             if let scan {
-                destination
+                destination(files)
                 PreviewList(scan: scan, selection: $selected, showSkipped: $showSkipped)
                 if !failure.isEmpty { warning(failure) }
                 else if let issue, !files.isEmpty { warning(issue) }
@@ -101,7 +101,7 @@ struct ImportPreview: View {
         }
     }
 
-    private var destination: some View {
+    private func destination(_ files: [ImportScan.Candidate]) -> some View {
         VStack(alignment: .leading, spacing: ImportLayout.spacing) {
             if let library {
                 HStack(spacing: ImportLayout.inset) {
@@ -121,6 +121,11 @@ struct ImportPreview: View {
                     if scan?.hasHierarchy == true {
                         Toggle("保留文件夹层级", isOn: Binding(get: { preservesFolders }, set: { preserve = $0 }))
                             .toggleStyle(.checkbox).disabled(combined).fixedSize()
+                    }
+                    if !files.isEmpty {
+                        let paths = files.map(\.file.folders)
+                        MCPDestinationNotice(library: library, folderID: folderID,
+                                             placement: preservesFolders && scan?.hasHierarchy == true ? .imports(paths) : .document)
                     }
                 }
             } else {

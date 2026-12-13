@@ -99,6 +99,7 @@ struct EditorSheet: View {
                 HStack(spacing: WritingLayout.gap) {
                     FolderPicker(library: target, selection: $session.input.folderID)
                     TagField(text: $session.input.tags)
+                    MCPDestinationNotice(library: target, folderID: session.input.folderID)
                 }
                 if let notice {
                     Text(notice).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1).help(notice)

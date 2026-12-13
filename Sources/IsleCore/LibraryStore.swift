@@ -23,15 +23,32 @@ package enum LibraryStore {
     }
 
     /// Revalidate the grant before opening document data under the same shared lock.
-    static func loadAuthorized(at root: URL, id: UUID) throws -> Library {
+    static func loadAuthorized(_ grant: MCPAccess.Grant, preview: Library? = nil) throws -> Library {
         try logged(.load) {
-            let folder = try LibraryFiles(publication: root)
-            let snapshot = try Snapshot(folder) { manifest, _ in
-                guard manifest.id == id, manifest.folderRecovery == nil else { throw Format.changed }
+            let folder = try LibraryFiles(publication: grant.url)
+            let snapshot = try Snapshot(folder, authorization: grant) { manifest, _ in
+                guard let preview else { return }
+                guard manifest.revision == preview.revision, manifest.name == preview.name,
+                      manifest.hierarchy == preview.folders,
+                      manifest.documents.elementsEqual(preview.documents, by: {
+                          $0.id == $1.id && $0.folderID == $1.folderID
+                      }) else { throw Format.changed }
             }
             try folder.verifyDirectories()
-            return snapshot.library(at: root)
+            return snapshot.library(at: grant.url)
         }
+    }
+
+    /// Moving a document out of a subtree changes the manifest without changing the grant.
+    /// Re-open just the manifest before replying, never re-extracting the attachments.
+    static func verifyAuthorized(_ grant: MCPAccess.Grant, revision: UUID) throws {
+        let folder = try LibraryFiles(publication: grant.url)
+        let (_, manifest) = try Snapshot.openManifest(folder, expecting: nil)
+        guard manifest.id == grant.id, manifest.folderRecovery == nil, manifest.revision == revision else {
+            throw Format.changed
+        }
+        _ = try MCPAccess.visibleFolders(grant.folderIDs, in: manifest.hierarchy)
+        try folder.verifyDirectories()
     }
 
     /// UI inspection is advisory. The committing operation re-reads the selected bytes.
@@ -66,20 +83,15 @@ package enum LibraryStore {
     package static func importFiles(_ files: [ImportFile], into library: Library, folderID: UUID? = nil,
                                     tags: [String] = []) throws -> Library {
         try logged(.importFiles) {
-            guard !files.isEmpty, files.count <= Policy.maxBatchFiles else {
-                throw Problem("一次可导入 1 至 \(Policy.maxBatchFiles) 份资料。")
+            guard !files.isEmpty, files.count <= Policy.maxBatchFiles else { throw Organization.importLimit }
+            for file in files {
+                if let expected = file.expectedDigest, !Format.validDigest(expected) { throw Format.invalid }
             }
             let labels = try Organization.tags(tags)
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
-            var tree = try Organization.Tree(snapshot.manifest.hierarchy)
-            try tree.require(folderID)
-            let targets = try files.map { file in
-                if let expected = file.expectedDigest {
-                    guard Format.validDigest(expected) else { throw Format.invalid }
-                }
-                return try tree.resolve(file.folders, below: folderID)
-            }
+            let (targets, folders) = try Organization.importDestinations(files.map(\.folders), below: folderID,
+                                                                         in: snapshot.manifest.hierarchy)
             var seen = [UUID?: Set<String>]()
             for doc in snapshot.documents { seen[doc.folderID, default: []].formUnion(doc.sources.map(\.digest)) }
             var added = Set<String>()
@@ -110,7 +122,7 @@ package enum LibraryStore {
                 newDocs.append(doc)
             }
             guard !newPages.isEmpty else { return library }
-            if tree.folders != snapshot.manifest.hierarchy { snapshot.manifest.folders = tree.folders }
+            if folders != snapshot.manifest.hierarchy { snapshot.manifest.folders = folders }
             snapshot.manifest.documents.insert(contentsOf: newPages, at: 0)
             snapshot.documents.insert(contentsOf: newDocs, at: 0)
             snapshot.manifest.revision = UUID()
@@ -502,11 +514,12 @@ package enum LibraryStore {
                 storedBytes <= Policy.Legacy.maxLibrary && parsedBytes <= Policy.Legacy.maxLibrary
         }
 
-        init(_ folder: LibraryFiles, expecting existing: Library? = nil,
+        init(_ folder: LibraryFiles, expecting existing: Library? = nil, authorization: MCPAccess.Grant? = nil,
              check: ((Format.Manifest, Data) throws -> Void)? = nil) throws {
             (originalManifest, manifest) = try Self.openManifest(folder, expecting: existing)
             try check?(manifest, originalManifest)
             guard existing == nil || manifest.folderRecovery == nil else { throw Problem("文件夹恢复副本只能用于还原，不能直接改写或导出。") }
+            if let authorization { try manifest.restrictForReading(authorization) }
             for page in manifest.documents {
                 try Task.checkCancellation()
                 let data = try folder.read(page.path, limit: Policy.maxRecord)
@@ -679,6 +692,25 @@ package enum LibraryStore {
         func library(at root: URL) -> Library {
             Library(id: manifest.id, name: manifest.name, revision: manifest.revision,
                     root: root, documents: documents, folders: manifest.hierarchy)
+        }
+    }
+}
+
+private extension LibraryFormat.Manifest {
+    /// This view never goes back to disk. Two selected roots may have the same name
+    /// under different private parents. Keep both IDs and omit their parent paths.
+    mutating func restrictForReading(_ grant: MCPAccess.Grant) throws {
+        guard id == grant.id, folderRecovery == nil else { throw LibraryFormat.changed }
+        guard let visible = try MCPAccess.visibleFolders(grant.folderIDs, in: hierarchy) else { return }
+        folders = hierarchy.compactMap { folder in
+            guard visible.contains(folder.id) else { return nil }
+            let parent = folder.parentID.flatMap { visible.contains($0) ? $0 : nil }
+            return LibraryFolder(id: folder.id, name: folder.name, parentID: parent)
+        }
+        documents.removeAll { $0.folderID.map(visible.contains) != true }
+        let topics = Set(documents.map(\.id))
+        for index in documents.indices {
+            documents[index].references = documents[index].references?.filter { topics.contains($0.value) }
         }
     }
 }

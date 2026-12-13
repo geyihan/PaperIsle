@@ -18,11 +18,15 @@ struct MCPPanel: View {
         static let folder = "folder", granted = "checkmark.circle.fill", missing = "externaldrive.badge.exclamationmark"
         static let header = "MCP 访问"
         static let disclosure = "配置不含个人路径或授权。每位用户需在自己的 Mac 上授权，客户端可能将读取结果发给模型。"
-        static let accessDisclosure = "同一用户和数据目录下的客户端共用整库只读授权。客户端可能将读取结果发给模型。"
+        static let accessDisclosure = "同一用户和数据目录下的客户端共用只读范围。客户端可能将读取结果发给模型。"
         static let unavailableInstall = "标准位置未找到可用服务。请将完整的「\(MCPConnection.applicationName)」放入系统「应用程序」文件夹后重新检测。"
         static let detect = "检测标准路径"
         static let noGrants = "尚未授权知识库。连接后只能查看工具列表。"
         static let grantedNote = "授权在本机共享。撤回后下次调用生效。"
+        static let configure = "设置范围…", edit = "修改范围…", revoke = "撤回授权…"
+        static let invalid = "文件夹已失效 · 暂停读取", inactive = "未授权"
+        static let allowAll = "允许整库只读访问", allowFolders = "允许读取所选文件夹"
+        static let allowNote = "包含子目录、今后新建或移入的文档、标签、属性、附件名和可提取的原文。已接收的内容无法收回。"
         static let noPrivate = "不提供草稿、历史、私人摘录、OCR 缓存或附件文件本身。"
         static let failed = "暂时无法读取授权。可刷新重试，或撤回全部授权。"
         static let unavailable = "无法检测服务，已保留当前授权。"
@@ -32,6 +36,7 @@ struct MCPPanel: View {
     @Environment(\.dismiss) private var dismiss
     @UIState private var grants: [MCPAccess.Grant]?
     @UIState private var pending: MCPPermission?
+    @UIState private var editor: MCPRangeDraft?
     @UIState private var page: Page
     @UIState private var selection: MCPClientSelection
     @UIState private var issue: String?
@@ -62,6 +67,38 @@ struct MCPPanel: View {
     }
 
     var body: some View {
+        VStack(spacing: .zero) {
+            if let editor {
+                MCPRangeEditor(editor, cancel: { self.editor = nil }, confirm: { pending = $0 })
+            } else {
+                content
+            }
+        }
+        .padding(Layout.inset)
+        .frame(width: Layout.width, height: Layout.height)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+        .task { await reload() }
+        .confirmationDialog(prompt, isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), titleVisibility: .visible, presenting: pending) { action in
+            switch action {
+            case .allow(_, let roots, _):
+                Button(roots == nil ? Layout.allowAll : Layout.allowFolders) { apply(action) }
+            case .revoke: Button("撤回授权", role: .destructive) { apply(action) }
+            case .revokeAll: Button("撤回全部授权", role: .destructive) { apply(action) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { action in
+            if case .allow = action {
+                Text(Layout.allowNote)
+            } else {
+                Text("文档和原件保持不变。客户端已经收到的内容无法收回。")
+            }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Layout.gap) {
             HStack(spacing: Layout.gap) {
                 Text(Layout.header).font(.title2.weight(.semibold))
@@ -115,32 +152,13 @@ struct MCPPanel: View {
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).fixedSize()
             }.font(.callout)
         }
-        .padding(Layout.inset)
-        .frame(width: Layout.width, height: Layout.height)
-        .disabled(busy)
-        .interactiveDismissDisabled(busy)
-        .task { await reload() }
-        .confirmationDialog(prompt, isPresented: Binding(
-            get: { pending != nil }, set: { if !$0 { pending = nil } }
-        ), titleVisibility: .visible, presenting: pending) { action in
-            switch action {
-            case .allow: Button("允许整库只读访问") { apply(action) }
-            case .revoke: Button("撤回授权", role: .destructive) { apply(action) }
-            case .revokeAll: Button("撤回全部授权", role: .destructive) { apply(action) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { action in
-            if case .allow = action {
-                Text("包括所有子目录、今后保存的文档、标签、属性、附件名和可提取的原文。授权持续到主动撤回或移除挂载。")
-            } else {
-                Text("文档和原件保持不变。客户端已经收到的内容无法收回。")
-            }
-        }
     }
 
     private var prompt: String {
         switch pending {
-        case .allow(let shelf): return "允许 MCP 客户端读取整个「\(shelf.displayName)」？"
+        case .allow(let shelf, let roots, _):
+            if let roots { return "允许 MCP 客户端读取「\(shelf.displayName)」中选定的 \(roots.count) 个文件夹？" }
+            return "允许 MCP 客户端读取整个「\(shelf.displayName)」？"
         case .revoke: return "撤回该库的 MCP 访问权限？"
         case .revokeAll: return "撤回此电脑上纸屿的全部 MCP 授权？"
         case nil: return Layout.header
@@ -159,11 +177,14 @@ struct MCPPanel: View {
                     Text("没有可授权的知识库。挂载后可在这里授权。").padding(Layout.gap)
                 } else {
                     ForEach(list.shelves) { shelf in
-                        let enabled = list.allowed(shelf)
+                        let grant = list.grant(for: shelf)
+                        let invalid = grant != nil && !list.allowed(shelf)
                         row(name: shelf.displayName, path: shelf.library.root.path,
-                            detail: "\(shelf.mode.label) · \(shelf.library.documents.count) 篇",
-                            granted: enabled, missing: false) {
-                            pending = enabled ? .revoke(shelf.id) : .allow(shelf)
+                            detail: detail(shelf, grant: grant, invalid: invalid),
+                            granted: grant != nil, missing: invalid, edit: {
+                                editor = MCPRangeDraft(shelf: shelf, previous: grant, index: model.indexes[shelf.id])
+                            }) {
+                            pending = .revoke(shelf.id)
                         }
                     }
                     ForEach(list.detached) { grant in
@@ -180,12 +201,20 @@ struct MCPPanel: View {
         .overlay(RoundedRectangle(cornerRadius: Layout.radius).stroke(Ink.edge))
     }
 
+    private func detail(_ shelf: Shelf, grant: MCPAccess.Grant?, invalid: Bool) -> String {
+        let prefix = "\(shelf.mode.label) · 全库 \(shelf.library.documents.count) 篇 · "
+        guard let grant else { return prefix + Layout.inactive }
+        if invalid { return prefix + Layout.invalid }
+        guard let roots = grant.folderIDs else { return prefix + MCPRangeDraft.Mode.all.rawValue }
+        return prefix + "已选 \(roots.count) 个文件夹"
+    }
+
     private func row(name: String, path: String, detail: String, granted: Bool,
-                     missing: Bool, action: @escaping () -> Void) -> some View {
+                     missing: Bool, edit: (() -> Void)? = nil, revoke: @escaping () -> Void) -> some View {
         VStack(spacing: .zero) {
             HStack(spacing: Layout.gap) {
                 Image(systemName: missing ? Layout.missing : (granted ? Layout.granted : Layout.folder))
-                    .foregroundStyle(granted ? Ink.accent : Ink.secondary)
+                    .foregroundStyle(missing ? Color.orange : (granted ? Ink.accent : Ink.secondary))
                 VStack(alignment: .leading, spacing: Layout.small) {
                     HStack {
                         Text(name).font(.body.weight(.medium)).lineLimit(1)
@@ -195,7 +224,10 @@ struct MCPPanel: View {
                         .truncationMode(.middle).help(path)
                 }
                 Spacer(minLength: .zero)
-                Button(granted ? "撤回授权…" : "允许读取…", action: action).fixedSize()
+                if let edit {
+                    Button(granted ? Layout.edit : Layout.configure, action: edit).fixedSize()
+                }
+                if granted { Button(Layout.revoke, action: revoke).fixedSize() }
             }.padding(.vertical, Layout.rowPadding).padding(.horizontal, Layout.gap)
             Divider()
         }
@@ -232,6 +264,7 @@ struct MCPPanel: View {
 
     private func apply(_ action: MCPPermission) {
         guard !busy else { return }
+        editor = nil
         Task { await reload(after: action) }
     }
 

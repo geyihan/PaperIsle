@@ -124,23 +124,26 @@ struct MCPConnection: Sendable {
 }
 
 enum MCPPermission {
-    case allow(Shelf), revoke(UUID), revokeAll
+    case allow(Shelf, folderIDs: Set<UUID>? = nil, replacing: MCPAccess.Grant? = nil)
+    case revoke(UUID), revokeAll
 
     static let stale = Problem("知识库已变化，刷新后再检查授权。")
     static let busy = Problem("正在处理其他操作，请稍后重试。")
 
     func validate(shelves: [Shelf]) throws {
-        if case .allow(let selected) = self {
-            guard selected.mode != .example, shelves.contains(where: {
+        if case .allow(let selected, let roots, let previous) = self {
+            guard selected.mode != .example, previous?.matches(selected.library) != false, shelves.contains(where: {
                 $0.id == selected.id && $0.library.revision == selected.library.revision &&
                     $0.library.root == selected.library.root && $0.mode == selected.mode
             }) else { throw Self.stale }
+            _ = try MCPAccess.visibleFolders(roots, in: selected.library.folders)
         }
     }
 
     func apply() throws {
         switch self {
-        case .allow(let shelf): try MCPAccess.allow(shelf.library)
+        case .allow(let shelf, let roots, let previous):
+            try MCPAccess.allow(shelf.library, folderIDs: roots, replacing: previous)
         case .revoke(let id): try MCPAccess.revoke(id: id)
         case .revokeAll: try MCPAccess.revokeAll()
         }
@@ -161,7 +164,16 @@ struct MCPInventory {
         grants.filter { grant in !shelves.contains { grant.matches($0.library) } }
     }
 
-    func allowed(_ shelf: Shelf) -> Bool { grants.contains { $0.matches(shelf.library) } }
+    func grant(for shelf: Shelf) -> MCPAccess.Grant? {
+        guard shelf.mode != .example else { return nil }
+        return grants.first { $0.matches(shelf.library) }
+    }
+
+    func allowed(_ shelf: Shelf) -> Bool {
+        guard let grant = grant(for: shelf) else { return false }
+        guard let roots = grant.folderIDs else { return true }
+        return (try? MCPAccess.visibleFolders(roots, in: shelf.library.folders)) != nil
+    }
 }
 
 extension Workspace {

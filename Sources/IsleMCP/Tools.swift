@@ -7,6 +7,7 @@ import OSLog
 protocol ToolGrant: Equatable {
     var id: UUID { get }
     func load() throws -> Library
+    func verifyRevision(_ revision: UUID) throws
 }
 
 extension MCPAccess.Grant: ToolGrant {}
@@ -58,10 +59,14 @@ extension LibraryTool {
                 throw ToolFailure.unavailable
             }
             try Self.checkRevision(args, book)
-            return try ToolBook(book).detail(args, tool: self)
+            let bytes = try ToolBook(book).detail(args, tool: self)
+            try Task.checkCancellation()
+            try grant.verifyRevision(book.revision)
+            return bytes
         }
 
         let deadline = ContinuousClock.now + ToolLimits.searchDuration
+        var snapshots = [(Grant, UUID)]()
         var page = ToolPage(args, tool: self)
         // Keep a single verified snapshot at a time. Unavailable grants have no public name or path.
         for grant in selected {
@@ -75,6 +80,7 @@ extension LibraryTool {
                     return
                 }
                 try Self.checkRevision(args, book)
+                snapshots.append((grant, book.revision))
                 if requested != nil { page.revision = book.revision }
                 if self == .libraries {
                     page.append { ToolResult.summary(book) }
@@ -101,7 +107,15 @@ extension LibraryTool {
             }
         }
         guard ContinuousClock.now < deadline else { throw ToolFailure.timeout }
-        return try page.encoded()
+        let bytes = try page.encoded()
+        // A document can move outside an approved folder without a registry
+        // change. Recheck all contributors, including those counted off-page.
+        for (grant, revision) in snapshots {
+            try Task.checkCancellation()
+            try autoreleasepool { try grant.verifyRevision(revision) }
+            guard ContinuousClock.now < deadline else { throw ToolFailure.timeout }
+        }
+        return bytes
     }
 
     private static func checkRevision(_ args: ToolArguments, _ book: Library) throws {

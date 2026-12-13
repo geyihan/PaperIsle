@@ -72,6 +72,11 @@ struct FolderSyncSheet: View {
                     Text("导入").foregroundStyle(Ink.secondary)
                     let path = library.name + " / " + library.folderPath(folderID)
                     Text(path).lineLimit(1).truncationMode(.middle).help(path)
+                    if fileCount > 0 {
+                        Spacer()
+                        MCPDestinationNotice(library: library, folderID: folderID,
+                                             placement: .imports(selected.compactMap { $0.file?.folders }))
+                    }
                 }
             }
             review

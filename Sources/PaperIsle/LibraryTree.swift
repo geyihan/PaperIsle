@@ -130,7 +130,9 @@ private struct BranchRow: View {
                         .foregroundStyle(emphasized ? Ink.accent : Ink.primary)
                         .fontWeight(emphasized ? .semibold : .regular)
                     Spacer(minLength: 0)
-                    if !hover {
+                    if targeted && shelf.mode.writable {
+                        MCPDestinationNotice(library: shelf.library, folderID: line?.id, dropTarget: true)
+                    } else if !hover {
                         if line == nil, let changes = model.subscriptionCounts[shelf.id], changes > 0 {
                             Text("+\(changes)").font(.caption.monospacedDigit()).foregroundStyle(Ink.accent)
                                 .help("订阅内容有变化")
@@ -143,7 +145,7 @@ private struct BranchRow: View {
                     }
                 }.frame(height: SidebarLayout.rowHeight).contentShape(Rectangle())
             }.accessibilityAddTraits(selected ? .isSelected : []).help(details)
-            if hover {
+            if hover && !targeted {
                 Menu {
                     FolderActions(model: model, shelf: shelf, folderID: line?.id)
                 } label: { Image(systemName: "ellipsis").frame(width: 18, height: 24) }

@@ -101,7 +101,7 @@ enum LibraryTool: String, CaseIterable {
 
     private enum Hint {
         static let page = "offset 从 0 开始，使用 next_offset 翻页。"
-        static let scope = "可限定 library_id。指定 folder_id 时含所有下级目录。folder_id 或 revision 需同时指定 library_id。"
+        static let scope = "可限定 library_id。folder_id 在授权范围内筛选该目录及下级目录。folder_id 或 revision 需同时指定 library_id。"
         static let read = "offset 和 length 按 Unicode 标量计。"
         static let revision = "传回 revision 可避免混用不同修订。"
     }
@@ -109,9 +109,9 @@ enum LibraryTool: String, CaseIterable {
     fileprivate var spec: (description: String, required: [ToolField], optional: [ToolField]) {
         switch self {
         case .libraries:
-            return ("列出纸屿已授权库、修订、文档与目录总数。", [], [])
+            return ("列出纸屿已授权库、修订及可见文档与目录数量。", [], [])
         case .folders:
-            return ("列出直接子目录及其直接下属文档、文件夹数量。省略 parent_id 读取根层。" + Hint.page + Hint.revision,
+            return ("列出直接子目录及其直接下属文档、文件夹数量。省略 parent_id 读取授权范围的顶层。" + Hint.page + Hint.revision,
                     [.library], [.parent, .revision, .offset, .limit])
         case .topics:
             return ("列出授权文档、标签、目录和链接。" + Hint.scope + Hint.page,

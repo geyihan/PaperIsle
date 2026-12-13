@@ -42,6 +42,19 @@ package enum Organization {
     static let cycle = Problem("文件夹路径存在循环，不能移动到自身或下级目录。")
     static let manifestTooLarge = Problem("知识库清单超过 \(Policy.maxManifest / Policy.mebibyte) MiB，无法保存更多目录或文档。")
 
+    /// Resolve import previews using the same name folding and new branches as the writer.
+    /// Newly created IDs are local to this calculation and must never be persisted by the UI.
+    package static func importDestinations(_ paths: [[String]], below parent: UUID?,
+                                           in folders: [LibraryFolder]) throws -> (targets: [UUID?], folders: [LibraryFolder]) {
+        guard paths.count <= Policy.maxBatchFiles else { throw importLimit }
+        var tree = try Tree(folders)
+        try tree.require(parent)
+        let targets = try paths.map { try tree.resolve($0, below: parent) }
+        return (targets, tree.folders)
+    }
+
+    static let importLimit = Problem("一次可导入 1 至 \(Policy.maxBatchFiles) 份资料。")
+
     struct Tree {
         private struct Child: Hashable {
             let parent: UUID?
