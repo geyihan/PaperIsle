@@ -1,4 +1,4 @@
-"""Validate a packaged release. Network operations require --publish."""
+"""Prepare local release notes, publish via Git and gh, or verify an existing release."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,10 @@ VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 LIMIT = 1024 * 1024
 TIMEOUT = 300
 HOST = "github.com"
+INSTALL_DIR = Path("/Applications")
+MCP_SERVER = "paperisle"
+GIT_REMOTE = "origin"
+WRITE_ROLES = {"ADMIN", "MAINTAIN", "WRITE"}
 
 
 def require(valid, reason):
@@ -45,7 +49,25 @@ def section(text, version, titles):
     return body
 
 
-def prepare():
+def mcp_asset(path, bundle, helper, generate):
+    command = INSTALL_DIR / bundle.name / "Contents/Helpers" / helper
+    expected = {"mcpServers": {MCP_SERVER: {"command": str(command), "args": []}}}
+    if generate and not path.exists() and not path.is_symlink():
+        with path.open("x", encoding="utf-8") as output:
+            json.dump(expected, output, ensure_ascii=False, sort_keys=True, indent=2)
+        print(f"已生成 {path.name}", file=sys.stderr)
+    require(json.loads(read(path)) == expected, "MCP 配置包含非标准路径或多余字段")
+
+
+def sha256(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(LIMIT), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def prepare(*, generate=True):
     cfg = json.loads(read(CONFIG / "Release.json"))
     info = plistlib.loads(read(CONFIG / "Info.plist"))
     repo, branch = cfg["repository"], cfg["branch"]
@@ -64,53 +86,77 @@ def prepare():
     json_path = DIST / f"{prefix}-MCP.json"
     require(disk.is_file() and not disk.is_symlink() and disk.stat().st_size > 0, "缺少版本镜像")
     require(read(bundle / "Contents/Info.plist") == read(CONFIG / "Info.plist"), "构建信息不一致")
-    command = Path("/Applications") / bundle.name / "Contents/Helpers" / info["PaperIsleMCPExecutable"]
-    require(json.loads(read(json_path)) == {"mcpServers": {"paperisle": {"command": str(command), "args": []}}},
-            "MCP 配置包含非标准路径或多余字段")
     run("codesign", "--verify", "--strict", "--deep", str(bundle))
     run("hdiutil", "verify", "-quiet", str(disk))
+    mcp_asset(json_path, bundle, info["PaperIsleMCPExecutable"], generate)
     distribution = cfg["distribution"].format(minimum=info["LSMinimumSystemVersion"])
-    checksum = hashlib.sha256()
-    with disk.open("rb") as source:
-        for block in iter(lambda: source.read(LIMIT), b""):
-            checksum.update(block)
-    notes += f"\n\n{distribution}\n\n{disk.name} SHA-256 \x60{checksum.hexdigest()}\x60"
+    notes += f"\n\n{distribution}\n\n{disk.name} SHA-256 \x60{sha256(disk)}\x60"
     return cfg, tag, f"{name} {version}", notes, (disk, json_path)
+
+
+def check_remote(cfg, *, writing):
+    repo = cfg["repository"]
+    url = f"https://{HOST}/{repo}.git"
+    require(run("git", "remote", "get-url", "--push", "--all", GIT_REMOTE) == url
+            and run("git", "remote", "get-url", GIT_REMOTE) == url, "远端地址与版本配置不一致")
+    meta = json.loads(run("gh", "repo", "view", f"{HOST}/{repo}", "--json", "nameWithOwner,visibility,viewerPermission"))
+    require(meta["nameWithOwner"] == repo and meta["visibility"] == cfg["visibility"], "仓库归属或可见性发生变化")
+    require(not writing or meta["viewerPermission"] in WRITE_ROLES, "当前 GitHub CLI 账户没有仓库写入权限")
+
+
+def verify(cfg, tag, title, notes, files, *, expected_head=None):
+    check_remote(cfg, writing=False)
+    ref = f"refs/tags/{tag}"
+    require(run("git", "tag", "--list", tag) == tag,
+            f"本机缺少标签 {tag}，执行 git fetch {GIT_REMOTE} tag {tag} 后重新运行 --verify")
+    local = run("git", "rev-parse", "--verify", ref)
+    require(run("git", "ls-remote", "--tags", GIT_REMOTE, ref).split() == [local, ref], "远端标签与本机不一致")
+    if expected_head:
+        require(run("git", "rev-parse", f"{ref}^{{commit}}") == expected_head, "标签与构建提交不匹配")
+    release = json.loads(run("gh", "release", "view", tag, "--repo", f"{HOST}/{cfg['repository']}",
+                             "--json", "tagName,name,body,assets,isDraft,url"))
+    require(release["tagName"] == tag and release["name"] == title and not release["isDraft"]
+            and release["body"].replace("\r\n", "\n").strip() == notes, "远端版本或说明核对失败")
+    expected = {p.name: (p.stat().st_size, "sha256:" + sha256(p)) for p in files}
+    assets = release["assets"]
+    require(len(assets) == len(expected)
+            and {a["name"]: (a["size"], a.get("digest")) for a in assets} == expected,
+            "远端附件名称、大小或 SHA-256 核对失败")
+    print(f"已核对 {tag} 的版本说明、标签和 {len(assets)} 个附件 {release['url']}")
 
 
 def publish(cfg, tag, title, notes, files):
     repo, branch = cfg["repository"], cfg["branch"]
     require(run("git", "branch", "--show-current") == branch and not run("git", "status", "--porcelain"),
             "发布分支不符或工作区有未提交改动")
-    url = f"https://{HOST}/{repo}.git"
-    require(run("git", "remote", "get-url", "--push", "--all", "origin") == url, "推送地址与版本配置不一致")
-    meta = json.loads(run("gh", "repo", "view", f"{HOST}/{repo}", "--json", "nameWithOwner,visibility"))
-    require(meta["nameWithOwner"] == repo and meta["visibility"] == cfg["visibility"], "仓库归属或可见性发生变化")
+    check_remote(cfg, writing=True)
     ref = f"refs/heads/{branch}"
     head = run("git", "rev-parse", "HEAD")
-    require(not run("git", "ls-remote", "--tags", url, f"refs/tags/{tag}"), "同名标签已存在，禁止覆盖")
+    require(not run("git", "ls-remote", "--tags", GIT_REMOTE, f"refs/tags/{tag}")
+            and not run("git", "tag", "--list", tag), "同名标签已存在，禁止覆盖")
     print(f"推送 {repo} {branch} {head}", flush=True)
-    run("git", "push", "origin", f"{head}:{ref}")
-    require(run("git", "ls-remote", url, ref).split() == [head, ref], "远端提交与待发布版本不符")
-    print(run("gh", "release", "create", tag, *(str(p) for p in files), "--repo", f"{HOST}/{repo}",
-              "--target", head, "--title", title, "--notes-file", "-", content=notes))
-    release = json.loads(run("gh", "release", "view", tag, "--repo", f"{HOST}/{repo}",
-                             "--json", "tagName,body,assets,isDraft"))
-    require(release["tagName"] == tag and not release["isDraft"] and release["body"].strip() == notes
-            and {a["name"]: a["size"] for a in release["assets"]} == {p.name: p.stat().st_size for p in files},
-            "远端说明或附件核对失败")
-    run("git", "fetch", "origin", "tag", tag)
-    require(run("git", "rev-parse", f"{tag}^{{commit}}") == head, "标签与构建提交不匹配")
+    run("git", "push", GIT_REMOTE, f"{head}:{ref}")
+    require(run("git", "ls-remote", GIT_REMOTE, ref).split() == [head, ref], "远端提交与待发布版本不符")
+    print(f"已推送，正在创建 {tag} 并上传附件", flush=True)
+    url = run("gh", "release", "create", tag, *(str(p) for p in files), "--repo", f"{HOST}/{repo}",
+              "--target", head, "--title", title, "--notes-file", "-", content=notes)
+    print(f"已创建 {tag}，正在核对标签和附件 {url}", flush=True)
+    run("git", "fetch", GIT_REMOTE, "tag", tag)
+    verify(cfg, tag, title, notes, files, expected_head=head)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--publish", action="store_true", help="推送已提交的版本，创建私有 Release 并核对附件")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--publish", action="store_true", help="推送已提交的版本，创建私有 Release 并核对附件")
+    action.add_argument("--verify", action="store_true", help="只读核对已经发布的版本、标签和附件")
     options = parser.parse_args()
     try:
-        prepared = prepare()
+        prepared = prepare(generate=not options.verify)
         if options.publish:
             publish(*prepared)
+        elif options.verify:
+            verify(*prepared)
         else:
             print(prepared[3])
     except (OSError, KeyError, TypeError, ValueError, AttributeError, plistlib.InvalidFileException,
