@@ -31,11 +31,12 @@ struct WorkDayInput: Sendable {
     func load(date: Date) throws -> WorkDayPage {
         guard zone == TimeZone.current else { throw PlanReport.Format.stale }
         let day = try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date, now: opened)
-        return try WorkDayPage(day: day, shelves: shelves)
+        return try WorkDayPage(day: day, shelves: shelves, version: version)
     }
 
     @MainActor func verifyOutput(store: PlanStore, page: WorkDayPage, draft: WorkDayDraft, current: [Shelf]) throws {
-        guard page.day.date == draft.date, page.day.filter == filter, zone == TimeZone.current
+        guard page.version == version, page.day.date == draft.date, page.day.filter == filter,
+              page.day.opened == opened, zone == TimeZone.current
         else { throw PlanReport.Format.stale }
         try store.checkRevision(version)
         if draft.options.includeLinks {
@@ -61,10 +62,12 @@ struct WorkDayInput: Sendable {
 /// resolve completed items by the exact library/document ID pair.
 struct WorkDayPage: Sendable {
     let day: WorkDay
+    let version: UUID
     let documents: [EntryKey: WorkDayReport.DocumentReference]
 
-    init(day: WorkDay, shelves: [Shelf]) throws {
+    init(day: WorkDay, shelves: [Shelf], version: UUID) throws {
         self.day = day
+        self.version = version
         let keys = Set(day.completed.compactMap(\.key))
         let ids = Set(keys.map(\.library))
         var references = [EntryKey: WorkDayReport.DocumentReference]()

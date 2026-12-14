@@ -151,6 +151,49 @@ struct WorkDayTests {
         #expect(day.completed == [first, second] && day.upcoming == [series])
     }
 
+    @Test func folderBacklogUsesCurrentStatesAndTheSelectedDayWithStrictDeadlines() throws {
+        let now = friday.addingTimeInterval(S.second)
+        let parent = S.task(S.parent, planned: friday, project: S.main)
+        let child = S.task("child", project: S.main)
+        let due = S.task("due", planned: friday, due: now, project: S.main)
+        let overdue = S.task("overdue", .doing, planned: monday, due: friday, project: S.twin)
+        let later = S.task("later", planned: monday, project: S.main)
+        let done = S.task("completed", .done, completed: now, due: friday, project: S.main)
+        let items = [parent, child, due, overdue, done, later, S.task("following", project: S.main),
+                     S.task("missing", planned: friday, project: S.main, missing: true),
+                     S.task("dropped", .cancelled, planned: friday, project: S.main),
+                     S.task("next", due: saturday, project: S.main),
+                     S.task("recent", .done, completed: monday, due: friday, project: S.main),
+                     S.task("inbox", planned: friday), S.task("inboxPlan", planned: monday)]
+        let catalog = S.catalog(items, parents: ["child": S.parent, "following": "later"])
+        let filter = OmniTodayIndex.Filter(folderID: S.folder.id)
+        let today = try report(items, catalog: catalog, filter: filter, now: now)
+        #expect(today.completed == [done] && today.overdue == [overdue])
+        #expect(today.pending == [due, parent, child])
+        #expect(today.upcoming == [overdue, later])
+        #expect(today.overlappingUpcoming == [overdue.id])
+        let history = try report(items, catalog: catalog, filter: filter, now: monday)
+        #expect(history.completed == [done] && history.overdue == [overdue, due])
+        #expect(history.pending == [parent, child] && history.upcoming == today.upcoming)
+        let legacy = try report(items, catalog: catalog, now: now)
+        #expect(legacy.pending.isEmpty && legacy.overdue.isEmpty && legacy.overlappingUpcoming.isEmpty)
+        #expect(legacy.upcoming.map(\.title) == [overdue.title, later.title, "inboxPlan"])
+    }
+
+    @Test func folderReportRejectsMissingScopeAndProjectThatMovedOutsideIt() throws {
+        let empty = OmniCatalog.Folder(id: "empty", name: S.folder.name, parentID: nil)
+        let item = S.task("done", .done, completed: friday, project: S.main)
+        let catalog = OmniCatalog(folders: [empty, S.folder], projects: [S.project], taskIDs: [item.title], parents: [:])
+        let day = try report([item], catalog: catalog, filter: .init(folderID: empty.id))
+        #expect(day.completed.isEmpty && day.scope.contains(empty.name))
+        #expect(!day.scope.contains(empty.id) && !day.scope.contains(S.folder.id))
+        let filters: [OmniTodayIndex.Filter] = [.init(folderID: S.absent), .init(project: .inbox, folderID: S.folder.id),
+                                                .init(project: .project(S.main.id), folderID: empty.id)]
+        for filter in filters {
+            #expect(throws: Problem.self) { try report([item], catalog: catalog, filter: filter) }
+        }
+    }
+
     @Test func historyVisitsCivilDaysAndRejectsUnsafeDatesAndOffsets() throws {
         let previous = WeekPolicy.prior, next = WeekPolicy.next
         let leap = try #require(WorkDay.previousOrNext(friday, by: previous, now: friday))

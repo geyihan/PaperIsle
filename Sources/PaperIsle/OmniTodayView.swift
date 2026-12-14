@@ -14,6 +14,7 @@ enum OmniTodayUI {
     static let chooseProject = "folder", chooseTag = "tag", chevron = "chevron.down"
     static let search = "搜索任务、项目或标签", queryHelp = "输入任务名、父任务名、项目或标签路径"
     static let clear = "清除搜索", reset = "清除筛选", resetIcon = "arrow.counterclockwise"
+    static let resetScoped = "清除项目、标签、搜索和状态筛选，保留当前文件夹"
     static let filterWidth: CGFloat = 112, tabs: CGFloat = 218, searchWidth: CGFloat = 244
     static let searchMinimum: CGFloat = 142, projectWidth: CGFloat = 206
     static let timestampWidth: CGFloat = 123
@@ -24,6 +25,8 @@ enum OmniTodayUI {
     static let noPending = "今天没有待办", noPendingHelp = "没有逾期、今日截止或今天计划的未完成任务。"
     static let noFinished = "今天还没有完成记录", noFinishedHelp = "任务按实际完成时间归入今天。"
     static let removed = "所选项目或标签已失效", removedHint = "保留了原筛选，清除或更换筛选后可查看其他任务。"
+    static let missingFolder = "所选文件夹已失效", folderHint = "请在上方更换或清除文件夹范围。"
+    static let outside = "所选项目不在当前文件夹内"
     static let issue = "今日任务无法显示", fallback = "已失效"
     static let overdue = "exclamationmark.circle", due = "clock", planned = "calendar", done = "checkmark.circle"
     static let edit = "编辑并同步…", local = "本机详情…", actions = "任务操作", more = "ellipsis.circle"
@@ -62,6 +65,7 @@ enum OmniTodayScope: String, CaseIterable, Identifiable {
 }
 
 extension OmniTodayIndex.Filter {
+    var clearingLocalFilters: Self { Self(folderID: folderID) }
     var projectID: String? { if case .project(let id) = project { return id }; return nil }
     var tagID: String? { if case .tag(let id) = tag { return id }; return nil }
 
@@ -127,6 +131,14 @@ struct OmniTodayView: View {
     @UIState private var highlighted: UUID?
 
     private var request: Request { Request(version: store.generation, filter: filter, clock: clock) }
+
+    // Keep the index available for reuse by load(), but never flash an
+    // older result while applying a new filter or loading another revision.
+    private var scopedDisplay: Display? {
+        guard let display, display.request.version == store.generation,
+              display.request.filter == filter else { return nil }
+        return display
+    }
 
     var body: some View {
         let input = request
@@ -204,14 +216,17 @@ struct OmniTodayView: View {
         }
     }
 
+    private var hasLocalFilters: Bool { filter != filter.clearingLocalFilters }
+    private var resetHelp: String { filter.folderID == nil ? UI.reset : UI.resetScoped }
+
     private func reset() {
-        filter = .init()
+        filter = filter.clearingLocalFilters
         scope = .all
         folded.removeAll()
     }
 
     private var toolbar: some View {
-        let page = display?.page
+        let page = scopedDisplay?.page
         return HStack(spacing: MistLayout.interval) {
             Text((display?.date ?? Date.now).formatted(UI.day))
                 .font(.headline).lineLimit(UI.line).fixedSize()
@@ -226,7 +241,7 @@ struct OmniTodayView: View {
             HStack(spacing: MistLayout.interval) {
                 TodayChoice(project: true, filter: $filter, page: page)
                 TodayChoice(project: false, filter: $filter, page: page)
-            }.id(store.generation).disabled(display?.request.version != store.generation)
+            }.id(filter.folderID).id(store.generation).disabled(page == nil)
             HStack(spacing: MistLayout.gap) {
                 Image(systemName: OmniSyncUI.searchIcon).foregroundStyle(Ink.secondary)
                 TextField(UI.search, text: $filter.query).textFieldStyle(.plain)
@@ -236,7 +251,7 @@ struct OmniTodayView: View {
             .padding(.horizontal, MistLayout.gap)
             .frame(minWidth: UI.searchMinimum, maxWidth: UI.searchWidth, minHeight: PlannerLayout.stripHeight)
             .background(Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-            IconButton(UI.resetIcon, UI.reset, action: reset).disabled(filter == .init() && scope == .all)
+            IconButton(UI.resetIcon, resetHelp, action: reset).disabled(!hasLocalFilters && scope == .all)
         }
         .padding(.horizontal, PlannerLayout.margin).padding(.vertical, MistLayout.interval)
     }
@@ -245,16 +260,19 @@ struct OmniTodayView: View {
         if let issue {
             VStack {
                 BlankState(symbol: OmniSyncUI.warning, title: UI.issue, detail: issue)
-                if filter != .init() { Button(UI.reset, action: reset) }
+                if hasLocalFilters { Button(UI.reset, action: reset).help(resetHelp) }
                 else { Button(PlannerLayout.refresh, action: read) }
             }
-        } else if let display {
+        } else if let display = scopedDisplay {
             let page = display.page
             Group {
-                if page.projectUnavailable || page.tagUnavailable {
+                if page.folderUnavailable {
+                    BlankState(symbol: OmniSyncUI.warning, title: UI.missingFolder, detail: UI.folderHint)
+                } else if page.unavailable {
                     VStack {
-                        BlankState(symbol: OmniSyncUI.warning, title: UI.removed, detail: UI.removedHint)
-                        Button(UI.reset, action: reset)
+                        let outside = filter.folderID != nil && page.projectUnavailable
+                        BlankState(symbol: OmniSyncUI.warning, title: outside ? UI.outside : UI.removed, detail: UI.removedHint)
+                        Button(UI.reset, action: reset).help(resetHelp)
                     }
                 } else if scope.count(in: page) == .zero {
                     empty
@@ -287,10 +305,10 @@ struct OmniTodayView: View {
     }
 
     @ViewBuilder private var empty: some View {
-        if filter != .init() {
+        if hasLocalFilters {
             VStack {
                 BlankState(symbol: OmniSyncUI.searchIcon, title: UI.noResults, detail: UI.noResultsHelp)
-                Button(UI.reset, action: reset)
+                Button(UI.reset, action: reset).help(resetHelp)
             }
         } else {
             switch scope {
@@ -453,7 +471,8 @@ private struct TodayChoice: View {
             if let page {
                 OmniFacetPopover(options: project ? page.projects : page.tags, selected: selected, single: true,
                                  limit: TaskFacetSelection.projectLimit, close: { presenting = false },
-                                 filters: .init(all: all, unassigned: special, onlyUnassigned: onlySpecial) {
+                                 filters: .init(all: all, unassigned: project && filter.folderID != nil ? nil : special,
+                                                onlyUnassigned: onlySpecial) {
                                      if project { filter.project = .inbox } else { filter.tag = .untagged }
                                  })
             }

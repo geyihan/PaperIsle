@@ -7,6 +7,7 @@ struct WorkDayOptions: Equatable, Sendable {
     var showExtra = true
     var includeLinks = false
     var includeNotes = false
+    var includePending = false
     var includeUpcoming = false
     var excludedUpcoming = Set<UUID>()
     var upcomingNote = ""
@@ -27,16 +28,18 @@ struct WorkDayReport: Sendable {
 
     private typealias Format = PlanReport.Format
     private typealias Writer = PlanReport.Writer
-    private enum Section { case completed, upcoming }
+    private enum Section { case completed, pending, upcoming }
 
     private enum Copy {
         static let title = "工作日报", summary = "工作总结", completed = "已完成"
+        static let overdue = "已逾期", pending = "当日待办", deadline = "截止 "
+        static let repeated = "与当日待办或逾期重合的任务已在上方列出。"
+        static let endOfDay = "所选日结束时"
         static let upcoming = "下一工作日计划", manual = "补充待办", noPlans = "暂无待办。"
         static let scope = "日报范围", note = "备注", temporary = "临时"
         static let document = "关联文档", open = "[在\(Policy.displayName)中打开]"
         static let continuation = "  \n  ", indent = "  ", hardBreak = "  \n"
         static let namedInbox = "（项目）"
-        static let scopeLimit = Format.maxPath + Format.maxPath + PlanPolicy.maxFacet
         static let empty = Problem("所选日期和筛选范围内没有实际完成的任务，填写工作总结后可生成日报。")
         static let changed = Problem("下一工作日的待办已变化，请重新核对选择。")
         static let invalidLink = Problem("关联文档链接与当前文档不符，请重新载入或关闭文档链接。")
@@ -49,6 +52,16 @@ struct WorkDayReport: Sendable {
             if inbox > .zero { fields.append(OmniSyncUI.inbox + " \(inbox) 项") }
             if options.showExtra { fields.append("临时完成 \(items.lazy.filter(\.extra).count) 项") }
             return fields.joined(separator: Format.separator)
+        }
+
+        static func pendingHint(_ day: WorkDay) -> String {
+            let today = PlanPolicy.calendar.isDate(day.date, inSameDayAs: day.opened)
+            let cutoff = today ? Format.date(day.opened, time: true) : endOfDay
+            return "按当前未完成状态重算。以\(cutoff)为界，截止时间早于该时刻的列为逾期，其余当日截止或计划的列为待办。"
+        }
+
+        static func heading(_ title: String, count: Int) -> String {
+            Format.paragraph + MarkdownFormat.section.rawValue + title + Format.separator + "\(count) 项"
         }
 
         static func clock(_ date: Date) -> String {
@@ -76,11 +89,13 @@ struct WorkDayReport: Sendable {
     func make(options: WorkDayOptions) throws -> PlanReport {
         try Task.checkCancellation()
         try Self.validateSummary(summary)
-        try PlanPolicy.check(day.scope, Copy.scope, limit: Copy.scopeLimit)
+        try PlanPolicy.check(day.scope, Copy.scope, limit: Format.maxCustomer)
+        guard !options.includePending || day.filter.folderID != nil else { throw Format.stale }
         let hasSummary = !summary.clean.isEmpty
         guard hasSummary || !day.completed.isEmpty else { throw Copy.empty }
         let upcoming = try selectedUpcoming(options)
-        let labels = try projectLabels(day.completed + upcoming)
+        let unfinished = options.includePending ? day.overdue + day.pending : []
+        let labels = try projectLabels(day.completed + unfinished + upcoming)
         var writer = Writer(overflow: Copy.large)
         try writer.append(ClippingMarkdown.literal(day.scope))
         try writer.append(Format.paragraph + Copy.totals(day.completed, options: options))
@@ -92,9 +107,18 @@ struct WorkDayReport: Sendable {
             try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.completed)
             try write(day.completed, section: .completed, labels: labels, options: options, to: &writer)
         }
+        if options.includePending {
+            try writer.append(Copy.heading(Copy.overdue, count: day.overdue.count))
+            try writer.append(Format.paragraph + Copy.pendingHint(day))
+            try write(day.overdue, section: .pending, labels: labels, options: options, to: &writer)
+            try writer.append(Copy.heading(Copy.pending, count: day.pending.count))
+            try write(day.pending, section: .pending, labels: labels, options: options, to: &writer)
+        }
         if options.includeUpcoming {
             try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.upcoming +
                               Format.separator + Format.date(day.nextDate))
+            let overlaps = options.includePending && !day.overlappingUpcoming.isSubset(of: options.excludedUpcoming)
+            if overlaps { try writer.append(Format.paragraph + Copy.repeated) }
             try write(upcoming, section: .upcoming, labels: labels, options: options, to: &writer)
             if !options.upcomingNote.clean.isEmpty {
                 try writer.append(Format.paragraph + Format.subheading + Copy.manual)
@@ -105,7 +129,7 @@ struct WorkDayReport: Sendable {
                         try writer.append(Format.newline + MarkdownFormat.list.rawValue + ClippingMarkdown.literal(value))
                     }
                 }
-            } else if upcoming.isEmpty {
+            } else if upcoming.isEmpty && !overlaps {
                 try writer.append(Format.paragraph + Copy.noPlans)
             }
         }
@@ -117,7 +141,10 @@ struct WorkDayReport: Sendable {
         try Self.validateUpcomingNote(options.upcomingNote)
         guard options.excludedUpcoming.count <= day.upcoming.count,
               options.excludedUpcoming.isSubset(of: Set(day.upcoming.map(\.id))) else { throw Copy.changed }
-        return day.upcoming.filter { !options.excludedUpcoming.contains($0.id) }
+        return day.upcoming.filter {
+            !options.excludedUpcoming.contains($0.id) &&
+                !(options.includePending && day.overlappingUpcoming.contains($0.id))
+        }
     }
 
     /// Different project IDs may have identical paths. Number only the visible
@@ -167,11 +194,14 @@ struct WorkDayReport: Sendable {
                 var fields = [String]()
                 if section == .completed, options.showTime, let completed = item.completed { fields.append(Copy.clock(completed)) }
                 fields.append(ClippingMarkdown.literal(item.title))
+                if section == .pending, let due = item.due {
+                    fields.append(Copy.deadline + Format.date(due, time: true))
+                }
                 if options.showExtra, item.extra { fields.append(Copy.temporary) }
                 if !options.groupByProject { fields.append(item.project.flatMap { labels[$0.id] } ?? OmniSyncUI.inbox) }
                 try writer.append(divider + MarkdownFormat.list.rawValue + fields.joined(separator: Format.separator))
                 divider = Format.newline
-                // A future task may share a document with an already completed
+                // A pending task may share a document with an already completed
                 // task. The export switches apply only to the completed section.
                 guard section == .completed else { continue }
                 if options.includeNotes, !item.note.clean.isEmpty {

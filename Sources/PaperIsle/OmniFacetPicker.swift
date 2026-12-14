@@ -6,7 +6,7 @@ private enum OmniFacetUI {
     static let inbox = "收件箱", noTags = "选择标签", stale = "选项已失效，请清除后重新选择"
     static let search = "搜索名称或上级路径", clear = "清除选择", clearSearch = "清除搜索"
     static let done = "完成", noMatch = "没有匹配项", noOptions = "目录中没有可选项"
-    static let queryLabel = "项目或标签搜索词", single = "选择一个项目，留空放入收件箱"
+    static let queryLabel = "目录搜索词", single = "选择一个项目，留空放入收件箱"
     static let project = "list.bullet", tag = "tag", filter = "magnifyingglass", close = "xmark.circle.fill"
     static let indicator = "chevron.up.chevron.down", selected = "checkmark"
     static let separator = "、", samePath = " · "
@@ -19,14 +19,14 @@ struct OmniFacetList: Sendable {
         let id: String
         let label: String
 
-        init(_ option: PlanFacet, duplicate: Bool) {
+        init(_ option: PlanFacet, duplicate: Bool, display: String? = nil) {
             id = option.id
-            label = duplicate ? option.fullName + OmniFacetUI.samePath + id : option.fullName
+            label = display ?? (duplicate ? option.fullName + OmniFacetUI.samePath + id : option.fullName)
         }
     }
     let entries: [Option]
 
-    init(_ options: [PlanFacet]) throws {
+    init(_ options: [PlanFacet], labels: [String: String] = [:]) throws {
         guard options.count <= PlanPolicy.maxRemote else { throw PlanArchivePolicy.invalidSync }
         var ids = Set<String>(), seen = Set<String>(), repeated = Set<String>()
         for option in options {
@@ -35,7 +35,7 @@ struct OmniFacetList: Sendable {
             guard ids.insert(option.id).inserted else { throw PlanArchivePolicy.invalidSync }
             if !seen.insert(option.fullName).inserted { repeated.insert(option.fullName) }
         }
-        entries = options.map { Option($0, duplicate: repeated.contains($0.fullName)) }
+        entries = options.map { Option($0, duplicate: repeated.contains($0.fullName), display: labels[$0.id]) }
     }
 
     func matches(_ input: String) throws -> [Option] {
@@ -102,7 +102,7 @@ struct OmniFacetPopover: View {
     /// Draft pickers keep their original clear and multi-selection behavior.
     struct FilterOptions {
         let all: String
-        let unassigned: String
+        let unassigned: String?
         let onlyUnassigned: Bool
         let selectUnassigned: () -> Void
     }
@@ -113,6 +113,7 @@ struct OmniFacetPopover: View {
     let limit: Int
     let close: () -> Void
     var filters: FilterOptions? = nil
+    var labels: [String: String] = [:]
     @UIState private var query = ""
     @UIState private var index: OmniFacetList?
     @UIState private var rows: [OmniFacetList.Option]?
@@ -132,8 +133,10 @@ struct OmniFacetPopover: View {
                 HStack {
                     Button(filters.all) { selected = []; close() }
                         .foregroundStyle(selected.isEmpty && !filters.onlyUnassigned ? Ink.accent : Ink.primary)
-                    Button(filters.unassigned) { filters.selectUnassigned(); close() }
-                        .foregroundStyle(filters.onlyUnassigned ? Ink.accent : Ink.primary)
+                    if let unassigned = filters.unassigned {
+                        Button(unassigned) { filters.selectUnassigned(); close() }
+                            .foregroundStyle(filters.onlyUnassigned ? Ink.accent : Ink.primary)
+                    }
                     Spacer()
                 }
             }
@@ -197,9 +200,9 @@ struct OmniFacetPopover: View {
     private func search(_ term: String) async {
         rows = nil
         issue = nil
-        let previous = index, options = options
+        let previous = index, options = options, labels = labels
         let worker = Task.detached(priority: .userInitiated) {
-            let list = try previous ?? OmniFacetList(options)
+            let list = try previous ?? OmniFacetList(options, labels: labels)
             return try (list, list.matches(term))
         }
         do {

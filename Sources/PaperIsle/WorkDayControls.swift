@@ -3,13 +3,16 @@ import IsleCore
 
 enum WorkDayUI {
     static let dialog = "work-day-report", entry = "工作日报…", title = "工作日报"
-    static let entryHelp = "按实际完成时间生成日报，沿用当前项目、标签和搜索条件。可选择历史日期。"
+    static let entryHelp = "按实际完成时间生成日报，沿用当前文件夹、项目、标签和搜索条件。可选择历史日期。"
     static let date = "日报日期", prior = "前一天", next = "后一天", today = "今天"
     static let back = "chevron.left", forward = "chevron.right"
     static let display = "显示", group = "按项目分组", time = "完成时间", extra = "临时工作标记"
     static let optional = "附加内容", notes = "本机任务备注", links = "关联文档链接"
     static let linkHint = "附上已完成任务所关联的文档标题和纸屿链接。未挂载或已移除的文档会跳过。"
     static let notesHint = "仅附上已完成任务的本机备注，可能包含私人内容。"
+    static let pending = "当日待办与逾期"
+    static let pendingHint = "按当前未完成状态重算。今天按打开日报的时刻判断逾期，历史日期按当天结束时判断。"
+    static let repeated = "已列在当日待办或逾期中，下一工作日计划不再重复。"
     static let upcoming = "下一工作日计划", adjust = "调整…", done = "完成", supplement = "补充待办"
     static let scheduleHint = "按本机排期列出下一工作日的待办，跳过周六、周日。调整只影响本次日报。"
     static let noTasks = "当前范围内没有待办，可在下方补充。"
@@ -39,7 +42,8 @@ enum WorkDayUI {
     static func hint(_ draft: WorkDayDraft) -> String {
         let options = draft.options
         if draft.edits != draft.exportedEdits { return hiddenEdits }
-        return options.includeNotes || options.includeLinks || options.includeUpcoming ? privateHint : localOnly
+        let sensitive = options.includeNotes || options.includeLinks || options.includePending || options.includeUpcoming
+        return sensitive ? privateHint : localOnly
     }
 }
 
@@ -116,6 +120,9 @@ struct WorkDayControls: View {
             Toggle(UI.notes, isOn: $draft.options.includeNotes).help(UI.notesHint)
             Toggle(UI.links, isOn: $draft.options.includeLinks)
                 .disabled(linkIssue != nil && !draft.options.includeLinks).help(linkIssue ?? UI.linkHint)
+            if day?.filter.folderID != nil {
+                Toggle(UI.pending, isOn: $draft.options.includePending).help(UI.pendingHint)
+            }
             HStack(spacing: UI.small) {
                 Toggle(UI.upcoming, isOn: $draft.options.includeUpcoming).help(UI.scheduleHint)
                 Spacer(minLength: .zero)
@@ -157,12 +164,14 @@ private struct WorkDayAdjustments: View {
                     if day.upcoming.isEmpty { Text(UI.noTasks).foregroundStyle(Ink.secondary) }
                     ForEach(day.upcoming) { item in
                         let project = item.project?.fullName ?? OmniSyncUI.inbox
-                        Toggle(isOn: selected(item.id)) {
+                        let repeated = options.includePending && day.overlappingUpcoming.contains(item.id)
+                        Toggle(isOn: repeated ? .constant(false) : selected(item.id)) {
                             VStack(alignment: .leading, spacing: MistLayout.compact) {
                                 Text(verbatim: item.title).lineLimit(1).truncationMode(.middle)
                                 Text(verbatim: project).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
                             }
-                        }.toggleStyle(.checkbox).help(item.title + PlanReport.Format.separator + project)
+                        }.toggleStyle(.checkbox).disabled(repeated)
+                            .help(repeated ? UI.repeated : item.title + PlanReport.Format.separator + project)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -83,6 +83,55 @@ struct OmniTodayIndexTests {
         #expect(throws: Problem.self) { try draft(.init(), at: PlanPolicy.earliest.addingTimeInterval(-S.second)) }
     }
 
+    @Test func folderFilterCannotBecomeTheDestinationProject() throws {
+        let branch = try draft(.init(folderID: S.folder.id))
+        #expect(branch.values.projectID == nil && branch.values.parentID == nil)
+        let scoped = try draft(.init(project: .project(S.first.id), tag: .tag(S.tag.id), folderID: S.folder.id))
+        #expect(scoped.values.projectID == S.first.id && scoped.values.tagIDs == [S.tag.id])
+    }
+
+    @Test func folderMembershipUsesTheTreeAndKeepsLegacyTagsAndNestedProjects() throws {
+        let nested = OmniCatalog.Folder(id: "nested", name: "交流", parentID: S.folder.id)
+        let twin = OmniCatalog.Folder(id: "twin", name: S.folder.name, parentID: nil)
+        let empty = OmniCatalog.Folder(id: "unused", name: "空文件夹", parentID: nil)
+        let nestedProject = OmniCatalog.Project(id: "inside", name: S.first.name, folderID: nested.id)
+        let other = OmniCatalog.Project(id: S.same.id, name: S.same.name, folderID: twin.id)
+        let facet = PlanFacet(id: nestedProject.id, path: [S.folder.name, nested.name, nestedProject.name])
+        let parent = S.task("parent", planned: S.today, project: facet)
+        let child = S.task("child", project: facet, tags: [S.tag])
+        let direct = S.task("direct", status: .done, completed: S.now, project: S.project)
+        let rows = [child, parent, direct, S.task("outside", due: S.yesterday, project: S.twin, tags: [S.tag]),
+                    S.task("inbox", due: S.now, tags: [S.tag])]
+        let catalog = OmniCatalog(folders: [nested, twin, empty, S.folder],
+                                  projects: [nestedProject, S.first, S.empty, other],
+                                  taskIDs: rows.compactMap(\.remoteID), parents: ["child": "parent"])
+        let index = try Index(catalog: catalog, items: rows)
+        var filter = Index.Filter(folderID: S.folder.id)
+        let branch = try index.page(now: S.now, filter: filter)
+        #expect(!branch.unavailable && branch.pending == 2 && branch.completed == 1)
+        #expect(Set(branch.projects.map(\.id)) == [S.first.id, S.empty.id, nestedProject.id])
+        #expect(branch.projectLabel(other.id) == nil && branch.tagLabel(S.tag.id) != nil)
+        #expect(branch.rows(in: .completed).map(\.item) == [direct])
+        filter.project = .project(nestedProject.id)
+        filter.tag = .tag(S.tag.id)
+        filter.query = parent.title
+        let narrowed = try index.page(now: S.now, filter: filter)
+        #expect(narrowed.rows(in: .planned).map(\.item) == [child])
+        #expect(narrowed.rows(in: .planned).first?.schedule?.inherited == true)
+        #expect(filter.clearingLocalFilters == Index.Filter(folderID: S.folder.id))
+        let vacant = try index.page(now: S.now, filter: .init(folderID: empty.id))
+        #expect(!vacant.unavailable && vacant.projects.isEmpty && vacant.pending == 0 && vacant.completed == 0)
+        for project in [Index.Project.project(other.id), .inbox] {
+            let stale = try index.page(now: S.now, filter: .init(project: project, folderID: S.folder.id))
+            #expect(stale.projectUnavailable && !stale.folderUnavailable && stale.pending == 0 && stale.completed == 0)
+        }
+        let gone = try index.page(now: S.now, filter: .init(folderID: S.absent))
+        #expect(gone.folderUnavailable && gone.projects.isEmpty && gone.pending == 0 && gone.completed == 0)
+        #expect(throws: Problem.self) { try index.page(now: S.now, filter: .init(folderID: "")) }
+        let all = try index.page(now: S.now)
+        #expect(!all.unavailable && all.pending == 4 && all.completed == 1)
+    }
+
     @Test func scopeCountsAndDestinationUseFilteredResultsAndStableIdentity() throws {
         let open = S.task(S.source, planned: S.today, due: S.yesterday, project: S.project)
         let done = S.task(S.inboxDone, status: .done, completed: S.today)

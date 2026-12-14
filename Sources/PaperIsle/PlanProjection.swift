@@ -60,6 +60,7 @@ struct PlanFilter: Hashable, Sendable {
     var selected = Set<String>()
     var reviewDay = false
     var showCancelled = false
+    var customer: OmniCustomerScope? = nil
 
     var isDailyReview: Bool { scope == .review && reviewDay }
     var includesCancelled: Bool { scope == .review || showCancelled }
@@ -197,20 +198,50 @@ struct PlanProjection: Sendable {
     let tree: PlanTagTree
     let selected: Set<String>
     let rows: [PlanItem]
+    let customer: OmniCustomerScope?
+    let customerLabel: String?
 
-    static func make(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
+    static func make(items snapshot: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
                      projectDisplay: PlanProjectDisplay = .automatic) throws -> Self {
+        try Task.checkCancellation()
         try preferences.validate()
         try PlanPolicy.validateDate(filter.focus)
-        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard snapshot.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         guard filter.selected.count <= PlanPolicy.maxItems * PlanPolicy.maxTags,
               filter.selected.allSatisfy({ $0 == Self.unassigned || TaskLinkPolicy.validID($0) }) else {
             throw PlanPolicy.invalid
         }
-        let catalogTags = catalog?.tags ?? []
-        // Reject inconsistent paths before an ID merge can conceal duplicates.
-        _ = try OmniCatalog.tagPaths(catalogTags)
+        let showsPlanTime = filter.scope == .day || filter.scope == .week
+        let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
+            filter.scope != .month &&
+            (filter.source == nil || filter.source == .omniFocus)
+        let items: [PlanItem], catalogTags: [PlanFacet], customerLabel: String?
+        if let customer = filter.customer {
+            guard filter.source == nil || filter.source == .omniFocus, let catalog,
+                  let scope = try OmniFolderIndex(catalog: catalog).resolve(customer) else {
+                PlanArchivePolicy.log.error("Calendar customer scope unavailable")
+                throw OmniFolderIndex.unavailable
+            }
+            // OmniTaskTree validates the full snapshot below. Flat calendars
+            // must also reject stale membership, even for out-of-scope tasks.
+            if !useHierarchy { try catalog.validate(items: snapshot) }
+            items = try snapshot.filter { item in
+                try Task.checkCancellation()
+                return scope.includes(item)
+            }
+            // The global tag directory has no folder membership. Only rows
+            // in this scope can supply tag shortcuts, including zero-count days.
+            catalogTags = []
+            customerLabel = scope.label
+            PlanArchivePolicy.log.debug("Calendar customer scope resolved, tasks=\(items.count), projects=\(scope.projectIDs.count)")
+        } else {
+            items = snapshot
+            customerLabel = nil
+            catalogTags = catalog?.tags ?? []
+            // Reject inconsistent paths before an ID merge can conceal duplicates.
+            _ = try OmniCatalog.tagPaths(catalogTags)
+        }
         let tree = PlanTagTree(items, catalogTags: catalogTags)
         try Task.checkCancellation()
         let cal = PlanPolicy.calendar
@@ -295,12 +326,10 @@ struct PlanProjection: Sendable {
             return values
         }
 
-        let showsPlanTime = filter.scope == .day || filter.scope == .week
-        let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
-            filter.scope != .month &&
-            (filter.source == nil || filter.source == .omniFocus)
+        // A tag can hide the ancestor that still supplies a child's schedule.
+        // Keep inheritance independent from which rows may actually appear.
         let hierarchy = useHierarchy
-            ? try OmniTaskTree(catalog: catalog, items: items, includeCancelled: filter.includesCancelled) : nil
+            ? try OmniTaskTree(catalog: catalog, items: snapshot, includeCancelled: filter.includesCancelled) : nil
         let showContext = hierarchy != nil && showsPlanTime
         var context = Set<UUID>()
 
@@ -361,7 +390,8 @@ struct PlanProjection: Sendable {
         return Self(days: days, buckets: buckets, chooserBuckets: chooserBuckets,
                     projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
                     hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
-                    tree: tree, selected: selected, rows: all)
+                    tree: tree, selected: selected, rows: all,
+                    customer: filter.customer, customerLabel: customerLabel)
     }
 
     private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {

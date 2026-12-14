@@ -183,7 +183,7 @@ struct PlanTagSettings: View {
             Divider()
             HStack(spacing: MistLayout.interval) {
                 Button("恢复默认") {
-                    draft = PlanPreferences(group: draft.group)
+                    draft = PlanPreferences(group: draft.group, savedCustomers: draft.savedCustomers)
                     problem = nil
                 }.help("恢复显示全部标签，清空置顶、隐藏和折叠设置，包括已失效的标签。按当前分组方式显示。")
                 if let problem {

@@ -13,6 +13,9 @@ struct PlanReport: Sendable {
         static let stale = Problem("报告范围与当前计划不一致，请重新打开报告。")
         static let large = Problem("报告超过 \(Policy.maxNote) 字，请缩短时段或缩小筛选范围。")
         static let maxPath = PlanPolicy.maxDepth * (PlanPolicy.maxFacet + PlanPolicy.separator.count)
+        // Folder, project and tag paths, plus disambiguation and headings.
+        static let maxCustomer = OmniFolderIndex.labelLimit
+        static let customer = "客户范围"
         static let separator = " · ", union = "、", newline = "\n", paragraph = "\n\n"
         static let scope = "全部来源", all = "全部", heading = "# ", subheading = "### ", space = " "
         enum Section: String, CaseIterable {
@@ -114,7 +117,12 @@ struct PlanReport: Sendable {
         }
 
         mutating func header(page: PlanProjection, filter: PlanFilter, group: PlanGroup) throws {
-            try append((filter.source?.label ?? Format.scope) + Format.separator)
+            let source = page.customer == nil ? filter.source : .omniFocus
+            try append((source?.label ?? Format.scope) + Format.separator)
+            if let label = page.customerLabel {
+                try PlanPolicy.check(label, Format.customer, limit: Format.maxCustomer)
+                try append(Format.customer + Format.space + ClippingMarkdown.literal(label) + Format.separator)
+            }
             if page.selected.isEmpty {
                 try append(Format.all + group.label)
             } else {
@@ -159,7 +167,8 @@ struct PlanReport: Sendable {
                      includeReasons: Bool = false) throws -> PlanReport {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(filter.focus)
-        guard page.includesCancelled == filter.includesCancelled,
+        guard page.customer == filter.customer, (page.customerLabel == nil) == (filter.customer == nil),
+              page.includesCancelled == filter.includesCancelled,
               page.rows.count <= PlanPolicy.maxItems, page.days.map(\.date) == filter.dates,
               page.selected == filter.selected, page.days.lazy.flatMap(\.items).elementsEqual(page.rows)
         else { throw Format.stale }

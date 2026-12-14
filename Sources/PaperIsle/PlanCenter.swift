@@ -48,7 +48,7 @@ enum PlannerLayout {
     static let noteUnavailable = "个人知识库暂不可用，未创建笔记。"
     static let upgrade = "保存重复任务的独立复盘记录或超出手动上限的改期历史后，本机计划需使用纸屿 0.24.1 或更高版本打开。"
     static let refreshNotice = "读取默认数据库的文件夹、项目和全部任务，包括空项目、父子关系、全部标签、日期与状态。在本机保存明文副本，不读取备注或附件。最多 \(PlanPolicy.maxRemote) 项任务。外部计划日变化时更新本机排期。"
-    static let clearNotice = "将停止自动刷新，移除本机项目目录、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、任务与文档的本机关联和其他计划保留。"
+    static let clearNotice = "将停止自动刷新，移除本机项目目录、常用文件夹筛选、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、任务与文档的本机关联和其他计划保留。"
     static let linked = "已在本机关联文档。", unlinked = "已解除本机关联。"
     static let projectTitle = "OmniFocus 项目"
     static let projects = "项目"
@@ -124,6 +124,7 @@ private enum PlanDialog: Identifiable {
     case omni(OmniEditDraft)
     case settings(PlanTagTree)
     case groups([PlanBucket])
+    case customer
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workDay(WorkDayInput)
     case week(Date)
@@ -135,6 +136,7 @@ private enum PlanDialog: Identifiable {
         case .omni(let draft): "omni-editor-" + (draft.id ?? draft.values.parentID ?? draft.version.uuidString)
         case .settings: "plan-settings"
         case .groups: "plan-filter"
+        case .customer: CustomerUI.title
         case .report: "plan-report"
         case .workDay: WorkDayUI.dialog
         case .week: "week-center"
@@ -177,6 +179,7 @@ struct PlanCenter: View {
     @UIState private var todayScope = OmniTodayScope.all
     @UIState private var createdToday: UUID?
     @UIState private var revealTask: UUID?
+    @UIState private var projectEntry: String?
     private var viewingProjects: Bool { section == .projects && model.omniEnabled }
     private var viewingToday: Bool { section == .today && model.omniEnabled }
     private var viewingCalendar: Bool { !viewingProjects && !viewingToday }
@@ -203,6 +206,20 @@ struct PlanCenter: View {
     private var group: PlanGroup { store.preferences.group }
     private var plain: Bool { paperStyle == .plain }
     private var compact: Bool { size.width < Layout.workArea }
+    private var activeCustomer: OmniCustomerScope? {
+        guard model.omniEnabled, !viewingProjects else { return nil }
+        if viewingToday {
+            return todayFilter.folderID.map {
+                OmniCustomerScope(folderID: $0, projectID: todayFilter.projectID, tagID: todayFilter.tagID)
+            }
+        }
+        return filter.customer
+    }
+
+    private var canShowSnapshot: Bool {
+        guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
+        return rendered == request
+    }
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
@@ -215,6 +232,12 @@ struct PlanCenter: View {
         VStack(spacing: .zero) {
             if viewingCalendar { header } else { projectHeader }
             if !plain { Divider() }
+            if let activeCustomer {
+                CustomerScopeBar(store: store, scope: activeCustomer, showConditions: viewingCalendar,
+                                 choose: { dialog = .customer }, clear: { setCustomer(nil) },
+                                 open: { showProjects(activeCustomer.folderID) })
+                    .disabled(importing || store.issue != nil)
+            }
             Group {
                 if let issue = store.issue {
                     VStack(spacing: Layout.gap) {
@@ -229,9 +252,10 @@ struct PlanCenter: View {
                         .disabled(importing)
                 } else if viewingProjects {
                     OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
-                                     reveal: $revealTask, completion: completion, toggleTask: toggle)
+                                     reveal: $revealTask, completion: completion, toggleTask: toggle,
+                                     initialFolderID: projectEntry, openFolder: openFolder)
                         .disabled(importing)
-                } else if let result {
+                } else if let result, canShowSnapshot {
                     content(result).disabled(importing || rendered != request)
                 } else if let problem {
                     BlankState(symbol: "exclamationmark.circle", title: "无法显示计划", detail: problem)
@@ -266,6 +290,9 @@ struct PlanCenter: View {
                 todayFilter = .init()
                 todayScope = .all
                 revealTask = nil
+                projectEntry = nil
+                if filter.customer != nil { setCustomer(nil) }
+                if case .customer = dialog { dialog = nil }
                 confirmSync = false
                 confirmClear = false
                 if case .syncDetails = dialog { dialog = nil }
@@ -294,6 +321,8 @@ struct PlanCenter: View {
                     guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
                     try model.configureExtensions { try $0.setRefresh(.manual) }
                     try store.clearRemote()
+                    filter.customer = nil
+                    projectEntry = nil
                     createdToday = nil
                     todayFilter = .init()
                     todayScope = .all
@@ -313,6 +342,10 @@ struct PlanCenter: View {
             PlanEditor(model: model, item: item, original: old, write: compose, navigate: edit) { saved in
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
+                if viewingCalendar, filter.customer != nil, saved.origin != .omniFocus {
+                    feedback = CustomerUI.localSaved
+                    return
+                }
                 if viewingCalendar && (old == nil || old?.planned != saved.planned) {
                     filter.revealSchedule(of: saved, catalog: model.omniEnabled ? store.catalog : nil, items: store.items)
                 }
@@ -352,6 +385,11 @@ struct PlanCenter: View {
             PlanTagSettings(store: store, tree: tree)
         case .groups(let buckets):
             PlanGroupChooser(group: group, buckets: buckets, selected: $filter.selected)
+        case .customer:
+            OmniCustomerSheet(store: store, current: activeCustomer) { scope in
+                setCustomer(scope)
+                dialog = nil
+            }
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
         case .syncDetails(let showMissing):
@@ -392,17 +430,30 @@ struct PlanCenter: View {
             Text(viewingToday ? OmniTodayUI.title : Layout.projectTitle)
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
+            if viewingToday { folderButton }
             if viewingToday, store.catalog?.supportsWriting == true, !sync.requiresRefresh {
-            Button(action: createOmniTask) {
+                Button(action: createOmniTask) {
                     Label(OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
                 }
-                .disabled(importing || store.issue != nil)
-                .help(OmniTodayUI.createHint)
+                .disabled(importing || store.issue != nil || needsProject)
+                .help(needsProject ? CustomerUI.pickProject : OmniTodayUI.createHint)
                 .themedPrimary()
             }
             if plain { closeButton.paperAction(primary: false) } else { closeButton }
         }
         .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight).background(Ink.sheet)
+    }
+
+    @ViewBuilder private var folderButton: some View {
+        if model.omniEnabled && store.catalog != nil && activeCustomer == nil {
+            Button { dialog = .customer } label: {
+                if compact && viewingCalendar { Image(systemName: CustomerUI.icon) }
+                else { Label(CustomerUI.title, systemImage: CustomerUI.icon) }
+            }
+            .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+            .accessibilityLabel(CustomerUI.title).help(CustomerUI.title + PlanReport.Format.separator + CustomerUI.views)
+            .disabled(importing || store.issue != nil)
+        }
     }
 
     private var header: some View {
@@ -426,6 +477,7 @@ struct PlanCenter: View {
                 }
             }
             Spacer(minLength: .zero)
+            folderButton
             Picker("计划视图", selection: $filter.scope) {
                 ForEach(PlanScope.allCases) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
@@ -471,7 +523,7 @@ struct PlanCenter: View {
 
     private var createButton: some View {
         Button { add(filter.scope == .unscheduled ? nil : filter.focus) } label: {
-            Label("新建", systemImage: "plus")
+            Label(filter.customer == nil ? "新建" : CustomerUI.localNew, systemImage: "plus")
         }.disabled(importing || store.issue != nil)
     }
 
@@ -513,6 +565,10 @@ struct PlanCenter: View {
                         else { Text(option.label) }
                     }
                 }
+                if model.omniEnabled, store.catalog != nil {
+                    Divider()
+                    Button(CustomerUI.title) { dialog = .customer }
+                }
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
             pill("全部", page.count, selected: page.selected.isEmpty) { filter.selected.removeAll() }
             if group == .project {
@@ -537,15 +593,19 @@ struct PlanCenter: View {
                 Spacer(minLength: .zero)
             }
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
-            Menu {
-                Button("全部来源") { filter.source = nil; filter.selected.removeAll() }
-                Divider()
-                ForEach(PlanOrigin.allCases.filter { $0 != .omniFocus || model.omniEnabled }) { origin in
-                    Button(origin.label) { filter.source = origin; filter.selected.removeAll() }
-                }
-            } label: {
-                Text(filter.source?.label ?? "全部来源")
-            }.planMenu(plain: plain)
+            if filter.customer != nil {
+                Text(PlanOrigin.omniFocus.label).foregroundStyle(Ink.secondary).fixedSize()
+            } else {
+                Menu {
+                    Button("全部来源") { filter.source = nil; filter.selected.removeAll() }
+                    Divider()
+                    ForEach(PlanOrigin.allCases.filter { $0 != .omniFocus || model.omniEnabled }) { origin in
+                        Button(origin.label) { filter.source = origin; filter.selected.removeAll() }
+                    }
+                } label: {
+                    Text(filter.source?.label ?? "全部来源")
+                }.planMenu(plain: plain)
+            }
         }
         .frame(height: Layout.stripHeight)
     }
@@ -647,12 +707,7 @@ struct PlanCenter: View {
     private var workDayButton: some View {
         let ready = store.catalog != nil && store.lastSync != nil
         return Button {
-            perform {
-                guard viewingToday, !importing, !writes.busy, !sync.requiresRefresh else {
-                    throw WorkDayInput.unavailable
-                }
-                dialog = .workDay(try WorkDayInput(store: store, filter: todayFilter, shelves: model.shelves))
-            }
+            showWorkDay(todayFilter)
         } label: {
             Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
         }
@@ -664,11 +719,11 @@ struct PlanCenter: View {
     private var footer: some View {
         HStack(spacing: MistLayout.interval) {
             if model.omniEnabled && !viewingProjects {
-                Button { clearFeedback(); section = .projects } label: {
+                Button { showProjects(activeCustomer?.folderID) } label: {
                     Label(Layout.projects, systemImage: Layout.projectIcon)
                 }.fixedSize().disabled(importing || store.issue != nil).help(Layout.projectTitle)
             }
-            if model.omniEnabled && !viewingToday {
+            if model.omniEnabled && viewingCalendar {
                 Button { clearFeedback(); section = .today } label: {
                     Label(OmniTodayUI.shortTitle, systemImage: OmniTodayUI.icon)
                 }.fixedSize().disabled(importing || store.issue != nil).help(OmniTodayUI.hint)
@@ -694,7 +749,7 @@ struct PlanCenter: View {
             } else if viewingProjects {
                 Text(Layout.projectHint)
             } else if viewingToday {
-                Text(OmniTodayUI.footer).help(OmniTodayUI.hint)
+                Text(todayFilter.folderID == nil ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
             } else if let result, result.stats.missing > .zero {
@@ -731,11 +786,13 @@ struct PlanCenter: View {
                 .help(OmniSyncUI.entryHint)
             }
             if viewingCalendar {
-                Button {
-                    clearFeedback()
-                    dialog = .week(filter.scope == .unscheduled ? Date.now : filter.focus)
-                } label: { Label(Layout.weekCenter, systemImage: Layout.weekSymbol) }
-                .fixedSize().help(Layout.weekHelp).disabled(importing || store.issue != nil)
+                if filter.customer == nil {
+                    Button {
+                        clearFeedback()
+                        dialog = .week(filter.scope == .unscheduled ? Date.now : filter.focus)
+                    } label: { Label(Layout.weekCenter, systemImage: Layout.weekSymbol) }
+                    .fixedSize().help(Layout.weekHelp).disabled(importing || store.issue != nil)
+                }
                 if compact && model.omniEnabled {
                     reportButton.labelStyle(.iconOnly)
                 } else { reportButton }
@@ -755,8 +812,11 @@ struct PlanCenter: View {
                 }
                 if model.omniEnabled {
                     Button(OmniSyncUI.title) { dialog = .syncDetails(showMissing: false) }
-                    Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
-                        .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
+                    if !viewingProjects {
+                        Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
+                            .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true || needsProject)
+                            .help(needsProject ? CustomerUI.pickProject : OmniTodayUI.createHint)
+                    }
                 }
                 Button(OmniSyncUI.reload) { clearFeedback(); store.reload() }
                 if model.omniEnabled {
@@ -768,6 +828,49 @@ struct PlanCenter: View {
             .accessibilityLabel("计划数据管理").disabled(importing)
         }.font(.callout).foregroundStyle(Ink.secondary).lineLimit(1)
             .padding(.horizontal, Layout.margin).frame(height: Layout.footer).background(plain ? Ink.sheet : Ink.paper)
+    }
+
+    private func setCustomer(_ scope: OmniCustomerScope?) {
+        clearFeedback()
+        filter.setCustomer(scope)
+        todayFilter = .init(customer: scope)
+        todayScope = .all
+        createdToday = nil
+        PlanArchivePolicy.log.info("Planner folder filter active=\(scope != nil, privacy: .public)")
+    }
+
+    private func showProjects(_ folderID: String?) {
+        clearFeedback()
+        revealTask = nil
+        projectEntry = folderID
+        section = .projects
+    }
+
+    private func openFolder(_ folderID: String, _ destination: OmniFolderDestination) {
+        let scope = OmniCustomerScope(folderID: folderID)
+        perform {
+            guard model.omniEnabled, !importing, try store.catalog?.contains(scope) == true
+            else { throw OmniFolderIndex.unavailable }
+            switch destination {
+            case .calendar:
+                setCustomer(scope)
+                section = .calendar
+            case .today:
+                setCustomer(scope)
+                section = .today
+            case .report:
+                showWorkDay(.init(customer: scope))
+            }
+        }
+    }
+
+    private func showWorkDay(_ selection: OmniTodayIndex.Filter) {
+        perform {
+            guard model.omniEnabled, !importing, !writes.busy, !sync.requiresRefresh else {
+                throw WorkDayInput.unavailable
+            }
+            dialog = .workDay(try WorkDayInput(store: store, filter: selection, shelves: model.shelves))
+        }
     }
 
     private func clearFeedback() { problem = nil; feedback = nil }
@@ -788,8 +891,22 @@ struct PlanCenter: View {
         dialog = .editor(PlanItem(title: "", planned: date), nil)
     }
 
+    private var needsProject: Bool {
+        if let activeCustomer { return activeCustomer.projectID == nil }
+        return false
+    }
+
     private func createOmniTask() {
-        compose(viewingToday ? todayFilter.newTask(at: .now) : .create(project: nil))
+        if let activeCustomer {
+            guard let projectID = activeCustomer.projectID else { problem = CustomerUI.pickProject; return }
+            guard (try? store.catalog?.contains(activeCustomer)) == true else {
+                problem = OmniFolderIndex.unavailable.message
+                return
+            }
+            compose(viewingToday ? todayFilter.newTask(at: .now) : .create(project: projectID))
+        } else {
+            compose(viewingToday ? todayFilter.newTask(at: .now) : .create(project: nil))
+        }
     }
 
     private func compose(_ target: OmniEditTarget) {
@@ -855,6 +972,7 @@ struct PlanCenter: View {
         guard model.omniEnabled, store.items.contains(where: { $0.id == id && !$0.missing && $0.origin == .omniFocus })
         else { problem = OmniWritePolicy.unavailable.message; return }
         clearFeedback()
+        projectEntry = nil
         section = .projects
         revealTask = id
     }

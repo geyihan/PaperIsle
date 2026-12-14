@@ -91,6 +91,101 @@ struct OmniProjectIndexTests {
         #expect(try index.visibleNodes(collapsed: folded, query: "未知").isEmpty)
     }
 
+    @Test("文件夹今日待办按截止时间优先分组，同一任务只出现一次，保留单项目原有计划日筛选")
+    func folderPendingMatchesTodayAndRollsOverAtDeadline() throws {
+        let day = try Sample.sunday(), tomorrow = try WeekPolicy.decode(Sample.next)
+        let now = try #require(PlanPolicy.calendar.date(byAdding: .hour, value: 9, to: day))
+        let after = now.addingTimeInterval(OmniTodayIndex.afterDeadline)
+        let folder = Index.Key.folder(Sample.root.id)
+        let parent = Sample.item(Sample.parentID, planned: day)
+        let child = Sample.item(Sample.childID)
+        var dueOnly = Sample.item("deadline")
+        dueOnly.due = now
+        var both = Sample.item("both", project: Sample.sibling, planned: day)
+        both.due = day
+        var next = Sample.item("later")
+        next.due = tomorrow
+        var done = Sample.item("done", status: .done, completed: day)
+        done.due = day
+        let old = Sample.item("previous", status: .done, completed: day.addingTimeInterval(-1))
+        var cancelled = Sample.item("cancelled", status: .cancelled, planned: day)
+        cancelled.due = day
+        var missing = Sample.item("removed", planned: day)
+        missing.missing = true
+        let outside = PlanFacet(id: Sample.independent.id, path: [Sample.independent.name])
+        let items = [parent, child, dueOnly, both, next, done, old, cancelled, missing,
+                     Sample.item("other", project: outside, planned: day), Sample.item("inbox", project: nil, planned: day)]
+        let catalog = Sample.catalog(items, parents: [Sample.childID: Sample.parentID])
+        let index = try Index(catalog: catalog, items: items)
+        let today = try OmniTodayIndex(catalog: catalog, items: items)
+        let comparison = try today.page(now: now, filter: .init(folderID: Sample.root.id))
+        let pending = try index.page(selection: folder, scope: .pending, collapsed: [parent.id], now: now)
+        #expect(pending.rows.map(\.id) == [both.id, dueOnly.id, parent.id, child.id])
+        #expect(pending.rows.compactMap(\.todayGroup) == [.overdue, .dueToday, .planned, .planned])
+        #expect(pending.rows.allSatisfy { $0.depth == 0 && !$0.hasChildren })
+        #expect(pending.rows.last?.schedule?.inherited == true)
+        #expect(pending.counts[.pending] == comparison.pending && comparison.pending == 4)
+        #expect(pending.counts[.completed] == comparison.completed && comparison.completed == 1)
+        #expect(pending.counts[.overdue] == comparison.rows(in: .overdue).count)
+        #expect(pending.counts[.week] == 3 && pending.counts[.cancelled] == 1)
+        #expect(pending.nextRefresh == after && pending.nextRefresh == comparison.nextRefresh)
+        let overdue = try index.page(selection: folder, scope: .overdue, collapsed: [], now: after)
+        #expect(overdue.rows.map(\.id) == [both.id, dueOnly.id] && overdue.counts[.overdue] == 2)
+        #expect(overdue.nextRefresh == tomorrow)
+        let doneToday = try index.page(selection: folder, scope: .completed, collapsed: [], now: after)
+        #expect(doneToday.rows.map(\.id) == [done.id])
+        let single = try index.page(selection: .project(Sample.first.id), scope: .today, collapsed: [], now: now)
+        #expect(single.rows.map(\.id) == [parent.id, child.id])
+        #expect(single.progress == nil && single.scopes(selected: .today) == Index.Scope.standard)
+        #expect(pending.scopes(selected: .pending) == Index.Scope.folder)
+    }
+
+    @Test("子文件夹按项目分别统计末级进度，包含空项目，切换分类与折叠不改变进度")
+    func folderProgressKeepsProjectIdentityAndLeafDenominators() throws {
+        let day = try Sample.sunday()
+        let parent = Sample.item(Sample.parentID, status: .done, completed: day)
+        let child = Sample.item(Sample.childID)
+        let done = Sample.item("done", project: Sample.sibling, status: .done, completed: day)
+        let extra = Sample.item("extra", project: Sample.sibling, extra: true)
+        let cancelled = Sample.item("cancelled", status: .cancelled)
+        let items = [parent, child, done, extra, cancelled]
+        let catalog = Sample.catalog(items, parents: [Sample.childID: Sample.parentID])
+        let index = try Index(catalog: catalog, items: items)
+        let folders = try OmniFolderIndex(catalog: catalog)
+        let expected = try folders.projectIDs(in: Sample.root.id)
+        for scope in Index.Scope.folder {
+            let page = try index.page(selection: .folder(Sample.root.id), scope: scope, collapsed: [parent.id], now: day)
+            let progress = try #require(page.progress)
+            #expect(Set(page.projectIDs) == expected)
+            #expect(progress.map(\.id) == [Sample.first.id, Sample.empty.id, Sample.second.id])
+            #expect(progress.map(\.total) == [1, 0, 1] && progress.map(\.finished) == [0, 0, 1])
+            #expect(progress.first?.node.path == Sample.project.fullName && progress.last?.node.path == Sample.sibling.fullName)
+            #expect(page.total == 2 && page.finished == 1)
+            for project in progress {
+                let standalone = try index.page(selection: project.node.id, scope: .all, collapsed: [], now: day)
+                #expect(standalone.total == project.total && standalone.finished == project.finished)
+            }
+        }
+        let empty = try index.page(selection: .folder(Sample.unused.id), scope: .all, collapsed: [], now: day)
+        #expect(empty.progress?.isEmpty == true && empty.rows.isEmpty)
+        #expect(empty.counts.values.allSatisfy { $0 == 0 })
+        #expect(!empty.scopes(selected: .all).contains(.cancelled))
+
+        // A replacement folder with the same displayed path must not take over
+        // a customer's selection after a directory refresh.
+        let replacement = OmniCatalog.Folder(id: "replacement", name: Sample.root.name, parentID: nil)
+        let east = OmniCatalog.Folder(id: Sample.customer.id, name: Sample.customer.name, parentID: replacement.id)
+        let west = OmniCatalog.Folder(id: Sample.other.id, name: Sample.other.name, parentID: replacement.id)
+        let refreshed = OmniCatalog(folders: [replacement, east, west], projects: catalog.projects,
+                                    taskIDs: catalog.taskIDs, parents: catalog.parents)
+        let updated = try Index(catalog: refreshed, items: items)
+        #expect(throws: Problem.self) {
+            try updated.page(selection: .folder(Sample.root.id), scope: .pending, collapsed: [], now: day)
+        }
+        let reselected = try updated.page(selection: .folder(replacement.id), scope: .completed, collapsed: [], now: day)
+        #expect(reselected.counts[.completed] == 2 && reselected.progress?.count == 3)
+    }
+
     @Test func inboxHasItsOwnHierarchyScopesAndProgressOutsideProjectRollups() throws {
         let day = try Sample.sunday()
         let group = Sample.item(Sample.parentID, project: nil)
@@ -322,6 +417,10 @@ struct OmniProjectIndexTests {
         #expect(page.rows.count == PlanPolicy.maxRemote)
         #expect(page.rows.map(\.depth).max() == count - 1)
         #expect(page.total == (PlanPolicy.maxRemote + count - 1) / count)
+        let folder = try #require(folders.first)
+        let overview = try index.page(selection: .folder(folder.id), scope: .pending, collapsed: [], now: .now)
+        #expect(overview.rows.isEmpty && overview.counts[.all] == page.rows.count)
+        #expect(overview.progress?.first?.total == page.total)
     }
 
     @Test func cancelledWorkNeverPublishesPartialResults() async throws {

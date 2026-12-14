@@ -221,6 +221,44 @@ struct WorkDayReportTests {
         #expect(!sections[1].contains(key.link) && !sections[1].contains(S.document) && !report.body.contains(S.secret))
     }
 
+    @Test func folderReportIncludesOptionalPendingWorkOnlyOnceAndKeepsPrivateDataOut() throws {
+        let key = EntryKey(library: UUID(), document: UUID())
+        var finished = try completed()
+        finished.key = key
+        var overdue = try upcoming(S.other, project: S.twin)
+        overdue.key = key
+        overdue.note = S.secret
+        overdue.due = try date(hour: S.early)
+        var pending = try upcoming(S.second)
+        pending.planned = try date()
+        pending.note = S.secret
+        let items = try [finished, overdue, pending, upcoming(), completed(S.inbox, project: nil)]
+        let day = try workDay(items, filter: .init(folderID: S.folder.id))
+        let document = try Ref(title: S.document, url: #require(URL(string: key.link)))
+        let input = WorkDayReport(day: day, documents: [key: document], summary: "")
+        let base = try input.make(options: .init())
+        #expect(base.body.contains("文件夹 " + S.folder.name))
+        for value in [S.other, S.second, S.later, S.secret, S.inbox, S.folder.id, "同名项目", "已逾期", "当日待办"] {
+            #expect(!base.markdown.contains(value))
+        }
+        let options = WorkDayOptions(includeLinks: true, includeNotes: true, includePending: true, includeUpcoming: true)
+        let report = try input.make(options: options)
+        for value in [S.first, S.second, S.later, S.other, S.note, S.document, key.link] {
+            #expect(report.body.components(separatedBy: value).count == 2)
+        }
+        for hidden in [S.secret, S.inbox, S.folder.id, S.project.id, S.twin.id] + items.compactMap(\.remoteID) {
+            #expect(!report.markdown.contains(hidden))
+        }
+        for visible in ["实际完成 1 项", "涉及 1 个项目", "## 已逾期 · 1 项", "## 当日待办 · 1 项",
+                        "截止 " + S.date + " 09:05", "已在上方列出", "## 下一工作日计划"] {
+            #expect(report.body.contains(visible))
+        }
+        let normal = try input.make(options: .init(includeUpcoming: true))
+        #expect(normal.body.contains(S.other) && !normal.body.contains(S.second) && !normal.body.contains("已逾期"))
+        let noFolder = try WorkDayReport(day: workDay(items), documents: [:], summary: "")
+        #expect(throws: Problem.self) { try noFolder.make(options: options) }
+    }
+
     @Test func multilineFieldsDoNotInjectLinksHeadingsOrTasks() throws {
         let key = EntryKey(library: UUID(), document: UUID())
         var row = try completed(S.badMarkup)

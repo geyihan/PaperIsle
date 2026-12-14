@@ -14,6 +14,12 @@ struct OmniProjectIndex: Sendable {
     enum Scope: String, CaseIterable, Sendable {
         case all = "全部", today = "今日待办", completed = "今日完成", week = "本周计划"
         case cancelled = "已取消"
+        case pending = "文件夹今日待办", overdue = "已逾期"
+
+        /// Keep the original plan-day-only filter on projects and the inbox.
+        static let standard: [Self] = [.all, .today, .completed, .week, .cancelled]
+        static let folder: [Self] = [.all, .pending, .overdue, .week, .completed, .cancelled]
+        var label: String { self == .pending ? Self.today.rawValue : rawValue }
     }
 
     struct Node: Identifiable, Sendable {
@@ -35,6 +41,8 @@ struct OmniProjectIndex: Sendable {
         fileprivate(set) var hasChildren: Bool
         let editable: Bool
         let canAddChild: Bool
+        fileprivate(set) var todayGroup: OmniTodayIndex.Group?
+        fileprivate var countsTowardProgress: Bool { item.status.countsAsWork && !hasChildren && !item.extra }
 
         // A completed task keeps its own historical plan even if its parent moves.
         fileprivate var plannedDay: Date? { item.status == .done ? item.planned : schedule?.day }
@@ -44,6 +52,23 @@ struct OmniProjectIndex: Sendable {
             if left != right { return left < right }
             return (lhs.schedule?.time ?? .distantFuture) < (rhs.schedule?.time ?? .distantFuture)
         }
+
+        fileprivate static func pendingOrder(_ lhs: Row, _ rhs: Row) -> Bool {
+            // The deadline groups are disjoint and all overdue deadlines
+            // precede those still due today. Planned-only rows follow both.
+            if lhs.todayGroup == .planned || rhs.todayGroup == .planned {
+                if lhs.todayGroup != rhs.todayGroup { return rhs.todayGroup == .planned }
+                return earlier(lhs, rhs)
+            }
+            return (lhs.item.due ?? .distantFuture) < (rhs.item.due ?? .distantFuture)
+        }
+    }
+
+    struct ProjectProgress: Identifiable, Sendable {
+        let id: String
+        let node: Node
+        let total: Int
+        let finished: Int
     }
 
     struct Page: Sendable {
@@ -52,11 +77,14 @@ struct OmniProjectIndex: Sendable {
         let total: Int
         let finished: Int
         let counts: [Scope: Int]
+        let progress: ArraySlice<ProjectProgress>?
+        let nextRefresh: Date
 
         var hasCancelled: Bool { counts[.cancelled, default: .zero] > .zero }
 
         func scopes(selected: Scope) -> [Scope] {
-            Scope.allCases.filter { $0 != .cancelled || hasCancelled || selected == .cancelled }
+            let options = progress == nil ? Scope.standard : Scope.folder
+            return options.filter { $0 != .cancelled || hasCancelled || selected == .cancelled }
         }
     }
 
@@ -71,7 +99,7 @@ struct OmniProjectIndex: Sendable {
     }
 
     let nodes: [Node]
-    private let projects: [String]
+    private let projects: [ProjectProgress]
     private let tasks: [Row]
     private let spans: [Key: Span]
     private let allProjects: Span
@@ -102,7 +130,7 @@ struct OmniProjectIndex: Sendable {
 
         let folders = Dictionary(grouping: catalog.folders, by: \.parentID)
         let assignments = Dictionary(grouping: catalog.projects, by: \.folderID)
-        var nodes = [Node](), projects = [String](), tasks = [Row](), spans = [Key: Span]()
+        var nodes = [Node](), projects = [ProjectProgress](), tasks = [Row](), spans = [Key: Span]()
         let writable = catalog.supportsWriting
 
         // Keep the full source outline for the cancelled filter and permissions.
@@ -147,10 +175,19 @@ struct OmniProjectIndex: Sendable {
                 try Task.checkCancellation()
                 let key = Key.project(project.id)
                 let firstProject = projects.count, firstTask = tasks.count, initial = visibleCount
-                projects.append(project.id)
                 try appendTasks(roots[key] ?? [])
-                nodes.append(Node(id: key, name: project.name, ancestors: path,
-                                  hasChildren: false, count: visibleCount - initial))
+                let node = Node(id: key, name: project.name, ancestors: path,
+                                hasChildren: false, count: visibleCount - initial)
+                nodes.append(node)
+                // Disjoint spans keep this linear in the snapshot size, even
+                // when a folder contains thousands of empty projects.
+                var total = Int.zero, finished = Int.zero
+                for row in tasks[firstTask...] where row.countsTowardProgress {
+                    try Task.checkCancellation()
+                    total += 1
+                    if row.item.status == .done { finished += 1 }
+                }
+                projects.append(ProjectProgress(id: project.id, node: node, total: total, finished: finished))
                 spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count)
             }
         }
@@ -209,6 +246,7 @@ struct OmniProjectIndex: Sendable {
             span = allProjects
         }
         let day = PlanFilter(scope: .day, focus: now).interval
+        guard day.end > now else { throw PlanPolicy.invalid }
         let week = PlanFilter(scope: .week, focus: now).interval
         func contains(_ date: Date?, in interval: DateInterval) -> Bool {
             guard let date else { return false }
@@ -217,7 +255,14 @@ struct OmniProjectIndex: Sendable {
 
         var rows = [Row](), cutoff = Int.max
         var total = 0, finished = 0
-        var counts = Dictionary(uniqueKeysWithValues: Scope.allCases.map { ($0, Int.zero) })
+        let folder: Bool
+        if case .folder = selection { folder = true } else { folder = false }
+        var counts = Dictionary(uniqueKeysWithValues: Scope.standard.map { ($0, Int.zero) })
+        if folder {
+            counts[.pending] = .zero
+            counts[.overdue] = .zero
+        }
+        var nextRefresh = day.end
         func appendFlat(_ row: Row) {
             // Filtering changes display depth only. Write permissions still
             // depend on the original depth in the OmniFocus outline.
@@ -226,7 +271,7 @@ struct OmniProjectIndex: Sendable {
             flat.hasChildren = false
             rows.append(flat)
         }
-        for row in tasks[span.tasks] {
+        for var row in tasks[span.tasks] {
             try Task.checkCancellation()
             let item = row.item
             guard item.status.countsAsWork else {
@@ -237,13 +282,23 @@ struct OmniProjectIndex: Sendable {
             counts[.all, default: .zero] += 1
             // A parent represents its children. Counting both would inflate
             // project progress. Folding and date filters never change this rate.
-            if !row.hasChildren && !item.extra {
+            if row.countsTowardProgress {
                 total += 1
                 if item.status == .done { finished += 1 }
             }
             let today = (item.status == .todo || item.status == .doing) && contains(row.plannedDay, in: day)
-            let completed = item.status == .done && contains(item.completed, in: day)
+            let group = OmniTodayIndex.group(for: item, schedule: row.schedule, at: now, day: day)
+            let completed = group == .completed
             let planned = contains(row.plannedDay, in: week)
+            let pending = group != nil && !completed
+            if folder {
+                row.todayGroup = group
+                if pending { counts[.pending, default: .zero] += 1 }
+                if group == .overdue { counts[.overdue, default: .zero] += 1 }
+                if group == .dueToday, let due = item.due {
+                    nextRefresh = min(nextRefresh, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
+                }
+            }
             if today { counts[.today, default: .zero] += 1 }
             if completed { counts[.completed, default: .zero] += 1 }
             if planned { counts[.week, default: .zero] += 1 }
@@ -251,13 +306,23 @@ struct OmniProjectIndex: Sendable {
                 guard row.depth <= cutoff else { continue }
                 rows.append(row)
                 cutoff = collapsed.contains(row.id) ? row.depth : .max
-            } else if (scope == .today && today) || (scope == .completed && completed) || (scope == .week && planned) {
+            } else if (scope == .today && today) || (scope == .completed && completed) || (scope == .week && planned)
+                        || (folder && ((scope == .pending && pending) || (scope == .overdue && group == .overdue))) {
                 appendFlat(row)
             }
         }
         // Only the flat plan scopes are chronological. Equal times retain outline order.
-        if scope == .today || scope == .week { rows.sort(by: Row.earlier) }
-        return Page(rows: rows, projectIDs: Array(projects[span.projects]),
-                    total: total, finished: finished, counts: counts)
+        switch scope {
+        case .today, .week: rows.sort(by: Row.earlier)
+        case .pending, .overdue: rows.sort(by: Row.pendingOrder)
+        case .completed where folder:
+            rows.sort { ($0.item.completed ?? .distantPast) > ($1.item.completed ?? .distantPast) }
+        default: break
+        }
+        try Task.checkCancellation()
+        let selected = projects[span.projects]
+        return Page(rows: rows, projectIDs: selected.map(\.id),
+                    total: total, finished: finished, counts: counts,
+                    progress: folder ? selected : nil, nextRefresh: nextRefresh)
     }
 }

@@ -464,7 +464,9 @@ final class PlanStore: ObservableObject {
         guard issue == nil else { throw Config.unavailable }
         let next = items.filter { $0.origin != .omniFocus }
         let sanitized = weeks.map { $0.removingRemote() }
-        try publish(.init(items: next, preferences: preferences, weeks: sanitized, catalog: nil), operation: .clearRemote)
+        var retained = preferences
+        retained.savedCustomers = nil
+        try publish(.init(items: next, preferences: retained, weeks: sanitized, catalog: nil), operation: .clearRemote)
         syncActivity.clear()
     }
 

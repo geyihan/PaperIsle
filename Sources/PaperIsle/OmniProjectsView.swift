@@ -22,6 +22,7 @@ struct OmniProjectsView: View {
         static let inboxHint = "尚未分配项目的 OmniFocus 任务。"
         static let noProjectHint = "未分配项目的任务请在收件箱查看。"
         static let create = "新建任务…", createIcon = "plus"
+        static let chooseProject = "先选项目…"
         static let createHint = "默认放入收件箱，也可以选择其他项目。"
         static let createProjectHint = "默认放入当前项目。"
         static let actions = "任务操作", menu = "ellipsis.circle"
@@ -33,7 +34,17 @@ struct OmniProjectsView: View {
         static let calculation = "排除取消项后，进度统计非临时的末级任务，包含未排期任务。分类数字也包含父任务。"
         static let unavailable = "项目无法显示", noProgress = "—"
         static let counter = "包含子文件夹和父任务，不含收件箱和取消项"
-        static let removed = "原项目已移除，已返回全部项目。"
+        static let removed = "原文件夹或项目已失效"
+        static let chooseAgain = "请从左侧重新选择。不会自动切换到其他项目。"
+        static let reset = "查看全部项目"
+        static let progressSize = CGSize(width: 398, height: 304)
+        static let pendingHelp = "包含已逾期、今日截止和今日计划。同一任务只计一次。"
+        static let overdueHelp = "已超过截止时间且尚未完成的任务，包含在今日待办中。"
+        static let noProjects = "此文件夹下还没有项目。"
+        static let folderCalendar = "日历", folderToday = "今日任务", folderReport = "工作日报"
+        static let calendarIcon = "calendar", todayIcon = "checklist", reportIcon = "doc.text"
+        static func projectCount(_ count: Int) -> String { "项目进度 · \(count.formatted())" }
+        static func fraction(_ finished: Int, _ total: Int) -> String { "\(finished)/\(total)" }
     }
 
     private struct Request: Equatable, Sendable {
@@ -43,14 +54,16 @@ struct OmniProjectsView: View {
         let folded: Set<Index.Key>
         let collapsed: Set<UUID>
         let query: String
-        let day: Date
+        let clock: UUID
+        let zone: TimeZone
     }
 
     private struct Listing: Sendable {
         let index: Index
         let visible: [Index.Node]
         let current: Index.Node?
-        let page: Index.Page
+        let page: Index.Page?
+        let day: Date
     }
 
     let model: Workspace
@@ -61,6 +74,10 @@ struct OmniProjectsView: View {
     @Binding var reveal: UUID?
     var completion: OmniCompletionAccess = .disabled
     var toggleTask: ((PlanItem) -> Void)? = nil
+    var initialFolderID: String? = nil
+    var openFolder: ((String, OmniFolderDestination) -> Void)? = nil
+    @UIState private var initialized = false
+    @UIState private var clock = UUID()
     @UIState private var selection: Index.Key?
     @UIState private var scope: Index.Scope = .all
     @UIState private var folded = Set<Index.Key>()
@@ -70,18 +87,20 @@ struct OmniProjectsView: View {
     @UIState private var rendered: Request?
     @UIState private var listing: Listing?
     @UIState private var issue: String?
-    @UIState private var removed = false
+    @UIState private var showingProgress = false
     @UIState private var highlighted: UUID?
+
+    private var request: Request {
+        Request(version: store.generation, selected: initialized ? selection : initialFolderID.map(Index.Key.folder),
+                scope: scope, folded: folded, collapsed: collapsed, query: query, clock: clock, zone: .current)
+    }
 
     var body: some View {
         Group {
             if let catalog = store.catalog {
-                TimelineView(.everyMinute) { time in
-                    let input = Request(version: store.generation, selected: selection, scope: scope, folded: folded,
-                                        collapsed: collapsed, query: query,
-                                        day: PlanPolicy.calendar.startOfDay(for: time.date))
-                    workspace(input).task(id: input) { await load(input, catalog: catalog) }
-                }
+                let input = request
+                workspace(input)
+                .task(id: input) { await load(input, catalog: catalog) }
                 .onChange(of: reveal, initial: true) { _, target in
                     guard let target else { return }
                     guard let item = store.items.first(where: { $0.id == target && !$0.missing }) else {
@@ -90,11 +109,10 @@ struct OmniProjectsView: View {
                     }
                     // A new inbox task is intentionally absent from the project rollup.
                     // Reveal its actual container even with an active date or name filter.
-                    selection = item.project.map { .project($0.id) } ?? .inbox
+                    select(item.project.map { .project($0.id) } ?? .inbox)
                     query = ""
                     scope = item.status.countsAsWork ? .all : .cancelled
                     documents = false
-                    removed = false
                     folded.removeAll()
                     collapsed.removeAll()
                 }
@@ -105,12 +123,14 @@ struct OmniProjectsView: View {
                 }
                 .onDisappear { reveal = nil }
                 .onAppear {
-                    if catalog.projects.isEmpty && selection == nil { selection = .inbox }
+                    guard !initialized else { return }
+                    if let initialFolderID { select(.folder(initialFolderID)) }
+                    else { select(catalog.projects.isEmpty ? .inbox : nil) }
                 }
             } else {
                 VStack(spacing: UI.inset) {
                     Image(systemName: UI.folder).font(.largeTitle).foregroundStyle(Ink.accent)
-                    Text(UI.initial).font(.headline)
+                    Text(request.selected == nil ? UI.initial : UI.removed).font(.headline)
                     Text(UI.initialHint).foregroundStyle(Ink.secondary)
                     Button(PlannerLayout.read, action: read).mistPrimaryAction()
                 }
@@ -118,6 +138,9 @@ struct OmniProjectsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in clock = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in clock = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in clock = UUID() }
     }
 
     private func workspace(_ input: Request) -> some View {
@@ -148,8 +171,16 @@ struct OmniProjectsView: View {
             Group {
                 if let issue {
                     BlankState(symbol: "exclamationmark.circle", title: UI.unavailable, detail: issue)
-                } else if let listing {
-                    detail(listing).disabled(input != rendered)
+                } else if let listing, rendered?.selected == input.selected, rendered?.version == input.version {
+                    if let page = listing.page {
+                        detail(listing, page: page).disabled(input != rendered)
+                    } else {
+                        VStack(spacing: UI.inset) {
+                            Text(UI.removed).font(.headline)
+                            Text(UI.chooseAgain).foregroundStyle(Ink.secondary)
+                            Button(UI.reset) { select(nil); scope = .all; documents = false; query = "" }
+                        }
+                    }
                 } else {
                     ProgressView().controlSize(.small)
                 }
@@ -175,11 +206,7 @@ struct OmniProjectsView: View {
             } else {
                 Color.clear.frame(width: UI.icon)
             }
-            Button {
-                removed = false
-                selection = node?.id
-                if selection == .inbox { documents = false }
-            } label: {
+            Button { select(node?.id) } label: {
                 HStack(spacing: MistLayout.gap) {
                     Image(systemName: symbol).frame(width: UI.icon)
                     Text(verbatim: title).lineLimit(1).fontWeight(selected ? .semibold : .regular)
@@ -199,6 +226,16 @@ struct OmniProjectsView: View {
         .background(selected ? Ink.selected : Color.clear, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
     }
 
+    private func select(_ key: Index.Key?) {
+        initialized = true
+        showingProgress = false
+        selection = key
+        if key == .inbox { documents = false }
+        if case .folder = key {
+            if scope == .today { scope = .pending }
+        } else if scope == .pending || scope == .overdue { scope = .all }
+    }
+
     private func disclosure(_ isFolded: Bool, name: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: isFolded ? "chevron.right" : "chevron.down")
@@ -212,8 +249,7 @@ struct OmniProjectsView: View {
         if set.wrappedValue.remove(key) == nil { set.wrappedValue.insert(key) }
     }
 
-    private func detail(_ data: Listing) -> some View {
-        let page = data.page
+    private func detail(_ data: Listing, page: Index.Page) -> some View {
         let inbox = data.current?.id == .inbox
         let subtitle = inbox ? UI.inboxHint : data.current?.path ?? UI.noProjectHint
         return VStack(alignment: .leading, spacing: PlannerLayout.gap) {
@@ -221,23 +257,37 @@ struct OmniProjectsView: View {
                 VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
                     Text(verbatim: data.current?.name ?? UI.all).font(.system(size: UI.title, weight: .semibold))
                         .lineLimit(1).accessibilityAddTraits(.isHeader)
-                    Text(verbatim: removed ? UI.removed : subtitle)
+                    Text(verbatim: subtitle)
                         .font(.callout).foregroundStyle(Ink.secondary).lineLimit(1)
                         .truncationMode(.middle).help(subtitle)
                 }
                 Spacer(minLength: .zero)
-                progress(page)
+                progress(total: page.total, finished: page.finished)
                 if !inbox {
                     Button(documents ? UI.tasks : UI.documents) { documents.toggle() }.fixedSize()
                 }
                 if store.catalog?.supportsWriting == true && !model.omniRefresh.requiresRefresh {
-                    Button { write(.create(project: projectID)) } label: {
-                        Label(UI.create, systemImage: UI.createIcon)
+                    if case .folder = data.current?.id {
+                        let hint = page.projectIDs.isEmpty ? UI.noProjects : CustomerUI.pickProject
+                        Button { showingProgress = true } label: {
+                            Label(UI.chooseProject, systemImage: UI.createIcon)
+                        }
+                        .fixedSize().disabled(page.projectIDs.isEmpty).help(hint).accessibilityHint(hint)
+                    } else {
+                        Button {
+                            guard selection == data.current?.id, rendered == request else { return }
+                            write(.create(project: projectID))
+                        } label: {
+                            Label(UI.create, systemImage: UI.createIcon)
+                        }
+                        .fixedSize().help(projectID == nil ? UI.createHint : UI.createProjectHint)
                     }
-                    .fixedSize().help(projectID == nil ? UI.createHint : UI.createProjectHint)
                 } else {
                     Button(UI.refresh, action: read).fixedSize().help(OmniWritePolicy.refresh.message)
                 }
+            }
+            if case .folder(let id) = data.current?.id, let progress = page.progress {
+                folderActions(id, projects: progress)
             }
             if documents && !inbox {
                 Divider()
@@ -245,13 +295,15 @@ struct OmniProjectsView: View {
                                      editableProject: projectID)
                     .id(data.current?.id)
             } else {
-                ViewThatFits(in: .horizontal) {
-                    scopeStrip(page)
+                if page.progress != nil {
+                    folderStrip(page)
+                } else {
                     ScrollView(.horizontal) { scopeStrip(page) }.frame(height: PlannerLayout.stripHeight)
                 }
                 Divider()
                 if page.rows.isEmpty {
-                    let hint = inbox ? UI.inboxHint : projectID == nil ? UI.noProjectHint : UI.emptyHint
+                    let hint = inbox ? UI.inboxHint : page.progress?.isEmpty == true ? UI.noProjects :
+                        data.current == nil ? UI.noProjectHint : UI.emptyHint
                     let cancelledOnly = scope == .all && page.hasCancelled
                     BlankState(symbol: inbox ? UI.inbox : UI.project,
                                title: cancelledOnly ? UI.cancelledOnly : UI.noTasks,
@@ -285,12 +337,87 @@ struct OmniProjectsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func folderActions(_ id: String, projects: ArraySlice<Index.ProjectProgress>) -> some View {
+        HStack(spacing: MistLayout.interval) {
+            Button(UI.projectCount(projects.count)) { showingProgress.toggle() }
+                .disabled(projects.isEmpty)
+                .help(projects.isEmpty ? UI.noProjects : UI.calculation)
+                .popover(isPresented: $showingProgress) {
+                    ScrollView {
+                        LazyVStack(spacing: MistLayout.compact) {
+                            ForEach(projects) { project in
+                                Button {
+                                    guard selection == .folder(id), request == rendered else { return }
+                                    select(project.node.id)
+                                    scope = .all
+                                    documents = false
+                                    query = ""
+                                    folded.removeAll()
+                                } label: {
+                                    HStack(spacing: MistLayout.interval) {
+                                        Text(verbatim: project.node.path).lineLimit(2)
+                                            .truncationMode(.middle).multilineTextAlignment(.leading)
+                                        Spacer(minLength: .zero)
+                                        progress(total: project.total, finished: project.finished)
+                                    }
+                                    .padding(MistLayout.gap)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).help(project.node.path)
+                                .accessibilityLabel(Text(verbatim: project.node.path))
+                                .accessibilityValue(UI.fraction(project.finished, project.total))
+                            }
+                        }.padding(MistLayout.interval)
+                    }
+                    .frame(width: UI.progressSize.width, height: UI.progressSize.height)
+                }
+            Spacer(minLength: .zero)
+            if let openFolder {
+                folderAction(UI.folderCalendar, icon: UI.calendarIcon, folder: id, destination: .calendar, open: openFolder)
+                folderAction(UI.folderToday, icon: UI.todayIcon, folder: id, destination: .today, open: openFolder)
+                folderAction(UI.folderReport, icon: UI.reportIcon, folder: id, destination: .report, open: openFolder)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func folderAction(_ title: String, icon: String, folder: String, destination: OmniFolderDestination,
+                              open: @escaping (String, OmniFolderDestination) -> Void) -> some View {
+        Button {
+            guard selection == .folder(folder), request == rendered, model.omniEnabled, !model.inProgress else { return }
+            open(folder, destination)
+        } label: { Label(title, systemImage: icon) }
+        .fixedSize()
+    }
+
+    private func folderStrip(_ page: Index.Page) -> some View {
+        HStack(spacing: MistLayout.gap) {
+            ForEach(page.scopes(selected: scope), id: \.self) { option in
+                let count = page.counts[option, default: .zero]
+                let active = scope == option
+                Button { scope = option } label: {
+                    VStack(spacing: MistLayout.compact) {
+                        Text(count.formatted()).font(.title3.weight(.semibold)).monospacedDigit()
+                        Text(option.label).font(.callout).lineLimit(1).minimumScaleFactor(PlannerLayout.periodScale)
+                    }
+                    .foregroundStyle(active ? Ink.accent : Ink.primary)
+                    .padding(.vertical, MistLayout.gap).frame(maxWidth: .infinity)
+                    .background(active ? Ink.selected : Ink.sidebar, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel(option.label).accessibilityValue(count.formatted())
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .help(option == .pending ? UI.pendingHelp : option == .overdue ? UI.overdueHelp : option.label)
+            }
+        }
+    }
+
     private func scopeStrip(_ page: Index.Page) -> some View {
         HStack(spacing: MistLayout.gap) {
             ForEach(page.scopes(selected: scope), id: \.self) { option in
                 Button { scope = option } label: {
                     HStack(spacing: MistLayout.gap) {
-                        Text(option.rawValue)
+                        Text(option.label)
                         Text((page.counts[option] ?? .zero).formatted()).monospacedDigit()
                     }
                     .foregroundStyle(option == scope ? Ink.accent : Ink.secondary)
@@ -310,11 +437,11 @@ struct OmniProjectsView: View {
         return nil
     }
 
-    private func progress(_ page: Index.Page) -> some View {
-        let fraction = page.total > .zero ? Double(page.finished) / Double(page.total) : nil
+    private func progress(total: Int, finished: Int) -> some View {
+        let fraction = total > .zero ? Double(finished) / Double(total) : nil
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
-                Text(page.total > .zero ? "\(page.finished)/\(page.total)" : UI.progress)
+                Text(total > .zero ? UI.fraction(finished, total) : UI.progress)
                 Spacer()
                 Text(fraction?.formatted(.percent.precision(.fractionLength(.zero))) ?? UI.noProgress)
             }.font(.caption.monospacedDigit()).foregroundStyle(Ink.secondary)
@@ -327,7 +454,7 @@ struct OmniProjectsView: View {
         let item = row.item
         let title = item.title
         let timing = timestamp(row)
-        let mark = PlanCalendarMark(item: item, today: rendered?.day ?? .now,
+        let mark = PlanCalendarMark(item: item, today: listing?.day ?? .now,
                                     completion: toggleTask == nil ? .disabled : completion)
         return HStack(spacing: MistLayout.verticalInset) {
             if row.hasChildren {
@@ -351,7 +478,7 @@ struct OmniProjectsView: View {
                         }
                     }
                     Spacer()
-                    Text(verbatim: timing).font(.callout).foregroundStyle(Ink.secondary)
+                    Text(verbatim: timing).font(.callout).foregroundStyle(row.todayGroup == .overdue ? PlanCalendarLayout.amber : Ink.secondary)
                         .multilineTextAlignment(.trailing).fixedSize()
                 }
                 .padding(.vertical, MistLayout.interval)
@@ -392,6 +519,10 @@ struct OmniProjectsView: View {
         let item = row.item
         if item.status == .cancelled { return item.status.label }
         if item.status == .done { return item.completed.map { $0.formatted(Desktop.dateFormat) + UI.end } ?? item.status.label }
+        if let group = row.todayGroup, group == .overdue || group == .dueToday, let due = item.due {
+            let deadline = group.label + OmniTodayUI.separator + due.formatted(OmniTodayUI.dateTime)
+            return [deadline, row.schedule?.label].compactMap { $0 }.joined(separator: UI.lineBreak)
+        }
         let due = item.due.map { $0.formatted(Desktop.dateFormat) + UI.due }
         guard let schedule = row.schedule else { return due ?? UI.unscheduled }
         if schedule.inherited {
@@ -401,28 +532,39 @@ struct OmniProjectsView: View {
     }
 
     private func load(_ request: Request, catalog: OmniCatalog) async {
-        let cached = rendered?.version == request.version ? listing?.index : nil
+        let cached = rendered?.version == request.version && rendered?.zone == request.zone ? listing?.index : nil
         let items = store.items
         let job = Task.detached(priority: .userInitiated) {
+            if !request.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
             let index = try cached ?? Index(catalog: catalog, items: items)
             let visible = try index.visibleNodes(collapsed: request.folded, query: request.query)
             let current = request.selected.flatMap { id in index.nodes.first { $0.id == id } }
-            let page = try index.page(selection: current?.id, scope: request.scope,
-                                      collapsed: request.collapsed, now: request.day)
-            return Listing(index: index, visible: visible, current: current, page: page)
+            let now = Date.now
+            // Preserve a removed selection. Passing current?.id directly
+            // would broaden a stale customer filter to all projects.
+            let page = request.selected != nil && current == nil ? nil :
+                try index.page(selection: request.selected, scope: request.scope, collapsed: request.collapsed, now: now)
+            return Listing(index: index, visible: visible, current: current, page: page,
+                           day: PlanPolicy.calendar.startOfDay(for: now))
         }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
-            guard !Task.isCancelled, store.generation == request.version else { return }
-            if request.selected != nil, result.current == nil {
-                selection = nil
-                removed = true
-            }
+            guard !Task.isCancelled, self.request == request else { return }
             listing = result
             rendered = request
             issue = nil
+            guard let page = result.page else {
+                showingProgress = false
+                Desktop.log.info("Project selection no longer available")
+                return
+            }
+            if page.progress != nil {
+                Desktop.log.debug("Folder overview loaded, projects=\(page.projectIDs.count), rows=\(page.rows.count)")
+            }
+            try await Task.sleep(for: .seconds(max(OmniTodayUI.minRefresh, page.nextRefresh.timeIntervalSinceNow)))
+            if !Task.isCancelled, self.request == request { clock = UUID() }
         } catch is CancellationError {} catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.request == request else { return }
             Desktop.log.warning("Rejected project outline or search request")
             issue = error.localizedDescription
         }

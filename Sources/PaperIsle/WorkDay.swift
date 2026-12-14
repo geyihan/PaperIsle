@@ -2,13 +2,17 @@ import Foundation
 import IsleCore
 import OSLog
 
-/// A read-only report from one OmniFocus snapshot. Both sections use the
+/// A read-only report from one OmniFocus snapshot. All sections use the
 /// current filter and task states, even when viewing an earlier day.
 struct WorkDay: Sendable {
     let date: Date
     let nextDate: Date
     let completed: [PlanItem]
+    let overdue: [PlanItem]
+    let pending: [PlanItem]
+    let opened: Date
     let upcoming: [PlanItem]
+    let overlappingUpcoming: Set<UUID>
     let filter: OmniTodayIndex.Filter
     let scope: String
 
@@ -17,7 +21,8 @@ struct WorkDay: Sendable {
         // of the user's region and the calendar's first displayed weekday.
         static let weekdays = PlanPolicy.monday..<PlanPolicy.weekDays
         static let future = Problem("工作日报只能选择今天或之前的日期。")
-        static let unavailable = Problem("所选项目或标签已失效，请重新选择筛选范围。")
+        static let unavailable = OmniFolderIndex.unavailable
+        static let folder = "文件夹"
         static let keyword = "关键词筛选"
     }
 
@@ -27,33 +32,54 @@ struct WorkDay: Sendable {
         let start = try selectedDay(date, now: now)
         let next = try nextWorkday(after: start)
         let index = try OmniTodayIndex(catalog: catalog, items: items)
-        let day = try Self(index: index, filter: filter, start: start, next: next)
-        Desktop.log.debug("OmniFocus daily report prepared, completed \(day.completed.count, privacy: .public), upcoming \(day.upcoming.count, privacy: .public)")
+        let day = try Self(index: index, filter: filter, start: start, next: next, now: now)
+        Desktop.log.debug("OmniFocus daily report prepared, completed \(day.completed.count, privacy: .public), pending \(day.pending.count, privacy: .public), overdue \(day.overdue.count, privacy: .public), upcoming \(day.upcoming.count, privacy: .public)")
         return day
     }
 
     private init(index: OmniTodayIndex, filter: OmniTodayIndex.Filter,
-                 start: Date, next: DateInterval) throws {
+                 start: Date, next: DateInterval, now: Date) throws {
         date = start
+        opened = now
         nextDate = next.start
         self.filter = filter
         let selected = try index.page(now: start, filter: filter)
         scope = try Self.scope(for: filter, in: selected)
         completed = selected.rows(in: .completed).map(\.item)
 
+        // The selected page was evaluated at local midnight. Its dueToday
+        // rows fall strictly before the next midnight, so comparing with
+        // opening time also classifies all historical deadlines correctly.
+        if filter.folderID != nil {
+            var late = selected.rows(in: .overdue).map(\.item)
+            var due = [PlanItem]()
+            for row in selected.rows(in: .dueToday) {
+                try Task.checkCancellation()
+                guard let deadline = row.item.due else { throw PlanPolicy.invalid }
+                if deadline < now { late.append(row.item) } else { due.append(row.item) }
+            }
+            overdue = late
+            pending = due + selected.rows(in: .planned).map(\.item)
+        } else {
+            overdue = []
+            pending = []
+        }
+
         // Deadline groups take precedence over .planned. Check the local
-        // schedule in every pending group and exclude deadline-only tasks.
+        // schedule in every group. A borrowed date is not an independent plan.
         let page = try index.page(now: next.start, filter: filter)
-        var pending = [PlanItem]()
+        var plans = [PlanItem]()
         for group in OmniTodayIndex.Group.allCases where group != .completed {
             for row in page.rows(in: group) {
                 try Task.checkCancellation()
                 if let planned = row.item.planned, planned >= next.start, planned < next.end {
-                    pending.append(row.item)
+                    plans.append(row.item)
                 }
             }
         }
-        upcoming = pending
+        upcoming = plans
+        let todayIDs = Set(pending.map(\.id)).union(overdue.map(\.id))
+        overlappingUpcoming = todayIDs.intersection(plans.map(\.id))
     }
 
     /// History moves by civil days, including weekends with completed work.
@@ -91,7 +117,11 @@ struct WorkDay: Sendable {
     private static func scope(for filter: OmniTodayIndex.Filter, in page: OmniTodayIndex.Page) throws -> String {
         // Picker labels can include raw identifiers for duplicate paths.
         // The external scope exposes only names and the presence of a query.
+        guard !page.unavailable else { throw Rules.unavailable }
         var parts = [String]()
+        if let folder = page.folderLabel {
+            parts.append(Rules.folder + PlanReport.Format.space + folder)
+        }
         switch filter.project {
         case .all: parts.append(OmniTodayUI.allProjects)
         case .inbox: parts.append(OmniSyncUI.inbox)

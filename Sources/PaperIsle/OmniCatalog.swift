@@ -120,6 +120,10 @@ struct OmniCatalog: Codable, Equatable, Sendable {
     /// Build choices directly from the catalog, including projects without
     /// tasks. A display path can be shared by two distinct project IDs.
     func projectFacets() throws -> [PlanFacet] {
+        try directoryFacets(includeFolders: false).projects
+    }
+
+    func directoryFacets(includeFolders: Bool) throws -> (folders: [PlanFacet], projects: [PlanFacet]) {
         let invalid = PlanArchivePolicy.invalidSync
         guard folders.count <= Self.maxFolders, projects.count <= Self.maxProjects else { throw invalid }
 
@@ -141,13 +145,20 @@ struct OmniCatalog: Codable, Equatable, Sendable {
             }
             return parts.reversed()
         }
-        for folder in folders { _ = try path(folder.id, suffix: []) }
+        var directory = [PlanFacet]()
+        for folder in folders {
+            try Task.checkCancellation()
+            let parts = try path(folder.id, suffix: [])
+            if includeFolders { directory.append(PlanFacet(id: folder.id, path: parts)) }
+        }
         var projectIDs = Set<String>()
-        return try projects.map { project in
+        let choices = try projects.map { project in
+            try Task.checkCancellation()
             guard TaskLinkPolicy.validID(project.id), projectIDs.insert(project.id).inserted else { throw invalid }
             try PlanPolicy.check(project.name, "项目名称", limit: PlanPolicy.maxFacet)
             return PlanFacet(id: project.id, path: try path(project.folderID, suffix: [project.name]))
         }
+        return (directory, choices)
     }
 
     static func tagPaths(_ tags: [PlanFacet]) throws -> [String: [String]] {

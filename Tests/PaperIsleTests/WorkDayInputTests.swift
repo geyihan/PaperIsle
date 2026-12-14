@@ -175,6 +175,7 @@ struct WorkDayInputTests {
         draft.options.groupByProject = false
         draft.options.includeLinks = true
         draft.options.includeNotes = true
+        draft.options.includePending = true
         draft.options.includeUpcoming = true
         #expect(!draft.needsConfirmation(saved: nil))
         draft.summary = S.summary
@@ -187,7 +188,38 @@ struct WorkDayInputTests {
         let next = draft.moving(to: S.before)
         #expect(!next.needsConfirmation(saved: nil))
         #expect(!next.options.groupByProject && !next.options.includeLinks && !next.options.includeNotes)
-        #expect(!next.options.includeUpcoming && next.options.excludedUpcoming.isEmpty)
+        #expect(!next.options.includePending && !next.options.includeUpcoming && next.options.excludedUpcoming.isEmpty)
         #expect(next.date == PlanPolicy.calendar.startOfDay(for: S.before))
+    }
+
+    @Test func movingProjectToAnIdenticallyNamedBranchInvalidatesTheApprovedReport() throws {
+        try fixture { store, _, shelf in
+            let old = OmniCatalog.Folder(id: "old", name: "读书会", parentID: nil)
+            let twin = OmniCatalog.Folder(id: "new", name: old.name, parentID: nil)
+            let project = PlanFacet(id: "book", path: [old.name, "校对"])
+            let record = OmniPlanRecord(id: S.id, title: S.current, project: project, tags: [], planned: S.today,
+                                        due: nil, completed: S.now, status: .completed)
+            func snapshot(in folder: OmniCatalog.Folder) -> OmniSnapshot {
+                let membership = OmniCatalog.Project(id: project.id, name: project.name, folderID: folder.id)
+                let catalog = OmniCatalog(folders: [old, twin], projects: [membership], taskIDs: [S.id], parents: [:])
+                return OmniSnapshot(items: [record], catalog: catalog)
+            }
+            try store.mergeSnapshot(snapshot(in: old), links: [], at: S.now)
+            let filter = OmniTodayIndex.Filter(project: .project(project.id), folderID: old.id)
+            let original = try WorkDayInput(store: store, filter: filter, shelves: [shelf], now: S.now)
+            let approved = try original.load(date: S.today)
+            let draft = WorkDayDraft(date: S.today)
+            #expect(try approved.report(for: draft).body.contains(S.current))
+            try original.verifyOutput(store: store, page: approved, draft: draft, current: [shelf])
+            try store.mergeSnapshot(snapshot(in: twin), links: [], at: S.now)
+            #expect(throws: Problem.self) {
+                try original.verifyOutput(store: store, page: approved, draft: draft, current: [shelf])
+            }
+            let fresh = try WorkDayInput(store: store, filter: filter, shelves: [shelf], now: S.now)
+            #expect(throws: Problem.self) { try fresh.load(date: S.today) }
+            #expect(throws: Problem.self) {
+                try fresh.verifyOutput(store: store, page: approved, draft: draft, current: [shelf])
+            }
+        }
     }
 }

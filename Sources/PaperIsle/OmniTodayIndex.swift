@@ -17,8 +17,12 @@ struct OmniTodayIndex: Sendable {
         var query = ""
         var project: Project = .all
         var tag: Tag = .all
+        var folderID: String? = nil
 
-        fileprivate func includes(_ item: PlanItem) -> Bool {
+        fileprivate func includes(_ item: PlanItem, projects: Choices) -> Bool {
+            if folderID != nil {
+                guard let id = item.project?.id, projects.labels[id] != nil else { return false }
+            }
             switch project {
             case .all: break
             case .inbox: guard item.project == nil else { return false }
@@ -58,10 +62,13 @@ struct OmniTodayIndex: Sendable {
         fileprivate let groups: [Group: [Row]]
         fileprivate let projectChoices: Choices
         fileprivate let tagChoices: Choices
+        let folderLabel: String?
+        let folderUnavailable: Bool
         let projectUnavailable: Bool
         let tagUnavailable: Bool
         let nextRefresh: Date
 
+        var unavailable: Bool { folderUnavailable || projectUnavailable || tagUnavailable }
         var completed: Int { rows(in: .completed).count }
         var pending: Int { rows(in: .overdue).count + rows(in: .dueToday).count + rows(in: .planned).count }
         var projects: [PlanFacet] { projectChoices.options }
@@ -75,11 +82,12 @@ struct OmniTodayIndex: Sendable {
         func tagLabel(_ id: String) -> String? { tagChoices.labels[id] }
     }
 
+    // An item due exactly at now is still due today. Wake strictly after it.
+    static let afterDeadline: TimeInterval = 1
+
     private enum Policy {
         static let query = "今日任务搜索词"
         static let inbox = "收件箱"
-        // An item due exactly at now is still due today. Wake strictly after it.
-        static let afterDeadline: TimeInterval = 1
     }
 
     fileprivate struct Choices: Sendable {
@@ -97,6 +105,16 @@ struct OmniTodayIndex: Sendable {
                     $0.localizedStandardCompare($1) == .orderedAscending
                 }
             }
+        }
+
+        // Keep the full catalog's ordering and duplicate-name labels. An
+        // empty selection is intentionally different from an absent filter.
+        init(restricting choices: Self, to ids: Set<String>) throws {
+            options = try choices.options.filter {
+                try Task.checkCancellation()
+                return ids.contains($0.id)
+            }
+            labels = choices.labels.filter { ids.contains($0.key) }
         }
 
         func unavailable(_ id: String) throws -> Bool {
@@ -121,26 +139,28 @@ struct OmniTodayIndex: Sendable {
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
 
-        func group(at now: Date, day: DateInterval) -> Group? {
-            // DateInterval.contains includes the end. Use half-open local days.
-            if item.status == .done {
-                guard let date = item.completed, date >= day.start, date < day.end else { return nil }
-                return .completed
-            }
-            if let due = item.due {
-                if due < now { return .overdue }
-                if due < day.end { return .dueToday }
-            }
-            guard let local = schedule?.day, local >= day.start, local < day.end else { return nil }
-            return .planned
-        }
-
         func row(in group: Group) -> Row {
             Row(item: item, group: group, parentTitle: parentTitle, hasChildren: hasChildren, schedule: schedule)
         }
     }
 
+    static func group(for item: PlanItem, schedule: OmniPlanSchedule?, at now: Date, day: DateInterval) -> Group? {
+        // DateInterval.contains includes the end. Use half-open local days.
+        guard item.origin == .omniFocus, !item.missing, item.status.countsAsWork else { return nil }
+        if item.status == .done {
+            guard let date = item.completed, date >= day.start, date < day.end else { return nil }
+            return .completed
+        }
+        if let due = item.due {
+            if due < now { return .overdue }
+            if due < day.end { return .dueToday }
+        }
+        guard let local = schedule?.day, local >= day.start, local < day.end else { return nil }
+        return .planned
+    }
+
     private let entries: [Entry]
+    private let folders: OmniFolderIndex
     private let projects: Choices
     private let tags: Choices
 
@@ -187,7 +207,8 @@ struct OmniTodayIndex: Sendable {
             return Entry(item: items[offset], parentTitle: title, hasChildren: groups.contains(id),
                          schedule: schedules[items[offset]])
         }
-        projects = try Choices(catalog.projectFacets())
+        folders = try OmniFolderIndex(catalog: catalog)
+        projects = try Choices(folders.projects)
         tags = try Choices(catalog.tags ?? legacyTags)
     }
 
@@ -197,22 +218,38 @@ struct OmniTodayIndex: Sendable {
         try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
         let day = PlanFilter(scope: .day, focus: now).interval
         guard day.end > now else { throw PlanPolicy.invalid }
+        let scoped: Choices
+        let folderLabel: String?
+        if let id = filter.folderID {
+            let ids = try folders.projectIDs(in: id)
+            folderLabel = folders.label(for: id)
+            scoped = try Choices(restricting: projects, to: ids ?? [])
+        } else {
+            scoped = projects
+            folderLabel = nil
+        }
+        let folderUnavailable = filter.folderID != nil && folderLabel == nil
         var projectUnavailable = false, tagUnavailable = false
-        if case .project(let id) = filter.project { projectUnavailable = try projects.unavailable(id) }
+        switch filter.project {
+        case .all: break
+        case .inbox: projectUnavailable = filter.folderID != nil
+        case .project(let id): projectUnavailable = try scoped.unavailable(id)
+        }
         if case .tag(let id) = filter.tag { tagUnavailable = try tags.unavailable(id) }
 
         let term = filter.query.clean
-        let foundProjects = try projects.matching(term), foundTags = try tags.matching(term)
+        let foundProjects = try scoped.matching(term), foundTags = try tags.matching(term)
         let includeInbox = Policy.inbox.localizedCaseInsensitiveContains(term)
         var groups = [Group: [Row]](), next = day.end
         for entry in entries {
             try Task.checkCancellation()
-            guard let group = entry.group(at: now, day: day) else { continue }
             let item = entry.item
+            guard let group = Self.group(for: item, schedule: entry.schedule, at: now, day: day) else { continue }
             if group == .dueToday, let due = item.due {
-                next = min(next, due.addingTimeInterval(Policy.afterDeadline))
+                next = min(next, due.addingTimeInterval(Self.afterDeadline))
             }
-            guard !projectUnavailable, !tagUnavailable, filter.includes(item) else { continue }
+            guard !folderUnavailable, !projectUnavailable, !tagUnavailable,
+                  filter.includes(item, projects: scoped) else { continue }
             guard term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
                 || entry.parentTitle?.localizedCaseInsensitiveContains(term) == true
                 || (item.project.map { foundProjects.contains($0.id) } ?? includeInbox)
@@ -224,7 +261,8 @@ struct OmniTodayIndex: Sendable {
             try Task.checkCancellation()
             groups[group]?.sort(by: Row.earlier)
         }
-        return Page(groups: groups, projectChoices: projects, tagChoices: tags,
+        return Page(groups: groups, projectChoices: scoped, tagChoices: tags,
+                    folderLabel: folderLabel, folderUnavailable: folderUnavailable,
                     projectUnavailable: projectUnavailable, tagUnavailable: tagUnavailable, nextRefresh: next)
     }
 }

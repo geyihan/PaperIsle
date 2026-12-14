@@ -143,8 +143,11 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var hidden: Set<String> = []
     var collapsed: Set<String> = []
     var hideEmpty = true
+    // Optional so archives saved before folder filtering decode unchanged.
+    var savedCustomers: [OmniSavedCustomer]?
 
     func validate() throws {
+        try OmniSavedCustomer.validate(savedCustomers ?? [])
         let error = Problem("标签显示设置无效或超过 \(PlanPolicy.maxPreferences) 项。")
         guard max(pinned.count, hidden.count, collapsed.count) <= PlanPolicy.maxPreferences,
               Set(pinned).count == pinned.count, hidden.isDisjoint(with: pinned),
