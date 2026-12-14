@@ -123,6 +123,70 @@ struct GanttProjectionTests {
         #expect(project.summaryStart == nil && project.summaryEnd == nil)
     }
 
+    @Test("本地新建任务选用已有项目，甘特图合并项目、进度和配色，仍按来源筛选")
+    func sharedProject() throws {
+        let parent = S.remote("parent", day: start)
+        let child = S.remote("child")
+        var form = PlanForm(PlanItem(title: "整理资料", status: .done, planned: now, completed: now),
+                            choices: [parent, child])
+        form.project = S.main.fullName
+        let local = try form.checked(now: now)
+        #expect(local.origin == .local && local.project == S.main && local.remoteID == nil)
+        let items = [parent, child, local]
+        let catalog = S.catalog(items, parents: ["child": "parent"])
+        let period = try GanttPeriod(focus: start, zoom: .day, now: now)
+        let remoteOnly = try #require(projects(items, catalog: catalog, filter: .init(focus: start, source: .omniFocus)).first)
+        #expect(remoteOnly.rows.map(\.id) == [parent.id, child.id])
+        #expect(remoteOnly.total == 1 && remoteOnly.finished == 0)
+        let localOnly = try #require(projects(items, catalog: catalog, filter: .init(focus: start, source: .local)).first)
+        #expect(localOnly.rows.map(\.id) == [local.id])
+        #expect(localOnly.total == 1 && localOnly.finished == 1)
+        #expect(localOnly.id == remoteOnly.id)
+
+        let projection = try GanttProjection.make(items: items, catalog: catalog, preferences: .init(group: .project),
+                                                  filter: .init(focus: start, selected: [S.main.id]),
+                                                  interval: period.interval, now: now)
+        #expect(projection.projects.count == 1)
+        let group = try #require(projection.projects.first)
+        #expect(group.title == S.main.fullName && group.id == remoteOnly.id)
+        #expect(group.finished == 1 && group.total == 2)
+        #expect(group.summaryStart == start && group.summaryEnd == now)
+        #expect(group.rows.count == items.count && Set(group.rows.map(\.id)) == Set(items.map(\.id)))
+        #expect(group.rows.first { $0.id == child.id }?.inherited == true)
+        let listing = try GanttListing(period: period, projection: projection, selection: .init(projects: [remoteOnly.id]))
+        #expect(listing.buckets.count == 1 && listing.buckets.first?.count == items.count)
+        #expect(listing.lines.count == items.count + 1)
+        for line in listing.lines {
+            #expect(GanttPalette.block(for: line, colorByProject: true) == GanttPalette.projectColor(group.id))
+        }
+    }
+
+    @Test("项目移动后，旧路径的本地与 Markdown 任务按原标识归组，路径只在展示时更新")
+    func sharedProjectAfterMove() throws {
+        let old = PlanFacet(id: S.main.id, path: ["旧目录", S.main.name])
+        let local = PlanItem(title: "准备", planned: start, project: old)
+        let markdown = PlanItem(title: "校稿", origin: .markdown, planned: start,
+                                key: EntryKey(library: UUID(), document: UUID()), project: old,
+                                markdown: .init(line: 1, text: "- [ ] 校稿", heading: nil))
+        let remote = S.remote("remote", day: now)
+        let items = [local, remote, markdown]
+        let catalog = S.catalog(items)
+        for cache in [catalog, nil] {
+            for order in [items, Array(items.reversed())] {
+                let result = try projects(order, catalog: cache)
+                #expect(result.map(\.title) == [S.main.fullName])
+                let group = try #require(result.first)
+                #expect(group.total == items.count)
+                #expect(group.rows.first { $0.id == local.id }?.item == local)
+                #expect(group.rows.first { $0.id == markdown.id }?.item == markdown)
+            }
+        }
+        let empty = try projects([local], catalog: S.catalog([local]))
+        #expect(empty.map(\.title) == [S.main.fullName])
+        let conflict = S.remote("different", day: now, project: old)
+        #expect(throws: Problem.self) { try projects(items + [conflict]) }
+    }
+
     @Test("同名项目按标识隔离，客户、来源及标签取交集，隐藏父项仍供给日期")
     func scope() throws {
         let root = S.remote("root", day: start)
@@ -132,12 +196,13 @@ struct GanttProjectionTests {
         let tasks = [root, child, other, local]
         let catalog = S.catalog(tasks, parents: ["child": "root"])
         let all = try projects(tasks, catalog: catalog)
-        #expect(Set(all.map(\.id)).count == 3 && Set(all.map(\.title)).count == 3)
+        #expect(Set(all.map(\.id)).count == 2 && Set(all.map(\.title)).count == 2)
         #expect(all.allSatisfy { $0.title.hasPrefix(S.main.fullName) })
+        #expect(all.first { $0.rows.contains { $0.id == local.id } }?.rows.count == 3)
         var outside = other
         outside.planned = after
         let visible = try projects([root, child, outside, local], catalog: catalog)
-        #expect(visible.count == 2 && visible.allSatisfy { row in
+        #expect(visible.count == 1 && visible.allSatisfy { row in
             all.contains { $0.id == row.id && $0.title == row.title }
         })
         let branch = try #require(PlanTagTree(tasks).parent[S.nested.id])

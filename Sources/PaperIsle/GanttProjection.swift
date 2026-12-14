@@ -13,9 +13,32 @@ struct GanttProjection: Sendable {
         static let followingYear = 1
     }
 
+    // Local and Markdown tasks can select the same project as a synced task.
+    // Only unassigned rows need distinct groups for "无项目" and "收件箱".
     static func projectKey(for item: PlanItem) -> String {
+        if let project = item.project { return project.id }
         let source: PlanOrigin = item.origin == .omniFocus ? .omniFocus : .local
-        return source.rawValue + Policy.separator + (item.project?.id ?? PlanProjection.unassigned)
+        return source.rawValue + Policy.separator + PlanProjection.unassigned
+    }
+
+    /// A local task retains the path it had when saved. Prefer the current
+    /// directory after a rename or move, without rewriting the saved task.
+    private static func projectDirectory(_ items: [PlanItem], catalog: OmniCatalog?) throws -> [String: PlanFacet] {
+        guard items.contains(where: { $0.origin != .omniFocus && $0.project != nil }) else { return [:] }
+        if let catalog {
+            // projectFacets validates uniqueness, including empty projects.
+            return Dictionary(uniqueKeysWithValues: try catalog.projectFacets().map { ($0.id, $0) })
+        }
+        // Legacy snapshots and disabled extensions have no directory.
+        var current = [String: PlanFacet]()
+        for item in items where item.origin == .omniFocus && !item.missing {
+            try Task.checkCancellation()
+            guard let project = item.project else { continue }
+            if let previous = current.updateValue(project, forKey: project.id), previous != project {
+                throw PlanPolicy.invalid
+            }
+        }
+        return current
     }
 
     struct Row: Identifiable, Sendable {
@@ -153,6 +176,7 @@ struct GanttProjection: Sendable {
             }
         }
         let tree = try OmniTaskTree(catalog: catalog, items: items, includeCancelled: false)
+        let directory = try projectDirectory(items, catalog: catalog)
         var tagParents = [String: String]()
         if preferences.group == .tag && !selected.isEmpty && !preferences.collapsed.isEmpty {
             let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
@@ -165,10 +189,11 @@ struct GanttProjection: Sendable {
             guard !item.missing, item.status.countsAsWork, tree.parent(of: item) == nil else { return }
             let external = item.origin == .omniFocus
             let key = projectKey(for: item)
+            let project = directory[key] ?? item.project
             if groups[key] == nil {
-                let title = item.project?.fullName ?? (external ? Policy.inbox : PlanGroup.project.unassigned)
+                let title = project?.fullName ?? (external ? Policy.inbox : PlanGroup.project.unassigned)
                 groups[key] = Project(id: key, title: title)
-            } else if (!external || catalog == nil), let project = item.project,
+            } else if (!external || catalog == nil), let project,
                       groups[key]?.title != project.fullName {
                 throw PlanPolicy.invalid
             }
