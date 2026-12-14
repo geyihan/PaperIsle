@@ -65,6 +65,28 @@ struct PlanFilter: Hashable, Sendable {
     var isDailyReview: Bool { scope == .review && reviewDay }
     var includesCancelled: Bool { scope == .review || showCancelled }
 
+    /// Both calendar and timeline keep a stale selection restrictive. Hiding
+    /// a tag explicitly removes that tag from the active selection.
+    func validatedSelection(preferences: PlanPreferences) throws -> Set<String> {
+        try preferences.validate()
+        try PlanPolicy.validateDate(focus)
+        guard selected.count <= PlanPolicy.maxItems * PlanPolicy.maxTags,
+              selected.allSatisfy({ $0 == PlanProjection.unassigned || TaskLinkPolicy.validID($0) }) else {
+            throw PlanPolicy.invalid
+        }
+        return preferences.group == .tag ? selected.subtracting(preferences.hidden) : selected
+    }
+
+    func customerResolution(in catalog: OmniCatalog?) throws -> OmniFolderIndex.Resolution? {
+        guard let customer else { return nil }
+        guard source == nil || source == .omniFocus, let catalog,
+              let scope = try OmniFolderIndex(catalog: catalog).resolve(customer) else {
+            PlanArchivePolicy.log.error("Plan customer scope unavailable")
+            throw OmniFolderIndex.unavailable
+        }
+        return scope
+    }
+
     mutating func selectDay(_ date: Date) {
         guard (PlanPolicy.earliest...PlanPolicy.latest).contains(date) else { return }
         focus = date
@@ -205,24 +227,14 @@ struct PlanProjection: Sendable {
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
                      projectDisplay: PlanProjectDisplay = .automatic) throws -> Self {
         try Task.checkCancellation()
-        try preferences.validate()
-        try PlanPolicy.validateDate(filter.focus)
+        let selected = try filter.validatedSelection(preferences: preferences)
         guard snapshot.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
-        guard filter.selected.count <= PlanPolicy.maxItems * PlanPolicy.maxTags,
-              filter.selected.allSatisfy({ $0 == Self.unassigned || TaskLinkPolicy.validID($0) }) else {
-            throw PlanPolicy.invalid
-        }
         let showsPlanTime = filter.scope == .day || filter.scope == .week
         let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
             filter.scope != .month &&
             (filter.source == nil || filter.source == .omniFocus)
         let items: [PlanItem], catalogTags: [PlanFacet], customerLabel: String?
-        if let customer = filter.customer {
-            guard filter.source == nil || filter.source == .omniFocus, let catalog,
-                  let scope = try OmniFolderIndex(catalog: catalog).resolve(customer) else {
-                PlanArchivePolicy.log.error("Calendar customer scope unavailable")
-                throw OmniFolderIndex.unavailable
-            }
+        if let scope = try filter.customerResolution(in: catalog), let catalog {
             // OmniTaskTree validates the full snapshot below. Flat calendars
             // must also reject stale membership, even for out-of-scope tasks.
             if !useHierarchy { try catalog.validate(items: snapshot) }
@@ -262,9 +274,6 @@ struct PlanProjection: Sendable {
         } else {
             projectLabels = PlanProjectLabels()
         }
-        // A visibility change, a different week or a refresh must never convert a
-        // selection into "All". Explicitly hiding a tag still removes its shortcut.
-        let selected = grouping == .tag ? filter.selected.subtracting(preferences.hidden) : filter.selected
         let pins = Dictionary(uniqueKeysWithValues: preferences.pinned.enumerated().map { ($0.element, $0.offset) })
         var choices = [String: PlanBucket]()
         var hiddenCancelled = Int.zero

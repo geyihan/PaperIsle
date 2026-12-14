@@ -216,7 +216,9 @@ struct PlanCalendarView: View {
 
     private func weekItems(_ day: PlanDay) -> some View {
         let rows = visibleRows(day)
-        return VStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
+        // Keep the per-day preview and disclosure order, but avoid creating
+        // seven columns of offscreen controls for the first accessibility pass.
+        return LazyVStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
             ForEach(rows.prefix(Layout.weekPreview)) { row in
                 card(row, compact: true)
             }

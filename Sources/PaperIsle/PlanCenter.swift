@@ -146,7 +146,7 @@ private enum PlanDialog: Identifiable {
 }
 
 struct PlanCenter: View {
-    private enum Section { case calendar, projects, today }
+    private enum Section { case calendar, gantt, projects, today }
     private typealias Layout = PlannerLayout
     @ObservedObject private var model: Workspace
     @ObservedObject private var store: PlanStore
@@ -182,7 +182,8 @@ struct PlanCenter: View {
     @UIState private var projectEntry: String?
     private var viewingProjects: Bool { section == .projects && model.omniEnabled }
     private var viewingToday: Bool { section == .today && model.omniEnabled }
-    private var viewingCalendar: Bool { !viewingProjects && !viewingToday }
+    private var viewingGantt: Bool { section == .gantt }
+    private var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
          startToday: Bool = false,
@@ -233,7 +234,7 @@ struct PlanCenter: View {
             if viewingCalendar { header } else { projectHeader }
             if !plain { Divider() }
             if let activeCustomer {
-                CustomerScopeBar(store: store, scope: activeCustomer, showConditions: viewingCalendar,
+                CustomerScopeBar(store: store, scope: activeCustomer, showConditions: !viewingToday,
                                  choose: { dialog = .customer }, clear: { setCustomer(nil) },
                                  open: { showProjects(activeCustomer.folderID) })
                     .disabled(importing || store.issue != nil)
@@ -244,6 +245,9 @@ struct PlanCenter: View {
                         BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
                         Button("重新载入") { store.reload() }
                     }
+                } else if viewingGantt {
+                    GanttView(store: store, filter: $filter, omniEnabled: model.omniEnabled, edit: edit)
+                        .disabled(importing)
                 } else if viewingToday {
                     OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
                                   completion: completion,
@@ -286,7 +290,7 @@ struct PlanCenter: View {
         }
         .onChange(of: model.omniEnabled) { _, enabled in
             if !enabled {
-                section = .calendar
+                if !viewingGantt { section = .calendar }
                 todayFilter = .init()
                 todayScope = .all
                 revealTask = nil
@@ -371,8 +375,8 @@ struct PlanCenter: View {
                             todayFilter.query = ""
                             createdToday = item.id
                         }
-                    } else if draft.id == nil || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] }) ||
-                                draft.before?.parentID != item.remoteID.flatMap({ store.catalog?.parents[$0] }) {
+                    } else if viewingCalendar && (draft.id == nil || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] }) ||
+                                draft.before?.parentID != item.remoteID.flatMap({ store.catalog?.parents[$0] })) {
                         filter.source = nil
                         filter.revealSchedule(of: item, catalog: store.catalog, items: store.items)
                     }
@@ -427,10 +431,11 @@ struct PlanCenter: View {
                 Label(Layout.back, systemImage: Layout.backIcon)
             }.buttonStyle(.plain).foregroundStyle(Ink.accent)
             Divider().frame(height: Layout.Plain.compactTitle)
-            Text(viewingToday ? OmniTodayUI.title : Layout.projectTitle)
+            Text(viewingGantt ? GanttUI.title : (viewingToday ? OmniTodayUI.title : Layout.projectTitle))
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
-            if viewingToday { folderButton }
+            if viewingToday || viewingGantt { folderButton }
+            if viewingGantt && filter.customer == nil { sourceMenu }
             if viewingToday, store.catalog?.supportsWriting == true, !sync.requiresRefresh {
                 Button(action: createOmniTask) {
                     Label(OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
@@ -482,6 +487,15 @@ struct PlanCenter: View {
                 ForEach(PlanScope.allCases) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
                 .frame(width: plain && compact ? Layout.Plain.compactPicker : Layout.pickerWidth)
+            Button {
+                clearFeedback()
+                section = .gantt
+            } label: {
+                if compact { Image(systemName: GanttUI.icon) }
+                else { Label(GanttUI.title, systemImage: GanttUI.icon) }
+            }
+            .fixedSize().help(GanttUI.title).accessibilityLabel(GanttUI.title)
+            .disabled(importing || store.issue != nil)
             if plain {
                 createButton.paperAction().fixedSize()
                 closeButton.paperAction(primary: false).fixedSize()
@@ -596,18 +610,22 @@ struct PlanCenter: View {
             if filter.customer != nil {
                 Text(PlanOrigin.omniFocus.label).foregroundStyle(Ink.secondary).fixedSize()
             } else {
-                Menu {
-                    Button("全部来源") { filter.source = nil; filter.selected.removeAll() }
-                    Divider()
-                    ForEach(PlanOrigin.allCases.filter { $0 != .omniFocus || model.omniEnabled }) { origin in
-                        Button(origin.label) { filter.source = origin; filter.selected.removeAll() }
-                    }
-                } label: {
-                    Text(filter.source?.label ?? "全部来源")
-                }.planMenu(plain: plain)
+                sourceMenu
             }
         }
         .frame(height: Layout.stripHeight)
+    }
+
+    private var sourceMenu: some View {
+        Menu {
+            Button("全部来源") { filter.source = nil; filter.selected.removeAll() }
+            Divider()
+            ForEach(PlanOrigin.allCases.filter { $0 != .omniFocus || model.omniEnabled }) { origin in
+                Button(origin.label) { filter.source = origin; filter.selected.removeAll() }
+            }
+        } label: {
+            Text(filter.source?.label ?? "全部来源")
+        }.planMenu(plain: plain)
     }
 
     private var projectDisplayMenu: some View {
@@ -748,6 +766,8 @@ struct PlanCenter: View {
                 Text(Layout.refreshPaused)
             } else if viewingProjects {
                 Text(Layout.projectHint)
+            } else if viewingGantt {
+                Text(GanttUI.hint).help(GanttUI.progressHint)
             } else if viewingToday {
                 Text(todayFilter.folderID == nil ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
@@ -812,7 +832,7 @@ struct PlanCenter: View {
                 }
                 if model.omniEnabled {
                     Button(OmniSyncUI.title) { dialog = .syncDetails(showMissing: false) }
-                    if !viewingProjects {
+                    if !viewingProjects && !viewingGantt {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true || needsProject)
                             .help(needsProject ? CustomerUI.pickProject : OmniTodayUI.createHint)
@@ -855,6 +875,9 @@ struct PlanCenter: View {
             case .calendar:
                 setCustomer(scope)
                 section = .calendar
+            case .gantt:
+                setCustomer(scope)
+                section = .gantt
             case .today:
                 setCustomer(scope)
                 section = .today

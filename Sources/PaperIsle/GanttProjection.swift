@@ -1,0 +1,213 @@
+import Foundation
+import IsleCore
+import OSLog
+
+/// A single snapshot feeds both sides of the timeline. Borrowed dates and
+/// ancestor context are display-only, never additional assignments.
+struct GanttProjection: Sendable {
+    let projects: [Project]
+
+    private enum Policy {
+        static let inbox = "收件箱"
+        static let separator = ":"
+        static let followingYear = 1
+    }
+
+    struct Row: Identifiable, Sendable {
+        let item: PlanItem
+        let depth: Int
+        fileprivate(set) var hasChildren = false
+        let planned: Date?
+        let inherited: Bool
+        let conflict: Bool
+        let overdue: Bool
+        var id: UUID { item.id }
+
+        fileprivate init(_ item: PlanItem, depth: Int, schedule: OmniPlanSchedule?, now: Date) {
+            self.item = item
+            self.depth = depth
+            let effective = item.status == .done ? nil : schedule
+            planned = effective?.day ?? item.planned
+            inherited = effective?.inherited == true
+            if let planned, let due = item.due {
+                conflict = PlanPolicy.calendar.compare(due, to: planned, toGranularity: .day) == .orderedAscending
+            } else { conflict = false }
+            overdue = item.status != .done && item.due.map { $0 < now } == true
+        }
+
+        fileprivate func intersects(_ window: DateInterval) -> Bool {
+            // The due day belongs to the window. The right edge (midnight
+            // starting the next period) does not. Never draw reversed spans.
+            if let planned, let due = item.due, !conflict {
+                return planned < window.end && due >= window.start
+            }
+            return window.includesMarker(planned) || window.includesMarker(item.due)
+        }
+    }
+
+    struct Project: Identifiable, Sendable {
+        let id: String
+        fileprivate(set) var title: String
+        fileprivate(set) var finished = Int.zero
+        fileprivate(set) var total = Int.zero
+        fileprivate(set) var rows = [Row]()
+        fileprivate(set) var summaryStart: Date?
+        fileprivate(set) var summaryEnd: Date?
+        fileprivate(set) var inScope = false
+
+        fileprivate mutating func visit(_ item: PlanItem, depth: Int, context: Context) throws {
+            try Task.checkCancellation()
+            guard depth < PlanPolicy.maxDepth else { throw PlanArchivePolicy.invalidSync }
+            let children = context.tree.children(of: item)
+            guard context.includes(item) else {
+                // Hidden ancestors may supply dates, but their identity,
+                // nesting depth and project statistics must stay hidden.
+                for child in children { try visit(child, depth: depth, context: context) }
+                return
+            }
+            inScope = true
+            if children.isEmpty && !item.extra {
+                total += 1
+                if item.status == .done { finished += 1 }
+            }
+            let row = Row(item, depth: depth, schedule: context.tree.schedules[item], now: context.now)
+            let matches = row.intersects(context.interval)
+            if matches && !row.conflict, let first = row.planned ?? item.due {
+                let last = item.due ?? first
+                summaryStart = min(summaryStart ?? first, first, last)
+                summaryEnd = max(summaryEnd ?? last, first, last)
+            }
+            let undated = row.planned == nil && item.due == nil && item.completed == nil
+            let visible = matches || undated || context.interval.includesMarker(item.completed)
+            if children.isEmpty {
+                if visible { rows.append(row) }
+                return
+            }
+            // Reserve the parent before walking its subtree. Keep it only
+            // for its own markers or to explain an in-range descendant.
+            let index = rows.count
+            rows.append(row)
+            let firstChild = rows.count
+            for child in children { try visit(child, depth: depth + 1, context: context) }
+            if rows.count > firstChild { rows[index].hasChildren = true }
+            else if !visible { rows.removeLast() }
+        }
+    }
+
+    fileprivate struct Context {
+        let tree: OmniTaskTree
+        let filter: PlanFilter
+        let preferences: PlanPreferences
+        let selected: Set<String>
+        let customer: OmniFolderIndex.Resolution?
+        let tagParents: [String: String]
+        let interval: DateInterval
+        let now: Date
+
+        func includes(_ item: PlanItem) -> Bool {
+            guard filter.source == nil || filter.source == item.origin,
+                  customer?.includes(item) ?? true else { return false }
+            if selected.isEmpty { return true }
+            switch preferences.group {
+            case .library: return selected.contains(item.key?.library.uuidString ?? PlanProjection.unassigned)
+            case .project: return selected.contains(item.project?.id ?? PlanProjection.unassigned)
+            case .tag:
+                if item.tags.isEmpty { return selected.contains(PlanProjection.unassigned) }
+                return item.tags.contains { tag in
+                    guard !preferences.hidden.contains(tag.id) else { return false }
+                    if let parent = tagParents[tag.id], preferences.collapsed.contains(parent) {
+                        return selected.contains(parent)
+                    }
+                    return selected.contains(tag.id)
+                }
+            }
+        }
+    }
+
+    static func make(items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences,
+                     filter: PlanFilter, interval: DateInterval, now: Date) throws -> Self {
+        try Task.checkCancellation()
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        try PlanPolicy.validateDate(now)
+        try PlanPolicy.validateDate(interval.start)
+        // The last week or month can finish in the year after the last
+        // valid task date. No individual item may use that extra margin.
+        guard interval.duration.isFinite, interval.duration > .zero,
+              let upper = PlanPolicy.calendar.date(byAdding: .year, value: Policy.followingYear, to: PlanPolicy.latest),
+              interval.end <= upper else { throw PlanPolicy.invalid }
+        let selected = try filter.validatedSelection(preferences: preferences)
+        let customer = try filter.customerResolution(in: catalog)
+        var identities = Set<UUID>(), remote = [String: Int]()
+        for (offset, item) in items.enumerated() {
+            try Task.checkCancellation()
+            guard identities.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+            // OmniTaskTree validates each live remote row against the catalog.
+            if catalog == nil || item.origin != .omniFocus || item.missing { try item.validate() }
+            if let id = item.remoteID, remote.updateValue(offset, forKey: id) != nil {
+                throw PlanArchivePolicy.invalidSync
+            }
+        }
+        let tree = try OmniTaskTree(catalog: catalog, items: items, includeCancelled: false)
+        var tagParents = [String: String]()
+        if preferences.group == .tag && !selected.isEmpty && !preferences.collapsed.isEmpty {
+            let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
+            tagParents = PlanTagTree(scoped, catalogTags: customer == nil ? catalog?.tags ?? [] : []).parent
+        }
+        let context = Context(tree: tree, filter: filter, preferences: preferences, selected: selected,
+                              customer: customer, tagParents: tagParents, interval: interval, now: now)
+        var groups = [String: Project]()
+        func appendRoot(_ item: PlanItem) throws {
+            guard !item.missing, item.status.countsAsWork, tree.parent(of: item) == nil else { return }
+            let external = item.origin == .omniFocus
+            let source: PlanOrigin = external ? .omniFocus : .local
+            let key = source.rawValue + Policy.separator + (item.project?.id ?? PlanProjection.unassigned)
+            if groups[key] == nil {
+                let title = item.project?.fullName ?? (external ? Policy.inbox : PlanGroup.project.unassigned)
+                groups[key] = Project(id: key, title: title)
+            } else if (!external || catalog == nil), let project = item.project,
+                      groups[key]?.title != project.fullName {
+                throw PlanPolicy.invalid
+            }
+            try groups[key]?.visit(item, depth: .zero, context: context)
+        }
+        for item in items where catalog == nil || item.origin != .omniFocus {
+            try Task.checkCancellation()
+            try appendRoot(item)
+        }
+        if let catalog {
+            for id in catalog.taskIDs {
+                try Task.checkCancellation()
+                guard let offset = remote[id] else { throw PlanArchivePolicy.invalidSync }
+                try appendRoot(items[offset])
+            }
+        }
+        // Allocate same-name ordinals before dropping offscreen projects,
+        // so changing the period cannot relabel a project. Never count
+        // names from another customer or outside the current selection.
+        var paths = [String: [String]]()
+        for group in groups.values where group.inScope {
+            try Task.checkCancellation()
+            paths[group.title, default: []].append(group.id)
+        }
+        let suffixes = try PlanProjectLabels.distinguish(paths)
+        var projects = groups.values.filter { !$0.rows.isEmpty }
+        for index in projects.indices {
+            try Task.checkCancellation()
+            if let suffix = suffixes[projects[index].id] { projects[index].title += suffix }
+        }
+        try projects.sort {
+            try Task.checkCancellation()
+            let comparison = $0.title.localizedStandardCompare($1.title)
+            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+        }
+        PlanArchivePolicy.log.debug("Timeline resolved, projects=\(projects.count), items=\(items.count)")
+        return Self(projects: projects)
+    }
+}
+
+private extension DateInterval {
+    func includesMarker(_ date: Date?) -> Bool {
+        guard let date else { return false }
+        return start <= date && date < end
+    }
+}

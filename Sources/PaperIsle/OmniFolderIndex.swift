@@ -1,7 +1,7 @@
 import Foundation
 import IsleCore
 
-enum OmniFolderDestination { case calendar, today, report }
+enum OmniFolderDestination { case calendar, gantt, today, report }
 
 /// Store the branch itself, never a frozen list of descendants. A project and
 /// tag narrow the branch. They cannot bring back an item outside it.

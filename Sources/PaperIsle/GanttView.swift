@@ -1,0 +1,296 @@
+import AppKit
+import SwiftUI
+import IsleCore
+import OSLog
+
+enum GanttUI {
+    static let title = "甘特图", icon = "chart.bar.xaxis"
+    static let hint = "点任务查看详情 · 色带表示计划至截止，不代表实际工期"
+    static let progressHint = "项目进度按筛选范围内的非临时末级任务计算，含未排期，不受折叠和时段影响。"
+    static let empty = "当前时段没有匹配任务", emptyHint = "切换时段、项目或文件夹查看其他任务。"
+    static let failure = "无法显示甘特图", retry = "重新载入"
+    static let previous = "上一时段", next = "下一时段", today = "今天", scale = "刻度"
+    static let projects = "筛选项目", allProjects = "全部项目", clearProjects = "清除项目选择"
+    static let clearGroup = "清除日历分组筛选", column = "项目与任务", progress = "进度"
+    static let window = "计划至截止", plan = "计划", due = "截止", done = "完成", follows = "随上级"
+    static let overdue = "已逾期", conflict = "日期冲突", unscheduled = "未排期", weekend = "周末"
+    static let conflictHelp = "截止日早于计划日，请核对日期。"
+    static let separator = " · ", range = " – ", dateFormat = "%d/%d"
+    static let reset = "xmark.circle.fill", open = "展开", close = "收起", controls = "时间刻度"
+    static let task = "任务详情", closed = "chevron.right", expanded = "chevron.down"
+    static let noDate = "没有计划或截止日期", cell = NSUserInterfaceItemIdentifier("PaperIsle.Gantt.row")
+    static let row: CGFloat = 46, dateHeight: CGFloat = 46, bar: CGFloat = 15, projectBar: CGFloat = 5
+    static let labelMin: CGFloat = 250, labelMax: CGFloat = 364, labelRatio = 0.305
+    static let marker: CGFloat = 8, finishMarker: CGFloat = 13, labelIndent: CGFloat = 12
+    static let maxIndents = 5, tick: CGFloat = 1, pointGap: CGFloat = 12, radius: CGFloat = 4
+    static let restOpacity = 0.5, todayOpacity = 0.09, bandOpacity = 0.24, lineOpacity = 0.6
+    static let markerPad: CGFloat = 7, mid: CGFloat = 0.5, segmentWidth: CGFloat = 42
+    static let rollupWidth: CGFloat = 56, strip: CGFloat = 44, legend: CGFloat = 32
+    static let back = "chevron.left", alert = "exclamationmark.circle", folder = "folder"
+    static let completionSymbol = "checkmark.circle.fill", dueSymbol = "diamond.fill"
+    static let planSymbol = "circle.fill", followSymbol = "circle", windowSymbol = "rectangle.fill"
+    static let markerStroke: CGFloat = 1.6, dayLine: CGFloat = 1.5
+    static let textGap: CGFloat = 2, iconWidth: CGFloat = 22, headerInset: CGFloat = 14
+    static let markerLane: CGFloat = 12, innerInset: CGFloat = 6
+
+    static func shortDate(_ date: Date) -> String {
+        let cal = PlanPolicy.calendar
+        return String(format: dateFormat, cal.component(.month, from: date), cal.component(.day, from: date))
+    }
+
+    static func count(_ value: Int) -> String { "已选 \(value) 个项目" }
+    static func group(_ group: PlanGroup, count: Int) -> String { "\(group.label) \(count)" }
+    static func fraction(_ finished: Int, _ total: Int) -> String {
+        guard total > .zero else { return PlanCalendarLayout.valueMissing }
+        return "\(finished)/\(total)"
+    }
+    static func labelWidth(_ width: CGFloat) -> CGFloat { min(labelMax, max(labelMin, width * labelRatio)) }
+}
+
+struct GanttSelection: Equatable, Sendable {
+    var projects = Set<String>()
+    var folded = Set<String>()
+    var collapsed = Set<UUID>()
+}
+
+enum GanttLine: Sendable {
+    case project(GanttProjection.Project, folded: Bool)
+    case task(GanttProjection.Row, folded: Bool)
+}
+
+/// Keep table indexing constant-time. The project chooser sees the full
+/// set of matching projects, even while the user is viewing a subset.
+struct GanttListing: Sendable {
+    let id = UUID()
+    let period: GanttPeriod
+    let lines: [GanttLine]
+    let buckets: [PlanBucket]
+
+    init(period: GanttPeriod, projection: GanttProjection, selection: GanttSelection) throws {
+        var rows = [GanttLine](), choices = [PlanBucket]()
+        for project in projection.projects {
+            try Task.checkCancellation()
+            choices.append(PlanBucket(id: project.id, label: project.title, path: project.title,
+                                      count: project.rows.count))
+            guard selection.projects.isEmpty || selection.projects.contains(project.id) else { continue }
+            let folded = selection.folded.contains(project.id)
+            rows.append(.project(project, folded: folded))
+            if folded { continue }
+            var cutoff = Int.max
+            for row in project.rows {
+                try Task.checkCancellation()
+                guard row.depth <= cutoff else { continue }
+                let folded = row.hasChildren && selection.collapsed.contains(row.id)
+                cutoff = folded ? row.depth : .max
+                rows.append(.task(row, folded: folded))
+            }
+        }
+        self.period = period
+        lines = rows
+        buckets = choices
+    }
+}
+
+struct GanttView: View {
+    private typealias UI = GanttUI
+    private struct Request: Equatable {
+        let version: UUID
+        let filter: PlanFilter
+        let omni: Bool
+        let selection: GanttSelection
+        let zoom: GanttZoom
+        let clock: Date
+        let zone: TimeZone
+    }
+    private struct Snapshot: Sendable {
+        let period: GanttPeriod
+        let projection: GanttProjection
+        let refresh: Date
+    }
+    private struct Display {
+        let request: Request
+        let snapshot: Snapshot
+        let listing: GanttListing
+    }
+    @ObservedObject var store: PlanStore
+    @Binding var filter: PlanFilter
+    let omniEnabled: Bool
+    let edit: (PlanItem) -> Void
+    @UIState private var zoom = GanttZoom.day
+    @UIState private var selection = GanttSelection()
+    @UIState private var picking = false
+    @UIState private var clock = Date.now
+    @UIState private var display: Display?
+    @UIState private var issue: String?
+
+    private var request: Request {
+        Request(version: store.generation, filter: filter, omni: omniEnabled, selection: selection,
+                zoom: zoom, clock: clock, zone: .current)
+    }
+
+    var body: some View {
+        let input = request
+        let page = display?.request == input ? display?.listing : nil
+        VStack(spacing: .zero) {
+            toolbar(page)
+            Divider()
+            Group {
+                if let issue {
+                    VStack(spacing: PlannerLayout.gap) {
+                        BlankState(symbol: UI.alert, title: UI.failure, detail: issue)
+                        Button(UI.retry) { clock = .now }
+                    }
+                } else if let display, Self.sameScope(display.request, input), !display.listing.lines.isEmpty {
+                    let listing = display.listing
+                    VStack(spacing: .zero) {
+                        GanttHeader(period: listing.period)
+                        Divider()
+                        GanttTable(listing: listing, toggleProject: foldProject, toggleParent: foldTask) { item in
+                            guard request == display.request, store.generation == input.version else { return }
+                            edit(item)
+                        }
+                    }
+                    .disabled(page == nil)
+                } else if page != nil {
+                    BlankState(symbol: UI.icon, title: UI.empty, detail: UI.emptyHint)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            GanttLegend()
+        }
+        .task(id: input) { await load(input) }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)) { _ in
+            clock = .now
+        }
+        .onChange(of: filter.customer) { _, _ in selection = GanttSelection() }
+        .onChange(of: filter.source) { _, _ in selection = GanttSelection() }
+        .onChange(of: store.generation) { _, _ in picking = false }
+        .sheet(isPresented: $picking) {
+            if let display, Self.sameScope(display.request, request) {
+                PlanGroupChooser(group: .project, buckets: display.listing.buckets, selected: $selection.projects)
+                    .paperTint()
+            }
+        }
+    }
+
+    // Only reuse the previous table during a fold or a clock tick, so its
+    // scroll position survives. Never show another customer's cached rows.
+    private static func sameSource(_ lhs: Request, _ rhs: Request) -> Bool {
+        lhs.version == rhs.version && lhs.filter == rhs.filter && lhs.omni == rhs.omni &&
+        lhs.zoom == rhs.zoom && lhs.zone == rhs.zone
+    }
+
+    private static func sameScope(_ lhs: Request, _ rhs: Request) -> Bool {
+        sameSource(lhs, rhs) && lhs.selection.projects == rhs.selection.projects
+    }
+
+    private func toolbar(_ listing: GanttListing?) -> some View {
+        HStack(spacing: MistLayout.gap) {
+            let period = listing?.period ?? display?.listing.period
+            let previous = period?.shifted(by: WeekPolicy.prior)
+            let next = period?.shifted(by: WeekPolicy.next)
+            IconButton(UI.back, UI.previous) {
+                if let previous { filter.focus = previous }
+            }.disabled(previous == nil || listing == nil)
+            Text(period?.title ?? "").lineLimit(1).monospacedDigit().fontWeight(.medium)
+            IconButton(UI.closed, UI.next) {
+                if let next { filter.focus = next }
+            }.disabled(next == nil || listing == nil)
+            Button(UI.today) { filter.focus = PlanPolicy.calendar.startOfDay(for: .now) }
+                .buttonStyle(.plain).foregroundStyle(Ink.accent)
+            Spacer(minLength: .zero)
+            if !filter.selected.isEmpty {
+                Button {
+                    filter.selected.removeAll()
+                    selection = GanttSelection()
+                } label: {
+                    Label(UI.group(store.preferences.group, count: filter.selected.count), systemImage: UI.reset)
+                }.buttonStyle(.plain).help(UI.clearGroup)
+            }
+            Button {
+                picking = true
+            } label: {
+                Label(selection.projects.isEmpty ? UI.allProjects : UI.count(selection.projects.count), systemImage: UI.folder)
+            }
+            .help(UI.projects).disabled(listing?.buckets.isEmpty != false)
+            if !selection.projects.isEmpty {
+                IconButton(UI.reset, UI.clearProjects) { selection.projects.removeAll() }
+            }
+            HStack(spacing: MistLayout.compact) {
+                ForEach(GanttZoom.allCases) { mode in
+                    Button {
+                        zoom = mode
+                    } label: {
+                        Text(mode.rawValue)
+                            .frame(width: UI.segmentWidth, height: ControlLayout.height)
+                            .background(mode == zoom ? Ink.selected : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+                            .foregroundStyle(mode == zoom ? Ink.accent : Ink.secondary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel(mode.rawValue + UI.scale)
+                    .accessibilityAddTraits(mode == zoom ? .isSelected : [])
+                    .help(mode.rawValue + UI.scale)
+                }
+            }.accessibilityElement(children: .contain).accessibilityLabel(UI.controls)
+        }
+        .font(.callout).padding(.horizontal, PlannerLayout.margin).frame(height: UI.strip)
+    }
+
+    private func foldProject(_ id: String) {
+        guard display?.request == request else { return }
+        if selection.folded.remove(id) == nil { selection.folded.insert(id) }
+    }
+
+    private func foldTask(_ id: UUID) {
+        guard display?.request == request else { return }
+        if selection.collapsed.remove(id) == nil { selection.collapsed.insert(id) }
+    }
+
+    private func load(_ input: Request) async {
+        issue = nil
+        let items = store.items, catalog = input.omni ? store.catalog : nil, preferences = store.preferences
+        // Folding only changes the visible rows. Keep the validated hierarchy,
+        // project counts and next deadline from this exact input generation.
+        let cached = display.flatMap { previous in
+            Self.sameSource(previous.request, input) && previous.request.clock == input.clock
+                ? previous.snapshot : nil
+        }
+        let worker = Task.detached(priority: .userInitiated) {
+            if let cached, cached.refresh > .now {
+                return (cached, try GanttListing(period: cached.period, projection: cached.projection, selection: input.selection))
+            }
+            let now = Date.now
+            let period = try GanttPeriod(focus: input.filter.focus, zoom: input.zoom, now: now, timeZone: input.zone)
+            let projection = try GanttProjection.make(items: items, catalog: catalog, preferences: preferences,
+                                                      filter: input.filter, interval: period.interval, now: now)
+            let listing = try GanttListing(period: period, projection: projection, selection: input.selection)
+            guard var refresh = PlanPolicy.calendar.dateInterval(of: .day, for: now)?.end else {
+                throw PlanPolicy.invalid
+            }
+            for item in items where item.status != .done {
+                if let due = item.due, due >= now {
+                    refresh = min(refresh, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
+                }
+            }
+            return (Snapshot(period: period, projection: projection, refresh: refresh), listing)
+        }
+        do {
+            let (snapshot, listing) = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                           onCancel: { worker.cancel() })
+            guard !Task.isCancelled, request == input else { return }
+            display = Display(request: input, snapshot: snapshot, listing: listing)
+            PlanArchivePolicy.log.debug("Gantt ready, rows=\(listing.lines.count), projects=\(listing.buckets.count)")
+            try await Task.sleep(for: .seconds(max(OmniTodayUI.minRefresh, snapshot.refresh.timeIntervalSinceNow)))
+            if !Task.isCancelled, request == input { clock = .now }
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, request == input else { return }
+            display = nil
+            issue = error.localizedDescription
+            PlanArchivePolicy.log.error("Could not project Gantt snapshot")
+        }
+    }
+}

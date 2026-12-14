@@ -54,17 +54,7 @@ struct PlanProjectLabels: Sendable {
             paths[project.fullName, default: []].append(project.id)
         }
 
-        // IDs are for deterministic ordering only. A path component may itself
-        // contain the printed separator, so compare the final text here.
-        for (name, ids) in paths where ids.count > 1 {
-            var position = PlanArchivePolicy.firstPosition
-            for id in ids.sorted() {
-                try Task.checkCancellation()
-                while paths[name + Self.ordinal(position)] != nil { position += 1 }
-                suffixes[id] = Self.ordinal(position)
-                position += 1
-            }
-        }
+        suffixes = try Self.distinguish(paths)
         guard display == .automatic else { return }
 
         // Sorting from the leaf makes the longest common suffix of any project
@@ -81,6 +71,22 @@ struct PlanProjectLabels: Sendable {
                 depths[project.id] = max(depths[project.id] ?? .zero, shared + 1)
             }
         }
+    }
+
+    // IDs are for deterministic ordering only. A path component may itself
+    // contain the printed separator, so compare the final text here.
+    static func distinguish(_ paths: [String: [String]]) throws -> [String: String] {
+        var suffixes = [String: String]()
+        for (name, ids) in paths where ids.count > 1 {
+            var position = PlanArchivePolicy.firstPosition
+            for id in ids.sorted() {
+                try Task.checkCancellation()
+                while paths[name + Self.ordinal(position)] != nil { position += 1 }
+                suffixes[id] = Self.ordinal(position)
+                position += 1
+            }
+        }
+        return suffixes
     }
 
     private static func ordinal(_ position: Int) -> String { "（\(position)）" }
