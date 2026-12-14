@@ -98,7 +98,8 @@ enum PlanWorkflow {
         return try PlanFacet.local(text)
     }
 
-    static func facets(_ items: [PlanItem], group: PlanGroup, catalogTags: [PlanFacet] = []) -> [PlanFacet] {
+    static func facets(_ items: [PlanItem], group: PlanGroup, catalogTags: [PlanFacet] = [],
+                       catalogProjects: [PlanFacet] = []) -> [PlanFacet] {
         var seen = [String: PlanFacet]()
         for item in items {
             if group == .project {
@@ -108,7 +109,9 @@ enum PlanWorkflow {
             }
         }
         // Local copies can still carry the path from before an OmniFocus rename.
-        if group == .tag {
+        if group == .project {
+            for project in catalogProjects { seen[project.id] = project }
+        } else if group == .tag {
             for tag in catalogTags { seen[tag.id] = tag }
         }
         return seen.values.sorted {

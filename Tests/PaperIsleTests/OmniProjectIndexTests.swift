@@ -382,6 +382,48 @@ struct OmniProjectIndexTests {
         #expect(remaining.total == 1 && remaining.finished == 0)
     }
 
+    @Test("新建子任务仅展开所选文件夹下必要的上级，保留其他折叠分支")
+    func locateCreatedInFoldedProject() throws {
+        let day = try Sample.sunday()
+        let root = Sample.item(Sample.parentID), child = Sample.item(Sample.childID)
+        let created = Sample.item(Sample.grandchildID)
+        let other = Sample.item(Sample.second.id), nested = Sample.item(Sample.empty.id)
+        let index = try Sample.index([root, other, nested, child, created], parents: [
+            Sample.childID: Sample.parentID, Sample.grandchildID: Sample.childID, Sample.empty.id: Sample.second.id
+        ])
+        let folder = Index.Key.folder(Sample.customer.id)
+        let collapsed: Set<UUID> = [root.id, child.id, other.id]
+        let before = try index.page(selection: folder, scope: .all, collapsed: collapsed, now: day)
+        let result = try index.locateCreated(created.id, page: before, selection: folder, scope: .all,
+                                             collapsed: collapsed, now: day)
+        #expect(result == .expand([other.id]))
+        let after = try index.page(selection: folder, scope: .all, collapsed: [other.id], now: day)
+        #expect(after.rows.map(\.id) == [root.id, child.id, created.id, other.id])
+        #expect(try index.locateCreated(created.id, page: after, selection: folder, scope: .all,
+                                        collapsed: [other.id], now: day) == .visible)
+    }
+
+    @Test("新建后的定位不扩大项目、客户、收件箱或日期范围")
+    func locateCreatedOutsideScope() throws {
+        let day = try Sample.sunday()
+        let created = Sample.item(Sample.childID)
+        let inbox = Sample.item(Sample.parentID, project: nil)
+        let index = try Sample.index([created, inbox])
+        let collapsed: Set<UUID> = [inbox.id]
+        func locate(_ id: UUID, _ selection: Index.Key?, _ scope: Index.Scope) throws -> Index.CreationLocation {
+            let page = try index.page(selection: selection, scope: scope, collapsed: collapsed, now: day)
+            return try index.locateCreated(id, page: page, selection: selection, scope: scope,
+                                           collapsed: collapsed, now: day)
+        }
+        #expect(try locate(created.id, .folder(Sample.customer.id), .all) == .visible)
+        #expect(try locate(created.id, .folder(Sample.customer.id), .pending) == .outside)
+        #expect(try locate(created.id, .folder(Sample.other.id), .all) == .outside)
+        #expect(try locate(created.id, .project(Sample.empty.id), .all) == .outside)
+        #expect(try locate(created.id, .project(Sample.first.id), .week) == .outside)
+        #expect(try locate(inbox.id, nil, .all) == .outside)
+        #expect(try locate(inbox.id, .inbox, .all) == .visible)
+    }
+
     @Test func rejectsCorruptRowsStaleSelectionAndMalformedInputs() throws {
         let item = Sample.item("a")
         var duplicate = Sample.item("b")

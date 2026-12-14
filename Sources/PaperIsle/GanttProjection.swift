@@ -16,8 +16,11 @@ struct GanttProjection: Sendable {
     // Local and Markdown tasks can select the same project as a synced task.
     // Only unassigned rows need distinct groups for "无项目" and "收件箱".
     static func projectKey(for item: PlanItem) -> String {
-        if let project = item.project { return project.id }
-        let source: PlanOrigin = item.origin == .omniFocus ? .omniFocus : .local
+        item.project?.id ?? unassignedKey(for: item.origin)
+    }
+
+    static func unassignedKey(for origin: PlanOrigin) -> String {
+        let source: PlanOrigin = origin == .omniFocus ? .omniFocus : .local
         return source.rawValue + Policy.separator + PlanProjection.unassigned
     }
 
@@ -135,20 +138,7 @@ struct GanttProjection: Sendable {
         func includes(_ item: PlanItem) -> Bool {
             guard filter.source == nil || filter.source == item.origin,
                   customer?.includes(item) ?? true else { return false }
-            if selected.isEmpty { return true }
-            switch preferences.group {
-            case .library: return selected.contains(item.key?.library.uuidString ?? PlanProjection.unassigned)
-            case .project: return selected.contains(item.project?.id ?? PlanProjection.unassigned)
-            case .tag:
-                if item.tags.isEmpty { return selected.contains(PlanProjection.unassigned) }
-                return item.tags.contains { tag in
-                    guard !preferences.hidden.contains(tag.id) else { return false }
-                    if let parent = tagParents[tag.id], preferences.collapsed.contains(parent) {
-                        return selected.contains(parent)
-                    }
-                    return selected.contains(tag.id)
-                }
-            }
+            return PlanProjection.matchesGroup(item, preferences: preferences, selected: selected, tagParents: tagParents)
         }
     }
 

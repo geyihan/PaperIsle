@@ -7,6 +7,9 @@ struct GanttTable: NSViewRepresentable {
     private typealias UI = GanttUI
     let listing: GanttListing
     let colorByProject: Bool
+    var showOrigins = false
+    var highlightedRow: Int? = nil
+    var createProject: ((String) -> Void)? = nil
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -43,6 +46,7 @@ struct GanttTable: NSViewRepresentable {
         table.setAccessibilityLabel(UI.column)
         table.sizeLastColumnToFit()
         table.reloadData()
+        scrollToHighlight(in: table)
         return scroll
     }
 
@@ -50,10 +54,22 @@ struct GanttTable: NSViewRepresentable {
         guard let table = scroll.documentView as? NSTableView else { return }
         let old = context.coordinator.parent
         context.coordinator.parent = self
-        if old.listing.id != listing.id || old.colorByProject != colorByProject ||
+        if old.listing.id != listing.id || old.colorByProject != colorByProject || old.showOrigins != showOrigins ||
+            (old.createProject == nil) != (createProject == nil) ||
             old.style != style || old.scheme != scheme || old.enabled != enabled {
             table.reloadData()
+        } else if old.highlightedRow != highlightedRow {
+            let indexes = IndexSet([old.highlightedRow, highlightedRow].compactMap { $0 }.filter(listing.lines.indices.contains))
+            table.reloadData(forRowIndexes: indexes, columnIndexes: IndexSet(integer: .zero))
         }
+        if old.highlightedRow != highlightedRow || old.listing.id != listing.id {
+            scrollToHighlight(in: table)
+        }
+    }
+
+    private func scrollToHighlight(in table: NSTableView) {
+        guard let row = highlightedRow, listing.lines.indices.contains(row) else { return }
+        table.scrollRowToVisible(row)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
@@ -75,6 +91,8 @@ struct GanttTable: NSViewRepresentable {
             let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
             let content = GanttHostedRow(line: line, period: parent.listing.period, tone: tone,
                                          style: parent.style, scheme: parent.scheme, enabled: parent.enabled,
+                                         showOrigins: parent.showOrigins, highlighted: parent.highlightedRow == row,
+                                         createProject: parent.createProject,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
                                          edit: parent.edit)
             if let host = tableView.makeView(withIdentifier: UI.cell, owner: nil) as? NSHostingView<GanttHostedRow> {
@@ -98,6 +116,9 @@ private struct GanttHostedRow: View {
     let scheme: ColorScheme
     let enabled: Bool
     @UIState private var hovered = false
+    let showOrigins: Bool
+    let highlighted: Bool
+    let createProject: ((String) -> Void)?
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -114,6 +135,7 @@ private struct GanttHostedRow: View {
                             Image(systemName: UI.parentIcon).foregroundStyle(tone)
                             Text(verbatim: project.title).lineLimit(1).truncationMode(.head)
                             Spacer(minLength: .zero)
+                            if createProject != nil { Color.clear.frame(width: UI.iconWidth) }
                             VStack(spacing: UI.textGap) {
                                 Text(UI.fraction(project.finished, project.total))
                                     .monospacedDigit().foregroundStyle(Ink.primary)
@@ -136,6 +158,17 @@ private struct GanttHostedRow: View {
                 .help(project.title + PlanReport.Format.newline + UI.progressHint)
                 .accessibilityLabel((folded ? UI.open : UI.close) + project.title)
                 .accessibilityValue(UI.fraction(project.finished, project.total))
+                if let createProject {
+                    let offset = left - UI.rollupWidth - UI.innerInset - MistLayout.compact - UI.iconWidth
+                    Button { createProject(project.id) } label: {
+                        Image(systemName: UI.createIcon).font(.callout.weight(.medium))
+                            .foregroundStyle(Ink.accent)
+                            .frame(width: UI.iconWidth, height: ControlLayout.height).contentShape(Rectangle())
+                    }
+                    .help(UI.createInProject + project.title)
+                    .accessibilityLabel(Text(verbatim: UI.createInProject + project.title))
+                    .offset(x: offset, y: (UI.row - ControlLayout.height) * UI.mid)
+                }
             case .task(let row, let folded):
                 let indent = UI.innerInset + CGFloat(min(row.depth, UI.maxIndents)) * UI.labelIndent
                 let mark = PlanCalendarMark(item: row.item, today: period.focus)
@@ -153,7 +186,18 @@ private struct GanttHostedRow: View {
                                 Image(systemName: row.overdue || row.conflict ? UI.alert : mark.glyph)
                                     .foregroundStyle(row.overdue || row.conflict ? PlanCalendarLayout.amber : mark.symbolTone)
                                 VStack(alignment: .leading, spacing: UI.textGap) {
-                                    Text(verbatim: row.item.title).font(.body.weight(row.hasChildren ? .semibold : .regular)).lineLimit(1)
+                                    HStack(spacing: MistLayout.compact) {
+                                        Text(verbatim: row.item.title)
+                                            .font(.body.weight(row.hasChildren ? .semibold : .regular)).lineLimit(1)
+                                        if showOrigins {
+                                            Text(row.item.origin.label)
+                                                .font(.caption2).foregroundStyle(Ink.secondary)
+                                                .padding(.horizontal, MistLayout.compact)
+                                                .padding(.vertical, UI.tick)
+                                                .background(Ink.wash, in: RoundedRectangle(cornerRadius: UI.blockInset))
+                                                .fixedSize()
+                                        }
+                                    }
                                     Text(subtitle(row)).font(.caption).lineLimit(1).monospacedDigit()
                                         .foregroundStyle(row.overdue || row.conflict ? PlanCalendarLayout.amber : Ink.secondary)
                                 }
@@ -167,12 +211,17 @@ private struct GanttHostedRow: View {
                     .accessibilityLabel(Text(verbatim: row.item.title))
                     .accessibilityValue(Text(verbatim: hint))
                     .accessibilityHint(UI.task)
+                    .accessibilityAddTraits(highlighted ? .isSelected : [])
                 }
                 .padding(.leading, indent)
             }
         }
         .buttonStyle(.plain).foregroundStyle(Ink.primary)
         .contentShape(Rectangle())
+        .background(highlighted ? Ink.selected : .clear)
+        .overlay(alignment: .leading) {
+            if highlighted { Ink.accent.frame(width: UI.highlightWidth).allowsHitTesting(false) }
+        }
         .onHover { hovered = $0 }
         .overlay {
             if enabled && hovered { tone.opacity(UI.hoverOpacity).allowsHitTesting(false) }
@@ -206,7 +255,7 @@ private struct GanttHostedRow: View {
     }
 
     private func detail(_ row: GanttProjection.Row) -> String {
-        var fields = [row.item.title, row.item.status.label]
+        var fields = [row.item.title, row.item.origin.label, row.item.status.label]
         if row.conflict { fields.append(UI.conflictHelp) }
         if row.overdue { fields.append(UI.overdue) }
         if let date = row.planned { fields.append((row.inherited ? UI.follows : UI.plan) + PlanReport.Format.date(date)) }

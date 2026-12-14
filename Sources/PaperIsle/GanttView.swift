@@ -43,6 +43,8 @@ enum GanttUI {
     static let dayLine: CGFloat = 1.5
     static let textGap: CGFloat = 2, iconWidth: CGFloat = 22, headerInset: CGFloat = 14
     static let markerLane: CGFloat = 12, innerInset: CGFloat = 6
+    static let create = "新建", createIcon = "plus", createInProject = "新建任务到"
+    static let highlightWidth: CGFloat = 3
 
     static func shortDate(_ date: Date) -> String {
         let cal = PlanPolicy.calendar
@@ -77,6 +79,12 @@ struct GanttListing: Sendable {
     let lines: [GanttLine]
     let buckets: [PlanBucket]
 
+    enum Location: Equatable, Sendable {
+        case visible(Int)
+        case expand(GanttSelection)
+        case outside
+    }
+
     init(period: GanttPeriod, projection: GanttProjection, selection: GanttSelection) throws {
         var rows = [GanttLine](), choices = [PlanBucket]()
         for project in projection.projects {
@@ -99,6 +107,32 @@ struct GanttListing: Sendable {
         self.period = period
         lines = rows
         buckets = choices
+    }
+
+    /// Reveal only ancestors of the saved task. A different project, customer,
+    /// source or time window must never be opened merely to find a new row.
+    func locate(_ id: UUID, in projection: GanttProjection, selection: GanttSelection) throws -> Location {
+        for (index, line) in lines.enumerated() {
+            try Task.checkCancellation()
+            if case let .task(row, _) = line, row.id == id { return .visible(index) }
+        }
+        guard !selection.folded.isEmpty || !selection.collapsed.isEmpty else { return .outside }
+        for project in projection.projects where selection.projects.isEmpty || selection.projects.contains(project.id) {
+            try Task.checkCancellation()
+            guard let index = project.rows.firstIndex(where: { $0.id == id }) else { continue }
+            var next = selection
+            next.folded.remove(project.id)
+            var depth = project.rows[index].depth
+            for parent in project.rows[..<index].reversed() {
+                guard depth > .zero else { break }
+                if parent.depth < depth {
+                    next.collapsed.remove(parent.id)
+                    depth = parent.depth
+                }
+            }
+            return next == selection ? .outside : .expand(next)
+        }
+        return .outside
     }
 }
 
@@ -123,13 +157,27 @@ struct GanttView: View {
         let snapshot: Snapshot
         let listing: GanttListing
     }
+    private struct Reveal: Equatable {
+        let task: UUID?
+        let listing: UUID?
+    }
+    private struct Highlight: Equatable {
+        let listing: UUID
+        let row: Int
+    }
     @ObservedObject var store: PlanStore
     @Binding var filter: PlanFilter
     let omniEnabled: Bool
     let edit: (PlanItem) -> Void
+    var create: ((Date?, Set<String>) -> Void)? = nil
+    var createdID: UUID? = nil
+    var creationVisibility: ((UUID, Bool) -> Void)? = nil
     @UIState private var zoom = GanttZoom.day
     @UIState private var selection = GanttSelection()
     @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
+    @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
+    @UIState private var located: UUID?
+    @UIState private var highlight: Highlight?
     @UIState private var picking = false
     @UIState private var clock = Date.now
     @UIState private var display: Display?
@@ -158,6 +206,11 @@ struct GanttView: View {
                         GanttHeader(period: listing.period)
                         Divider()
                         GanttTable(listing: listing, colorByProject: colorByProject,
+                                   showOrigins: showOrigins,
+                                   highlightedRow: highlight?.listing == listing.id ? highlight?.row : nil,
+                                   createProject: create == nil ? nil : { project in
+                                       startCreation(in: listing, projects: [project])
+                                   },
                                    toggleProject: foldProject, toggleParent: foldTask) { item in
                             guard request == display.request, store.generation == input.version else { return }
                             edit(item)
@@ -175,6 +228,14 @@ struct GanttView: View {
             GanttLegend(colorByProject: $colorByProject, zoom: zoom)
         }
         .task(id: input) { await load(input) }
+        .task(id: Reveal(task: createdID, listing: page?.id)) {
+            if let createdID, createdID != located, let page { await reveal(createdID, in: page) }
+        }
+        .task(id: highlight) {
+            guard let highlight else { return }
+            do { try await Task.sleep(for: PlanCreationUI.highlightDuration) } catch { return }
+            if self.highlight == highlight { self.highlight = nil }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)) { _ in
             clock = .now
         }
@@ -252,8 +313,50 @@ struct GanttView: View {
             .padding(UI.textGap)
             .background(Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius + UI.textGap))
             .accessibilityElement(children: .contain).accessibilityLabel(UI.controls)
+            if create != nil {
+                Button {
+                    if let listing { startCreation(in: listing, projects: selection.projects) }
+                } label: {
+                    Label(UI.create, systemImage: UI.createIcon)
+                }
+                .themedPrimary().fixedSize().disabled(listing == nil)
+            }
         }
         .font(.callout).padding(.horizontal, PlannerLayout.margin).frame(height: UI.strip)
+    }
+
+    private func startCreation(in listing: GanttListing, projects: Set<String>) {
+        guard let create, display?.listing.id == listing.id, display?.request == request else { return }
+        PlanArchivePolicy.log.debug("Gantt creation requested, projects=\(projects.count)")
+        create(listing.period.focus, projects)
+    }
+
+    private func reveal(_ id: UUID, in listing: GanttListing) async {
+        guard let display, display.listing.id == listing.id, display.request == request else { return }
+        let projection = display.snapshot.projection, selected = display.request.selection
+        let worker = Task.detached(priority: .userInitiated) {
+            try listing.locate(id, in: projection, selection: selected)
+        }
+        do {
+            let location = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                 onCancel: { worker.cancel() })
+            guard !Task.isCancelled, self.display?.listing.id == listing.id,
+                  request == display.request, createdID == id else { return }
+            switch location {
+            case .expand(let next):
+                selection = next
+                return // Recompute the row index in the expanded listing.
+            case .visible(let row):
+                highlight = Highlight(listing: listing.id, row: row)
+            case .outside:
+                highlight = nil
+            }
+            located = id
+            PlanArchivePolicy.log.debug("Gantt creation visible=\(location != .outside)")
+            creationVisibility?(id, location != .outside)
+        } catch is CancellationError {} catch {
+            PlanArchivePolicy.log.error("Failed to locate saved Gantt row")
+        }
     }
 
     private func foldProject(_ id: String) {

@@ -109,9 +109,13 @@ struct PlanFilter: Hashable, Sendable {
                 return
             }
         }
+        focusSchedule(day, inherited: item.planned == nil)
+    }
+
+    mutating func focusSchedule(_ day: Date?, inherited: Bool) {
         guard let day else { scope = .unscheduled; return }
         focus = day
-        if scope == .unscheduled || scope == .review || (scope == .month && item.planned == nil) { scope = .week }
+        if scope == .unscheduled || scope == .review || (scope == .month && inherited) { scope = .week }
     }
 
     var unit: Calendar.Component {
@@ -222,6 +226,28 @@ struct PlanProjection: Sendable {
     let rows: [PlanItem]
     let customer: OmniCustomerScope?
     let customerLabel: String?
+
+    /// The Gantt chart and the calendar's post-save reveal must respect the
+    /// same collapsed tag branches and unassigned buckets.
+    static func matchesGroup(_ item: PlanItem, preferences: PlanPreferences, selected: Set<String>,
+                             tagParents: [String: String]) -> Bool {
+        if selected.isEmpty { return true }
+        switch preferences.group {
+        case .project:
+            return selected.contains(item.project?.id ?? unassigned)
+        case .library:
+            return selected.contains(item.key?.library.uuidString ?? unassigned)
+        case .tag:
+            if item.tags.isEmpty { return selected.contains(unassigned) }
+            return item.tags.contains { tag in
+                guard !preferences.hidden.contains(tag.id) else { return false }
+                if let parent = tagParents[tag.id], preferences.collapsed.contains(parent) {
+                    return selected.contains(parent)
+                }
+                return selected.contains(tag.id)
+            }
+        }
+    }
 
     static func make(items snapshot: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,

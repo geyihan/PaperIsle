@@ -64,6 +64,47 @@ struct GanttListingTests {
         #expect(try listing(Set(source.projects.map(\.id))).lines.count == 4)
     }
 
+    @Test("新建子任务只展开所属项目和祖先，保留其他折叠与项目选择")
+    func revealChild() throws {
+        let ids = ["parent", "middle", "child", "other", "sibling"]
+        let items = ids.map { PlanItem(title: $0, origin: .omniFocus, planned: day, remoteID: $0) }
+        let catalog = OmniCatalog(folders: [], projects: [], taskIDs: ids,
+                                  parents: ["middle": "parent", "child": "middle", "sibling": "other"],
+                                  tags: [], plannedDates: [:], displayOnly: [])
+        let local = PlanItem(title: "本地", planned: day)
+        let source = try projection(items + [local], catalog: catalog)
+        let inbox = GanttProjection.unassignedKey(for: .omniFocus)
+        let unassigned = GanttProjection.unassignedKey(for: .local)
+        #expect(inbox != unassigned)
+        #expect(unassigned == GanttProjection.unassignedKey(for: .markdown))
+        let selection = GanttSelection(projects: [inbox], folded: [inbox, unassigned],
+                                       collapsed: [items[0].id, items[1].id, items[3].id])
+        let listing = try GanttListing(period: period, projection: source, selection: selection)
+        #expect(try listing.locate(local.id, in: source, selection: selection) == .outside)
+        let expanded = GanttSelection(projects: [inbox], folded: [unassigned], collapsed: [items[3].id])
+        #expect(try listing.locate(items[2].id, in: source, selection: selection) == .expand(expanded))
+        let visible = try GanttListing(period: period, projection: source, selection: expanded)
+        #expect(try visible.locate(items[2].id, in: source, selection: expanded) == .visible(3))
+    }
+
+    @Test("新建任务定位不绕过当前时段、来源和项目筛选")
+    func revealFiltered() throws {
+        let selected = try PlanFacet.local("活动"), hidden = try PlanFacet.local("印刷")
+        let current = PlanItem(title: "准备", planned: day, project: selected)
+        let outside = PlanItem(title: "下期", planned: period.interval.end, project: selected)
+        let other = PlanItem(title: "打样", planned: day, project: hidden)
+        let source = try projection([current, outside, other])
+        let selection = GanttSelection(projects: [selected.id], folded: [hidden.id])
+        let listing = try GanttListing(period: period, projection: source, selection: selection)
+        #expect(try listing.locate(outside.id, in: source, selection: selection) == .outside)
+        #expect(try listing.locate(other.id, in: source, selection: selection) == .outside)
+        let restricted = try GanttProjection.make(items: [current], catalog: nil, preferences: .init(),
+                                                  filter: .init(focus: day, source: .omniFocus),
+                                                  interval: period.interval, now: day)
+        let filtered = try GanttListing(period: period, projection: restricted, selection: selection)
+        #expect(try filtered.locate(current.id, in: restricted, selection: selection) == .outside)
+    }
+
     @Test("三种同日标记垂直分开，月刻度边缘不裁切")
     func collision() throws {
         let month = try GanttPeriod(focus: day, zoom: .month, now: day)

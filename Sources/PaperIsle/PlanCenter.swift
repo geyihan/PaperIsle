@@ -120,6 +120,7 @@ private struct PlanRequest: Equatable {
 }
 
 private enum PlanDialog: Identifiable {
+    case creation(PlanCreationRequest)
     case editor(PlanItem, PlanItem?)
     case omni(OmniEditDraft)
     case settings(PlanTagTree)
@@ -132,6 +133,7 @@ private enum PlanDialog: Identifiable {
 
     var id: String {
         switch self {
+        case .creation(let request): request.id.uuidString
         case .editor(let item, _): "plan-editor-" + item.id.uuidString
         case .omni(let draft): "omni-editor-" + (draft.id ?? draft.values.parentID ?? draft.version.uuidString)
         case .settings: "plan-settings"
@@ -162,6 +164,7 @@ struct PlanCenter: View {
     @UIState private var openedSeed = false
     @UIState private var problem: String?
     @UIState private var feedback: String?
+    @UIState private var associationFailed = false
     @UIState private var confirmSync = false
     @UIState private var confirmClear = false
     @ObservedObject private var sync: OmniRefreshController
@@ -177,6 +180,8 @@ struct PlanCenter: View {
     @UIState private var section: Section
     @UIState private var todayFilter = OmniTodayIndex.Filter()
     @UIState private var todayScope = OmniTodayScope.all
+    @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
+    @UIState private var createdID: UUID?
     @UIState private var createdToday: UUID?
     @UIState private var revealTask: UUID?
     @UIState private var projectEntry: String?
@@ -229,6 +234,40 @@ struct PlanCenter: View {
         return dialog != nil
     }
 
+    @ViewBuilder private var sectionContent: some View {
+        if let issue = store.issue {
+            VStack(spacing: Layout.gap) {
+                BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
+                Button("重新载入") { store.reload() }
+            }
+        } else if viewingGantt {
+            GanttView(store: store, filter: $filter, omniEnabled: model.omniEnabled, edit: edit,
+                      create: { day, projects in
+                          create(.init(version: store.generation, day: day, filter: filter, ganttProjects: projects))
+                      }, createdID: createdID, creationVisibility: creationVisibility)
+                .disabled(importing)
+        } else if viewingToday {
+            OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
+                          completion: completion,
+                          edit: edit, toggle: toggle, write: compose, locate: locate,
+                          read: { confirmSync = true }, open: openInOmni, reveal: reveal,
+                          createdOutside: { feedback = PlanCreationUI.outside })
+                .disabled(importing)
+        } else if viewingProjects {
+            OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
+                             reveal: $revealTask, completion: completion, toggleTask: toggle,
+                             initialFolderID: projectEntry, openFolder: openFolder,
+                             createdID: createdID, creationVisibility: creationVisibility)
+                .disabled(importing)
+        } else if let result, canShowSnapshot {
+            content(result).disabled(importing || rendered != request)
+        } else if let problem {
+            BlankState(symbol: "exclamationmark.circle", title: "无法显示计划", detail: problem)
+        } else {
+            ProgressView().controlSize(.small)
+        }
+    }
+
     var body: some View {
         VStack(spacing: .zero) {
             if viewingCalendar { header } else { projectHeader }
@@ -239,34 +278,7 @@ struct PlanCenter: View {
                                  open: { showProjects(activeCustomer.folderID) })
                     .disabled(importing || store.issue != nil)
             }
-            Group {
-                if let issue = store.issue {
-                    VStack(spacing: Layout.gap) {
-                        BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
-                        Button("重新载入") { store.reload() }
-                    }
-                } else if viewingGantt {
-                    GanttView(store: store, filter: $filter, omniEnabled: model.omniEnabled, edit: edit)
-                        .disabled(importing)
-                } else if viewingToday {
-                    OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
-                                  completion: completion,
-                                  edit: edit, toggle: toggle, write: compose, locate: locate,
-                                  read: { confirmSync = true }, open: openInOmni, reveal: reveal)
-                        .disabled(importing)
-                } else if viewingProjects {
-                    OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
-                                     reveal: $revealTask, completion: completion, toggleTask: toggle,
-                                     initialFolderID: projectEntry, openFolder: openFolder)
-                        .disabled(importing)
-                } else if let result, canShowSnapshot {
-                    content(result).disabled(importing || rendered != request)
-                } else if let problem {
-                    BlankState(symbol: "exclamationmark.circle", title: "无法显示计划", detail: problem)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
-            }
+            sectionContent
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(plain ? Ink.sheet : Ink.paper)
             footer
@@ -285,7 +297,13 @@ struct PlanCenter: View {
         .onChange(of: sync.reading) { _, state in
             if state != nil { clearFeedback() }
         }
+        .task(id: createdID) {
+            guard let id = createdID, viewingCalendar else { return }
+            do { try await Task.sleep(for: PlanCreationUI.highlightDuration) } catch { return }
+            if createdID == id { createdID = nil }
+        }
         .onChange(of: section) { _, current in
+            createdID = nil
             if current != .today { createdToday = nil }
         }
         .onChange(of: model.omniEnabled) { _, enabled in
@@ -313,6 +331,9 @@ struct PlanCenter: View {
         }
         .sheet(item: $dialog, onDismiss: openReportDraft) { active in
             sheet(active).paperTint()
+        }
+        .alert(PlanCreationUI.partial, isPresented: $associationFailed) {
+            Button(PlanCreationUI.close, role: .cancel) {}
         }
         .alert("从 OmniFocus 读取计划", isPresented: $confirmSync) {
             Button(Layout.cancel, role: .cancel) {}
@@ -342,15 +363,18 @@ struct PlanCenter: View {
 
     @ViewBuilder private func sheet(_ active: PlanDialog) -> some View {
         switch active {
+        case .creation(let input):
+            PlanCreationView(model: model, request: input, finish: finishCreation)
         case let .editor(item, old):
             PlanEditor(model: model, item: item, original: old, write: compose, navigate: edit) { saved in
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
+                if old == nil { finishCreation(saved, nil); return }
                 if viewingCalendar, filter.customer != nil, saved.origin != .omniFocus {
                     feedback = CustomerUI.localSaved
                     return
                 }
-                if viewingCalendar && (old == nil || old?.planned != saved.planned) {
+                if viewingCalendar && old?.planned != saved.planned {
                     filter.revealSchedule(of: saved, catalog: model.omniEnabled ? store.catalog : nil, items: store.items)
                 }
                 if saved.origin == .omniFocus, old?.key != saved.key {
@@ -364,23 +388,15 @@ struct PlanCenter: View {
                 dialog = nil
                 switch outcome {
                 case .saved(let item):
-                    if viewingProjects {
-                        if draft.id == nil || draft.before?.projectID != item.project?.id ||
-                            draft.before?.parentID != item.remoteID.flatMap({ store.catalog?.parents[$0] }) {
-                            revealTask = item.id
-                        }
-                    } else if viewingToday {
-                        if draft.id == nil {
-                            todayScope = .all
-                            todayFilter.query = ""
-                            createdToday = item.id
-                        }
-                    } else if viewingCalendar && (draft.id == nil || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] }) ||
-                                draft.before?.parentID != item.remoteID.flatMap({ store.catalog?.parents[$0] })) {
+                    if draft.id == nil { finishCreation(item, nil); return }
+                    let moved = draft.before?.parentID != item.remoteID.flatMap { store.catalog?.parents[$0] }
+                    if viewingProjects && (draft.before?.projectID != item.project?.id || moved) {
+                        revealTask = item.id
+                    } else if viewingCalendar && (moved || draft.before?.planned != item.remoteID.flatMap({ store.catalog?.plannedDates?[$0] })) {
                         filter.source = nil
                         filter.revealSchedule(of: item, catalog: store.catalog, items: store.items)
                     }
-                    feedback = "已写入 OmniFocus 并核对最新任务。"
+                    feedback = PlanCreationUI.synced
                 case .needsRefresh(let message):
                     problem = message
                 }
@@ -440,8 +456,8 @@ struct PlanCenter: View {
                 Button(action: createOmniTask) {
                     Label(OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
                 }
-                .disabled(importing || store.issue != nil || needsProject)
-                .help(needsProject ? CustomerUI.pickProject : OmniTodayUI.createHint)
+                .disabled(importing || store.issue != nil)
+                .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
                 .themedPrimary()
             }
             if plain { closeButton.paperAction(primary: false) } else { closeButton }
@@ -512,9 +528,9 @@ struct PlanCenter: View {
         }
         .onChange(of: filter.scope) { _, _ in
             filter.reviewDay = false
-            clearFeedback()
+            if createdID == nil { clearFeedback() }
         }
-        .onChange(of: filter.focus) { _, _ in clearFeedback() }
+        .onChange(of: filter.focus) { _, _ in if createdID == nil { clearFeedback() } }
     }
 
     private var period: some View {
@@ -537,7 +553,7 @@ struct PlanCenter: View {
 
     private var createButton: some View {
         Button { add(filter.scope == .unscheduled ? nil : filter.focus) } label: {
-            Label(filter.customer == nil ? "新建" : CustomerUI.localNew, systemImage: "plus")
+            Label(PlanCreationUI.add, systemImage: OmniTodayUI.add)
         }.disabled(importing || store.issue != nil)
     }
 
@@ -554,7 +570,7 @@ struct PlanCenter: View {
             TimelineView(.everyMinute) { time in
                 PlanCalendarView(scope: filter.scope, days: page.days, focus: filter.focus, today: time.date,
                                  group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
-                                 omniEnabled: model.omniEnabled, completion: completion)
+                                 omniEnabled: model.omniEnabled, completion: completion, createdID: createdID)
             }
         }
         .padding(.horizontal, Layout.margin).padding(.top, plain ? MistLayout.verticalInset : Layout.gap)
@@ -825,6 +841,9 @@ struct PlanCenter: View {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                if viewingGantt || (viewingCalendar && filter.scope != .review) {
+                    Toggle(PlanCreationUI.showOrigins, isOn: $showOrigins)
+                }
                 if viewingCalendar && filter.scope != .review {
                     Toggle(Layout.showCancelled, isOn: cancellationVisibility)
                         .help(Layout.cancellationHelp).disabled(store.issue != nil)
@@ -834,8 +853,8 @@ struct PlanCenter: View {
                     Button(OmniSyncUI.title) { dialog = .syncDetails(showMissing: false) }
                     if !viewingProjects && !viewingGantt {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
-                            .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true || needsProject)
-                            .help(needsProject ? CustomerUI.pickProject : OmniTodayUI.createHint)
+                            .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
+                            .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
                     }
                 }
                 Button(OmniSyncUI.reload) { clearFeedback(); store.reload() }
@@ -909,30 +928,81 @@ struct PlanCenter: View {
 
     private func showDay(_ date: Date) { filter.selectDay(date) }
 
-    private func add(_ date: Date?) {
+    private func create(_ request: PlanCreationRequest) {
         clearFeedback()
-        dialog = .editor(PlanItem(title: "", planned: date), nil)
+        guard !importing, !writes.busy else { problem = OmniWritePolicy.busy.message; return }
+        createdID = nil
+        dialog = .creation(request)
     }
 
-    private var needsProject: Bool {
-        if let activeCustomer { return activeCustomer.projectID == nil }
-        return false
+    private func add(_ date: Date?) {
+        create(.init(version: store.generation, day: date, filter: filter))
     }
 
     private func createOmniTask() {
-        if let activeCustomer {
-            guard let projectID = activeCustomer.projectID else { problem = CustomerUI.pickProject; return }
-            guard (try? store.catalog?.contains(activeCustomer)) == true else {
-                problem = OmniFolderIndex.unavailable.message
-                return
-            }
-            compose(viewingToday ? todayFilter.newTask(at: .now) : .create(project: projectID))
+        if viewingToday {
+            compose(todayFilter.newTask(at: .now))
         } else {
-            compose(viewingToday ? todayFilter.newTask(at: .now) : .create(project: nil))
+            create(.init(version: store.generation, day: filter.scope == .unscheduled ? nil : filter.focus,
+                         filter: filter, preferOmni: true))
+        }
+    }
+
+    private func creationVisibility(_ id: UUID, _ visible: Bool) {
+        guard createdID == id else { return }
+        if !visible { feedback = PlanCreationUI.outside }
+        createdID = nil
+    }
+
+    private func finishCreation(_ item: PlanItem?, _ issue: String?) {
+        dialog = nil
+        problem = issue
+        guard let item else { return }
+        associationFailed = issue != nil
+        let remote = item.origin == .omniFocus
+        feedback = remote ? PlanCreationUI.synced : PlanCreationUI.saved
+        PlanWorkflow.log.info("Created task, external=\(remote), linked=\(item.key != nil)")
+        if viewingProjects || viewingToday {
+            guard remote else { feedback = PlanCreationUI.localOnly; return }
+            if viewingToday { createdToday = item.id }
+            else { createdID = item.id }
+        } else if viewingGantt {
+            createdID = item.id
+        } else {
+            do {
+                if try filter.revealCreated(item, catalog: model.omniEnabled ? store.catalog : nil,
+                                            items: store.items, preferences: store.preferences) {
+                    createdID = item.id
+                } else {
+                    feedback = !remote && filter.customer != nil ? PlanCreationUI.localOnly : PlanCreationUI.outside
+                }
+            } catch {
+                PlanWorkflow.log.error("Saved task could not be located in the calendar")
+                feedback = PlanCreationUI.unlocated
+            }
         }
     }
 
     private func compose(_ target: OmniEditTarget) {
+        switch target {
+        case .create(let project):
+            create(.init(version: store.generation, day: nil, projectID: project, preferOmni: true))
+            return
+        case let .scheduled(project, tag, date, folder, required, ids):
+            guard ids?.isEmpty != true, !required || folder != nil || ids != nil || project != nil else {
+                problem = OmniWritePolicy.missingProject.message
+                return
+            }
+            let scope = folder.map { OmniCustomerScope(folderID: $0, projectID: project, tagID: tag) }
+            create(.init(version: store.generation, day: date, filter: PlanFilter(customer: scope),
+                         ganttProjects: ids ?? [], projectID: project, tagID: tag, preferOmni: true))
+            return
+        case let .today(project, tag, date):
+            create(.init(version: store.generation, day: date, filter: PlanFilter(customer: activeCustomer),
+                         projectID: project, tagID: tag, preferOmni: true))
+            return
+        case .child, .edit: break
+        }
         perform {
             guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
             guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
@@ -1036,7 +1106,9 @@ struct PlanCenter: View {
                     else { problem = TaskLinkArchivePolicy.stale.message; return }
                     edit(task)
                 } else if let existing = PlanWorkflow.existing(seed, items: items) { edit(existing) }
-                else { dialog = .editor(seed, nil) }
+                else if seed.origin == .local {
+                    create(.init(version: store.generation, day: seed.planned, filter: filter, seed: seed))
+                } else { dialog = .editor(seed, nil) }
             }
         } catch is CancellationError {} catch {
             guard request == input else { return }

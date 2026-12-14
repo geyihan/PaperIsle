@@ -158,15 +158,19 @@ final class TaskLinkStore: ObservableObject {
     private func insert(_ link: TaskLink, operation: Operation, verify: () throws -> Void = {}) throws {
         guard issue == nil else { throw Settings.unavailable }
         try link.validate()
-        guard items.count < Settings.maxItems else { throw Settings.full }
         guard !items.contains(where: { $0.id == link.id }) else { throw Settings.stale }
-        let siblings = items.filter { $0.key == link.key }
-        let name = Organization.key(link.title)
+        try checkCapacity(for: link.key, title: link.title)
+        try publish([link] + items, operation: operation, verify: verify)
+    }
+
+    func checkCapacity(for key: EntryKey, title: String) throws {
+        guard items.count < Settings.maxItems else { throw Settings.full }
+        let siblings = items.filter { $0.key == key }
+        let name = Organization.key(title)
         guard !siblings.contains(where: { $0.remoteID == nil && Organization.key($0.title) == name }) else {
             throw Settings.pending
         }
         guard siblings.count < TaskLinkPolicy.maxPerDocument else { throw Settings.documentFull }
-        try publish([link] + items, operation: operation, verify: verify)
     }
 
     func bind(id: UUID, remoteID: String, status: TaskLinkStatus = .open) throws {

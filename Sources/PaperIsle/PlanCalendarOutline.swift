@@ -68,4 +68,42 @@ struct PlanCalendarOutline: Sendable {
             return true
         }
     }
+
+    /// Return only the newly created task and its displayed ancestors.
+    /// The outline is already ordered by depth and excludes hidden tasks.
+    func path(to id: UUID) -> Set<UUID> {
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return [] }
+        var path: Set<UUID> = [id]
+        var depth = rows[index].depth
+        for row in rows[..<index].reversed() {
+            if depth == .zero { break }
+            if row.depth < depth {
+                path.insert(row.id)
+                depth = row.depth
+            }
+        }
+        return path
+    }
+
+    /// Retain the preview limit and original ordering even if a newly saved
+    /// item is beyond the first page. Reserve seats for its ancestor chain.
+    func weekPreview(_ visible: [Row], revealing id: UUID?) -> ArraySlice<Row> {
+        let limit = PlanCalendarLayout.weekPreview
+        let prefix = visible.prefix(limit)
+        guard visible.count > limit, let id, !prefix.contains(where: { $0.id == id }),
+              visible.dropFirst(limit).contains(where: { $0.id == id }) else { return prefix }
+        let branch = path(to: id)
+        var remaining = limit - branch.count
+        var result = [Row]()
+        for row in visible {
+            if branch.contains(row.id) {
+                result.append(row)
+            } else if remaining > .zero {
+                result.append(row)
+                remaining -= 1
+            }
+            if result.count == limit { break }
+        }
+        return result[...]
+    }
 }

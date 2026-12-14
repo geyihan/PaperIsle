@@ -17,6 +17,7 @@ private enum OmniEditorUI {
     static let preserve = "保留 OmniFocus 中的原重复规则。"
     static let anchor = "重复基准", line = "\n", separator = " · "
     static let task = "任务名称", project = "项目", parent = "父任务", tags = "标签"
+    static let planned = "计划时间"
     static let status = "状态", done = "已完成"
     static let none = "不设置", root = "无父任务", select = "选择父任务", query = "在当前项目或收件箱内搜索"
     static let empty = "当前范围没有可选的父任务"
@@ -36,6 +37,9 @@ struct OmniTaskEditor: View {
     let finish: (OmniWriteback.Outcome) -> Void
     private let writer: OmniTaskWriter
     private let reader: OmniPlanReader
+    private let creationHeader: ((OmniEditDraft) -> AnyView)?
+    private let creationSource: AnyView?
+    private let creationCheck: ((OmniTaskValues) throws -> Void)?
     @Environment(\.dismiss) private var dismiss
     @UIState private var form: OmniEditDraft
     @UIState private var choosing = false
@@ -45,12 +49,17 @@ struct OmniTaskEditor: View {
     @UIState private var unconfirmed: String?
 
     init(model: Workspace, draft: OmniEditDraft, writer: OmniTaskWriter = OmniTaskWriter(),
-         reader: OmniPlanReader = OmniPlanReader(), finish: @escaping (OmniWriteback.Outcome) -> Void) {
+         reader: OmniPlanReader = OmniPlanReader(), creationHeader: ((OmniEditDraft) -> AnyView)? = nil,
+         creationSource: AnyView? = nil, creationCheck: ((OmniTaskValues) throws -> Void)? = nil,
+         finish: @escaping (OmniWriteback.Outcome) -> Void) {
         self.model = model
         self.sync = model.omniRefresh
         self.finish = finish
         self.writer = writer
         self.reader = reader
+        self.creationHeader = creationHeader
+        self.creationSource = creationSource
+        self.creationCheck = creationCheck
         _form = State(initialValue: draft)
     }
 
@@ -76,6 +85,15 @@ struct OmniTaskEditor: View {
 
     private var confirmation: String {
         var lines = [form.values.title]
+        if form.id == nil {
+            let destination = OmniFacetList.projectLabel(form.values.projectID, in: form.projects, required: form.requiresProject,
+                                                         labels: form.projectLabels)
+            let planned = form.values.planned.map { PlanReport.Format.date($0, time: true) }
+                ?? form.inheritedSchedule?.fullLabel ?? PlanScope.unscheduled.rawValue
+            lines.append(UI.project + UI.separator + destination)
+            if let parent = form.parentTitle { lines.append(UI.parent + UI.separator + parent) }
+            lines.append(UI.planned + UI.separator + planned)
+        }
         if let rule = form.values.recurrence {
             lines.append(rule.summary)
             let date = rule.anchor == .planned ? form.values.planned : form.values.due
@@ -91,29 +109,41 @@ struct OmniTaskEditor: View {
 
     private var canSend: Bool {
         !sync.requiresRefresh && !form.isHistorical && !saving && unconfirmed == nil &&
-            form.changed && !form.values.title.clean.isEmpty
+            !form.needsProjectSelection && form.changed && !form.values.title.clean.isEmpty
     }
 
     var body: some View {
         VStack(spacing: .zero) {
-            HStack {
-                Text(title).font(.title3.weight(.semibold))
-                Spacer()
-                Text(PlanOrigin.omniFocus.label).font(.callout).foregroundStyle(Ink.secondary)
+            if let creationHeader {
+                creationHeader(form).disabled(saving || unconfirmed != nil || confirming)
+            } else {
+                HStack {
+                    Text(title).font(.title3.weight(.semibold))
+                    Spacer()
+                    Text(PlanOrigin.omniFocus.label).font(.callout).foregroundStyle(Ink.secondary)
+                }
+                .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
             }
-            .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: Layout.gap) {
-                    TextField(UI.task, text: $form.values.title)
-                        .textFieldStyle(.plain).font(.title3.weight(.medium))
-                        .frame(height: UI.titleHeight)
+                VStack(alignment: .leading, spacing: creationHeader == nil ? Layout.gap : MistLayout.interval) {
+                    if let creationSource {
+                        field(UI.task) {
+                            TextField(UI.task, text: $form.values.title).textFieldStyle(.roundedBorder)
+                        }
+                        creationSource
+                    } else {
+                        TextField(UI.task, text: $form.values.title)
+                            .textFieldStyle(.plain).font(.title3.weight(.medium))
+                            .frame(height: UI.titleHeight)
+                    }
                     Divider()
                     field(UI.project) {
                         OmniFacetPicker(options: form.projects, selected: project, kind: .project,
-                                        limit: TaskFacetSelection.projectLimit)
+                                        limit: TaskFacetSelection.projectLimit, requireProject: form.requiresProject,
+                                        projectLabels: form.projectLabels)
                     }.disabled(form.hasChildren)
-                    field(UI.parent) { parentPicker }.disabled(form.hasChildren)
+                    field(UI.parent) { parentPicker }.disabled(form.hasChildren || form.needsProjectSelection)
                     field(UI.tags) {
                         OmniFacetPicker(options: form.tags, selected: $form.values.tagIDs,
                                         kind: .tag, limit: PlanPolicy.maxTags)
@@ -157,7 +187,8 @@ struct OmniTaskEditor: View {
     private var footer: some View {
         HStack(spacing: MistLayout.interval) {
             if saving { ProgressView().controlSize(.small) }
-            let notice = sync.requiresRefresh ? OmniWritePolicy.pending.message : nil
+            let notice = sync.requiresRefresh ? OmniWritePolicy.pending.message :
+                (form.needsProjectSelection ? OmniWritePolicy.missingProject.message : nil)
             let status = unconfirmed ?? problem ?? notice ?? (saving ? UI.saving : UI.hint)
             Text(status).font(.callout).lineLimit(UI.lines).help(status)
                 .foregroundStyle(unconfirmed == nil && problem == nil ? Ink.secondary : .red)
@@ -238,6 +269,7 @@ struct OmniTaskEditor: View {
         Task { @MainActor in
             defer { saving = false }
             do {
+                try creationCheck?(form.values)
                 let result = try await model.omniWrites.apply(form, store: model.plans, sync: sync,
                     preferences: { model.extensions }, writer: writer, reader: reader) {
                     model.taskLinks.reload()

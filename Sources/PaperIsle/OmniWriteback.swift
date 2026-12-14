@@ -6,15 +6,46 @@ import OSLog
 enum OmniEditTarget: Identifiable {
     case create(project: String?)
     case today(project: String?, tag: String?, planned: Date)
+    case scheduled(project: String?, tag: String?, planned: Date?, folderID: String?,
+                   requireProject: Bool, projectIDs: Set<String>? = nil)
     case child(PlanItem)
     case edit(PlanItem)
 
     var id: String {
         switch self {
-        case .create, .today: "omni-new"
+        case .create, .today, .scheduled: "omni-new"
         case .child(let item): "omni-child-" + item.id.uuidString
         case .edit(let item): "omni-edit-" + item.id.uuidString
         }
+    }
+
+    /// Keep the destination constraint on the draft, independent of picker
+    /// state. A stale folder or partial selection must never expand to all.
+    fileprivate func projectChoices(_ catalog: OmniCatalog) throws -> (projects: [PlanFacet], required: Bool) {
+        guard case let .scheduled(_, _, _, folderID, required, selected) = self else {
+            return (try catalog.projectFacets(), false)
+        }
+        if let selected {
+            guard !selected.isEmpty, selected.count <= OmniCatalog.maxProjects,
+                  selected.allSatisfy(TaskLinkPolicy.validID) else { throw OmniWritePolicy.invalidChoice }
+        }
+        var projects: [PlanFacet]
+        if let folderID {
+            guard TaskLinkPolicy.validID(folderID) else { throw OmniFolderIndex.unavailable }
+            let index = try OmniFolderIndex(catalog: catalog)
+            guard let members = try index.projectIDs(in: folderID) else { throw OmniFolderIndex.unavailable }
+            projects = index.projects.filter { members.contains($0.id) }
+        } else {
+            projects = try catalog.projectFacets()
+        }
+        if let selected {
+            projects = projects.filter { selected.contains($0.id) }
+            guard projects.count == selected.count else { throw OmniWritePolicy.invalidChoice }
+        }
+        let mustChoose = required || folderID != nil || selected != nil
+        guard !mustChoose || !projects.isEmpty else { throw OmniWritePolicy.emptyScope }
+        OmniWritePolicy.log.debug("Scheduled task draft, projects=\(projects.count), required=\(mustChoose)")
+        return (projects, mustChoose)
     }
 }
 
@@ -37,6 +68,8 @@ enum OmniWritePolicy {
     static let nestedRule = Problem("上级任务已经重复。请将这项任务放到不重复的父任务下，或直接使用上级的重复规则。")
     static let repeatingChild = Problem("下级任务已有独立重复规则，不能再设置上级重复。")
     static let invalidChoice = Problem("所选项目或标签已变化，请刷新后重试。")
+    static let emptyScope = Problem("当前范围内没有可选的 OmniFocus 项目。")
+    static let missingProject = Problem("请选择当前范围内的项目。")
     static let noChange = Problem("没有需要同步的更改。")
     static let busy = Problem("已有一条任务正在写回。")
     static let reconcile = "OmniFocus 已返回成功，但本机未能核对新状态。请刷新并检查原任务，勿重复提交。"
@@ -54,6 +87,8 @@ struct OmniEditDraft {
     let before: OmniTaskValues?
     var values: OmniTaskValues
     let projects: [PlanFacet]
+    let requiresProject: Bool
+    let projectLabels: [String: String]
     let tags: [PlanFacet]
     let hasChildren: Bool
     let hasRepeatingDescendant: Bool
@@ -72,7 +107,20 @@ struct OmniEditDraft {
         self.catalog = catalog
         self.version = version
         self.tags = tags
-        self.projects = try catalog.projectFacets()
+        let choices = try target.projectChoices(catalog)
+        self.projects = choices.projects
+        self.requiresProject = choices.required
+        // An ID may share its full path with a project outside this sheet.
+        // Disambiguate against the directory before narrowing the picker.
+        if choices.projects.count < catalog.projects.count {
+            let directory = try OmniFacetList(catalog.projectFacets())
+            let eligible = Set(choices.projects.map(\.id))
+            projectLabels = Dictionary(uniqueKeysWithValues: directory.entries.compactMap {
+                eligible.contains($0.id) ? ($0.id, $0.label) : nil
+            })
+        } else {
+            projectLabels = [:]
+        }
         var tasks = [String: PlanItem]()
         for item in items where item.origin == .omniFocus && !item.missing {
             guard let remote = item.remoteID, tasks.updateValue(item, forKey: remote) == nil else {
@@ -86,20 +134,16 @@ struct OmniEditDraft {
         var existing: String?
         var overridden = false
         switch target {
-        case .create(let project), .today(let project, _, _):
-            if let project, !projects.contains(where: { $0.id == project }) { throw Rule.invalidChoice }
+        case .create(let project):
             values.projectID = project
-            if case let .today(_, tag, planned) = target {
-                try PlanPolicy.validateDate(planned)
-                if let tag {
-                    guard tags.contains(where: { $0.id == tag }) else { throw Rule.invalidChoice }
-                    values.tagIDs = [tag]
-                }
-                guard let minute = PlanPolicy.calendar.dateInterval(of: .minute, for: planned) else {
-                    throw PlanPolicy.invalid
-                }
-                values.planned = minute.start
-            }
+        case .today(let project, let tag, let date):
+            values.projectID = project
+            values.tagIDs = tag.map { [$0] } ?? []
+            values.planned = date
+        case .scheduled(let project, let tag, let date, _, _, _):
+            values.projectID = project
+            values.tagIDs = tag.map { [$0] } ?? []
+            values.planned = date
         case .child(let parent):
             guard let remote = parent.remoteID, tasks[remote] == parent,
                   !access.isHistorical(remote),
@@ -115,6 +159,25 @@ struct OmniEditDraft {
                                     tagIDs: item.tags.map(\.id), planned: catalog.plannedDates?[remote],
                                     due: item.due, completed: item.status == .done,
                                     recurrence: catalog.completionStates?[remote]?.recurrence)
+        }
+        if existing == nil {
+            if let project = values.projectID {
+                guard TaskLinkPolicy.validID(project), projects.contains(where: { $0.id == project }) else {
+                    throw Rule.invalidChoice
+                }
+            }
+            if let tag = values.tagIDs.first {
+                guard TaskLinkPolicy.validID(tag), tags.contains(where: { $0.id == tag }) else {
+                    throw Rule.invalidChoice
+                }
+            }
+            if let planned = values.planned {
+                try PlanPolicy.validateDate(planned)
+                guard let minute = PlanPolicy.calendar.dateInterval(of: .minute, for: planned) else {
+                    throw PlanPolicy.invalid
+                }
+                values.planned = minute.start
+            }
         }
         self.id = existing
         isRepeating = existing.map(access.belongsToSeries) ?? false
@@ -149,6 +212,7 @@ struct OmniEditDraft {
     }
 
     var parentTitle: String? { values.parentID.flatMap { tasks[$0]?.title } }
+    var needsProjectSelection: Bool { requiresProject && values.projectID == nil }
 
     // Follow the current selection, even when the user moves a child. Keep the
     // preview out of both the optimistic conflict check and the write payload.
@@ -191,6 +255,8 @@ struct OmniEditDraft {
 
     func parentOptions(query: String) throws -> [PlanItem] {
         try PlanPolicy.checkInput(query, "父任务搜索词", limit: PlannerLayout.filterLimit)
+        guard !needsProjectSelection else { return [] }
+        if let project = values.projectID, !projects.contains(where: { $0.id == project }) { throw Rule.invalidChoice }
         let term = query.clean
         return catalog.taskIDs.compactMap { id in
             guard parentIDs.contains(id), let task = tasks[id], task.project?.id == values.projectID,
@@ -201,6 +267,7 @@ struct OmniEditDraft {
 
     func change(direct: Bool = false) throws -> OmniTaskChange {
         guard !isHistorical else { throw OmniCompletionAccess.history }
+        guard !needsProjectSelection else { throw Rule.missingProject }
         guard changed else { throw Rule.noChange }
         if recurrenceChanged {
             guard canEditRecurrence else { throw Rule.unsupportedRule }

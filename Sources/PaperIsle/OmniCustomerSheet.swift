@@ -15,8 +15,8 @@ enum CustomerUI {
     static let reset = "清除文件夹筛选", apply = "应用筛选"
     static let workspace = "客户工作视图", fullFolder = "查看整个文件夹的任务、进度和关联文档"
     static let todayHint = "含子文件夹 · 截止优先 · 按任务去重"
-    static let pickProject = "先在文件夹内选择具体项目，再新建 OmniFocus 任务。"
-    static let localNew = "本机新建", localSaved = "已保存到本机。清除文件夹筛选后可查看本机计划。"
+    static let pickProject = PlanCreationUI.chooseWithin
+    static let localSaved = "已保存到本机。清除文件夹筛选后可查看本机计划。"
     static let active = "文件夹筛选", loading = "正在核对文件夹…"
     static let folder = "文件夹", all = "全部项目", tags = "全部标签"
     static let width: CGFloat = 712, height: CGFloat = 430, sidebar: CGFloat = 214

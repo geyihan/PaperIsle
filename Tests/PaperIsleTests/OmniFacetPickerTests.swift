@@ -8,17 +8,73 @@ struct OmniFacetPickerTests {
         static let project = "proj-a", otherProject = "proj-b", title = "核对交接"
         static let tag = PlanFacet(id: "tag-a", path: ["远程", "跟进"])
         static let otherTag = PlanFacet(id: "tag-b", path: ["现场", "跟进"])
+        static let customer = "customer", empty = "empty", missing = "missing"
         static let due = Date(timeIntervalSince1970: 1_900_000_000)
         static let selection = TaskFacetSelection(projectIDs: [project], tagIDs: [otherTag.id, tag.id])
         static let catalog = OmniCatalog(
-            folders: [.init(id: "a", name: "Team A", parentID: nil),
-                      .init(id: "b", name: "Team B", parentID: nil)],
+            folders: [.init(id: customer, name: "客户", parentID: nil),
+                      .init(id: "a", name: "Team A", parentID: customer),
+                      .init(id: "b", name: "Team B", parentID: nil),
+                      .init(id: empty, name: "未分配", parentID: nil)],
             projects: [.init(id: project, name: "交付", folderID: "a"),
                        .init(id: otherProject, name: "交付", folderID: "b")],
             taskIDs: [], parents: [:], tags: [.init(id: "online", path: ["远程"]), tag,
                                            .init(id: "onsite", path: ["现场"]), otherTag],
             plannedDates: [:], displayOnly: [])
         static let receipt = Data(#"{"id":"mock-task"}"#.utf8)
+        static func draft(project: String? = nil, tag: String? = nil, planned: Date? = nil,
+                          folder: String? = nil, required: Bool = false, ids: Set<String>? = nil) throws -> OmniEditDraft {
+            let target = OmniEditTarget.scheduled(project: project, tag: tag, planned: planned,
+                                                  folderID: folder, requireProject: required, projectIDs: ids)
+            return try OmniEditDraft(target: target, catalog: catalog, items: [], version: UUID())
+        }
+    }
+
+    @Test func scopedDraftUsesOnlyMatchingProjectIDsAndPreservesThePlannedMinute() throws {
+        let date = Sample.due.addingTimeInterval(0.75)
+        var draft = try Sample.draft(project: Sample.project, tag: Sample.tag.id, planned: date, folder: Sample.customer)
+        #expect(draft.projects.map(\.id) == [Sample.project])
+        #expect(draft.requiresProject && !draft.needsProjectSelection)
+        #expect(OmniFacetList.projectLabel(draft.values.projectID, in: draft.projects, required: true)
+                == draft.projects.first?.fullName)
+        draft.values.title = Sample.title
+        let payload = try draft.change().after
+        #expect(payload.projectID == Sample.project && payload.tagIDs == [Sample.tag.id])
+        #expect(payload.planned == PlanPolicy.calendar.dateInterval(of: .minute, for: date)?.start)
+        #expect(payload.parentID == nil && payload.due == nil)
+        draft.selectProject(nil)
+        #expect(draft.needsProjectSelection)
+        #expect(throws: Problem.self) { try draft.change() }
+        draft.selectProject(Sample.otherProject)
+        #expect(throws: Problem.self) { try draft.change() }
+    }
+
+    @Test func unresolvedProjectIsDistinctFromAnExplicitInboxAndCanRemainUnscheduled() throws {
+        var inbox = try Sample.draft()
+        inbox.values.title = Sample.title
+        let payload = try inbox.change().after
+        #expect(payload.planned == nil && payload.projectID == nil && payload.tagIDs.isEmpty)
+        let required = try Sample.draft(required: true)
+        #expect(required.needsProjectSelection)
+        #expect(OmniFacetList.projectLabel(nil, in: required.projects, required: true)
+                != OmniFacetList.projectLabel(nil, in: inbox.projects, required: false))
+        let multiple = try Sample.draft(ids: [Sample.project, Sample.otherProject])
+        #expect(multiple.needsProjectSelection && multiple.values.projectID == nil)
+    }
+
+    @Test func staleAndInvalidPrefillsCannotWidenTheProjectScope() throws {
+        #expect(throws: Problem.self) { try Sample.draft(project: Sample.otherProject, folder: Sample.customer) }
+        #expect(throws: Problem.self) { try Sample.draft(project: Sample.missing) }
+        #expect(throws: Problem.self) { try Sample.draft(tag: Sample.missing) }
+        #expect(throws: Problem.self) { try Sample.draft(folder: Sample.missing) }
+        #expect(throws: Problem.self) { try Sample.draft(folder: Sample.empty) }
+        #expect(throws: Problem.self) { try Sample.draft(planned: Date(timeIntervalSince1970: .infinity)) }
+        #expect(throws: Problem.self) { try Sample.draft(planned: PlanPolicy.latest.addingTimeInterval(1)) }
+        #expect(throws: Problem.self) { try Sample.draft(ids: []) }
+        #expect(throws: Problem.self) { try Sample.draft(ids: [Sample.project, Sample.missing]) }
+        #expect(throws: Problem.self) {
+            try Sample.draft(folder: Sample.customer, ids: [Sample.project, Sample.otherProject])
+        }
     }
 
     @Test func emptyProjectsAndUnusedTagsAreSearchableByPath() throws {

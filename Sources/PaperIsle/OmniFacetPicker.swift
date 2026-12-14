@@ -7,6 +7,7 @@ private enum OmniFacetUI {
     static let search = "搜索名称或上级路径", clear = "清除选择", clearSearch = "清除搜索"
     static let done = "完成", noMatch = "没有匹配项", noOptions = "目录中没有可选项"
     static let queryLabel = "目录搜索词", single = "选择一个项目，留空放入收件箱"
+    static let required = "选择项目（必选）", requiredHint = "仅显示当前范围内的项目"
     static let project = "list.bullet", tag = "tag", filter = "magnifyingglass", close = "xmark.circle.fill"
     static let indicator = "chevron.up.chevron.down", selected = "checkmark"
     static let separator = "、", samePath = " · "
@@ -25,6 +26,15 @@ struct OmniFacetList: Sendable {
         }
     }
     let entries: [Option]
+
+    static func projectLabel(_ selected: String?, in options: [PlanFacet], required: Bool,
+                             labels: [String: String] = [:]) -> String {
+        guard let selected else { return required ? OmniFacetUI.required : OmniFacetUI.inbox }
+        guard let project = options.first(where: { $0.id == selected }) else { return OmniFacetUI.stale }
+        if let label = labels[selected] { return label }
+        let duplicate = options.contains { $0.id != project.id && $0.fullName == project.fullName }
+        return Option(project, duplicate: duplicate).label
+    }
 
     init(_ options: [PlanFacet], labels: [String: String] = [:]) throws {
         guard options.count <= PlanPolicy.maxRemote else { throw PlanArchivePolicy.invalidSync }
@@ -57,16 +67,16 @@ struct OmniFacetPicker: View {
     @Binding var selected: [String]
     let kind: PlanGroup
     let limit: Int
+    var requireProject = false
+    var projectLabels: [String: String] = [:]
     @UIState private var presenting = false
 
     private var label: String {
-        if selected.isEmpty { return kind == .project ? UI.inbox : UI.noTags }
         if kind == .project {
-            guard selected.count == TaskFacetSelection.projectLimit,
-                  let project = options.first(where: { $0.id == selected.first }) else { return UI.stale }
-            let duplicate = options.contains { $0.id != project.id && $0.path == project.path }
-            return OmniFacetList.Option(project, duplicate: duplicate).label
+            guard selected.count <= TaskFacetSelection.projectLimit else { return UI.stale }
+            return OmniFacetList.projectLabel(selected.first, in: options, required: requireProject, labels: projectLabels)
         }
+        if selected.isEmpty { return UI.noTags }
         let wanted = Set(selected)
         let labels = options.compactMap { wanted.contains($0.id) ? $0.fullName : nil }
         guard labels.count == selected.count else { return UI.stale }
@@ -92,7 +102,7 @@ struct OmniFacetPicker: View {
         .disabled(kind == .library || limit <= .zero || limit > PlanPolicy.maxTags)
         .popover(isPresented: $presenting) {
             OmniFacetPopover(options: options, selected: $selected, single: kind == .project,
-                             limit: limit, close: { presenting = false })
+                             limit: limit, close: { presenting = false }, labels: projectLabels, requireProject: requireProject)
         }
     }
 }
@@ -114,6 +124,7 @@ struct OmniFacetPopover: View {
     let close: () -> Void
     var filters: FilterOptions? = nil
     var labels: [String: String] = [:]
+    var requireProject = false
     @UIState private var query = ""
     @UIState private var index: OmniFacetList?
     @UIState private var rows: [OmniFacetList.Option]?
@@ -159,11 +170,11 @@ struct OmniFacetPopover: View {
             Divider()
             HStack {
                 if filters == nil {
-                    Text(single ? UI.single : UI.count(selected.count, limit: limit))
+                    Text(single ? (requireProject ? UI.requiredHint : UI.single) : UI.count(selected.count, limit: limit))
                         .font(.callout).foregroundStyle(Ink.secondary)
                 }
                 Spacer(minLength: .zero)
-                if filters == nil {
+                if filters == nil && !requireProject {
                     Button(UI.clear) { selected = []; if single { close() } }.disabled(selected.isEmpty)
                 }
                 Button(UI.done, action: close)

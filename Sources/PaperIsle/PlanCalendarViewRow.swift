@@ -147,6 +147,8 @@ struct PlanCalendarTaskRow: View {
     var isContext = false
     var schedule: OmniPlanSchedule?
     var hasDisclosure = false
+    var showOrigin = false
+    var justCreated = false
     private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
@@ -175,6 +177,7 @@ struct PlanCalendarTaskRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovered = $0 }
+            .accessibilityValue(justCreated ? Layout.created : "")
             .help(rowHelp)
             if !compact {
                 if let due = item.due {
@@ -197,6 +200,7 @@ struct PlanCalendarTaskRow: View {
 
     private var rowHelp: String {
         var parts = [item.title, item.origin.label]
+        if justCreated { parts.append(Layout.created) }
         if !review, let schedule { parts.append(schedule.fullLabel) }
         if group == .project, item.project != nil { parts.append(mark.path(group, projectLabels: projectLabels)) }
         return parts.joined(separator: Layout.separator)
@@ -239,6 +243,13 @@ struct PlanCalendarTaskRow: View {
         if let warning = mark.warning { Text(warning).foregroundStyle(Layout.amber) }
     }
 
+    @ViewBuilder private var origin: some View {
+        if showOrigin {
+            Text(item.origin.label).foregroundStyle(Ink.secondary)
+                .lineLimit(Layout.secondaryLines).help(item.origin.label)
+        }
+    }
+
     private var compactLabels: some View {
         VStack(alignment: .leading, spacing: MistLayout.compact) {
             ViewThatFits(in: .horizontal) {
@@ -248,6 +259,7 @@ struct PlanCalendarTaskRow: View {
                     flags
                 }
             }
+            origin
             if let note = mark.movement(review: review) { Text(note).foregroundStyle(Ink.secondary) }
         }
         .font(.system(size: Layout.timeSize))
@@ -257,7 +269,7 @@ struct PlanCalendarTaskRow: View {
 
     private var listLabels: some View {
         HStack(spacing: Layout.taskGap) {
-            Text(item.origin.label).foregroundStyle(Ink.secondary)
+            origin
             category.layoutPriority(-1)
             flags
             if let note = mark.movement(review: review) { Text(note).foregroundStyle(Ink.secondary) }

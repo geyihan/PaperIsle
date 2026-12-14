@@ -9,10 +9,16 @@ struct PlanForm {
     let projects: [PlanFacet]
     let labels: [PlanFacet]
 
-    init(_ item: PlanItem, choices: [PlanItem], catalogTags: [PlanFacet] = []) {
+    let requiresProject: Bool
+    let projectLabels: PlanProjectLabels?
+
+    init(_ item: PlanItem, choices: [PlanItem], catalogTags: [PlanFacet] = [],
+         projectChoices: [PlanFacet]? = nil, requiresProject: Bool = false, projectLabels: PlanProjectLabels? = nil) {
+        self.requiresProject = requiresProject
+        self.projectLabels = projectLabels
         self.item = item
         project = item.project?.fullName ?? ""
-        projects = PlanWorkflow.facets(choices, group: .project)
+        projects = projectChoices ?? PlanWorkflow.facets(choices, group: .project)
         labels = PlanWorkflow.facets(choices, group: .tag, catalogTags: catalogTags)
     }
 
@@ -53,6 +59,9 @@ struct PlanForm {
             draft.item.title = item.title.clean
             if let completed = item.completed, completed > now { throw PlanWorkflow.pastCompletion }
         }
+        if requiresProject {
+            guard let chosen = draft.item.project, projects.contains(chosen) else { throw OmniWritePolicy.missingProject }
+        }
         try draft.item.validate()
         return draft.item
     }
@@ -84,6 +93,7 @@ struct PlanEditor: View {
     private let canReveal: Bool
     private let write: ((OmniEditTarget) -> Void)?
     private let navigate: ((PlanItem) -> Void)?
+    private let creation: PlanLocalCreation?
     private let commit: (PlanItem?) -> Void
     @Environment(\.dismiss) private var dismiss
     @UIState private var form: PlanForm
@@ -98,15 +108,16 @@ struct PlanEditor: View {
 
     init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
          write: ((OmniEditTarget) -> Void)? = nil, navigate: ((PlanItem) -> Void)? = nil,
-         commit: @escaping (PlanItem?) -> Void) {
+         creation: PlanLocalCreation? = nil, commit: @escaping (PlanItem?) -> Void) {
         self.model = model
         self.original = original
         self.canReveal = canReveal
         self.write = write
         self.navigate = navigate
         self.commit = commit
+        self.creation = creation
         let catalogTags = model.omniEnabled ? model.plans.catalog?.tags : nil
-        _form = State(initialValue: PlanForm(item, choices: model.plans.items, catalogTags: catalogTags ?? []))
+        _form = State(initialValue: creation?.form ?? PlanForm(item, choices: model.plans.items, catalogTags: catalogTags ?? []))
     }
 
     private var item: PlanItem { form.item }
@@ -124,15 +135,19 @@ struct PlanEditor: View {
 
     var body: some View {
         VStack(spacing: .zero) {
-            HStack {
-                Label(original == nil ? "加入计划" : "任务详情", systemImage: PlanPolicy.symbol)
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
-            }.padding(Layout.margin)
+            if let creation {
+                creation.header(form)
+            } else {
+                HStack {
+                    Label(original == nil ? "加入计划" : "任务详情", systemImage: PlanPolicy.symbol)
+                        .font(.title3.weight(.semibold))
+                    Spacer()
+                    Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
+                }.padding(Layout.margin)
+            }
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: Layout.gap) {
+                VStack(alignment: .leading, spacing: creation == nil ? Layout.gap : MistLayout.interval) {
                     if remote, let write, model.omniEnabled, !item.missing, item.status != .cancelled {
                         field("OmniFocus") {
                             if model.omniRefresh.requiresRefresh {
@@ -224,7 +239,7 @@ struct PlanEditor: View {
                     }
                     Divider()
                     classifications
-                    source
+                    if let creation { creation.source } else { source }
                     field("本机备注") {
                         TextEditor(text: $form.item.note)
                             .scrollContentBackground(.hidden)
@@ -245,13 +260,14 @@ struct PlanEditor: View {
                     .lineLimit(UI.titleLines).help(error ?? hint)
                 Spacer(minLength: .zero)
                 Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(remote ? "保存到本机" : "保存") {
+                Button(remote || creation != nil ? PlanCreationUI.localSave : "保存") {
                     perform {
-                        let next = try form.checked()
+                        let checked = try form.checked()
+                        let next = try creation?.prepare(checked) ?? checked
                         try model.plans.save(next, replacing: original, reason: form.reason)
                         commit(next)
                     }
-                }.mistPrimaryAction().disabled(item.title.clean.isEmpty || (changedDay && form.reason.clean.isEmpty))
+                }.mistPrimaryAction().disabled(item.title.clean.isEmpty || (form.requiresProject && item.project == nil) || (changedDay && form.reason.clean.isEmpty))
             }.padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
         }
         .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
@@ -285,7 +301,9 @@ struct PlanEditor: View {
     }
 
     private var hint: String {
-        switch item.origin {
+        if form.requiresProject && item.project == nil { return OmniWritePolicy.missingProject.message }
+        if creation != nil { return PlanCreationUI.localHint }
+        return switch item.origin {
         case .omniFocus: "只修改本机排期、临时标记和备注。外部计划日变化时跟随更新。"
         case .markdown: "本机独立跟踪进度。勾选和改期不会改写 Markdown 原文。"
         case .local: "临时工作的完成量单列，不计入计划完成率。"
@@ -296,7 +314,14 @@ struct PlanEditor: View {
         field("项目") {
             if remote { Text(verbatim: item.project?.fullName ?? "无项目") }
             else {
-                TextField("输入项目或从已有项目选择", text: $form.project)
+                if form.requiresProject {
+                    let label = item.project.map { form.projectLabels?.fullLabel(for: $0) ?? $0.fullName }
+                    Text(verbatim: label ?? PlanCreationUI.selectProject)
+                        .lineLimit(PlanCreationUI.lines).truncationMode(.middle).help(label ?? PlanCreationUI.selectProject)
+                    Spacer(minLength: .zero)
+                } else {
+                    TextField("输入项目或从已有项目选择", text: $form.project)
+                }
                 choose(.project).disabled(form.projects.isEmpty)
             }
         }
@@ -435,7 +460,7 @@ struct PlanEditor: View {
                     let matches = search.isEmpty ? list : list.filter {
                         $0.fullName.localizedCaseInsensitiveContains(search)
                     }
-                    let choices = group == .tag ? matches : Array(matches.prefix(PlanWorkflow.maxChoices))
+                    let choices = group == .tag || form.requiresProject ? matches : Array(matches.prefix(PlanWorkflow.maxChoices))
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
                             ForEach(choices) { choice in
@@ -448,7 +473,8 @@ struct PlanEditor: View {
                                     }
                                     picker = nil
                                 } label: {
-                                    Text(verbatim: choice.fullName).lineLimit(2)
+                                    let name = group == .project ? form.projectLabels?.fullLabel(for: choice) : nil
+                                    Text(verbatim: name ?? choice.fullName).lineLimit(2)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.vertical, MistLayout.verticalInset).contentShape(Rectangle())
                                 }.buttonStyle(.plain).help(choice.fullName)

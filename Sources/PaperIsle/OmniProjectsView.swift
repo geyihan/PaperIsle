@@ -2,6 +2,36 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+extension OmniProjectIndex {
+    enum CreationLocation: Equatable, Sendable {
+        case visible
+        case expand(Set<UUID>)
+        case outside
+    }
+
+    /// Date scopes are flat. Only the full outline can hide a matching task
+    /// under a folded parent. Never search outside this directory or scope.
+    func locateCreated(_ id: UUID, page: Page, selection: Key?, scope: Scope,
+                       collapsed: Set<UUID>, now: Date) throws -> CreationLocation {
+        try Task.checkCancellation()
+        if page.rows.contains(where: { $0.id == id }) { return .visible }
+        guard scope == .all, !collapsed.isEmpty else { return .outside }
+        let rows = try self.page(selection: selection, scope: scope, collapsed: [], now: now).rows
+        guard let position = rows.firstIndex(where: { $0.id == id }) else { return .outside }
+        var next = collapsed
+        var depth = rows[position].depth
+        for parent in rows[..<position].reversed() {
+            guard depth > .zero else { break }
+            try Task.checkCancellation()
+            if parent.depth < depth {
+                next.remove(parent.id)
+                depth = parent.depth
+            }
+        }
+        return next == collapsed ? .outside : .expand(next)
+    }
+}
+
 /// Project navigation is independent of the calendar's current period, source
 /// and tag filters. Only local snapshots are used when expanding the outline.
 struct OmniProjectsView: View {
@@ -22,7 +52,6 @@ struct OmniProjectsView: View {
         static let inboxHint = "尚未分配项目的 OmniFocus 任务。"
         static let noProjectHint = "未分配项目的任务请在收件箱查看。"
         static let create = "新建任务…", createIcon = "plus"
-        static let chooseProject = "先选项目…"
         static let createHint = "默认放入收件箱，也可以选择其他项目。"
         static let createProjectHint = "默认放入当前项目。"
         static let actions = "任务操作", menu = "ellipsis.circle"
@@ -66,6 +95,12 @@ struct OmniProjectsView: View {
         let day: Date
     }
 
+    private struct Creation: Equatable {
+        let id: UUID
+        let request: Request
+        let documents: Bool
+    }
+
     let model: Workspace
     @ObservedObject var store: PlanStore
     let edit: (PlanItem) -> Void
@@ -76,6 +111,8 @@ struct OmniProjectsView: View {
     var toggleTask: ((PlanItem) -> Void)? = nil
     var initialFolderID: String? = nil
     var openFolder: ((String, OmniFolderDestination) -> Void)? = nil
+    var createdID: UUID? = nil
+    var creationVisibility: ((UUID, Bool) -> Void)? = nil
     @UIState private var initialized = false
     @UIState private var clock = UUID()
     @UIState private var selection: Index.Key?
@@ -86,9 +123,10 @@ struct OmniProjectsView: View {
     @UIState private var documents = false
     @UIState private var rendered: Request?
     @UIState private var listing: Listing?
-    @UIState private var issue: String?
+    @UIState private var issue: (request: Request, message: String)?
     @UIState private var showingProgress = false
     @UIState private var highlighted: UUID?
+    @UIState private var located: UUID?
 
     private var request: Request {
         Request(version: store.generation, selected: initialized ? selection : initialFolderID.map(Index.Key.folder),
@@ -134,6 +172,9 @@ struct OmniProjectsView: View {
                     Text(UI.initialHint).foregroundStyle(Ink.secondary)
                     Button(PlannerLayout.read, action: read).mistPrimaryAction()
                 }
+                .task(id: createdID) {
+                    if let createdID { finishCreation(createdID, visible: false) }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -168,21 +209,27 @@ struct OmniProjectsView: View {
             }
             .padding(MistLayout.interval).frame(width: UI.sidebar).background(Ink.sidebar)
             Divider()
-            Group {
-                if let issue {
-                    BlankState(symbol: "exclamationmark.circle", title: UI.unavailable, detail: issue)
-                } else if let listing, rendered?.selected == input.selected, rendered?.version == input.version {
-                    if let page = listing.page {
-                        detail(listing, page: page).disabled(input != rendered)
-                    } else {
-                        VStack(spacing: UI.inset) {
-                            Text(UI.removed).font(.headline)
-                            Text(UI.chooseAgain).foregroundStyle(Ink.secondary)
-                            Button(UI.reset) { select(nil); scope = .all; documents = false; query = "" }
+            ScrollViewReader { proxy in
+                let target = creation(for: input)
+                Group {
+                    if let issue {
+                        BlankState(symbol: "exclamationmark.circle", title: UI.unavailable, detail: issue.message)
+                    } else if let listing, rendered?.selected == input.selected, rendered?.version == input.version {
+                        if let page = listing.page {
+                            detail(listing, page: page, proxy: proxy).disabled(input != rendered)
+                        } else {
+                            VStack(spacing: UI.inset) {
+                                Text(UI.removed).font(.headline)
+                                Text(UI.chooseAgain).foregroundStyle(Ink.secondary)
+                                Button(UI.reset) { select(nil); scope = .all; documents = false; query = "" }
+                            }
                         }
+                    } else {
+                        ProgressView().controlSize(.small)
                     }
-                } else {
-                    ProgressView().controlSize(.small)
+                }
+                .task(id: target) {
+                    if let target { await locateCreation(target, proxy: proxy) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -249,7 +296,55 @@ struct OmniProjectsView: View {
         if set.wrappedValue.remove(key) == nil { set.wrappedValue.insert(key) }
     }
 
-    private func detail(_ data: Listing, page: Index.Page) -> some View {
+    private func creation(for input: Request) -> Creation? {
+        guard let createdID, located != createdID, (issue?.request ?? rendered) == input else { return nil }
+        return Creation(id: createdID, request: input, documents: documents)
+    }
+
+    private func finishCreation(_ id: UUID, visible: Bool) {
+        guard !Task.isCancelled, createdID == id, located != id else { return }
+        located = id
+        highlighted = visible ? id : nil
+        Desktop.log.debug("Project creation visible=\(visible)")
+        creationVisibility?(id, visible)
+    }
+
+    private func locateCreation(_ target: Creation, proxy: ScrollViewProxy) async {
+        guard creation(for: request) == target else { return }
+        guard issue == nil, let listing, let page = listing.page else {
+            finishCreation(target.id, visible: false)
+            return
+        }
+        let input = target.request
+        let worker = Task.detached(priority: .userInitiated) {
+            try listing.index.locateCreated(target.id, page: page, selection: input.selected,
+                                            scope: input.scope, collapsed: input.collapsed, now: listing.day)
+        }
+        do {
+            let destination = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                    onCancel: { worker.cancel() })
+            guard !Task.isCancelled, creation(for: request) == target else { return }
+            switch destination {
+            case .expand(let next):
+                // Wait for the newly expanded page before scrolling.
+                collapsed = next
+            case .visible:
+                if documents { documents = false; return }
+                await Task.yield()
+                guard !Task.isCancelled, creation(for: request) == target else { return }
+                proxy.scrollTo(target.id, anchor: .center)
+                finishCreation(target.id, visible: true)
+            case .outside:
+                finishCreation(target.id, visible: false)
+            }
+        } catch is CancellationError {} catch {
+            guard creation(for: request) == target else { return }
+            Desktop.log.warning("Failed to locate created project task")
+            finishCreation(target.id, visible: false)
+        }
+    }
+
+    private func detail(_ data: Listing, page: Index.Page, proxy: ScrollViewProxy) -> some View {
         let inbox = data.current?.id == .inbox
         let subtitle = inbox ? UI.inboxHint : data.current?.path ?? UI.noProjectHint
         return VStack(alignment: .leading, spacing: PlannerLayout.gap) {
@@ -267,10 +362,13 @@ struct OmniProjectsView: View {
                     Button(documents ? UI.tasks : UI.documents) { documents.toggle() }.fixedSize()
                 }
                 if store.catalog?.supportsWriting == true && !model.omniRefresh.requiresRefresh {
-                    if case .folder = data.current?.id {
+                    if case .folder(let id) = data.current?.id {
                         let hint = page.projectIDs.isEmpty ? UI.noProjects : CustomerUI.pickProject
-                        Button { showingProgress = true } label: {
-                            Label(UI.chooseProject, systemImage: UI.createIcon)
+                        Button {
+                            guard selection == .folder(id), rendered == request, !page.projectIDs.isEmpty else { return }
+                            write(.scheduled(project: nil, tag: nil, planned: nil, folderID: id, requireProject: true))
+                        } label: {
+                            Label(UI.create, systemImage: UI.createIcon)
                         }
                         .fixedSize().disabled(page.projectIDs.isEmpty).help(hint).accessibilityHint(hint)
                     } else {
@@ -310,26 +408,25 @@ struct OmniProjectsView: View {
                                detail: cancelledOnly ? UI.cancelledHint : (scope == .all ? hint : UI.scopeHint))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: .zero) {
-                                ForEach(page.rows) { row in taskRow(row).id(row.id) }
-                            }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: .zero) {
+                            ForEach(page.rows) { row in taskRow(row).id(row.id) }
                         }
-                        .task(id: reveal.flatMap { target in
-                            rendered?.version == store.generation && rendered?.selected == selection &&
-                                rendered?.scope == scope && rendered?.collapsed.isEmpty == true ? target : nil
-                        }) {
-                            guard let target = reveal, rendered?.collapsed.isEmpty == true,
-                                  page.rows.contains(where: { $0.id == target }) else { return }
-                            await Task.yield()
-                            guard !Task.isCancelled, reveal == target, rendered?.version == store.generation,
-                                  rendered?.selected == selection, rendered?.scope == scope else { return }
-                            proxy.scrollTo(target, anchor: .center)
-                            highlighted = target
-                            reveal = nil
-                        }
-                    }.id(data.current?.id)
+                    }
+                    .task(id: reveal.flatMap { target in
+                        rendered?.version == store.generation && rendered?.selected == selection &&
+                            rendered?.scope == scope && rendered?.collapsed.isEmpty == true ? target : nil
+                    }) {
+                        guard let target = reveal, rendered?.collapsed.isEmpty == true,
+                              page.rows.contains(where: { $0.id == target }) else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled, reveal == target, rendered?.version == store.generation,
+                              rendered?.selected == selection, rendered?.scope == scope else { return }
+                        proxy.scrollTo(target, anchor: .center)
+                        highlighted = target
+                        reveal = nil
+                    }
+                    .id(data.current?.id)
                 }
             }
         }
@@ -567,7 +664,7 @@ struct OmniProjectsView: View {
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, self.request == request else { return }
             Desktop.log.warning("Rejected project outline or search request")
-            issue = error.localizedDescription
+            issue = (request, error.localizedDescription)
         }
     }
 }

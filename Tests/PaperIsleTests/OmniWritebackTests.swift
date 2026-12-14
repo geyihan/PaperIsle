@@ -229,6 +229,35 @@ struct OmniWritebackTests {
         }
     }
 
+    @Test func restrictedCreateChecksTheDestinationBeforeWritingAndVerifiesTheReceipt() async throws {
+        try await isolated { store, service, remote in
+            let target = OmniEditTarget.scheduled(project: nil, tag: Sample.unused, planned: nil, folderID: nil,
+                                                  requireProject: false, projectIDs: [Sample.project])
+            var form = try draft(target, in: store)
+            form.values.title = Sample.created
+            #expect(form.needsProjectSelection)
+            #expect(try form.parentOptions(query: "").isEmpty)
+            for id in [nil, Sample.other] {
+                form.selectProject(id)
+                await #expect(throws: Problem.self) {
+                    try await service.apply(form, store: store, sync: remote.sync, preferences: { Sample.enabled },
+                                            writer: remote.writer(), reader: remote.reader(), links: { [] })
+                }
+            }
+            #expect(remote.calls.isEmpty)
+            form.selectProject(Sample.project)
+            form.values.parentID = Sample.leaf
+            #expect(form.inheritedSchedule?.time == Sample.planned)
+            #expect(try form.change().after.planned == nil)
+            let result = try await service.apply(form, store: store, sync: remote.sync, preferences: { Sample.enabled },
+                                                 writer: remote.writer(id: Sample.created),
+                                                 reader: remote.reader(Sample.snapshot(added: true)), links: { [] })
+            guard case .saved(let child) = result else { throw Problem("未能核实限定项目的新任务") }
+            #expect(child.project?.id == Sample.project && child.tags.map(\.id) == [Sample.unused])
+            #expect(remote.calls == [.write, .read])
+        }
+    }
+
     @Test func newChildUsesParentProjectAndRequiresMatchingReceiptAndTags() async throws {
         try await isolated { store, service, remote in
             let parent = try item(Sample.leaf, in: store)

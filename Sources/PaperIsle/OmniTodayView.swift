@@ -112,6 +112,7 @@ struct OmniTodayView: View {
     let read: () -> Void
     let open: (PlanItem) -> Void
     let reveal: (PlanItem) -> Void
+    var createdOutside: (() -> Void)? = nil
 
     private struct Request: Hashable, Sendable {
         let version: UUID
@@ -155,11 +156,9 @@ struct OmniTodayView: View {
                     results(input).frame(maxWidth: .infinity, maxHeight: .infinity)
                         .task(id: display?.request == input ? created : nil) {
                             guard let id = created, let display, display.request == input else { return }
-                            // The editor can move the draft outside today's date,
-                            // project or tag. Show its actual destination in that case.
-                            guard let group = display.page.group(containing: id) else {
+                            guard let group = display.page.group(containing: id), scope.includes(group) else {
                                 created = nil
-                                locate(id)
+                                createdOutside?()
                                 return
                             }
                             folded.remove(group)

@@ -1,12 +1,12 @@
-# 纸屿 0.33.2 · 在 IDE、命令行和桌面客户端读取知识库
+# 纸屿 0.34.0 · 在 IDE、命令行和桌面客户端读取知识库
 
 同一份纸屿应用可供多个本机 MCP 客户端按需启动。每个客户端通过标准输入输出（stdio）连接自己的子进程，可浏览目录、检索资料、读取正文和原件文字，按纸屿链接跳回文档。无需安装 Codex、启动主窗口或另配后台服务。服务本身不请求模型，客户端可能把返回内容发送给模型。
 
 ## 发给同事
 
-把 [Apple Silicon 安装镜像](https://github.com/geyihan/PaperIsle/releases/download/v0.33.2/PaperIsle-0.33.2-arm64.dmg) 发给同事，每台 Mac 都将 `纸屿.app` 放入系统「应用程序」目录并保留原名。纸屿 0.14.0 起，所有客户端统一使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。即使从下载目录或磁盘镜像启动纸屿，复制的配置仍指向这个位置。不同安装位置和改名副本无法直接使用该配置。
+把 [Apple Silicon 安装镜像](https://github.com/geyihan/PaperIsle/releases/download/v0.34.0/PaperIsle-0.34.0-arm64.dmg) 发给同事，每台 Mac 都将 `纸屿.app` 放入系统「应用程序」目录并保留原名。纸屿 0.14.0 起，所有客户端统一使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。即使从下载目录或磁盘镜像启动纸屿，复制的配置仍指向这个位置。不同安装位置和改名副本无法直接使用该配置。
 
-对应客户端的配置可以一起分发。使用 `mcpServers` 的客户端可取[通用 JSON](https://github.com/geyihan/PaperIsle/releases/download/v0.33.2/PaperIsle-0.33.2-MCP.json)。VS Code、Zed、OpenCode 等使用不同的配置结构，在面板中选择对应预设。命令和配置均不含发送人的数据目录、CLI 绝对路径、知识库或授权。共享资料仍需单独分发知识库，由同事在自己的 Mac 上挂载并授权。
+对应客户端的配置可以一起分发。使用 `mcpServers` 的客户端可取[通用 JSON](https://github.com/geyihan/PaperIsle/releases/download/v0.34.0/PaperIsle-0.34.0-MCP.json)。VS Code、Zed、OpenCode 等使用不同的配置结构，在面板中选择对应预设。命令和配置均不含发送人的数据目录、CLI 绝对路径、知识库或授权。共享资料仍需单独分发知识库，由同事在自己的 Mac 上挂载并授权。
 
 **从旧版升级**时，若 `paperisle` 服务已经使用上述标准路径且未设置自定义环境，原配置可以继续用。旧配置中若含用户名、版本目录或 `PAPERISLE_HOME`，用新版对应的服务项替换，保留其他服务。纸屿不会自动改写客户端文件。从 0.29.0 之前的版本升级后，重启客户端中的纸屿 MCP 服务，或退出并重新打开客户端。旧服务不能识别文件夹授权，一旦授权表包含新格式，旧服务就会停止读取整张授权表。已保存的整库授权在新版中继续有效，升级不会自动收窄。
 
@@ -14,7 +14,7 @@
 
 ## 接入与撤回
 
-1. 将[纸屿应用](https://github.com/geyihan/PaperIsle/releases/tag/v0.33.2) 安装到 `/Applications/纸屿.app` 后打开。个人目录下的 `~/Applications` 与系统目录不同。
+1. 将[纸屿应用](https://github.com/geyihan/PaperIsle/releases/tag/v0.34.0) 安装到 `/Applications/纸屿.app` 后打开。个人目录下的 `~/Applications` 与系统目录不同。
 2. 打开「知识库 → MCP 访问…」或「设置 → MCP 访问…」。在「连接客户端」中搜索名称、`IDE` 或 `CLI`。「检测标准路径」会验证标准位置的程序、两种握手和工具清单，共用 5 秒预算。检测不会读取知识库，也无法确认其他软件是否已注册。
 3. 选择一种方式接入。终端命令需在本机运行一次，JSON 或 TOML 需合并到该客户端相应配置，已有同名项时仅更新 `paperisle`。复制按钮不会写入客户端文件。支持表单的客户端可直接复制程序路径。未列出的软件使用“通用 MCP”。
 4. 在“知识库授权”里找到目标库，点「设置范围…」或「修改范围…」，选择[只读范围](#文件夹级只读授权)并确认。默认无授权，未授权时客户端仍能发现六个工具。
@@ -137,7 +137,7 @@
 [进程联测](../Scripts/test_mcp.py)、[CLI 联测](../Scripts/test_other_cli_mcp.py)、[VS Code 联测](../Scripts/test_vscode_mcp.py)、[Codex 联测](../Scripts/test_codex_mcp.py)和 [SDK 联测](../Scripts/test_mcp_clients.py)的两个位置参数依次是服务可执行文件和示例库目录。脚本复制示例，测试结束时核对指纹。以下命令在工程根目录执行。按已安装的客户端选择对应命令。
 
 ```sh
-app='dist/0.33.2/纸屿.app/Contents'
+app='dist/0.34.0/纸屿.app/Contents'
 helper="$app/Helpers/paperisle-mcp"
 demo="$app/Resources/ExampleLibrary"
 Scripts/test.sh

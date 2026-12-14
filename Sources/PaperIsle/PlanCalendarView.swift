@@ -42,6 +42,8 @@ enum PlanCalendarLayout {
     static let selectedTint = 0.38
     static let frameRadius: CGFloat = 12
     static let secondaryInset: CGFloat = 4
+    static let highlightInset: CGFloat = 3
+    static let created = "刚刚新建"
     static let weekDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
     static let separator = " · "
     static let valueMissing = "—"
@@ -92,6 +94,8 @@ struct PlanCalendarView: View {
     let reveal: (PlanItem) -> Void
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
+    var createdID: UUID? = nil
+    @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
 
     private typealias Layout = PlanCalendarLayout
@@ -100,19 +104,47 @@ struct PlanCalendarView: View {
     private var calendar: Calendar { PlanPolicy.calendar }
     private func isToday(_ date: Date) -> Bool { calendar.isDate(date, inSameDayAs: today) }
 
+    private struct Target: Hashable {
+        let id: UUID
+        let date: Date
+        let path: Set<UUID>
+    }
+
+    private var target: Target? {
+        guard let createdID else { return nil }
+        for day in days {
+            let path = day.outline.path(to: createdID)
+            if !path.isEmpty { return Target(id: createdID, date: day.date, path: path) }
+        }
+        return nil
+    }
+
     var body: some View {
         let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
-        Group {
-            if let first = days.first {
-                switch scope {
-                case .review where days.count == 1: agenda(first, scheduled: true).id(first.date)
-                case .week, .review: week.id(first.date)
-                case .month: month.id(first.date)
-                case .day: agenda(first, scheduled: true).id(first.date)
-                case .unscheduled: agenda(first, scheduled: false)
+        let destination = target
+        ScrollViewReader { proxy in
+            Group {
+                if let first = days.first {
+                    switch scope {
+                    case .review where days.count == 1: agenda(first, scheduled: true).id(first.date)
+                    case .week, .review: week.id(first.date)
+                    case .month: month.id(first.date)
+                    case .day: agenda(first, scheduled: true).id(first.date)
+                    case .unscheduled: agenda(first, scheduled: false)
+                    }
+                } else {
+                    BlankState(symbol: "calendar", title: "暂无计划", detail: "当前范围内没有任务。")
                 }
-            } else {
-                BlankState(symbol: "calendar", title: "暂无计划", detail: "当前范围内没有任务。")
+            }
+            // A new store revision can arrive before the projected rows.
+            // Wait for a visible destination, then open just its branch.
+            .task(id: destination) {
+                guard let destination else { return }
+                collapsed.subtract(destination.path)
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                if scope == .month { proxy.scrollTo(destination.date, anchor: .center) }
+                else { proxy.scrollTo(destination.id, anchor: .center) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -219,8 +251,8 @@ struct PlanCalendarView: View {
         // Keep the per-day preview and disclosure order, but avoid creating
         // seven columns of offscreen controls for the first accessibility pass.
         return LazyVStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
-            ForEach(rows.prefix(Layout.weekPreview)) { row in
-                card(row, compact: true)
+            ForEach(day.outline.weekPreview(rows, revealing: createdID)) { row in
+                card(row, compact: true).id(row.id)
             }
             if rows.count > Layout.weekPreview {
                 Button(Layout.Outline.all(rows.count)) { selectDay(day.date) }
@@ -268,6 +300,7 @@ struct PlanCalendarView: View {
                                                 Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
                                             }
                                         }
+                                        .id(day.date)
                                 }
                             }.overlay(alignment: .top) {
                                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
@@ -282,6 +315,7 @@ struct PlanCalendarView: View {
     private func monthCell(_ day: PlanDay) -> some View {
         let inside = calendar.isDate(day.date, equalTo: focus, toGranularity: .month)
         let current = isToday(day.date)
+        let created = createdID.map { id in day.items.contains { $0.id == id } } ?? false
         let date = calendar.component(.day, from: day.date)
         return Button { selectDay(day.date) } label: {
             VStack(alignment: .leading, spacing: Layout.secondaryInset) {
@@ -304,6 +338,14 @@ struct PlanCalendarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .overlay {
+            if created {
+                RoundedRectangle(cornerRadius: Layout.secondaryInset)
+                    .strokeBorder(Ink.accent, lineWidth: Layout.secondaryInset)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityValue(created ? Layout.created : "")
         .help("\(day.date.formatted(Desktop.dateFormat)) · \(day.items.count) 项任务")
     }
 
@@ -327,6 +369,7 @@ struct PlanCalendarView: View {
                             .overlay(alignment: .bottom) {
                                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
                             }
+                            .id(row.id)
                     }
                     Button { add(value) } label: { Label(Layout.add, systemImage: "plus") }
                         .buttonStyle(.plain).foregroundStyle(Ink.accent)
@@ -353,7 +396,8 @@ struct PlanCalendarView: View {
             PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
                                 edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
-                                isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero)
+                                isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero,
+                                showOrigin: showOrigins, justCreated: row.id == createdID)
             if row.childCount > .zero {
                 let label = Outline.children(row.childCount)
                 let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label
@@ -374,6 +418,18 @@ struct PlanCalendarView: View {
             }
         }
         .padding(.leading, CGFloat(depth) * indent)
+        .background {
+            if row.id == createdID {
+                RoundedRectangle(cornerRadius: MistLayout.gap)
+                    .fill(Ink.selected)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: MistLayout.gap)
+                            .strokeBorder(Ink.accent, lineWidth: MistLayout.separator)
+                    }
+                    .padding(-Layout.highlightInset)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .leading) {
             if depth > .zero {
                 Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
