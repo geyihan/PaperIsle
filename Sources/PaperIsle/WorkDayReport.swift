@@ -193,6 +193,7 @@ struct WorkDayReport: Sendable {
                 try Task.checkCancellation()
                 var fields = [String]()
                 if section == .completed, options.showTime, let completed = item.completed { fields.append(Copy.clock(completed)) }
+                if day.filter.sources == .all { fields.append(item.origin.label) }
                 fields.append(ClippingMarkdown.literal(item.title))
                 if section == .pending, let due = item.due {
                     fields.append(Copy.deadline + Format.date(due, time: true))

@@ -51,6 +51,41 @@ struct WorkDayReportTests {
         return try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date(), now: date(hour: S.end))
     }
 
+    @Test("混合日报标记来源，按当前目录合并改名项目，去重待办并排除无关资料")
+    func mixedCustomerReportPreservesPrivacyAndIdentity() throws {
+        let key = EntryKey(library: UUID(), document: UUID())
+        let prior = PlanFacet(id: S.project.id, path: ["旧路径"])
+        let unrelated = PlanFacet(id: "other", path: S.project.path)
+        let local = PlanItem(title: S.second, status: .done, completed: try date(), project: prior, note: S.note)
+        let markdown = PlanItem(title: S.other, origin: .markdown, status: .done, completed: try date(),
+                                key: key, project: prior, markdown: .init(line: 1, text: S.secret, heading: nil))
+        let late = PlanItem(title: S.later, planned: try date(S.monday), due: try date(hour: S.early),
+                            project: prior, note: S.secret)
+        let rows = try [completed(), local, markdown, late,
+                        PlanItem(title: S.excluded, status: .done, completed: date(), project: unrelated)]
+        let doc = try Ref(title: S.document, url: #require(URL(string: key.link)))
+        let normal = try workDay(rows, filter: .init(folderID: S.folder.id))
+        let day = try workDay(rows, filter: .init(folderID: S.folder.id, sources: .all))
+        #expect(normal.completed.map(\.title) == [S.first] && normal.upcoming.isEmpty)
+        #expect(day.completed.count == 3 && day.overlappingUpcoming == [late.id])
+        #expect(day.completed.allSatisfy { $0.project == S.project })
+        let input = WorkDayReport(day: day, documents: [key: doc], summary: "")
+        let preview = try input.make(options: .init(includePending: true, includeUpcoming: true))
+        for value in [CustomerSources.all.label, S.first, S.second, S.other, S.later,
+                      "实际完成 3 项", "涉及 1 个项目", PlanOrigin.omniFocus.label, PlanOrigin.markdown.label] {
+            #expect(preview.body.components(separatedBy: value).count == 2)
+        }
+        #expect(preview.body.components(separatedBy: S.project.fullName).count == 3)
+        #expect(preview.markdown.contains(PlanOrigin.local.label))
+        for value in [S.note, S.secret, S.excluded, prior.name, S.document, key.link, S.project.id] {
+            #expect(!preview.markdown.contains(value))
+        }
+        let detailed = try input.make(options: .init(groupByProject: false, includeLinks: true, includeNotes: true))
+        #expect(detailed.body.contains(S.note) && detailed.body.contains(key.link) && detailed.body.contains(S.document))
+        #expect(!detailed.body.contains(S.secret) && !detailed.body.contains(prior.name))
+        #expect(throws: Problem.self) { try workDay(rows, filter: .init(sources: .all)) }
+    }
+
     @Test func totalsCountActualCompletionsAndDistinctProjectIdentitiesWithInboxSeparate() throws {
         let rows = try [completed(), completed(S.second, project: S.twin, extra: true),
                         completed(S.inbox, project: nil), completed(S.other, hour: S.early), upcoming()]

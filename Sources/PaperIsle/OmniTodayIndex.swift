@@ -18,6 +18,11 @@ struct OmniTodayIndex: Sendable {
         var project: Project = .all
         var tag: Tag = .all
         var folderID: String? = nil
+        var sources: CustomerSources = .omni
+
+        func validateSources() throws {
+            guard sources == .omni || folderID != nil else { throw OmniFolderIndex.unavailable }
+        }
 
         fileprivate func includes(_ item: PlanItem, projects: Choices) -> Bool {
             if folderID != nil {
@@ -39,12 +44,22 @@ struct OmniTodayIndex: Sendable {
     struct Row: Identifiable, Sendable {
         var id: UUID { item.id }
         let item: PlanItem
+        let project: PlanFacet?
         let group: Group
         let parentTitle: String?
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
         var plannedTime: Date? { schedule?.time }
         var planned: Date? { plannedTime ?? schedule?.day }
+        var canOpenOmniFocus: Bool { item.origin == .omniFocus && !item.missing && item.remoteID != nil }
+
+        // Preserve the stored task for editing and optimistic comparisons.
+        // A renamed project is a display change, never a local archive edit.
+        var reportItem: PlanItem {
+            var result = item
+            result.project = project
+            return result
+        }
 
         fileprivate static func earlier(_ lhs: Row, _ rhs: Row) -> Bool {
             switch lhs.group {
@@ -135,18 +150,20 @@ struct OmniTodayIndex: Sendable {
 
     private struct Entry: Sendable {
         let item: PlanItem
+        let project: PlanFacet?
         let parentTitle: String?
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
 
         func row(in group: Group) -> Row {
-            Row(item: item, group: group, parentTitle: parentTitle, hasChildren: hasChildren, schedule: schedule)
+            Row(item: item, project: project, group: group, parentTitle: parentTitle,
+                hasChildren: hasChildren, schedule: schedule)
         }
     }
 
     static func group(for item: PlanItem, schedule: OmniPlanSchedule?, at now: Date, day: DateInterval) -> Group? {
         // DateInterval.contains includes the end. Use half-open local days.
-        guard item.origin == .omniFocus, !item.missing, item.status.countsAsWork else { return nil }
+        guard !item.missing, item.status.countsAsWork else { return nil }
         if item.status == .done {
             guard let date = item.completed, date >= day.start, date < day.end else { return nil }
             return .completed
@@ -155,7 +172,8 @@ struct OmniTodayIndex: Sendable {
             if due < now { return .overdue }
             if due < day.end { return .dueToday }
         }
-        guard let local = schedule?.day, local >= day.start, local < day.end else { return nil }
+        let planned = item.origin == .omniFocus ? schedule?.day : item.planned
+        guard let local = planned, local >= day.start, local < day.end else { return nil }
         return .planned
     }
 
@@ -187,7 +205,7 @@ struct OmniTodayIndex: Sendable {
         }
         let groups = Set(parents.values)
         var legacyTags = [PlanFacet](), legacyPaths = [String: [String]]()
-        entries = try catalog.taskIDs.compactMap { id -> Entry? in
+        var rows = try catalog.taskIDs.compactMap { id -> Entry? in
             try Task.checkCancellation()
             guard let offset = positions[id] else { return nil }
             // Legacy snapshots have no tag directory. Preserve the first
@@ -204,17 +222,30 @@ struct OmniTodayIndex: Sendable {
                 }
             }
             let title = parents[id].flatMap { positions[$0] }.map { items[$0].title }
-            return Entry(item: items[offset], parentTitle: title, hasChildren: groups.contains(id),
-                         schedule: schedules[items[offset]])
+            return Entry(item: items[offset], project: items[offset].project, parentTitle: title,
+                         hasChildren: groups.contains(id), schedule: schedules[items[offset]])
         }
         folders = try OmniFolderIndex(catalog: catalog)
         projects = try Choices(folders.projects)
         tags = try Choices(catalog.tags ?? legacyTags)
+        // A customer only owns tasks linked by an exact live project ID.
+        // Never infer membership from a stored path or a matching title.
+        let directory = Dictionary(uniqueKeysWithValues: folders.projects.map { ($0.id, $0) })
+        for item in items where item.origin != .omniFocus {
+            try Task.checkCancellation()
+            guard let id = item.project?.id, let project = directory[id] else { continue }
+            try item.validate()
+            guard ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+            let plan = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
+            rows.append(Entry(item: item, project: project, parentTitle: nil, hasChildren: false, schedule: plan))
+        }
+        entries = rows
     }
 
     func page(now: Date, filter: Filter = .init()) throws -> Page {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
+        try filter.validateSources()
         try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
         let day = PlanFilter(scope: .day, focus: now).interval
         guard day.end > now else { throw PlanPolicy.invalid }
@@ -244,6 +275,10 @@ struct OmniTodayIndex: Sendable {
         for entry in entries {
             try Task.checkCancellation()
             let item = entry.item
+            guard filter.sources.includes(item.origin) else { continue }
+            if item.origin != .omniFocus {
+                guard let id = entry.project?.id, scoped.labels[id] != nil else { continue }
+            }
             guard let group = Self.group(for: item, schedule: entry.schedule, at: now, day: day) else { continue }
             if group == .dueToday, let due = item.due {
                 next = min(next, due.addingTimeInterval(Self.afterDeadline))
@@ -253,7 +288,10 @@ struct OmniTodayIndex: Sendable {
             guard term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
                 || entry.parentTitle?.localizedCaseInsensitiveContains(term) == true
                 || (item.project.map { foundProjects.contains($0.id) } ?? includeInbox)
-                || item.tags.contains(where: { foundTags.contains($0.id) }) else { continue }
+                || item.tags.contains(where: { tag in
+                    foundTags.contains(tag.id) || (item.origin != .omniFocus && tags.labels[tag.id] == nil &&
+                                                    tag.fullName.localizedCaseInsensitiveContains(term))
+                }) else { continue }
             groups[group, default: []].append(entry.row(in: group))
         }
         // Stable sort retains catalog order when timestamps tie or are absent.

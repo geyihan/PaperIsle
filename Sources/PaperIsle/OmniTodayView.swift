@@ -65,7 +65,7 @@ enum OmniTodayScope: String, CaseIterable, Identifiable {
 }
 
 extension OmniTodayIndex.Filter {
-    var clearingLocalFilters: Self { Self(folderID: folderID) }
+    var clearingLocalFilters: Self { Self(folderID: folderID, sources: folderID == nil ? .omni : sources) }
     var projectID: String? { if case .project(let id) = project { return id }; return nil }
     var tagID: String? { if case .tag(let id) = tag { return id }; return nil }
 
@@ -200,10 +200,10 @@ struct OmniTodayView: View {
             let (index, page, now) = try await withTaskCancellationHandler(operation: { try await job.value },
                                                                            onCancel: { job.cancel() })
             guard !Task.isCancelled, input == request else { return }
-            display = Display(request: input, index: index, page: page, date: now)
-            if cached == nil {
-                Desktop.log.info("OmniFocus today snapshot loaded, tasks \(catalog.taskIDs.count, privacy: .public)")
+            if cached == nil || display?.request.filter.sources != input.filter.sources {
+                Desktop.log.info("Today snapshot loaded, sources \(input.filter.sources.rawValue, privacy: .public), tasks \(page.pending + page.completed, privacy: .public)")
             }
+            display = Display(request: input, index: index, page: page, date: now)
             // Advance at the next deadline or local midnight, even in manual mode.
             // The task is cancelled when leaving the view or replacing the snapshot.
             try await Task.sleep(for: .seconds(max(UI.minRefresh, page.nextRefresh.timeIntervalSinceNow)))
@@ -338,7 +338,7 @@ struct OmniTodayView: View {
     private func task(_ row: Index.Row, at date: Date) -> some View {
         let item = row.item
         let mark = PlanCalendarMark(item: item, today: date, completion: completion)
-        let project = item.project?.fullName ?? OmniSyncUI.inbox
+        let project = row.project?.fullName ?? OmniSyncUI.inbox
         let metadata = context(row, marker: mark.marker)
         return HStack(spacing: PlannerLayout.gap) {
             PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggle(item) })
@@ -358,23 +358,28 @@ struct OmniTodayView: View {
             if item.key != nil {
                 IconButton(UI.documentIcon, UI.openDocument) { reveal(item) }
             }
-            Button { locate(item.id) } label: {
-                Text(verbatim: project).lineLimit(UI.line).truncationMode(.middle)
-                    .font(.callout).foregroundStyle(Ink.secondary)
-                    .frame(width: UI.projectWidth, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).help(OmniSyncUI.locate + UI.separator + project)
+            let label = Text(verbatim: project).lineLimit(UI.line).truncationMode(.middle)
+                .font(.callout).foregroundStyle(Ink.secondary)
+                .frame(width: UI.projectWidth, alignment: .leading).contentShape(Rectangle())
+            if row.canOpenOmniFocus {
+                Button { locate(item.id) } label: { label }
+                    .buttonStyle(.plain).help(OmniSyncUI.locate + UI.separator + project)
+            } else {
+                label.help(project)
+            }
             timestamp(row, at: date)
-            Menu { actions(item, mark: mark) } label: { Image(systemName: UI.more) }
+            Menu { actions(row, mark: mark) } label: { Image(systemName: UI.more) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(UI.actions)
                 .accessibilityLabel(UI.actions)
         }
         .background(highlighted == row.id ? Ink.selected : Color.clear,
                     in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-        .contextMenu { actions(item, mark: mark) }
+        .contextMenu { actions(row, mark: mark) }
     }
 
     private func context(_ row: Index.Row, marker: OmniCompletionAccess.Marker?) -> String {
         var parts = [String]()
+        if filter.sources == .all { parts.append(row.item.origin.label) }
         if let marker { parts.append(marker.rawValue) }
         if let parent = row.parentTitle { parts.append(UI.parent + parent) }
         let tags = row.item.tags
@@ -410,14 +415,17 @@ struct OmniTodayView: View {
             .help(label + UI.separator + (detail ?? date.formatted(Desktop.dateFormat)))
     }
 
-    @ViewBuilder private func actions(_ item: PlanItem, mark: PlanCalendarMark) -> some View {
+    @ViewBuilder private func actions(_ row: Index.Row, mark: PlanCalendarMark) -> some View {
+        let item = row.item
         if mark.canToggle { Button(mark.toggleLabel) { toggle(item) } }
         Button(UI.local) { edit(item) }
         if item.key != nil { Button(UI.openDocument) { reveal(item) } }
-        if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }
-        Divider()
-        Button(OmniSyncUI.locate) { locate(item.id) }
-        Button(OmniSyncUI.open) { open(item) }
+        if row.canOpenOmniFocus {
+            if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }
+            Divider()
+            Button(OmniSyncUI.locate) { locate(item.id) }
+            Button(OmniSyncUI.open) { open(item) }
+        }
     }
 }
 

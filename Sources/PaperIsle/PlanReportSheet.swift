@@ -11,6 +11,21 @@ extension PlanReport {
     }
 }
 
+/// Selecting all sources changes what the customer view can display.
+/// Output requires a separate choice bound to exactly one generated preview.
+struct CustomerReportConsent {
+    private var approved: UUID?
+
+    mutating func set(_ granted: Bool, for preview: UUID?) {
+        approved = granted ? preview : nil
+    }
+
+    func allows(_ sources: CustomerSources?, preview: UUID?) -> Bool {
+        guard let preview else { return false }
+        return sources != .all || approved == preview
+    }
+}
+
 /// The preview, source view, clipboard and note all use one immutable report.
 struct PlanReportSheet: View {
     private enum Layout {
@@ -25,6 +40,8 @@ struct PlanReportSheet: View {
         static let noteHint = "在个人知识库打开新笔记，确认后保存。"
         static let scope = "按当前筛选生成，含任务标题，不附备注和原文。"
         static let sensitive = "报告已包含最近改期原因。"
+        static let approve = "已核对本机和 Markdown 任务，允许输出"
+        static let approveHint = "全部来源可能含私人任务。勾选后才可复制、另存或转为笔记。改动内容后需重新核对。"
         static let weekTitle = "复盘周报"
         static let notes = "手写复盘", details = "任务明细", nextWeek = "下周待办"
         static let notesHelp = "附上快照保存的工作总结、遇到的问题和改进事项。"
@@ -42,6 +59,7 @@ struct PlanReportSheet: View {
     }
 
     private struct Preview: Sendable {
+        let id = UUID()
         let report: PlanReport
         let paragraphs: [Paragraph]
     }
@@ -58,6 +76,14 @@ struct PlanReportSheet: View {
         case calendar(PlanProjection, PlanFilter, PlanGroup)
         case week(WeekReportInput)
         case workDay(WorkDayInput)
+
+        var customerSources: CustomerSources? {
+            switch self {
+            case .calendar(_, let filter, _): filter.customer?.sources
+            case .workDay(let input): input.filter.sources
+            case .week: nil
+            }
+        }
 
         var title: String {
             switch self {
@@ -108,6 +134,7 @@ struct PlanReportSheet: View {
     @UIState private var savedEdits: WorkDayDraft.Edits?
     @UIState private var pendingExit: Exit?
     @UIState private var verifiedLinks = false
+    @UIState private var consent = CustomerReportConsent()
 
     init(model: Workspace, workDay: WorkDayInput, onNote: @escaping (Document) -> Void) {
         self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, onNote: onNote)
@@ -139,14 +166,16 @@ struct PlanReportSheet: View {
     }
 
     private var stale: Bool {
-        invalidated || store.generation != version || store.issue != nil || (daily != nil && !model.omniEnabled)
+        invalidated || store.generation != version || store.issue != nil ||
+            (source.customerSources != nil && !model.omniEnabled)
     }
     private var edited: Bool { daily != nil && options.daily.needsConfirmation(saved: savedEdits) }
     private var omittingEdits: Bool {
         if case .note = pendingExit { return true }
         return false
     }
-    private var available: PlanReport? { stale || saving ? nil : preview?.report }
+    private var approved: Bool { consent.allows(source.customerSources, preview: preview?.id) }
+    private var available: PlanReport? { stale || saving || !approved ? nil : preview?.report }
 
     var body: some View {
         let size = daily == nil ? Layout.size : WorkDayUI.size
@@ -269,11 +298,19 @@ struct PlanReportSheet: View {
                     }
                 }
             }
-            .lineSpacing(Layout.lineGap).textSelection(.enabled)
+            .lineSpacing(Layout.lineGap).modifier(PreviewSelection(enabled: approved))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Layout.margin)
         }
         .id(showSource)
+    }
+
+    private struct PreviewSelection: ViewModifier {
+        let enabled: Bool
+        func body(content: Content) -> some View {
+            if enabled { content.textSelection(.enabled) }
+            else { content.textSelection(.disabled) }
+        }
     }
 
     private func headingFont(_ level: Int) -> Font {
@@ -286,10 +323,24 @@ struct PlanReportSheet: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: Layout.gap) {
-            if let issue, preview != nil, !stale {
-                Text(issue).foregroundStyle(.red).lineLimit(2).help(issue)
-            } else if !stale {
-                Text(notice ?? source.hint(options)).foregroundStyle(Ink.secondary)
+            if !stale {
+                HStack(spacing: Layout.gap) {
+                    if source.customerSources == .all {
+                        let token = preview?.id
+                        Toggle(Layout.approve, isOn: Binding(get: { approved }, set: { granted in
+                            guard token == preview?.id else { return }
+                            consent.set(granted, for: token)
+                            Layout.log.info("Mixed customer report output consent changed, allowed=\(granted, privacy: .public)")
+                        }))
+                        .toggleStyle(.checkbox).fixedSize().disabled(token == nil).help(Layout.approveHint)
+                    }
+                    if let issue, preview != nil {
+                        Text(issue).foregroundStyle(.red).lineLimit(2).help(issue)
+                    } else {
+                        let hint = notice ?? source.hint(options)
+                        Text(hint).foregroundStyle(Ink.secondary).lineLimit(2).help(hint)
+                    }
+                }
             }
             HStack(spacing: Layout.gap) {
                 switches.disabled(stale)

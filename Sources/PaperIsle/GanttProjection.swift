@@ -176,7 +176,8 @@ struct GanttProjection: Sendable {
         var tagParents = [String: String]()
         if preferences.group == .tag && !selected.isEmpty && !preferences.collapsed.isEmpty {
             let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
-            tagParents = PlanTagTree(scoped, catalogTags: customer == nil ? catalog?.tags ?? [] : []).parent
+            let tags = try customer?.currentTags(in: catalog, for: scoped) ?? catalog?.tags ?? []
+            tagParents = PlanTagTree(scoped, catalogTags: tags).parent
         }
         let context = Context(tree: tree, moves: GanttMove.Access(catalog: catalog, items: items),
                               filter: filter, preferences: preferences, selected: selected,

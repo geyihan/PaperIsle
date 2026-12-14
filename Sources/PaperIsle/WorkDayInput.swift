@@ -16,6 +16,7 @@ struct WorkDayInput: Sendable {
 
     @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, shelves: [Shelf], now: Date = .now) throws {
         guard let catalog = store.catalog, let synced = store.lastSync else { throw Self.unavailable }
+        try filter.validateSources()
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(synced)
         try store.checkRevision(store.generation)

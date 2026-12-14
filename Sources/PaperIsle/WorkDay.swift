@@ -2,7 +2,7 @@ import Foundation
 import IsleCore
 import OSLog
 
-/// A read-only report from one OmniFocus snapshot. All sections use the
+/// A read-only report from one plan snapshot. All sections use the
 /// current filter and task states, even when viewing an earlier day.
 struct WorkDay: Sendable {
     let date: Date
@@ -29,11 +29,12 @@ struct WorkDay: Sendable {
     static func make(items: [PlanItem], catalog: OmniCatalog, filter: OmniTodayIndex.Filter,
                      date: Date, now: Date = .now) throws -> Self {
         try Task.checkCancellation()
+        try filter.validateSources()
         let start = try selectedDay(date, now: now)
         let next = try nextWorkday(after: start)
         let index = try OmniTodayIndex(catalog: catalog, items: items)
         let day = try Self(index: index, filter: filter, start: start, next: next, now: now)
-        Desktop.log.debug("OmniFocus daily report prepared, completed \(day.completed.count, privacy: .public), pending \(day.pending.count, privacy: .public), overdue \(day.overdue.count, privacy: .public), upcoming \(day.upcoming.count, privacy: .public)")
+        Desktop.log.debug("Daily report prepared, sources \(filter.sources.rawValue, privacy: .public), completed \(day.completed.count, privacy: .public), pending \(day.pending.count, privacy: .public), overdue \(day.overdue.count, privacy: .public), upcoming \(day.upcoming.count, privacy: .public)")
         return day
     }
 
@@ -45,21 +46,21 @@ struct WorkDay: Sendable {
         self.filter = filter
         let selected = try index.page(now: start, filter: filter)
         scope = try Self.scope(for: filter, in: selected)
-        completed = selected.rows(in: .completed).map(\.item)
+        completed = selected.rows(in: .completed).map(\.reportItem)
 
         // The selected page was evaluated at local midnight. Its dueToday
         // rows fall strictly before the next midnight, so comparing with
         // opening time also classifies all historical deadlines correctly.
         if filter.folderID != nil {
-            var late = selected.rows(in: .overdue).map(\.item)
+            var late = selected.rows(in: .overdue).map(\.reportItem)
             var due = [PlanItem]()
             for row in selected.rows(in: .dueToday) {
                 try Task.checkCancellation()
                 guard let deadline = row.item.due else { throw PlanPolicy.invalid }
-                if deadline < now { late.append(row.item) } else { due.append(row.item) }
+                if deadline < now { late.append(row.reportItem) } else { due.append(row.reportItem) }
             }
             overdue = late
-            pending = due + selected.rows(in: .planned).map(\.item)
+            pending = due + selected.rows(in: .planned).map(\.reportItem)
         } else {
             overdue = []
             pending = []
@@ -73,7 +74,7 @@ struct WorkDay: Sendable {
             for row in page.rows(in: group) {
                 try Task.checkCancellation()
                 if let planned = row.item.planned, planned >= next.start, planned < next.end {
-                    plans.append(row.item)
+                    plans.append(row.reportItem)
                 }
             }
         }
@@ -120,6 +121,7 @@ struct WorkDay: Sendable {
         guard !page.unavailable else { throw Rules.unavailable }
         var parts = [String]()
         if let folder = page.folderLabel {
+            parts.append(filter.sources.label)
             parts.append(Rules.folder + PlanReport.Format.space + folder)
         }
         switch filter.project {

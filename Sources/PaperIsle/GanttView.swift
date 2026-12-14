@@ -220,7 +220,7 @@ struct GanttView: View {
                         GanttHeader(period: listing.period)
                         Divider()
                         GanttTable(listing: listing, colorByProject: colorByProject,
-                                   showOrigins: showOrigins,
+                                   showOrigins: showOrigins || filter.customer?.sources == .all,
                                    highlightedRow: highlight?.listing == listing.id ? highlight?.row : nil,
                                    createProject: create == nil ? nil : { project in
                                        startCreation(in: listing, projects: [project])
@@ -265,8 +265,14 @@ struct GanttView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)) { _ in
             clock = .now
         }
-        .onChange(of: filter.customer) { _, _ in selection = GanttSelection() }
-        .onChange(of: filter.source) { _, _ in selection = GanttSelection() }
+        .onChange(of: filter.customer) { old, new in
+            guard old?.folderID != new?.folderID || old?.projectID != new?.projectID ||
+                  old?.tagID != new?.tagID else { return }
+            selection = GanttSelection()
+        }
+        .onChange(of: filter.source) { _, _ in
+            if filter.customer == nil { selection = GanttSelection() }
+        }
         .onChange(of: store.generation) { _, _ in picking = false }
         .onDisappear { anchor?.clear() }
         .sheet(isPresented: $picking) {

@@ -188,6 +188,7 @@ struct PlanCenter: View {
     @UIState private var createdToday: UUID?
     @UIState private var revealTask: UUID?
     @UIState private var projectEntry: String?
+    @UIState private var projectSources = CustomerSources.omni
     private var viewingProjects: Bool { section == .projects && model.omniEnabled }
     private var viewingToday: Bool { section == .today && model.omniEnabled }
     private var viewingGantt: Bool { section == .gantt }
@@ -205,6 +206,7 @@ struct PlanCenter: View {
         self.seed = seed
         self.size = size ?? Layout.size
         _filter = State(initialValue: filter)
+        _todayFilter = State(initialValue: .init(customer: filter.customer))
         _section = State(initialValue: startToday && seed == nil && model.omniEnabled ? .today : .calendar)
     }
 
@@ -219,7 +221,8 @@ struct PlanCenter: View {
         guard model.omniEnabled, !viewingProjects else { return nil }
         if viewingToday {
             return todayFilter.folderID.map {
-                OmniCustomerScope(folderID: $0, projectID: todayFilter.projectID, tagID: todayFilter.tagID)
+                OmniCustomerScope(folderID: $0, projectID: todayFilter.projectID, tagID: todayFilter.tagID,
+                                  sources: todayFilter.sources)
             }
         }
         return filter.customer
@@ -260,8 +263,9 @@ struct PlanCenter: View {
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
                              reveal: $revealTask, completion: completion, toggleTask: toggle,
-                             initialFolderID: projectEntry, openFolder: openFolder,
-                             createdID: createdID, creationVisibility: creationVisibility)
+                             initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
+                             createdID: createdID, creationVisibility: creationVisibility,
+                             sourcesChanged: { projectSources = $0 })
                 .disabled(importing)
         } else if let result, canShowSnapshot {
             content(result).disabled(importing || rendered != request)
@@ -279,7 +283,7 @@ struct PlanCenter: View {
             if let activeCustomer {
                 CustomerScopeBar(store: store, scope: activeCustomer, showConditions: !viewingToday,
                                  choose: { dialog = .customer }, clear: { setCustomer(nil) },
-                                 open: { showProjects(activeCustomer.folderID) })
+                                 open: { showProjects(activeCustomer.folderID) }, switchSources: switchSources)
                     .disabled(importing || store.issue != nil)
             }
             sectionContent
@@ -317,6 +321,7 @@ struct PlanCenter: View {
                 todayScope = .all
                 revealTask = nil
                 projectEntry = nil
+                projectSources = .omni
                 if filter.customer != nil { setCustomer(nil) }
                 if case .customer = dialog { dialog = nil }
                 confirmSync = false
@@ -352,6 +357,7 @@ struct PlanCenter: View {
                     try store.clearRemote()
                     filter.customer = nil
                     projectEntry = nil
+                    projectSources = .omni
                     createdToday = nil
                     todayFilter = .init()
                     todayScope = .all
@@ -386,11 +392,21 @@ struct PlanCenter: View {
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
                 if old == nil { finishCreation(saved, nil); return }
-                if viewingCalendar, filter.customer != nil, saved.origin != .omniFocus {
+                if viewingCalendar, filter.customer?.sources == .omni, saved.origin != .omniFocus {
                     feedback = CustomerUI.localSaved
                     return
                 }
-                if viewingCalendar && old?.planned != saved.planned {
+                if viewingCalendar, filter.customer?.sources == .all {
+                    do {
+                        var destination = filter
+                        guard try destination.revealCreated(saved, catalog: store.catalog, items: store.items,
+                                                            preferences: store.preferences) else {
+                            feedback = PlanCreationUI.outside
+                            return
+                        }
+                        if old?.planned != saved.planned { filter = destination }
+                    } catch { feedback = PlanCreationUI.unlocated; return }
+                } else if viewingCalendar && old?.planned != saved.planned {
                     filter.revealSchedule(of: saved, catalog: model.omniEnabled ? store.catalog : nil, items: store.items)
                 }
                 if saved.origin == .omniFocus, old?.key != saved.key {
@@ -457,13 +473,19 @@ struct PlanCenter: View {
         model.panel = .edit(personal.library, draft, [])
     }
 
+    private var sectionTitle: String {
+        if viewingGantt { return GanttUI.title }
+        if viewingToday { return todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
+        return projectSources == .all ? CustomerUI.workspace : Layout.projectTitle
+    }
+
     private var projectHeader: some View {
         HStack(spacing: Layout.gap) {
             Button { section = .calendar; clearFeedback() } label: {
                 Label(Layout.back, systemImage: Layout.backIcon)
             }.buttonStyle(.plain).foregroundStyle(Ink.accent)
             Divider().frame(height: Layout.Plain.compactTitle)
-            Text(viewingGantt ? GanttUI.title : (viewingToday ? OmniTodayUI.title : Layout.projectTitle))
+            Text(sectionTitle)
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
             if viewingToday || viewingGantt { folderButton }
@@ -586,7 +608,8 @@ struct PlanCenter: View {
             TimelineView(.everyMinute) { time in
                 PlanCalendarView(scope: filter.scope, days: page.days, focus: filter.focus, today: time.date,
                                  group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
-                                 omniEnabled: model.omniEnabled, completion: completion, createdID: createdID)
+                                 omniEnabled: model.omniEnabled, completion: completion, createdID: createdID,
+                                 mixedCustomer: filter.customer?.sources == .all)
             }
         }
         .padding(.horizontal, Layout.margin).padding(.top, plain ? MistLayout.verticalInset : Layout.gap)
@@ -639,11 +662,7 @@ struct PlanCenter: View {
                 Spacer(minLength: .zero)
             }
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
-            if filter.customer != nil {
-                Text(PlanOrigin.omniFocus.label).foregroundStyle(Ink.secondary).fixedSize()
-            } else {
-                sourceMenu
-            }
+            if filter.customer == nil { sourceMenu }
         }
         .frame(height: Layout.stripHeight)
     }
@@ -857,7 +876,7 @@ struct PlanCenter: View {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
-                if viewingGantt || (viewingCalendar && filter.scope != .review) {
+                if (viewingGantt || (viewingCalendar && filter.scope != .review)) && filter.customer?.sources != .all {
                     Toggle(PlanCreationUI.showOrigins, isOn: $showOrigins)
                 }
                 if viewingCalendar && filter.scope != .review {
@@ -890,19 +909,38 @@ struct PlanCenter: View {
         filter.setCustomer(scope)
         todayFilter = .init(customer: scope)
         todayScope = .all
+        createdID = nil
         createdToday = nil
         PlanArchivePolicy.log.info("Planner folder filter active=\(scope != nil, privacy: .public)")
+    }
+
+    private func switchSources(_ sources: CustomerSources) {
+        guard let scope = activeCustomer, scope.sources != sources, dialog == nil, !importing else { return }
+        perform {
+            guard try store.catalog?.contains(scope) == true else { throw OmniFolderIndex.unavailable }
+            // Keep each view's query and grouping intact. A change of origin
+            // cannot clear a restrictive project or tag to reveal more rows.
+            if filter.customer?.folderID == scope.folderID {
+                filter.customer?.sources = sources
+                filter.source = sources.planOrigin
+            }
+            if todayFilter.folderID == scope.folderID { todayFilter.sources = sources }
+            createdID = nil
+            createdToday = nil
+            PlanArchivePolicy.log.info("Customer sources changed, mixed=\(sources == .all, privacy: .public)")
+        }
     }
 
     private func showProjects(_ folderID: String?) {
         clearFeedback()
         revealTask = nil
+        projectSources = folderID == nil ? .omni : activeCustomer?.sources ?? .omni
         projectEntry = folderID
         section = .projects
     }
 
-    private func openFolder(_ folderID: String, _ destination: OmniFolderDestination) {
-        let scope = OmniCustomerScope(folderID: folderID)
+    private func openFolder(_ folderID: String, _ destination: OmniFolderDestination, _ sources: CustomerSources) {
+        let scope = OmniCustomerScope(folderID: folderID, sources: sources)
         perform {
             guard model.omniEnabled, !importing, try store.catalog?.contains(scope) == true
             else { throw OmniFolderIndex.unavailable }
@@ -994,7 +1032,8 @@ struct PlanCenter: View {
         feedback = remote ? PlanCreationUI.synced : PlanCreationUI.saved
         PlanWorkflow.log.info("Created task, external=\(remote), linked=\(item.key != nil)")
         if viewingProjects || viewingToday {
-            guard remote else { feedback = PlanCreationUI.localOnly; return }
+            let sources = viewingToday ? todayFilter.sources : projectSources
+            guard sources.includes(item.origin) else { feedback = PlanCreationUI.localOnly; return }
             if viewingToday { createdToday = item.id }
             else { createdID = item.id }
         } else if viewingGantt {
@@ -1005,7 +1044,7 @@ struct PlanCenter: View {
                                             items: store.items, preferences: store.preferences) {
                     createdID = item.id
                 } else {
-                    feedback = !remote && filter.customer != nil ? PlanCreationUI.localOnly : PlanCreationUI.outside
+                    feedback = !remote && filter.customer?.sources == .omni ? PlanCreationUI.localOnly : PlanCreationUI.outside
                 }
             } catch {
                 PlanWorkflow.log.error("Saved task could not be located in the calendar")
@@ -1024,7 +1063,8 @@ struct PlanCenter: View {
                 problem = OmniWritePolicy.missingProject.message
                 return
             }
-            let scope = folder.map { OmniCustomerScope(folderID: $0, projectID: project, tagID: tag) }
+            let sources = viewingProjects ? projectSources : activeCustomer?.sources ?? .omni
+            let scope = folder.map { OmniCustomerScope(folderID: $0, projectID: project, tagID: tag, sources: sources) }
             create(.init(version: store.generation, day: date, filter: PlanFilter(customer: scope),
                          ganttProjects: ids ?? [], projectID: project, tagID: tag, preferOmni: true))
             return
@@ -1097,6 +1137,7 @@ struct PlanCenter: View {
         else { problem = OmniWritePolicy.unavailable.message; return }
         clearFeedback()
         projectEntry = nil
+        projectSources = .omni
         section = .projects
         revealTask = id
     }

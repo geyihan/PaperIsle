@@ -122,6 +122,92 @@ struct PlanCustomerScopeTests {
         #expect(throws: Problem.self) { try PlanReport.make(page: page, filter: filter, group: .tag) }
     }
 
+    @Test("客户日历、甘特图与项目进度按相同项目标识纳入本地和 Markdown，报告逐行注明来源")
+    func mixedCustomer() throws {
+        let day = try WeekPolicy.decode(S.monday)
+        let old = PlanFacet(id: S.project.id, path: ["旧目录", "旧项目"])
+        let remote = S.task("prepare", S.primary, day, [S.tag])
+        let local = PlanItem(title: "完成核对", status: .done, planned: day, completed: day, project: old, tags: [S.tag])
+        let note = PlanItem(title: "场地校稿", origin: .markdown, planned: day,
+                            key: EntryKey(library: UUID(), document: UUID()), project: old, tags: [S.tag],
+                            markdown: .init(line: 1, text: "- [ ] 私有原文", heading: nil))
+        let other = PlanItem(title: "异组事项", planned: day, project: S.foreign, tags: [S.tag])
+        let tasks = [remote, local, note, other]
+        let catalog = S.catalog(tasks)
+        let preferences = PlanPreferences(group: .project)
+        for sources in CustomerSources.allCases {
+            var filter = PlanFilter(focus: day)
+            filter.setCustomer(.init(folderID: S.branch.id, projectID: S.project.id, tagID: S.tag.id, sources: sources))
+            let expected = sources == .all ? [remote, local, note] : [remote]
+            let page = try PlanProjection.make(items: tasks, preferences: preferences, filter: filter, catalog: catalog)
+            #expect(Set(page.rows.map(\.id)) == Set(expected.map(\.id)))
+            #expect(page.chooserBuckets.map(\.path) == [S.primary.fullName])
+            #expect(page.projectLabels.fullLabel(for: old) == S.primary.fullName)
+            let chart = try GanttProjection.make(items: tasks, catalog: catalog, preferences: preferences,
+                                                 filter: filter, interval: filter.interval, now: day)
+            let project = try #require(chart.projects.first)
+            #expect(chart.projects.count == 1 && project.title == S.primary.fullName)
+            #expect(Set(project.rows.map(\.id)) == Set(expected.map(\.id)))
+            let index = try OmniProjectIndex(catalog: catalog, items: tasks, sources: sources)
+            let folder = try index.page(selection: .folder(S.branch.id), scope: .all, collapsed: [], now: day)
+            #expect(project.total == expected.count && project.finished == (sources == .all ? 1 : 0))
+            #expect(project.total == folder.total && project.finished == folder.finished)
+            let report = try PlanReport.make(page: page, filter: filter, group: preferences.group)
+            for item in expected {
+                #expect(report.body.contains(item.title) && report.body.contains(item.origin.label))
+            }
+            #expect(!report.body.contains(other.title) && !report.body.contains("私有原文"))
+            #expect(report.body.contains(local.title) == (sources == .all))
+            #expect(report.body.contains(note.title) == (sources == .all))
+            filter.setCustomer(.init(folderID: S.branch.id, projectID: S.project.id, tagID: S.tag.id,
+                                     sources: sources == .all ? .omni : .all))
+            #expect(throws: Problem.self) { try PlanReport.make(page: page, filter: filter, group: preferences.group) }
+        }
+    }
+
+    @Test("本机计划保留改名前的标签时仍按最新名称筛选，不列出目录中其他标签")
+    func renamedTag() throws {
+        let day = try WeekPolicy.decode(S.monday)
+        let previous = PlanFacet(id: S.tag.id, path: ["旧组", "旧标签"])
+        let item = PlanItem(title: "排练", planned: day, project: S.primary, tags: [previous])
+        let catalog = S.catalog([item])
+        var filter = PlanFilter(focus: day)
+        filter.setCustomer(.init(folderID: S.branch.id, sources: .all))
+        filter.selected = [S.tag.id]
+        let page = try PlanProjection.make(items: [item], preferences: .init(group: .tag),
+                                           filter: filter, catalog: catalog)
+        #expect(page.tree.tags == [S.tag] && page.tree.branches.isEmpty)
+        #expect(page.rows == [item])
+        #expect(page.chooserBuckets.map(\.label) == [S.tag.name])
+    }
+
+    @Test("本机新任务定位保留项目与标签交集，拒绝受损数据且不会放宽范围")
+    func mixedCreation() throws {
+        let day = try WeekPolicy.decode(S.monday)
+        let local = PlanItem(title: "排练", planned: day, project: S.primary, tags: [S.tag])
+        let wrongTag = PlanItem(title: "候场", planned: day, project: S.primary, tags: [S.next])
+        let tasks = [local, wrongTag], catalog = S.catalog(tasks)
+        let preferences = PlanPreferences(group: .project)
+        var filter = PlanFilter(scope: .day, focus: day)
+        filter.setCustomer(.init(folderID: S.branch.id, tagID: S.tag.id, sources: .all))
+        filter.selected = [S.primary.id]
+        let initial = filter
+        #expect(try filter.revealCreated(local, catalog: catalog, items: tasks, preferences: preferences))
+        #expect(try !filter.revealCreated(wrongTag, catalog: catalog, items: tasks, preferences: preferences))
+        #expect(filter == initial)
+        var broken = local
+        broken.title = ""
+        for invalid in [[local, local], [broken]] {
+            #expect(throws: Problem.self) {
+                try PlanProjection.make(items: invalid, preferences: preferences, filter: filter, catalog: catalog)
+            }
+        }
+        filter.source = .omniFocus
+        #expect(throws: Problem.self) {
+            try PlanProjection.make(items: tasks, preferences: preferences, filter: filter, catalog: catalog)
+        }
+    }
+
     @Test("空文件夹保留空结果，失效目录、跨目录项目、来源冲突与快照不一致均拒绝")
     func unavailableCustomer() throws {
         let day = try WeekPolicy.decode(S.monday)

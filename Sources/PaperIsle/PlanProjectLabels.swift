@@ -34,6 +34,7 @@ struct PlanProjectLabels: Sendable {
     private let display: PlanProjectDisplay
     private var depths = [String: Int]()
     private var suffixes = [String: String]()
+    private var directory = [String: PlanFacet]()
 
     init() { display = .automatic }
 
@@ -54,6 +55,7 @@ struct PlanProjectLabels: Sendable {
             paths[project.fullName, default: []].append(project.id)
         }
 
+        directory = unique
         suffixes = try Self.distinguish(paths)
         guard display == .automatic else { return }
 
@@ -92,10 +94,10 @@ struct PlanProjectLabels: Sendable {
     private static func ordinal(_ position: Int) -> String { "（\(position)）" }
 
     func label(for project: PlanFacet) -> String {
-        display.text(project, depth: depths[project.id]) + (suffixes[project.id] ?? "")
+        display.text(directory[project.id] ?? project, depth: depths[project.id]) + (suffixes[project.id] ?? "")
     }
 
     func fullLabel(for project: PlanFacet) -> String {
-        project.fullName + (suffixes[project.id] ?? "")
+        (directory[project.id] ?? project).fullName + (suffixes[project.id] ?? "")
     }
 }

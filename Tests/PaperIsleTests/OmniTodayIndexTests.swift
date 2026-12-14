@@ -367,4 +367,61 @@ struct OmniTodayIndexTests {
         let tooMany = rows + [S.task("extra")]
         #expect(throws: Problem.self) { try S.index(tooMany) }
     }
+
+    @Test("客户明确选择全部来源后按项目 ID 汇总，旧项目名不影响定位或本机写入")
+    func customerSourcesUseCurrentProjectNamesAndIsolateActions() throws {
+        let old = PlanFacet(id: S.first.id, path: ["旧分组", "旧名称"])
+        let localTag = try PlanFacet.local("印刷校样")
+        let local = PlanItem(title: S.source, planned: S.today, project: old, tags: [S.tag, localTag])
+        let remote = S.task(S.source, planned: S.today, project: S.project, tags: [S.tag])
+        let markdown = PlanItem(title: "原稿", origin: .markdown, planned: S.today, due: S.soon,
+                                key: EntryKey(library: UUID(), document: UUID()), project: old,
+                                markdown: .init(line: 1, text: S.privateNote, heading: nil))
+        let unrelated = PlanFacet(id: S.absent, path: S.project.path)
+        let rows = [remote, local, markdown, PlanItem(title: "同名项目", planned: S.today, project: unrelated),
+                    PlanItem(title: "无项目", planned: S.today),
+                    PlanItem(title: "取消", status: .cancelled, planned: S.today, project: old)]
+        let index = try S.index(rows)
+        let standard = try index.page(now: S.now, filter: .init(folderID: S.folder.id))
+        #expect(standard.pending == 1 && standard.group(containing: remote.id) == .planned)
+        #expect(standard.nextRefresh == S.tomorrow)
+        var mixed = Index.Filter(customer: .init(folderID: S.folder.id, sources: .all))
+        let all = try index.page(now: S.now, filter: mixed)
+        #expect(all.pending == 3 && all.nextRefresh > S.soon && all.nextRefresh < S.tomorrow)
+        #expect(all.group(containing: local.id) == .planned && all.group(containing: markdown.id) == .dueToday)
+        let shown = Index.Group.allCases.flatMap { all.rows(in: $0) }
+        #expect(shown.filter(\.canOpenOmniFocus).map(\.id) == [remote.id])
+        let row = try #require(shown.first { $0.id == local.id })
+        #expect(row.item == local && row.project == S.project && row.reportItem.project == S.project)
+        #expect(row.schedule?.day == S.today && row.plannedTime == nil)
+        mixed.tag = .tag(S.tag.id)
+        mixed.query = S.project.fullName
+        #expect(try index.page(now: S.now, filter: mixed).pending == 2)
+        #expect(mixed.clearingLocalFilters == Index.Filter(folderID: S.folder.id, sources: .all))
+        mixed.query = localTag.name
+        #expect(try index.page(now: S.now, filter: mixed).rows(in: .planned).map(\.id) == [local.id])
+        for hidden in [old.name, S.privateNote] {
+            mixed.query = hidden
+            #expect(try index.page(now: S.now, filter: mixed).pending == 0)
+        }
+        #expect(try index.page(now: S.now).pending == 1)
+    }
+
+    @Test("未指定客户、目录失效、跨来源标识冲突时不扩大范围")
+    func mixedScopeFailsClosed() throws {
+        let local = PlanItem(title: S.source, planned: S.today, project: S.project)
+        let index = try S.index([local])
+        #expect(throws: Problem.self) { try index.page(now: S.now, filter: .init(sources: .all)) }
+        let missing = try index.page(now: S.now, filter: .init(folderID: S.absent, sources: .all))
+        #expect(missing.unavailable && missing.pending == 0)
+        let stale = try index.page(now: S.now, filter: .init(project: .project(S.absent),
+                                                             folderID: S.folder.id, sources: .all))
+        #expect(stale.projectUnavailable && stale.pending == 0)
+        var duplicate = S.task(S.source, planned: S.today, project: S.project)
+        duplicate.id = local.id
+        #expect(throws: Problem.self) { try S.index([duplicate, local]) }
+        var malformed = local
+        malformed.due = Date(timeIntervalSinceReferenceDate: .nan)
+        #expect(throws: Problem.self) { try S.index([malformed]) }
+    }
 }

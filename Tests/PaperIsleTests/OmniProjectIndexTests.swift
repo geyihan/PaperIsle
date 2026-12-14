@@ -75,6 +75,121 @@ struct OmniProjectIndexTests {
         #expect(unused.rows.isEmpty && unused.projectIDs.isEmpty)
     }
 
+    @Test("客户按来源汇总目录内的本机与 Markdown 任务，保留原件、子任务层级和改期语义")
+    func mixedFolder() throws {
+        let day = try Sample.sunday(), now = try #require(PlanPolicy.calendar.date(byAdding: .hour, value: 9, to: day))
+        let folder = Index.Key.folder(Sample.customer.id)
+        let parent = Sample.item(Sample.parentID, planned: day)
+        let child = Sample.item(Sample.childID)
+        let prior = PlanFacet(id: Sample.first.id, path: [Sample.other.name, Sample.first.name])
+        let local = PlanItem(title: Sample.first.name, status: .doing, planned: day, due: day, project: prior)
+        let done = PlanItem(title: Sample.empty.name, origin: .markdown, status: .done, planned: day,
+                            completed: now, key: EntryKey(library: UUID(), document: UUID()), project: prior,
+                            markdown: .init(line: 1, text: Sample.empty.name, heading: nil))
+        let extra = PlanItem(title: Sample.other.name, extra: true, project: prior)
+        let cancelled = PlanItem(title: Sample.root.name, status: .cancelled, planned: day, project: prior)
+        let other = PlanItem(title: Sample.first.name, planned: day, project: Sample.sibling)
+        let removed = PlanFacet(id: Sample.unused.id, path: Sample.project.path)
+        let stale = PlanItem(title: Sample.first.name, planned: day, project: removed)
+        let items = [local, parent, done, extra, child, cancelled, other, stale, PlanItem(title: Sample.parentID)]
+        let catalog = Sample.catalog(items, parents: [Sample.childID: Sample.parentID])
+        let standard = try Index(catalog: catalog, items: items)
+        let original = try standard.page(selection: folder, scope: .all, collapsed: [], now: now)
+        #expect(original.sources == .omni && original.rows.map(\.id) == [parent.id, child.id])
+        let index = try Index(catalog: catalog, items: items, sources: .all)
+        let all = try index.page(selection: folder, scope: .all, collapsed: [], now: now)
+        #expect(all.sources == .all && all.rows.map(\.id) == [parent.id, child.id, local.id, done.id, extra.id])
+        #expect(all.rows.map(\.depth) == [0, 1, 0, 0, 0])
+        let inherited = try #require(all.rows.first { $0.id == child.id })
+        let own = try #require(all.rows.first { $0.id == local.id })
+        #expect(inherited.schedule?.inherited == true)
+        #expect(own.schedule?.day == day && own.schedule?.inherited == false)
+        #expect(own.item == local && own.projectPath == Sample.project.fullName)
+        #expect(all.rows.dropFirst(2).allSatisfy { !$0.editable && !$0.canAddChild })
+        #expect(all.total == 3 && all.finished == 1)
+        #expect(all.progress?.map(\.total) == [3, 0] && all.progress?.map(\.finished) == [1, 0])
+        #expect(all.counts[.all] == 5 && all.counts[.pending] == 3 && all.counts[.overdue] == 1)
+        #expect(all.counts[.completed] == 1 && all.counts[.week] == 4 && all.counts[.cancelled] == 1)
+        for scope in Index.Scope.folder {
+            let page = try index.page(selection: folder, scope: scope, collapsed: [parent.id], now: now)
+            #expect(page.total == all.total && page.finished == all.finished && page.counts == all.counts)
+            let ids = page.rows.map(\.id)
+            switch scope {
+            case .all: #expect(ids == [parent.id, local.id, done.id, extra.id])
+            case .pending: #expect(ids == [local.id, parent.id, child.id])
+            case .overdue: #expect(ids == [local.id])
+            case .completed: #expect(ids == [done.id])
+            case .week: #expect(ids == [parent.id, child.id, local.id, done.id])
+            case .cancelled: #expect(ids == [cancelled.id])
+            case .today: Issue.record("文件夹应使用今日待办范围。")
+            }
+        }
+        let visible = try index.locateCreated(local.id, page: all, selection: folder, scope: .all,
+                                              collapsed: [], now: now)
+        #expect(visible == .visible)
+        for selection: Index.Key? in [nil, .inbox, .project(Sample.first.id)] {
+            let page = try index.page(selection: selection, scope: .all, collapsed: [], now: now)
+            #expect(page.sources == .omni && page.rows.allSatisfy { $0.item.origin == .omniFocus })
+        }
+    }
+
+    @Test("全部来源仅延续到同一客户下的项目，侧栏折叠与搜索不泄漏其他客户的本机计数")
+    func mixedBranchAndProject() throws {
+        let day = try Sample.sunday()
+        let remote = Sample.item(Sample.parentID)
+        let local = PlanItem(title: Sample.first.name, planned: day, project: Sample.project)
+        let other = PlanItem(title: Sample.second.name, planned: day, project: Sample.sibling)
+        let cancelled = PlanItem(title: Sample.empty.name, status: .cancelled, project: Sample.project)
+        let items = [remote, local, other, cancelled]
+        let catalog = Sample.catalog(items)
+        let index = try Index(catalog: catalog, items: items, sources: .all)
+        let folder = Sample.customer.id
+        let project = Index.Key.project(Sample.first.id)
+        let sidebar = try index.visibleNodes(collapsed: [], query: "", sourceFolderID: folder)
+        #expect(sidebar.first { $0.id == .folder(folder) }?.count == 2)
+        #expect(sidebar.first { $0.id == project }?.count == 2)
+        #expect(sidebar.first { $0.id == .folder(Sample.root.id) }?.count == 1)
+        #expect(sidebar.first { $0.id == .project(Sample.second.id) }?.count == 0)
+        let search = try index.visibleNodes(collapsed: [.folder(folder)], query: Sample.first.name,
+                                            sourceFolderID: Sample.root.id)
+        #expect(search.first { $0.id == .folder(Sample.root.id) }?.count == 3)
+        #expect(search.first { $0.id == .project(Sample.second.id) }?.count == 1)
+        let mixed = try index.page(selection: project, scope: .all, collapsed: [], now: day, projectFolderID: folder)
+        #expect(mixed.sources == .all && mixed.rows.map(\.id) == [remote.id, local.id])
+        #expect(mixed.total == 2 && mixed.counts[.cancelled] == 1)
+        let standard = try Index(catalog: catalog, items: items)
+        let reset = try standard.page(selection: project, scope: .all, collapsed: [], now: day, projectFolderID: folder)
+        #expect(reset.sources == .omni && reset.rows.map(\.id) == [remote.id] && reset.total == 1)
+        for key in [Index.Key.project(Sample.second.id), .folder(folder), .inbox] {
+            #expect(throws: Problem.self) {
+                try index.page(selection: key, scope: .all, collapsed: [], now: day, projectFolderID: folder)
+            }
+        }
+    }
+
+    @Test("目录移动或删除后只认当前项目标识，旧路径、同名项目及本地重复 ID 均不可混入")
+    func mixedDirectoryChanges() throws {
+        let day = try Sample.sunday()
+        let task = PlanItem(title: Sample.first.name, project: Sample.project)
+        let replacement = OmniCatalog.Project(id: Sample.first.id, name: Sample.empty.name, folderID: Sample.other.id)
+        let catalog = OmniCatalog(folders: [Sample.root, Sample.customer, Sample.other],
+                                  projects: [replacement, Sample.second], taskIDs: [], parents: [:])
+        let index = try Index(catalog: catalog, items: [task], sources: .all)
+        let old = try index.page(selection: .folder(Sample.customer.id), scope: .all, collapsed: [], now: day)
+        let current = try index.page(selection: .folder(Sample.other.id), scope: .all, collapsed: [], now: day)
+        #expect(old.rows.isEmpty && old.progress?.isEmpty == true)
+        #expect(current.rows.map(\.item) == [task] && current.progress?.map(\.total) == [1, 0])
+        let path = [Sample.root.name, Sample.other.name, replacement.name].joined(separator: PlanPolicy.separator)
+        #expect(current.rows.first?.projectPath == path)
+        #expect(throws: Problem.self) {
+            try index.page(selection: .project(Sample.first.id), scope: .all, collapsed: [], now: day,
+                           projectFolderID: Sample.customer.id)
+        }
+        #expect(throws: Problem.self) { try Index(catalog: catalog, items: [task, task], sources: .all) }
+        let malformed = PlanItem(title: Sample.first.name, origin: .markdown, project: Sample.project)
+        #expect(throws: Problem.self) { try Index(catalog: catalog, items: [malformed], sources: .all) }
+    }
+
     @Test func directorySearchRevealsPathsWithoutLosingCollapsedState() throws {
         let index = try Sample.index([])
         let folded: Set<Index.Key> = [.folder(Sample.root.id), .folder(Sample.other.id)]

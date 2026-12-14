@@ -80,6 +80,33 @@ struct OmniCustomerTests {
         #expect(OmniTodayIndex.Filter(customer: nil) == .init())
     }
 
+    @Test("旧筛选只读外部任务，保存的混合筛选重启后恢复，损坏的来源值拒绝载入")
+    func sourceCompatibility() throws {
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        var fields = try #require(JSONSerialization.jsonObject(with: encoder.encode(S.scope)) as? [String: Any])
+        fields.removeValue(forKey: "sources")
+        let legacy = try decoder.decode(OmniCustomerScope.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(legacy == S.scope && legacy.sources == .omni)
+        for invalid: Any in ["", "future", false, NSNull()] {
+            fields["sources"] = invalid
+            let data = try JSONSerialization.data(withJSONObject: fields)
+            #expect(throws: DecodingError.self) { try decoder.decode(OmniCustomerScope.self, from: data) }
+        }
+        try isolated { store, home in
+            var scope = legacy
+            scope.sources = .all
+            try store.saveCustomer(name: S.name, scope: scope, version: store.generation)
+            let saved = try #require(PlanStore(home: home).preferences.savedCustomers?.first)
+            #expect(saved.scope == scope)
+            var filter = PlanFilter()
+            filter.setCustomer(saved.scope)
+            #expect(filter.source == nil && filter.customer == scope)
+            #expect(OmniTodayIndex.Filter(customer: filter.customer).sources == .all)
+            filter.setCustomer(nil)
+            #expect(OmniTodayIndex.Filter(customer: filter.customer).sources == .omni)
+        }
+    }
+
     @Test func presetsReopenAndFollowLiveDirectoryWithoutSilentFallback() throws {
         try isolated { store, home in
             #expect(PlanStore(home: home).preferences.savedCustomers == nil)

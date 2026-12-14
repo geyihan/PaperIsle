@@ -79,7 +79,7 @@ struct PlanFilter: Hashable, Sendable {
 
     func customerResolution(in catalog: OmniCatalog?) throws -> OmniFolderIndex.Resolution? {
         guard let customer else { return nil }
-        guard source == nil || source == .omniFocus, let catalog,
+        guard source == nil || source == customer.sources.planOrigin, let catalog,
               let scope = try OmniFolderIndex(catalog: catalog).resolve(customer) else {
             PlanArchivePolicy.log.error("Plan customer scope unavailable")
             throw OmniFolderIndex.unavailable
@@ -264,13 +264,16 @@ struct PlanProjection: Sendable {
             // OmniTaskTree validates the full snapshot below. Flat calendars
             // must also reject stale membership, even for out-of-scope tasks.
             if !useHierarchy { try catalog.validate(items: snapshot) }
+            var seen = Set<UUID>()
             items = try snapshot.filter { item in
                 try Task.checkCancellation()
+                guard seen.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+                if scope.sources == .all && item.origin != .omniFocus { try item.validate() }
                 return scope.includes(item)
             }
             // The global tag directory has no folder membership. Only rows
             // in this scope can supply tag shortcuts, including zero-count days.
-            catalogTags = []
+            catalogTags = try scope.currentTags(in: catalog, for: items)
             customerLabel = scope.label
             PlanArchivePolicy.log.debug("Calendar customer scope resolved, tasks=\(items.count), projects=\(scope.projectIDs.count)")
         } else {
@@ -294,6 +297,11 @@ struct PlanProjection: Sendable {
                 try Task.checkCancellation()
                 if let project = item.project, !item.missing || projects[project.id] == nil {
                     projects[project.id] = project
+                }
+            }
+            if filter.customer?.sources == .all, let catalog {
+                for facet in try catalog.projectFacets() where projects[facet.id] != nil {
+                    projects[facet.id] = facet
                 }
             }
             projectLabels = try PlanProjectLabels(projects: Array(projects.values), display: projectDisplay)

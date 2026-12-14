@@ -50,6 +50,47 @@ struct WorkDayInputTests {
         try body(store, root, shelf)
     }
 
+    @Test("客户报告只允许输出明确核对过的这份混合预览")
+    func consentExpiresOnPreviewChange() {
+        let current = UUID(), changed = UUID()
+        var consent = CustomerReportConsent()
+        #expect(!consent.allows(.all, preview: current))
+        #expect(consent.allows(.omni, preview: current) && consent.allows(nil, preview: current))
+        consent.set(true, for: current)
+        #expect(consent.allows(.all, preview: current))
+        #expect(!consent.allows(.all, preview: changed) && !consent.allows(.all, preview: nil))
+        consent.set(false, for: current)
+        #expect(!consent.allows(.all, preview: current))
+        consent.set(true, for: nil)
+        #expect(!consent.allows(.all, preview: current))
+    }
+
+    @Test("相同客户、日期和计划版本不能交换不同来源的日报")
+    func outputChecksExactSourceSelection() throws {
+        try fixture { store, _, shelf in
+            let folder = OmniCatalog.Folder(id: "club", name: "阅读", parentID: nil)
+            let project = OmniCatalog.Project(id: "proof", name: "校对", folderID: folder.id)
+            let catalog = OmniCatalog(folders: [folder], projects: [project], taskIDs: [], parents: [:])
+            try store.mergeSnapshot(.init(items: [], catalog: catalog), links: [], at: S.now)
+            try store.save(PlanItem(title: S.extra, status: .done, completed: S.now,
+                                    project: .init(id: project.id, path: [project.name])), replacing: nil)
+            let standard = try WorkDayInput(store: store, filter: .init(folderID: folder.id), shelves: [shelf], now: S.now)
+            let mixed = try WorkDayInput(store: store, filter: .init(folderID: folder.id, sources: .all),
+                                         shelves: [shelf], now: S.now)
+            let page = try mixed.load(date: S.now)
+            let draft = WorkDayDraft(date: S.today)
+            #expect(try standard.load(date: S.now).day.completed.isEmpty)
+            #expect(try page.report(for: draft).body.contains(S.extra))
+            try mixed.verifyOutput(store: store, page: page, draft: draft, current: [shelf])
+            #expect(throws: Problem.self) {
+                try standard.verifyOutput(store: store, page: page, draft: draft, current: [shelf])
+            }
+            #expect(throws: Problem.self) {
+                try WorkDayInput(store: store, filter: .init(sources: .all), shelves: [shelf], now: S.now)
+            }
+        }
+    }
+
     @Test func calendarKeepsTwoScheduledTasksAndWorkDayCountsThreeActualCompletions() throws {
         try fixture { store, _, shelf in
             let input = try WorkDayInput(store: store, filter: .init(), shelves: [shelf], now: S.now)

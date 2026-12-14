@@ -70,8 +70,9 @@ struct PlanReport: Sendable {
             return lines.joined(separator: newline) + newline
         }
 
-        static func task(_ item: PlanItem, includeReasons: Bool) -> String {
+        static func task(_ item: PlanItem, includeReasons: Bool, showOrigin: Bool = false) -> String {
             var fields = ["- **\(item.status.label)**", ClippingMarkdown.literal(item.title)]
+            if showOrigin { fields.append(item.origin.label) }
             if let original = item.original,
                item.planned.map({ PlanPolicy.calendar.isDate(original, inSameDayAs: $0) }) != true {
                 fields.append("原定 " + date(original))
@@ -117,8 +118,8 @@ struct PlanReport: Sendable {
         }
 
         mutating func header(page: PlanProjection, filter: PlanFilter, group: PlanGroup) throws {
-            let source = page.customer == nil ? filter.source : .omniFocus
-            try append((source?.label ?? Format.scope) + Format.separator)
+            let source = page.customer?.sources.label ?? filter.source?.label ?? Format.scope
+            try append(source + Format.separator)
             if let label = page.customerLabel {
                 try PlanPolicy.check(label, Format.customer, limit: Format.maxCustomer)
                 try append(Format.customer + Format.space + ClippingMarkdown.literal(label) + Format.separator)
@@ -140,7 +141,8 @@ struct PlanReport: Sendable {
             try append(Format.paragraph + Format.summary(page.stats, scope: filter.scope))
         }
 
-        mutating func section(_ days: [PlanDay], kind: Format.Section, scheduled: Bool, includeReasons: Bool) throws {
+        mutating func section(_ days: [PlanDay], kind: Format.Section, scheduled: Bool, includeReasons: Bool,
+                              showOrigin: Bool = false) throws {
             var wroteHeading = false
             var firstDay = true
             for day in days {
@@ -157,7 +159,7 @@ struct PlanReport: Sendable {
                         started = true
                         firstDay = false
                     }
-                    try append(Format.task(item, includeReasons: includeReasons))
+                    try append(Format.task(item, includeReasons: includeReasons, showOrigin: showOrigin))
                 }
             }
         }
@@ -173,11 +175,22 @@ struct PlanReport: Sendable {
               page.selected == filter.selected, page.days.lazy.flatMap(\.items).elementsEqual(page.rows)
         else { throw Format.stale }
         let span = filter.interval, scheduled = filter.scope != .unscheduled
+        if let scope = filter.customer {
+            try scope.validate()
+            guard filter.source == nil || filter.source == scope.sources.planOrigin else { throw Format.stale }
+        }
         var ids = Set<UUID>()
         for day in page.days {
             for item in day.items {
                 try Task.checkCancellation()
                 try item.validate()
+                if let scope = filter.customer {
+                    guard !item.missing, scope.sources.includes(item.origin), let project = item.project,
+                          scope.projectID == nil || scope.projectID == project.id,
+                          scope.tagID.map({ tag in item.tags.contains { $0.id == tag } }) ?? true else {
+                        throw Format.stale
+                    }
+                }
                 guard item.status.countsAsWork || filter.includesCancelled,
                       ids.insert(item.id).inserted, filter.source == nil || filter.source == item.origin else {
                     throw Format.stale
@@ -196,7 +209,8 @@ struct PlanReport: Sendable {
         var output = Writer()
         try output.header(page: page, filter: filter, group: group)
         for kind in Format.Section.allCases {
-            try output.section(page.days, kind: kind, scheduled: scheduled, includeReasons: includeReasons)
+            try output.section(page.days, kind: kind, scheduled: scheduled, includeReasons: includeReasons,
+                               showOrigin: filter.customer?.sources == .all)
         }
         return try output.finish(title: title)
     }

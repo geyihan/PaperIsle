@@ -16,9 +16,11 @@ enum CustomerUI {
     static let workspace = "客户工作视图", fullFolder = "查看整个文件夹的任务、进度和关联文档"
     static let todayHint = "含子文件夹 · 截止优先 · 按任务去重"
     static let pickProject = PlanCreationUI.chooseWithin
-    static let localSaved = "已保存到本机。清除文件夹筛选后可查看本机计划。"
+    static let localSaved = "已保存到本机。切换到「全部来源」可查看符合筛选的本机任务。"
     static let active = "文件夹筛选", loading = "正在核对文件夹…"
     static let folder = "文件夹", all = "全部项目", tags = "全部标签"
+    static let sources = "任务来源", mixed = "含纸屿本地和 Markdown 待办，仅限目录内的项目。"
+    static let sourceHelp = "按项目标识匹配。切换来源只影响显示与统计，不会上传本机任务。"
     static let width: CGFloat = 712, height: CGFloat = 430, sidebar: CGFloat = 214
     static let lines = 2
     static func count(_ value: Int) -> String { "含子文件夹，共 \(value) 个项目" }
@@ -164,7 +166,12 @@ struct OmniCustomerSheet: View {
                                 saved = false
                                 issue = nil
                             } label: {
-                                Text(verbatim: view.name).lineLimit(1)
+                                VStack(alignment: .leading, spacing: .zero) {
+                                    Text(verbatim: view.name).lineLimit(1)
+                                    if view.scope.sources == .all {
+                                        Text(view.scope.sources.label).font(.caption).foregroundStyle(Ink.secondary)
+                                    }
+                                }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain).help(view.name)
@@ -205,12 +212,22 @@ struct OmniCustomerSheet: View {
                                    selection: Binding(get: { draft?.tagID }, set: { draft?.tagID = $0 }))
                         .disabled(ids == nil)
                 }
+                GridRow {
+                    Text(UI.sources)
+                    Picker(UI.sources, selection: Binding(get: { draft?.sources ?? .omni },
+                                                         set: { draft?.sources = $0 })) {
+                        ForEach(CustomerSources.allCases) { value in Text(value.label).tag(value) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).disabled(ids == nil).help(UI.sourceHelp)
+                }
             }
             Group {
                 if index.folders.isEmpty { Text(UI.empty) }
                 else if current == nil { Text(UI.loading) }
                 else if draft != nil && !valid { Text(OmniFolderIndex.unavailable.message).foregroundStyle(.red) }
-                else if let ids { Text(UI.count(ids.count)) }
+                else if let ids {
+                    Text(UI.count(ids.count) + (draft?.sources == .all ? PlanReport.Format.separator + UI.mixed : ""))
+                }
                 else { Text(UI.choose) }
             }.font(.callout).foregroundStyle(Ink.secondary).lineLimit(UI.lines)
             Divider()
@@ -271,6 +288,7 @@ struct CustomerScopeBar: View {
     let choose: () -> Void
     let clear: () -> Void
     let open: () -> Void
+    let switchSources: (CustomerSources) -> Void
     private struct Request: Equatable {
         let version: UUID
         let scope: OmniCustomerScope
@@ -292,6 +310,11 @@ struct CustomerScopeBar: View {
             .buttonStyle(.plain).foregroundStyle(Ink.accent).help(title)
             IconButton("xmark.circle.fill", UI.reset, action: clear)
             Spacer(minLength: .zero)
+            Picker(UI.sources, selection: Binding(get: { scope.sources }, set: switchSources)) {
+                ForEach(CustomerSources.allCases) { value in Text(value.label).tag(value) }
+            }
+            .labelsHidden().pickerStyle(.segmented).fixedSize().help(UI.sourceHelp)
+            .disabled(!current || label == nil)
             Button(UI.chooseAgain, action: choose).fixedSize()
             Button(UI.workspace, action: open).fixedSize().help(UI.fullFolder)
                 .disabled(!current || label == nil)

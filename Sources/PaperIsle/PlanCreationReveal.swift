@@ -30,7 +30,7 @@ extension PlanFilter {
         var parents = [String: String]()
         if preferences.group == .tag && !selection.isEmpty && !preferences.collapsed.isEmpty {
             let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
-            let tags = customer == nil ? catalog?.tags ?? [] : []
+            let tags = try customer?.currentTags(in: catalog, for: scoped) ?? catalog?.tags ?? []
             parents = PlanTagTree(scoped, catalogTags: tags).parent
         }
         func matchesGroup(_ task: PlanItem) -> Bool {

@@ -35,6 +35,7 @@ enum WorkDayUI {
     static let icon = "calendar.badge.checkmark", invalidText = "未接受这次输入"
     static let size = CGSize(width: 804, height: 496)
     static let inset: CGFloat = 16, column: CGFloat = 216, space: CGFloat = 10, small: CGFloat = 6
+    static let summaryHeight: CGFloat = 90
     static let popoverWidth: CGFloat = 356, popoverHeight: CGFloat = 312, noteHeight: CGFloat = 72
     static let syncedFormat = Desktop.dateFormat.year().hour().minute()
     static func synced(_ date: Date) -> String { "上次同步 " + date.formatted(syncedFormat) }
@@ -110,7 +111,18 @@ struct WorkDayControls: View {
     @UIState private var adjusting = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: UI.space) {
+        // Keep the editor usable when the footer wraps or text grows. The
+        // preview and its output controls stay in place while options scroll.
+        GeometryReader { bounds in
+            ScrollView {
+                controls.frame(minHeight: bounds.size.height, alignment: .topLeading)
+            }
+        }
+        .frame(width: UI.column).background(Ink.chrome)
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: UI.small) {
             Text(UI.display).font(.headline)
             Toggle(UI.group, isOn: $draft.options.groupByProject)
             Toggle(UI.time, isOn: $draft.options.showTime)
@@ -137,10 +149,10 @@ struct WorkDayControls: View {
             Divider()
             WorkDayText(title: UI.summary, placeholder: UI.placeholder, text: $draft.summary,
                         validate: WorkDayReport.validateSummary)
+                .frame(minHeight: UI.summaryHeight)
         }
         .toggleStyle(.checkbox)
         .padding(UI.inset).frame(width: UI.column)
-        .frame(maxHeight: .infinity, alignment: .topLeading).background(Ink.chrome)
     }
 }
 
@@ -163,7 +175,8 @@ private struct WorkDayAdjustments: View {
                 LazyVStack(alignment: .leading, spacing: UI.space) {
                     if day.upcoming.isEmpty { Text(UI.noTasks).foregroundStyle(Ink.secondary) }
                     ForEach(day.upcoming) { item in
-                        let project = item.project?.fullName ?? OmniSyncUI.inbox
+                        let name = item.project?.fullName ?? OmniSyncUI.inbox
+                        let project = day.filter.sources == .all ? item.origin.label + PlanReport.Format.separator + name : name
                         let repeated = options.includePending && day.overlappingUpcoming.contains(item.id)
                         Toggle(isOn: repeated ? .constant(false) : selected(item.id)) {
                             VStack(alignment: .leading, spacing: MistLayout.compact) {

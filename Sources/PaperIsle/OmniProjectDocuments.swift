@@ -40,9 +40,12 @@ struct OmniProjectDocumentPage: Sendable {
         var project: String?
         var task: String?
         var projects = 0, tasks = 0
+        var origins = Set<PlanOrigin>()
 
         var description: String {
-            [Layout.source(Layout.project, project, projects), Layout.source(Layout.task, task, tasks)]
+            let labels = PlanOrigin.allCases.filter(origins.contains).map(\.label)
+            let origin = labels.isEmpty ? nil : labels.joined(separator: Layout.separator)
+            return [Layout.source(Layout.project, project, projects), origin, Layout.source(Layout.task, task, tasks)]
                 .compactMap { $0 }.joined(separator: Layout.separator)
         }
     }
@@ -58,11 +61,20 @@ struct OmniProjectDocumentPage: Sendable {
     let rows: [Row]
 
     init(projectIDs: [String], editable: String?, catalog: OmniCatalog, documents: [String: [EntryKey]],
-         items: [PlanItem], shelves: [Shelf], indexes: [UUID: LibraryIndex], query: String) throws {
+         items: [PlanItem], shelves: [Shelf], indexes: [UUID: LibraryIndex], query: String,
+         sources filter: CustomerSources = .omni, projectFolderID: String? = nil) throws {
         try Task.checkCancellation()
         try PlanPolicy.checkInput(query, Layout.invalid, limit: PlannerLayout.filterLimit)
         guard projectIDs.count <= OmniCatalog.maxProjects, items.count <= PlanPolicy.maxItems,
               editable.map({ projectIDs == [$0] }) ?? true else { throw PlanArchivePolicy.stale }
+        try catalog.validate(items: items)
+        // The project sheet can search unlinked documents. Require its
+        // original folder to still contain this exact project after a refresh.
+        if projectFolderID != nil || (editable != nil && filter == .all) {
+            guard let projectFolderID, let editable,
+                  try OmniFolderIndex(catalog: catalog).projectIDs(in: projectFolderID)?.contains(editable) == true
+            else { throw PlanArchivePolicy.stale }
+        }
         let scope = Set(projectIDs)
         let projects = catalog.projects.filter { scope.contains($0.id) }
         guard scope.count == projectIDs.count, projects.count == scope.count else { throw PlanArchivePolicy.stale }
@@ -79,13 +91,17 @@ struct OmniProjectDocumentPage: Sendable {
                 sources[key] = source
             }
         }
-        for item in items where item.origin == .omniFocus && !item.missing {
+        var identities = Set<UUID>()
+        for item in items where filter.includes(item.origin) && !item.missing {
             try Task.checkCancellation()
             guard let id = item.project?.id, scope.contains(id), let key = item.key else { continue }
+            try item.validate()
+            guard identities.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
             if sources[key] == nil { order.append(key) }
             var source = sources[key] ?? Source()
             source.task = source.task ?? item.title
             source.tasks += 1
+            if filter == .all { source.origins.insert(item.origin) }
             sources[key] = source
         }
 
@@ -127,10 +143,14 @@ struct OmniProjectDocuments: View {
     @ObservedObject var store: PlanStore
     let projectIDs: [String]
     let editableProject: String?
+    var sources: CustomerSources = .omni
+    var projectFolderID: String? = nil
 
     private struct Request: Equatable, Sendable {
         let projects: [String]
         let editable: String?
+        let sources: CustomerSources
+        let projectFolderID: String?
         let version: UUID
         let revisions: [UUID]
         let query: String
@@ -145,7 +165,8 @@ struct OmniProjectDocuments: View {
     @UIState private var hovered: EntryKey?
 
     private var request: Request {
-        Request(projects: projectIDs, editable: editableProject, version: store.generation,
+        Request(projects: projectIDs, editable: editableProject, sources: sources, projectFolderID: projectFolderID,
+                version: store.generation,
                 revisions: model.shelves.map { $0.library.revision }, query: query)
     }
 
@@ -239,14 +260,14 @@ struct OmniProjectDocuments: View {
             if !input.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
             return try OmniProjectDocumentPage(projectIDs: input.projects, editable: input.editable, catalog: catalog,
                                                documents: documents, items: items, shelves: shelves, indexes: indexes,
-                                               query: input.query)
+                                               query: input.query, sources: input.sources, projectFolderID: input.projectFolderID)
         }
         do {
             let page = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
             guard !Task.isCancelled, request == input else { return }
             rows = page.rows
             issue = nil
-            Layout.log.debug("Prepared project documents, count \(rows.count, privacy: .public)")
+            Layout.log.debug("Prepared project documents, mixed=\(input.sources == .all), count \(rows.count, privacy: .public)")
         } catch is CancellationError { return } catch {
             guard !Task.isCancelled, request == input else { return }
             issue = error.localizedDescription

@@ -95,6 +95,7 @@ struct PlanCalendarView: View {
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
     var createdID: UUID? = nil
+    var mixedCustomer = false
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
 
@@ -397,7 +398,7 @@ struct PlanCalendarView: View {
                                 edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
                                 isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero,
-                                showOrigin: showOrigins, justCreated: row.id == createdID)
+                                showOrigin: mixedCustomer || showOrigins, justCreated: row.id == createdID)
             if row.childCount > .zero {
                 let label = Outline.children(row.childCount)
                 let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label

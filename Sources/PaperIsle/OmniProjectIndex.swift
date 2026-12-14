@@ -28,6 +28,7 @@ struct OmniProjectIndex: Sendable {
         fileprivate let ancestors: [String]
         let hasChildren: Bool
         fileprivate(set) var count: Int
+        fileprivate var localCount = Int.zero
 
         var depth: Int { ancestors.count }
         var path: String { (ancestors + [name]).joined(separator: PlanPolicy.separator) }
@@ -37,6 +38,10 @@ struct OmniProjectIndex: Sendable {
         var id: UUID { item.id }
         let item: PlanItem
         let schedule: OmniPlanSchedule?
+        /// A local record may retain an older path. Never feed a rewritten
+        /// PlanItem to the editor or compare-and-replace guard.
+        fileprivate let currentProject: String?
+        var projectPath: String? { currentProject ?? item.project?.fullName }
         fileprivate(set) var depth: Int
         fileprivate(set) var hasChildren: Bool
         let editable: Bool
@@ -72,6 +77,8 @@ struct OmniProjectIndex: Sendable {
     }
 
     struct Page: Sendable {
+        let sources: CustomerSources
+        let projectFolderID: String?
         let rows: [Row]
         let projectIDs: [String]
         let total: Int
@@ -103,17 +110,27 @@ struct OmniProjectIndex: Sendable {
     private let tasks: [Row]
     private let spans: [Key: Span]
     private let allProjects: Span
+    private let sources: CustomerSources
 
-    init(catalog: OmniCatalog, items: [PlanItem]) throws {
+    init(catalog: OmniCatalog, items: [PlanItem], sources: CustomerSources = .omni) throws {
         try Task.checkCancellation()
         // Also bounds both graph depths, rejects cycles and cross-project edges.
         try catalog.validate(items: items)
+        self.sources = sources
         var offsets = [String: Int](), ids = Set<UUID>()
-        for (index, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {
+        var local = [String: [Int]]()
+        for (index, item) in items.enumerated() where sources.includes(item.origin) {
             try Task.checkCancellation()
+            if item.origin == .omniFocus && item.missing { continue }
             try item.validate()
-            guard let remote = item.remoteID, ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
-            offsets[remote] = index
+            guard ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
+            if let remote = item.remoteID {
+                offsets[remote] = index
+            } else if let project = item.project {
+                // Only keys encountered when walking the current directory
+                // can contribute. Never use a saved title, path or inbox.
+                local[project.id, default: []].append(index)
+            }
         }
         let schedules = try OmniPlanSchedules(validated: catalog, items: items)
         var children = [String: [Int]](), roots = [Key: [Int]]()
@@ -148,7 +165,8 @@ struct OmniProjectIndex: Sendable {
                 let canAddChild = editable && (item.status == .todo || item.status == .doing)
                     && depth + 1 < PlanPolicy.maxDepth
                 let position = tasks.count
-                tasks.append(Row(item: item, schedule: schedules[item], depth: visibleDepth, hasChildren: false,
+                tasks.append(Row(item: item, schedule: schedules[item], currentProject: nil,
+                                 depth: visibleDepth, hasChildren: false,
                                  editable: editable, canAddChild: canAddChild))
                 if visible { visibleCount += 1 }
                 if !next.isEmpty {
@@ -159,16 +177,20 @@ struct OmniProjectIndex: Sendable {
             }
         }
 
+        // Preserve the remote task hierarchy and the directory's default
+        // counts. Local tasks are flat siblings after the last remote subtree.
+        var localCount = Int.zero, visibleLocal = Int.zero
         func visit(_ parent: String?, path: [String]) throws {
             for folder in folders[parent] ?? [] {
                 try Task.checkCancellation()
                 let key = Key.folder(folder.id)
                 let start = nodes.count, firstProject = projects.count, firstTask = tasks.count
-                let initial = visibleCount
+                let initial = visibleCount, localStart = visibleLocal
                 nodes.append(Node(id: key, name: folder.name, ancestors: path,
                                   hasChildren: folders[folder.id] != nil || assignments[folder.id] != nil, count: .zero))
                 try visit(folder.id, path: path + [folder.name])
                 nodes[start].count = visibleCount - initial
+                nodes[start].localCount = visibleLocal - localStart
                 spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count)
             }
             for project in assignments[parent] ?? [] {
@@ -176,9 +198,23 @@ struct OmniProjectIndex: Sendable {
                 let key = Key.project(project.id)
                 let firstProject = projects.count, firstTask = tasks.count, initial = visibleCount
                 try appendTasks(roots[key] ?? [])
-                let node = Node(id: key, name: project.name, ancestors: path,
+                var node = Node(id: key, name: project.name, ancestors: path,
                                 hasChildren: false, count: visibleCount - initial)
+                if let indices = local[project.id] {
+                    let display = node.path
+                    for index in indices {
+                        try Task.checkCancellation()
+                        let item = items[index]
+                        let schedule = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
+                        tasks.append(Row(item: item, schedule: schedule, currentProject: display, depth: .zero,
+                                         hasChildren: false, editable: false, canAddChild: false))
+                        localCount += 1
+                        if item.status.countsAsWork { node.localCount += 1 }
+                    }
+                }
                 nodes.append(node)
+                visibleLocal += node.localCount
+                node.count += node.localCount
                 // Disjoint spans keep this linear in the snapshot size, even
                 // when a folder contains thousands of empty projects.
                 var total = Int.zero, finished = Int.zero
@@ -199,7 +235,7 @@ struct OmniProjectIndex: Sendable {
         spans[.inbox] = Span(projects: projects.indices, tasks: tasks.indices)
         let firstProjectTask = tasks.count
         try visit(nil, path: [])
-        guard tasks.count == catalog.taskIDs.count else { throw PlanArchivePolicy.invalidSync }
+        guard tasks.count == catalog.taskIDs.count + localCount else { throw PlanArchivePolicy.invalidSync }
         self.allProjects = Span(projects: projects.indices, tasks: firstProjectTask..<tasks.count)
         self.nodes = nodes
         self.projects = projects
@@ -207,10 +243,27 @@ struct OmniProjectIndex: Sendable {
         self.spans = spans
     }
 
-    func visibleNodes(collapsed: Set<Key>, query: String) throws -> [Node] {
+    func contains(projectID: String, in folderID: String) -> Bool {
+        guard let project = spans[.project(projectID)], let folder = spans[.folder(folderID)] else { return false }
+        return folder.projects.contains(project.projects.lowerBound)
+    }
+
+    func visibleNodes(collapsed: Set<Key>, query: String, sourceFolderID: String? = nil) throws -> [Node] {
         try Task.checkCancellation()
         try PlanPolicy.checkInput(query, Labels.query, limit: PlannerLayout.filterLimit)
         let term = query.clean
+        // Add local counts only inside the selected folder's preorder span.
+        // Search and disclosure may hide ancestors but never change membership.
+        var nodes = self.nodes
+        if sources == .all, let sourceFolderID,
+           let start = nodes.firstIndex(where: { $0.id == .folder(sourceFolderID) }) {
+            let depth = nodes[start].depth
+            for i in start..<nodes.endIndex {
+                try Task.checkCancellation()
+                if i != start && nodes[i].depth <= depth { break }
+                nodes[i].count += nodes[i].localCount
+            }
+        }
         if term.isEmpty {
             if collapsed.isEmpty { return nodes }
             var cutoff = Int.max
@@ -235,9 +288,15 @@ struct OmniProjectIndex: Sendable {
         return matches.reversed()
     }
 
-    func page(selection: Key?, scope: Scope, collapsed: Set<UUID>, now: Date) throws -> Page {
+    func page(selection: Key?, scope: Scope, collapsed: Set<UUID>, now: Date,
+              projectFolderID: String? = nil) throws -> Page {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
+        if let projectFolderID {
+            guard case .project(let id) = selection, self.contains(projectID: id, in: projectFolderID) else {
+                throw PlanArchivePolicy.stale
+            }
+        }
         let span: Span
         if let selection {
             guard let selected = spans[selection] else { throw PlanArchivePolicy.stale }
@@ -257,6 +316,7 @@ struct OmniProjectIndex: Sendable {
         var total = 0, finished = 0
         let folder: Bool
         if case .folder = selection { folder = true } else { folder = false }
+        let activeSources: CustomerSources = folder || projectFolderID != nil ? sources : .omni
         var counts = Dictionary(uniqueKeysWithValues: Scope.standard.map { ($0, Int.zero) })
         if folder {
             counts[.pending] = .zero
@@ -274,6 +334,7 @@ struct OmniProjectIndex: Sendable {
         for var row in tasks[span.tasks] {
             try Task.checkCancellation()
             let item = row.item
+            guard activeSources.includes(item.origin) else { continue }
             guard item.status.countsAsWork else {
                 counts[.cancelled, default: .zero] += 1
                 if scope == .cancelled { appendFlat(row) }
@@ -321,7 +382,7 @@ struct OmniProjectIndex: Sendable {
         }
         try Task.checkCancellation()
         let selected = projects[span.projects]
-        return Page(rows: rows, projectIDs: selected.map(\.id),
+        return Page(sources: activeSources, projectFolderID: projectFolderID, rows: rows, projectIDs: selected.map(\.id),
                     total: total, finished: finished, counts: counts,
                     progress: folder ? selected : nil, nextRefresh: nextRefresh)
     }
