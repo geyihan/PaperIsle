@@ -168,6 +168,23 @@ struct GanttPeriod: Equatable, Sendable {
         return (band.start + band.end) / 2
     }
 
+    /// Invert the exact grid drawn by the canvas. The last midnight belongs
+    /// to the next page. A local day need not last 24 hours.
+    func dragTarget(x: CGFloat, width: CGFloat, planned: Date, deadline: Date?) -> GanttDragTarget? {
+        guard zoom != .month, width.isFinite, x.isFinite, x >= .zero, x < width,
+              position(of: planned) != nil, (try? PlanPolicy.validateDate(deadline)) != nil else { return nil }
+        var lower = days.startIndex, upper = days.endIndex
+        while lower + 1 < upper {
+            let middle = lower + (upper - lower) / 2
+            if dayBands[middle].start * width > x { upper = middle } else { lower = middle }
+        }
+        let day = days[lower]
+        guard (try? PlanPolicy.validateDate(day)) != nil,
+              let distance = calendar.dateComponents([.day], from: calendar.startOfDay(for: planned), to: day).day
+        else { return nil }
+        return GanttDragTarget(day: day, distance: distance, conflict: deadline.map { $0 < day } ?? false)
+    }
+
     /// A scheduled window includes both civil dates. The viewport excludes
     /// the next page's midnight. Clamp intersecting bars, never point markers.
     func span(from: Date, to: Date) -> Range<Double>? {

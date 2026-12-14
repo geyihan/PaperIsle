@@ -90,12 +90,13 @@ struct GanttCaption {
     let position: Position
     let available: CGFloat
 
-    init?(target: CGRect, width: CGFloat, textWidth: CGFloat, allowInside: Bool) {
+    init?(target: CGRect, width: CGFloat, textWidth: CGFloat, allowInside: Bool, grip: CGFloat = .zero) {
         guard width.isFinite, width > .zero, textWidth.isFinite, textWidth > .zero,
+              grip.isFinite, grip >= .zero,
               target.minX.isFinite, target.maxX.isFinite, target.size.width > .zero,
               target.minX >= .zero, target.maxX <= width else { return nil }
         let inset = UI.labelGap + UI.labelGap
-        let inside = allowInside ? target.width - inset : .zero
+        let inside = allowInside ? target.width - inset - grip - grip : .zero
         let after = width - target.maxX - inset, before = target.minX - inset
         if inside >= min(textWidth, UI.preferredLabel) {
             position = .inside

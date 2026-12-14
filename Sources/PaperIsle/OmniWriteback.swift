@@ -86,6 +86,7 @@ struct OmniEditDraft {
     let id: String?
     let before: OmniTaskValues?
     var values: OmniTaskValues
+    var ganttMove: GanttMove?
     let projects: [PlanFacet]
     let requiresProject: Bool
     let projectLabels: [String: String]
@@ -277,6 +278,14 @@ struct OmniEditDraft {
             }
         }
         var change = OmniTaskChange(id: id, before: before, after: values, note: nil)
+        if let move = ganttMove {
+            guard !direct, let id, id == move.item.remoteID, version == move.version,
+                  !hasChildren, !isRepeating, let state = catalog.completionStates?[id],
+                  let date = values.planned, try move.remoteDate(day: date) == date else {
+                throw PlanArchivePolicy.stale
+            }
+            change.reschedule = state
+        }
         if direct, let id, let state = catalog.completionStates?[id] {
             change.completion = OmniCompletionIntent(id: id, catalog: catalog, state: state)
         }
@@ -402,6 +411,12 @@ final class OmniWriteback: ObservableObject {
                                              version: store.generation)
             guard verified.values.matches(change.after, compareRecurrence: change.completion == nil) else {
                 throw PlanArchivePolicy.stale
+            }
+            if change.reschedule != nil {
+                guard !verified.hasChildren, !verified.isRepeating, !verified.isHistorical,
+                      !verified.localDayDiffers, let date = change.after.planned,
+                      item.planned == PlanPolicy.calendar.startOfDay(for: date),
+                      store.catalog?.completionStates?[receipt.id] != nil else { throw PlanArchivePolicy.stale }
             }
             // A nil decoded rule can also mean an unsupported remote pattern.
             // A removal succeeds only if the source no longer repeats at all.

@@ -5,7 +5,7 @@ import OSLog
 
 enum GanttUI {
     static let title = "甘特图", icon = "chart.bar.xaxis"
-    static let hint = "点任务查看详情 · 时间块表示排期，不代表实际工期"
+    static let hint = "拖动单日块或区间左端改期 · 右键选择日期 · 截止时间不变"
     static let progressHint = "项目进度按筛选范围内的非临时末级任务计算，含未排期，不受折叠和时段影响。"
     static let empty = "当前时段没有匹配任务", emptyHint = "切换时段、项目或文件夹查看其他任务。"
     static let failure = "无法显示甘特图", retry = "重新载入"
@@ -136,6 +136,19 @@ struct GanttListing: Sendable {
     }
 }
 
+/// Only carry a scroll offset across a confirmed reschedule. Never reuse a
+/// previous customer's rows while the new projection is being prepared.
+@MainActor final class GanttScrollAnchor {
+    weak var scroll: NSScrollView?
+    var restore: CGFloat?
+    var restoringTask: UUID?
+
+    func clear() {
+        restore = nil
+        restoringTask = nil
+    }
+}
+
 struct GanttView: View {
     private typealias UI = GanttUI
     private struct Request: Equatable {
@@ -172,11 +185,12 @@ struct GanttView: View {
     var create: ((Date?, Set<String>) -> Void)? = nil
     var createdID: UUID? = nil
     var creationVisibility: ((UUID, Bool) -> Void)? = nil
+    var anchor: GanttScrollAnchor? = nil
+    var move: ((PlanItem, Date, UUID, String) -> Void)? = nil
     @UIState private var zoom = GanttZoom.day
     @UIState private var selection = GanttSelection()
     @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
-    @UIState private var located: UUID?
     @UIState private var highlight: Highlight?
     @UIState private var picking = false
     @UIState private var clock = Date.now
@@ -211,6 +225,16 @@ struct GanttView: View {
                                    createProject: create == nil ? nil : { project in
                                        startCreation(in: listing, projects: [project])
                                    },
+                                   anchor: anchor,
+                                   move: move == nil ? nil : { item, day in
+                                       guard self.display?.listing.id == listing.id,
+                                             request == display.request, store.generation == input.version else { return }
+                                       // Use the current directory and same-name suffix already
+                                       // shown by this listing, not a stale path on a local task.
+                                       let key = GanttProjection.projectKey(for: item)
+                                       guard let project = listing.buckets.first(where: { $0.id == key }) else { return }
+                                       move?(item, day, input.version, project.label)
+                                   },
                                    toggleProject: foldProject, toggleParent: foldTask) { item in
                             guard request == display.request, store.generation == input.version else { return }
                             edit(item)
@@ -229,7 +253,9 @@ struct GanttView: View {
         }
         .task(id: input) { await load(input) }
         .task(id: Reveal(task: createdID, listing: page?.id)) {
-            if let createdID, createdID != located, let page { await reveal(createdID, in: page) }
+            // The task identity already includes the listing. The same item
+            // can be saved twice before the first highlight has faded.
+            if let createdID, let page { await reveal(createdID, in: page) }
         }
         .task(id: highlight) {
             guard let highlight else { return }
@@ -242,6 +268,7 @@ struct GanttView: View {
         .onChange(of: filter.customer) { _, _ in selection = GanttSelection() }
         .onChange(of: filter.source) { _, _ in selection = GanttSelection() }
         .onChange(of: store.generation) { _, _ in picking = false }
+        .onDisappear { anchor?.clear() }
         .sheet(isPresented: $picking) {
             if let display, Self.sameScope(display.request, request) {
                 PlanGroupChooser(group: .project, buckets: display.listing.buckets, selected: $selection.projects)
@@ -350,9 +377,9 @@ struct GanttView: View {
                 highlight = Highlight(listing: listing.id, row: row)
             case .outside:
                 highlight = nil
+                anchor?.clear()
             }
-            located = id
-            PlanArchivePolicy.log.debug("Gantt creation visible=\(location != .outside)")
+            PlanArchivePolicy.log.debug("Gantt saved row visible=\(location != .outside)")
             creationVisibility?(id, location != .outside)
         } catch is CancellationError {} catch {
             PlanArchivePolicy.log.error("Failed to locate saved Gantt row")

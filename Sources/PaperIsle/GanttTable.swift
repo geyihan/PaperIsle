@@ -1,6 +1,22 @@
 import AppKit
 import SwiftUI
 
+/// A SwiftUI-hosted scroll view can still have a zero-height viewport on
+/// the next run loop turn. A one-shot reveal must wait for actual layout.
+private final class GanttScrollView: NSScrollView {
+    var reveal: ((GanttScrollView) -> Void)? {
+        didSet { if reveal != nil { needsLayout = true } }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let action = reveal, contentView.bounds.height > .zero, contentView.bounds.width > .zero,
+              let documentView, documentView.bounds.height > .zero else { return }
+        reveal = nil
+        action(self)
+    }
+}
+
 /// One recycled native cell contains the label and the plot. There is only
 /// one scroll position, even while a user expands a long task hierarchy.
 struct GanttTable: NSViewRepresentable {
@@ -10,23 +26,25 @@ struct GanttTable: NSViewRepresentable {
     var showOrigins = false
     var highlightedRow: Int? = nil
     var createProject: ((String) -> Void)? = nil
+    var anchor: GanttScrollAnchor? = nil
+    var move: ((PlanItem, Date) -> Void)? = nil
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
-    @Environment(\.paperStyle) private var style
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.isEnabled) private var enabled
+    @Environment(\.paperStyle) var style
+    @Environment(\.colorScheme) var scheme
+    @Environment(\.isEnabled) var enabled
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = GanttScrollView()
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
-        let table = NSTableView()
+        let table = GanttDragTable()
         table.style = .plain
         table.headerView = nil
         table.usesAutomaticRowHeights = false
@@ -46,18 +64,21 @@ struct GanttTable: NSViewRepresentable {
         table.setAccessibilityLabel(UI.column)
         table.sizeLastColumnToFit()
         table.reloadData()
+        anchor?.scroll = scroll
         scrollToHighlight(in: table)
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let table = scroll.documentView as? NSTableView else { return }
+        guard let table = scroll.documentView as? GanttDragTable else { return }
         let old = context.coordinator.parent
         context.coordinator.parent = self
         if old.listing.id != listing.id || old.colorByProject != colorByProject || old.showOrigins != showOrigins ||
-            (old.createProject == nil) != (createProject == nil) ||
+            (old.createProject == nil) != (createProject == nil) || (old.move == nil) != (move == nil) ||
             old.style != style || old.scheme != scheme || old.enabled != enabled {
+            table.cancelDrag()
             table.reloadData()
+            table.window?.invalidateCursorRects(for: table)
         } else if old.highlightedRow != highlightedRow {
             let indexes = IndexSet([old.highlightedRow, highlightedRow].compactMap { $0 }.filter(listing.lines.indices.contains))
             table.reloadData(forRowIndexes: indexes, columnIndexes: IndexSet(integer: .zero))
@@ -68,12 +89,37 @@ struct GanttTable: NSViewRepresentable {
     }
 
     private func scrollToHighlight(in table: NSTableView) {
-        guard let row = highlightedRow, listing.lines.indices.contains(row) else { return }
-        table.scrollRowToVisible(row)
+        guard let scroll = table.enclosingScrollView as? GanttScrollView else { return }
+        guard let row = highlightedRow, listing.lines.indices.contains(row) else {
+            scroll.reveal = nil
+            return
+        }
+        // Mounting a new scroll view and revealing a row are separate updates.
+        // Restore only after the replacement table has its real clip height
+        // and the position of the correct task has been resolved.
+        let token = listing.id
+        scroll.reveal = { [weak anchor] scroll in
+            guard let table = scroll.documentView as? NSTableView,
+                  let parent = (table.dataSource as? Coordinator)?.parent,
+                  parent.listing.id == token, parent.highlightedRow == row else { return }
+            let clip = scroll.contentView
+            if let anchor, anchor.scroll === scroll, case .task(let task, _) = parent.listing.lines[row],
+               anchor.restoringTask == task.id {
+                if let offset = anchor.restore, offset.isFinite {
+                    let y = min(offset, max(.zero, table.bounds.height - clip.bounds.height))
+                    clip.scroll(to: CGPoint(x: .zero, y: max(.zero, y)))
+                    scroll.reflectScrolledClipView(clip)
+                }
+                anchor.clear()
+            }
+            let rect = table.rect(ofRow: row), visible = clip.bounds
+            if rect.minY < visible.minY || rect.maxY > visible.maxY { table.scrollRowToVisible(row) }
+        }
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-        guard let table = scroll.documentView as? NSTableView else { return }
+        guard let table = scroll.documentView as? GanttDragTable else { return }
+        table.cancelDrag()
         table.delegate = nil
         table.dataSource = nil
     }
@@ -93,6 +139,7 @@ struct GanttTable: NSViewRepresentable {
                                          style: parent.style, scheme: parent.scheme, enabled: parent.enabled,
                                          showOrigins: parent.showOrigins, highlighted: parent.highlightedRow == row,
                                          createProject: parent.createProject,
+                                         move: parent.move,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
                                          edit: parent.edit)
             if let host = tableView.makeView(withIdentifier: UI.cell, owner: nil) as? NSHostingView<GanttHostedRow> {
@@ -119,6 +166,7 @@ private struct GanttHostedRow: View {
     let showOrigins: Bool
     let highlighted: Bool
     let createProject: ((String) -> Void)?
+    let move: ((PlanItem, Date) -> Void)?
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -204,7 +252,7 @@ private struct GanttHostedRow: View {
                             }
                             .padding(.trailing, UI.innerInset)
                             .frame(width: max(.zero, left - indent - UI.iconWidth), alignment: .leading)
-                            GanttTimeline(period: period, line: line, tone: tone)
+                            GanttTimeline(period: period, line: line, tone: tone, movable: enabled && move != nil)
                         }.contentShape(Rectangle())
                     }
                     .help(hint)
@@ -212,6 +260,7 @@ private struct GanttHostedRow: View {
                     .accessibilityValue(Text(verbatim: hint))
                     .accessibilityHint(UI.task)
                     .accessibilityAddTraits(highlighted ? .isSelected : [])
+                    .modifier(GanttMoveMenu(row: row, move: enabled ? move : nil))
                 }
                 .padding(.leading, indent)
             }
@@ -256,6 +305,12 @@ private struct GanttHostedRow: View {
 
     private func detail(_ row: GanttProjection.Row) -> String {
         var fields = [row.item.title, row.item.origin.label, row.item.status.label]
+        if enabled, row.canMove, move != nil {
+            if period.zoom != .month && !row.conflict, let day = row.planned, period.position(of: day) != nil {
+                fields.append(GanttDragUI.handleHint)
+            }
+            fields.append(GanttDragUI.hint)
+        }
         if row.conflict { fields.append(UI.conflictHelp) }
         if row.overdue { fields.append(UI.overdue) }
         if let date = row.planned { fields.append((row.inherited ? UI.follows : UI.plan) + PlanReport.Format.date(date)) }
@@ -263,5 +318,25 @@ private struct GanttHostedRow: View {
         if let date = row.item.completed { fields.append(UI.done + PlanReport.Format.date(date, time: true)) }
         if row.planned == nil && row.item.due == nil { fields.append(UI.noDate) }
         return fields.joined(separator: PlanReport.Format.newline)
+    }
+}
+
+private struct GanttMoveMenu: ViewModifier {
+    let row: GanttProjection.Row
+    let move: ((PlanItem, Date) -> Void)?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let move, row.canMove, let day = row.item.planned {
+            content
+                .contextMenu {
+                    Button(GanttDragUI.menu) { move(row.item, day) }
+                }
+                .accessibilityAction(named: Text(GanttDragUI.menu)) { move(row.item, day) }
+                .onKeyPress(keys: [.return], phases: .down) { press in
+                    guard press.modifiers == .control else { return .ignored }
+                    move(row.item, day)
+                    return .handled
+                }
+        } else { content }
     }
 }

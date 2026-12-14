@@ -87,6 +87,7 @@ struct OmniTaskChange: Codable, Sendable {
     let after: OmniTaskValues
     let note: String?
     var completion: OmniCompletionIntent? = nil
+    var reschedule: OmniCatalog.CompletionState? = nil
     var changesRecurrence: Bool { before?.recurrence != after.recurrence }
 
     func validate() throws {
@@ -107,9 +108,23 @@ struct OmniTaskChange: Codable, Sendable {
                   let before, note == nil, before.parentID != id,
                   after.parentID != id else { throw PlanPolicy.invalid }
             try before.validate()
+            if let reschedule {
+                // Only the calendar day can change. Reject altered clocks,
+                // mixed edits and completion intents before starting a script.
+                try reschedule.validate()
+                guard completion == nil, !reschedule.past, !reschedule.repeating,
+                      !before.completed, before.recurrence == nil,
+                      let original = before.planned, let planned = after.planned,
+                      !PlanPolicy.calendar.isDate(original, inSameDayAs: planned),
+                      try GanttMove.preservingTime(original, on: planned, in: .current) == planned,
+                      after.due.map({ planned <= $0 }) ?? true else { throw PlanPolicy.invalid }
+                var expected = before
+                expected.planned = planned
+                guard expected == after else { throw PlanPolicy.invalid }
+            }
             try completion?.validate(id: id, before: before, after: after)
         } else {
-            guard before == nil, completion == nil else { throw PlanPolicy.invalid }
+            guard before == nil, completion == nil, reschedule == nil else { throw PlanPolicy.invalid }
             if let note {
                 try PlanPolicy.check(note, "任务备注", limit: TaskLinkPolicy.maxNote, lines: true)
             }

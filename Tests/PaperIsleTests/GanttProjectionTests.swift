@@ -272,6 +272,97 @@ struct GanttProjectionTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    @Test("完整层级决定改期权限，隐藏的下级和重复祖先不能绕过限制")
+    func protectedRows() throws {
+        let parent = S.remote("parent", day: start)
+        let hidden = S.remote("hidden", day: after)
+        let series = S.remote("series", day: before)
+        let child = S.remote("child", day: start)
+        let open = S.remote("open", day: start)
+        let items = [parent, hidden, series, child, open]
+        var catalog = S.catalog(items, parents: [hidden.title: parent.title, child.title: series.title])
+        catalog.completionStates = Dictionary(uniqueKeysWithValues: items.map {
+            ($0.title, .init(repeating: $0.id == series.id, past: false, modified: nil))
+        })
+        let filter = PlanFilter(focus: start, customer: .init(folderID: S.folder.id))
+        let rows = try #require(projects(items, catalog: catalog, filter: filter).first?.rows)
+        #expect(rows.first(where: { $0.id == parent.id })?.hasChildren == false)
+        #expect(rows.contains { $0.id == child.id })
+        #expect(rows.filter(\.canMove).map(\.id) == [open.id])
+    }
+
+    @Test("满额混合来源只构建一次权限索引，所有独立排期都能定位")
+    func capacity() throws {
+        let ids = (0..<PlanPolicy.maxRemote).map { "task\($0)" }
+        let remote = ids.map { S.remote($0, day: start) }
+        var catalog = S.catalog(remote)
+        let state = OmniCatalog.CompletionState(repeating: false, past: false, modified: nil)
+        catalog.completionStates = Dictionary(uniqueKeysWithValues: ids.map { ($0, state) })
+        let local = (remote.count..<PlanPolicy.maxItems).map {
+            PlanItem(title: "本机排期\($0)", planned: start, project: S.main)
+        }
+        let period = try GanttPeriod(focus: start, zoom: .week, now: start)
+        let projection = try GanttProjection.make(items: remote + local, catalog: catalog, preferences: .init(),
+                                                  filter: .init(focus: start), interval: period.interval, now: start)
+        let project = try #require(projection.projects.first)
+        #expect(project.total == PlanPolicy.maxItems)
+        #expect(project.rows.count == PlanPolicy.maxItems)
+        #expect(project.rows.allSatisfy { $0.canMove })
+        let listing = try GanttListing(period: period, projection: projection, selection: .init())
+        let index = try #require(listing.lines.indices.last)
+        let task = try #require(project.rows.last?.item)
+        let plot = CGRect(x: .zero, y: CGFloat(index) * GanttUI.row,
+                          width: PlannerLayout.base.width, height: GanttUI.row)
+        let press = CGPoint(x: try #require(period.position(of: start)) * plot.width, y: plot.midY)
+        var gesture = GanttDragSession(listingID: listing.id, index: index, task: task, plot: plot, press: press)
+        for (offset, band) in period.dayBands.enumerated() where offset > .zero {
+            let point = CGPoint(x: (band.start + band.end) * GanttUI.mid * plot.width, y: plot.midY)
+            #expect(gesture.matches(listing))
+            let candidate = gesture.update(to: point, period: period)
+            let target = try #require(candidate)
+            #expect(target.distance == offset && !target.conflict)
+        }
+    }
+
+    @MainActor
+    @Test("客户甘特图本机改期更新日历、今日任务和日报，外部计划与已存周复盘保持不变")
+    func customerReschedule() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = PlanStore(home: home)
+        let id = S.project.id + S.tag.id
+        let record = OmniPlanRecord(id: id, title: S.tag.name, project: S.main, tags: [S.tag],
+                                    planned: start, due: end, completed: nil, status: .open)
+        var catalog = S.catalog([S.remote(id, day: start)])
+        catalog.plannedDates = [id: start]
+        catalog.completionStates = [id: .init(repeating: false, past: false, modified: nil)]
+        try store.mergeSnapshot(.init(items: [record], catalog: catalog), links: [], at: start)
+        try store.saveWeek(start: start, notes: .init(), version: store.generation)
+        let snapshot = store.weeks
+        let task = try #require(store.items.first)
+        let move = try GanttMove(item: task, target: now, version: store.generation, store: store)
+        try move.saveLocal(day: now, reason: S.tag.name, store: store)
+        let reloaded = PlanStore(home: home)
+        let item = try #require(reloaded.items.first)
+        #expect(reloaded.weeks == snapshot && !snapshot.isEmpty)
+        #expect(item.original == start && item.planned == now && item.remotePlan == start && item.due == end)
+        #expect(reloaded.catalog == catalog)
+        let scope = OmniCustomerScope(folderID: S.folder.id, projectID: S.project.id, tagID: S.tag.id)
+        var filter = PlanFilter(focus: start)
+        filter.setCustomer(scope)
+        let calendar = try PlanProjection.make(items: reloaded.items, preferences: .init(), filter: filter, catalog: catalog)
+        #expect(calendar.days.filter { !$0.items.isEmpty }.map(\.date) == [now])
+        let chart = try #require(projects(reloaded.items, catalog: catalog, filter: filter).first)
+        #expect(chart.summaryStart == now && chart.summaryEnd == end && chart.total == 1)
+        let today = try OmniTodayIndex(catalog: catalog, items: reloaded.items)
+        #expect(try today.page(now: start).group(containing: item.id) == nil)
+        #expect(try today.page(now: now).group(containing: item.id) == .planned)
+        let report = try WorkDay.make(items: reloaded.items, catalog: catalog, filter: .init(customer: scope),
+                                      date: start, now: start)
+        #expect(report.upcoming.map(\.id) == [item.id] && report.pending.isEmpty)
+    }
+
     @Test("万级子任务复用一份层级与排期索引")
     func largeTree() throws {
         let root = S.remote("root", day: start)

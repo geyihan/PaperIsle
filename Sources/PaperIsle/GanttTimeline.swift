@@ -48,6 +48,7 @@ struct GanttTimeline: View {
     let period: GanttPeriod
     var line: GanttLine?
     var tone = GanttPalette.primary
+    var movable = false
 
     var body: some View {
         Canvas { context, size in
@@ -107,12 +108,20 @@ struct GanttTimeline: View {
             if let end = plot.due { symbol(UI.dueSymbol, at: end, color: PlanCalendarLayout.amber) }
         } else if let block = plot.window {
             context.fill(block.path, with: .color(tone))
+            var gripWidth = CGFloat.zero
+            if movable, row.canMove, let planned = row.item.planned,
+               let handle = GanttDragHandle(period: period, size: size, block: block, planned: planned,
+                                            deadline: row.item.due), !handle.single {
+                handle.draw(in: &context)
+                gripWidth = handle.rect.width
+            }
             let dateOnly = row.item.due == nil
             if dateOnly && block.rect.width >= UI.legendWidth {
                 symbol(row.inherited ? UI.followsIcon : UI.daySymbol,
                        at: CGPoint(x: block.rect.midX, y: block.rect.midY), color: GanttPalette.onBlock)
             }
-            caption(row.item.title, target: block.rect, width: size.width, allowInside: !dateOnly, in: &context)
+            caption(row.item.title, target: block.rect, width: size.width, allowInside: !dateOnly,
+                    grip: gripWidth, in: &context)
         } else if let end = plot.due {
             symbol(UI.dueSymbol, at: end, color: tone)
             caption(row.item.title, target: markBox(end), width: size.width, allowInside: false, in: &context)
@@ -126,14 +135,15 @@ struct GanttTimeline: View {
         }
     }
 
-    private func caption(_ title: String, target: CGRect, width: CGFloat, allowInside: Bool,
+    private func caption(_ title: String, target: CGRect, width: CGFloat, allowInside: Bool, grip: CGFloat = .zero,
                          in context: inout GraphicsContext) {
         func measure(_ value: String) -> CGFloat {
             context.resolve(Text(verbatim: value).font(UI.blockLabel))
                 .measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: UI.bar)).width
         }
         let length = measure(title)
-        guard let slot = GanttCaption(target: target, width: width, textWidth: length, allowInside: allowInside)
+        guard let slot = GanttCaption(target: target, width: width, textWidth: length, allowInside: allowInside,
+                                      grip: grip)
         else { return }
         var label = title
         if length > slot.available {

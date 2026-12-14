@@ -121,6 +121,25 @@ struct OmniTaskWriterTests {
         return change
     }
 
+    @Test("仅调整甘特图计划日，写入前重查上游修改、重复系列和新出现的子任务")
+    func ganttMoveChecksTheLiveTaskBeforeAssignment() async throws {
+        var change = edit { $0.planned = Fixture.next }
+        change.reschedule = .init(repeating: false, past: false, modified: nil)
+        var changedClock = edit { $0.planned = Fixture.next.addingTimeInterval(1) }
+        changedClock.reschedule = change.reschedule
+        #expect(throws: Problem.self) { try changedClock.validate() }
+        let verify = #"""
+        if (item.plannedDate.getTime() !== 1800086400000 || item.parent !== parent ||
+            item.completed || item.dueDate !== null || item.note !== '原始备注') throw Error()
+        """#
+        #expect(try await writer(inspect: verify).write(change).id == "child")
+        for mutation in ["item.modified = new Date()", "item.hasChildren = true",
+                         "item.repetitionRule = {}", "parent.repetitionRule = {}", "parent.completed = true"] {
+            let blocked = writer(setup: mutation, inspect: "if (item.plannedDate.getTime() !== 1800000000543) throw Error()")
+            await #expect(throws: TaskNotCreated.self) { try await blocked.write(change) }
+        }
+    }
+
     @Test("重复父项可添加普通子项，禁止独立重复、直接完成、移动和历史实例")
     func ordinaryChildInheritsParentSeries() async throws {
         let setup = Fixture.rules + "\nconst original = parent.repetitionRule = {}"

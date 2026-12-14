@@ -120,6 +120,7 @@ private struct PlanRequest: Equatable {
 }
 
 private enum PlanDialog: Identifiable {
+    case move(GanttMove, project: String)
     case creation(PlanCreationRequest)
     case editor(PlanItem, PlanItem?)
     case omni(OmniEditDraft)
@@ -133,6 +134,7 @@ private enum PlanDialog: Identifiable {
 
     var id: String {
         switch self {
+        case .move(let move, _): move.id.uuidString
         case .creation(let request): request.id.uuidString
         case .editor(let item, _): "plan-editor-" + item.id.uuidString
         case .omni(let draft): "omni-editor-" + (draft.id ?? draft.values.parentID ?? draft.version.uuidString)
@@ -182,6 +184,7 @@ struct PlanCenter: View {
     @UIState private var todayScope = OmniTodayScope.all
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var createdID: UUID?
+    @UIState private var ganttAnchor = GanttScrollAnchor()
     @UIState private var createdToday: UUID?
     @UIState private var revealTask: UUID?
     @UIState private var projectEntry: String?
@@ -244,7 +247,8 @@ struct PlanCenter: View {
             GanttView(store: store, filter: $filter, omniEnabled: model.omniEnabled, edit: edit,
                       create: { day, projects in
                           create(.init(version: store.generation, day: day, filter: filter, ganttProjects: projects))
-                      }, createdID: createdID, creationVisibility: creationVisibility)
+                      }, createdID: createdID, creationVisibility: creationVisibility,
+                      anchor: ganttAnchor, move: previewMove)
                 .disabled(importing)
         } else if viewingToday {
             OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
@@ -363,6 +367,18 @@ struct PlanCenter: View {
 
     @ViewBuilder private func sheet(_ active: PlanDialog) -> some View {
         switch active {
+        case .move(let change, let project):
+            GanttMoveSheet(model: model, change: change, project: project, anchor: ganttAnchor,
+                           writer: completionWriter, reader: completionReader) { outcome in
+                dialog = nil
+                switch outcome {
+                case .local, .synced:
+                    createdID = change.item.id
+                    feedback = outcome == .synced ? PlanCreationUI.synced : GanttMoveUI.saved
+                case .unknown(let message):
+                    problem = message
+                }
+            }
         case .creation(let input):
             PlanCreationView(model: model, request: input, finish: finishCreation)
         case let .editor(item, old):
@@ -916,6 +932,21 @@ struct PlanCenter: View {
     }
 
     private func clearFeedback() { problem = nil; feedback = nil }
+
+    private func previewMove(_ item: PlanItem, day: Date, version: UUID, project: String) {
+        guard viewingGantt, dialog == nil, !confirmClear, !confirmSync else { return }
+        perform {
+            guard !importing, !writes.busy, !model.inProgress else { throw OmniWritePolicy.busy }
+            if item.origin == .omniFocus {
+                guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+                guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+            }
+            let change = try GanttMove(item: item, target: day, version: version, store: store)
+            createdID = nil
+            dialog = .move(change, project: project)
+            PlanArchivePolicy.log.info("Gantt move preview opened, external=\(item.origin == .omniFocus)")
+        }
+    }
 
     private func perform(_ work: () throws -> Void) {
         clearFeedback()

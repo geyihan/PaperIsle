@@ -50,16 +50,20 @@ struct GanttProjection: Sendable {
         fileprivate(set) var hasChildren = false
         let planned: Date?
         let inherited: Bool
+        let canMove: Bool
         let conflict: Bool
         let overdue: Bool
         var id: UUID { item.id }
 
-        fileprivate init(_ item: PlanItem, depth: Int, schedule: OmniPlanSchedule?, now: Date) {
+        fileprivate init(_ item: PlanItem, depth: Int, schedule: OmniPlanSchedule?, now: Date,
+                         access: GanttMove.Access) {
             self.item = item
             self.depth = depth
             let effective = item.status == .done ? nil : schedule
             planned = effective?.day ?? item.planned
             inherited = effective?.inherited == true
+            // A clipped or filtered subtree is not evidence that a task is a leaf.
+            canMove = !inherited && access.canMove(item)
             if let planned, let due = item.due {
                 conflict = PlanPolicy.calendar.compare(due, to: planned, toGranularity: .day) == .orderedAscending
             } else { conflict = false }
@@ -101,7 +105,8 @@ struct GanttProjection: Sendable {
                 total += 1
                 if item.status == .done { finished += 1 }
             }
-            let row = Row(item, depth: depth, schedule: context.tree.schedules[item], now: context.now)
+            let row = Row(item, depth: depth, schedule: context.tree.schedules[item], now: context.now,
+                          access: context.moves)
             let matches = row.intersects(context.interval)
             if matches && !row.conflict, let first = row.planned ?? item.due {
                 let last = item.due ?? first
@@ -127,6 +132,7 @@ struct GanttProjection: Sendable {
 
     fileprivate struct Context {
         let tree: OmniTaskTree
+        let moves: GanttMove.Access
         let filter: PlanFilter
         let preferences: PlanPreferences
         let selected: Set<String>
@@ -172,7 +178,8 @@ struct GanttProjection: Sendable {
             let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
             tagParents = PlanTagTree(scoped, catalogTags: customer == nil ? catalog?.tags ?? [] : []).parent
         }
-        let context = Context(tree: tree, filter: filter, preferences: preferences, selected: selected,
+        let context = Context(tree: tree, moves: GanttMove.Access(catalog: catalog, items: items),
+                              filter: filter, preferences: preferences, selected: selected,
                               customer: customer, tagParents: tagParents, interval: interval, now: now)
         var groups = [String: Project]()
         func appendRoot(_ item: PlanItem) throws {

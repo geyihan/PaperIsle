@@ -129,6 +129,7 @@ enum OmniTaskWriteScript {
             const before = request.before, after = request.after
             const creating = request.id == null
             const direct = request.completion
+            const reschedule = request.reschedule
             const oldRule = creating ? null : before.recurrence
             const newRule = after.recurrence
             const ruleChange = oldRule && newRule ?
@@ -151,6 +152,9 @@ enum OmniTaskWriteScript {
             const findAction = identity => actions.find(t => t.project === null && id(t) === identity)
             if (direct && (creating || !statusChange || moving || planChange || dueChange ||
                            before.title !== after.title || request.note != null)) return fail('invalid')
+            if (reschedule && (creating || direct || !planChange || moving || ruleChange || dueChange ||
+                                statusChange || after.completed || before.title !== after.title ||
+                                before.planned == null || after.planned == null || request.note != null)) return fail('invalid')
             let task = creating ? null : findAction(request.id)
             if (!creating) {
                 if (!task || task.dropDate !== null || task.effectiveDropDate != null || !same(task, before)) {
@@ -158,6 +162,8 @@ enum OmniTaskWriteScript {
                 }
                 if (past(task)) return fail('repeating')
                 if ((oldRule || ruleChange) && !sameRule(task.repetitionRule, oldRule)) return fail('stale')
+                if (reschedule && (task.hasChildren || task.repetitionRule != null || !sameTags(task.tags, after.tagIDs) ||
+                    (task.modified == null ? null : task.modified.getTime()) !== reschedule.modified)) return fail('stale')
                 if (direct) {
                     const state = direct.state
                     const modified = task.modified
@@ -176,7 +182,7 @@ enum OmniTaskWriteScript {
                 if (!direct && (moving || statusChange) && task.repetitionRule != null) {
                     return fail('repeating')
                 }
-                const origin = checkParent(task.parent, request.id, !direct && (statusChange || moving))
+                const origin = checkParent(task.parent, request.id, !direct && (statusChange || moving || reschedule))
                 if (origin) return fail(origin)
             }
             const project = after.projectID == null ? null : flattenedProjects.find(p => id(p) === after.projectID)
@@ -185,7 +191,7 @@ enum OmniTaskWriteScript {
             const enablingRule = ruleChange && newRule != null
             if (enablingRule && task && !checkDescendants(task, child =>
                 past(child) || child.repetitionRule == null)) return fail('repeating')
-            if (project && !direct && (statusChange || enablingRule) && project.repetitionRule != null) return fail('repeating')
+            if (project && !direct && (statusChange || enablingRule || reschedule) && project.repetitionRule != null) return fail('repeating')
             let target = project
             if (after.parentID != null) {
                 target = findAction(after.parentID)
