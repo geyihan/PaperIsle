@@ -15,6 +15,47 @@ struct PlanProjectDisplayTests {
         PlanCalendarMark(item: item, today: date).category(.project, projectLabels: page.projectLabels)
     }
 
+    @MainActor
+    @Test("项目快捷栏按可用宽度显示单个项目，空周与无效布局不产生快捷项")
+    func shortcutBounds() throws {
+        let day = try WeekPolicy.decode(Sample.monday)
+        let task = PlanItem(title: "核对清单", planned: day, project: Sample.north)
+        let page = try PlanProjection.make(items: [task], preferences: Sample.preferences, filter: PlanFilter(focus: day))
+        let spacing = PlannerLayout.Plain.filterSpacing
+        func visible(_ width: CGFloat, _ buckets: [PlanBucket]) -> Int {
+            PlanProjectStrip.limit(for: buckets, selected: page.selected, width: width, spacing: spacing, plain: true)
+        }
+        #expect(visible(PlannerLayout.projectLabelWidth, page.buckets) == 1)
+        #expect(visible(PlannerLayout.max.width, []) == 0)
+        for width: CGFloat in [.zero, -1, .nan, .infinity, spacing] {
+            #expect(visible(width, page.buckets) == 0)
+        }
+    }
+
+    @MainActor
+    @Test("项目快捷栏为更多入口保留空间，长路径、固定项和隐藏多选不会挤掉入口")
+    func shortcutOverflow() {
+        let count = PlannerLayout.previewLimit + 1
+        let long = String(repeating: "园", count: PlanPolicy.maxFacet)
+        let buckets = (0..<count).map { index in
+            PlanBucket(id: String(index), label: long, path: long, count: index, pinned: true)
+        }
+        let selected = Set(buckets.map(\.id))
+        for plain in [true, false] {
+            let spacing = plain ? PlannerLayout.Plain.filterSpacing : MistLayout.gap
+            func visible(_ width: CGFloat) -> Int {
+                PlanProjectStrip.limit(for: buckets, selected: selected, width: width, spacing: spacing, plain: plain)
+            }
+            let available = PlannerLayout.projectLabelWidth * 2
+            let limit = visible(available)
+            #expect(limit == 1)
+            let hidden = selected.subtracting(buckets.prefix(limit).map(\.id))
+            #expect(PlanProjectStrip.chooserTitle(PlannerLayout.moreGroups, hidden: hidden.count) == "更多 · \(count - 1)")
+            #expect(PlanProjectStrip.chooserTitle(PlannerLayout.moreGroups, hidden: .zero) == "更多…")
+            #expect(visible(available * CGFloat(count)) == PlannerLayout.previewLimit)
+        }
+    }
+
     @Test("同名项目默认带上级，切换显示方式不改变项目选择、任务、计数与报告")
     func changingDisplay() throws {
         let day = try WeekPolicy.decode(Sample.monday)

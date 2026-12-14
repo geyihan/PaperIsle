@@ -20,6 +20,7 @@ enum PlannerLayout {
     static let projectDisplayHelp = "更改筛选和任务上的项目名称，保留当前选择。自动模式在重名时补充上级路径。"
     static let unionHint = " · 多选取并集"
     static let tagChooser = "全部标签"
+    static let moreGroups = "更多"
     static let tagChooserHelp = "按名称或完整路径查找标签，包括当前范围内没有任务的标签。"
     static let compactLabelLength = 5
     static let editorHeight: CGFloat = 504
@@ -71,6 +72,43 @@ enum PlannerLayout {
         guard let rect = NSApp?.keyWindow?.contentView?.bounds, rect.width >= Desktop.minSize.width else { return base }
         return CGSize(width: Swift.min(max.width, Swift.max(min.width, rect.width - margin * 2)),
                       height: Swift.min(max.height, Swift.max(min.height, rect.height - topHeight)))
+    }
+}
+
+/// Measure only the leading shortcuts. The chooser must still fit when
+/// selected projects move out of the visible prefix.
+enum PlanProjectStrip {
+    static func chooserTitle(_ title: String, hidden: Int) -> String {
+        hidden > .zero ? "\(title) · \(hidden)" : "\(title)…"
+    }
+
+    static func limit(for buckets: [PlanBucket], selected: Set<String>, width: CGFloat,
+                      spacing: CGFloat, plain: Bool) -> Int {
+        guard width.isFinite, width > .zero, spacing.isFinite, spacing >= .zero,
+              !buckets.isEmpty else { return .zero }
+        let body = NSFont.preferredFont(forTextStyle: .body)
+        let label = plain ? body : NSFont.preferredFont(forTextStyle: .callout)
+        let caption = NSFont.preferredFont(forTextStyle: .caption1)
+        let digits = NSFont.monospacedDigitSystemFont(ofSize: caption.pointSize, weight: .regular)
+        func measure(_ text: String, _ font: NSFont) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        }
+        var used = CGFloat.zero
+        var hidden = selected.count
+        var fitting = 0
+        for (index, bucket) in buckets.prefix(PlannerLayout.previewLimit).enumerated() {
+            if index > .zero { used += spacing }
+            used += MistLayout.interval * 2 + MistLayout.verticalInset
+            if bucket.pinned { used += label.pointSize + MistLayout.verticalInset }
+            used += min(PlannerLayout.projectLabelWidth, measure(bucket.label, label)) + measure(String(bucket.count), digits)
+            if used > width { break }
+            if selected.contains(bucket.id) { hidden -= 1 }
+            let count = index + 1
+            let more = count < buckets.count
+                ? spacing + measure(chooserTitle(PlannerLayout.moreGroups, hidden: hidden), body) : .zero
+            if used + more <= width { fitting = count }
+        }
+        return fitting
     }
 }
 
@@ -478,16 +516,18 @@ struct PlanCenter: View {
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
             pill("全部", page.count, selected: page.selected.isEmpty) { filter.selected.removeAll() }
             if group == .project {
-                // Measure actual names and counts before deciding how many can fit.
-                // Keep "More" available even on narrow windows with long paths.
                 if !page.buckets.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        ForEach((1...min(page.buckets.count, Layout.previewLimit)).reversed(), id: \.self) { count in
-                            HStack(spacing: spacing) { choices(page, limit: count) }
-                                .fixedSize(horizontal: true, vertical: false)
+                    // Keep a single set of controls. A dynamic ForEach of alternative
+                    // button rows in ViewThatFits can cycle when macOS asks for AXChildren.
+                    GeometryReader { area in
+                        let limit = PlanProjectStrip.limit(for: page.buckets, selected: page.selected,
+                                                           width: area.size.width, spacing: spacing, plain: plain)
+                        HStack(spacing: spacing) {
+                            choices(page, limit: limit)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(height: Layout.stripHeight)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     Spacer(minLength: .zero)
                 }
@@ -539,8 +579,8 @@ struct PlanCenter: View {
         let showTags = group == .tag && !page.chooserBuckets.isEmpty
         if showTags || page.buckets.count > limit {
             let others = page.selected.subtracting(visible.map(\.id))
-            let title = showTags ? Layout.tagChooser : "更多"
-            Button(others.isEmpty ? "\(title)…" : "\(title) · \(others.count)") { dialog = .groups(page.chooserBuckets) }
+            let title = showTags ? Layout.tagChooser : Layout.moreGroups
+            Button(PlanProjectStrip.chooserTitle(title, hidden: others.count)) { dialog = .groups(page.chooserBuckets) }
                 .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain).fixedSize()
                 .help(showTags ? Layout.tagChooserHelp : title)
         }
@@ -845,6 +885,7 @@ struct PlanCenter: View {
             guard !Task.isCancelled, request == input else { return }
             result = output
             rendered = input
+            PlanArchivePolicy.log.debug("Calendar ready, group=\(prefs.group.rawValue, privacy: .public), shortcuts=\(output.buckets.count), selected=\(output.selected.count)")
             if output.selected != filter.selected { filter.selected = output.selected }
             if !openedSeed, let seed {
                 openedSeed = true
