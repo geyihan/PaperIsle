@@ -6,6 +6,7 @@ import SwiftUI
 struct GanttTable: NSViewRepresentable {
     private typealias UI = GanttUI
     let listing: GanttListing
+    let colorByProject: Bool
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -49,7 +50,8 @@ struct GanttTable: NSViewRepresentable {
         guard let table = scroll.documentView as? NSTableView else { return }
         let old = context.coordinator.parent
         context.coordinator.parent = self
-        if old.listing.id != listing.id || old.style != style || old.scheme != scheme || old.enabled != enabled {
+        if old.listing.id != listing.id || old.colorByProject != colorByProject ||
+            old.style != style || old.scheme != scheme || old.enabled != enabled {
             table.reloadData()
         }
     }
@@ -69,7 +71,9 @@ struct GanttTable: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard parent.listing.lines.indices.contains(row) else { return nil }
-            let content = GanttHostedRow(line: parent.listing.lines[row], period: parent.listing.period,
+            let line = parent.listing.lines[row]
+            let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
+            let content = GanttHostedRow(line: line, period: parent.listing.period, tone: tone,
                                          style: parent.style, scheme: parent.scheme, enabled: parent.enabled,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
                                          edit: parent.edit)
@@ -89,9 +93,11 @@ private struct GanttHostedRow: View {
     private typealias UI = GanttUI
     let line: GanttLine
     let period: GanttPeriod
+    let tone: Color
     let style: PaperStyle
     let scheme: ColorScheme
     let enabled: Bool
+    @UIState private var hovered = false
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -105,16 +111,27 @@ private struct GanttHostedRow: View {
                     HStack(spacing: .zero) {
                         HStack(spacing: MistLayout.compact) {
                             arrow(folded)
+                            Image(systemName: UI.parentIcon).foregroundStyle(tone)
                             Text(verbatim: project.title).lineLimit(1).truncationMode(.head)
                             Spacer(minLength: .zero)
-                            Text(UI.fraction(project.finished, project.total))
-                                .monospacedDigit().foregroundStyle(Ink.accent)
-                                .lineLimit(1).minimumScaleFactor(PlannerLayout.periodScale).frame(width: UI.rollupWidth)
+                            VStack(spacing: UI.textGap) {
+                                Text(UI.fraction(project.finished, project.total))
+                                    .monospacedDigit().foregroundStyle(Ink.primary)
+                                    .lineLimit(1).minimumScaleFactor(PlannerLayout.periodScale)
+                                if project.total > .zero {
+                                    GeometryReader { bounds in
+                                        let ratio = CGFloat(project.finished) / CGFloat(project.total)
+                                        Capsule().fill(Ink.secondary.opacity(UI.trackOpacity))
+                                        Capsule().fill(tone).frame(width: bounds.size.width * ratio)
+                                    }.frame(height: UI.progressHeight).padding(.horizontal, UI.innerInset)
+                                }
+                            }
+                            .frame(width: UI.rollupWidth)
                         }
                         .padding(.horizontal, UI.innerInset).frame(width: left)
-                        GanttTimeline(period: period, line: line)
+                        GanttTimeline(period: period, line: line, tone: GanttPalette.summary)
                     }
-                    .font(.callout.weight(.semibold)).background(Ink.wash).contentShape(Rectangle())
+                    .font(.callout.weight(.semibold)).background(GanttPalette.group).contentShape(Rectangle())
                 }
                 .help(project.title + PlanReport.Format.newline + UI.progressHint)
                 .accessibilityLabel((folded ? UI.open : UI.close) + project.title)
@@ -133,16 +150,17 @@ private struct GanttHostedRow: View {
                     Button { edit(row.item) } label: {
                         HStack(spacing: .zero) {
                             HStack(spacing: UI.innerInset) {
-                                Image(systemName: mark.glyph).foregroundStyle(mark.symbolTone)
+                                Image(systemName: row.overdue || row.conflict ? UI.alert : mark.glyph)
+                                    .foregroundStyle(row.overdue || row.conflict ? PlanCalendarLayout.amber : mark.symbolTone)
                                 VStack(alignment: .leading, spacing: UI.textGap) {
-                                    Text(verbatim: row.item.title).font(.callout).lineLimit(1)
+                                    Text(verbatim: row.item.title).font(.body.weight(row.hasChildren ? .semibold : .regular)).lineLimit(1)
                                     Text(subtitle(row)).font(.caption).lineLimit(1).monospacedDigit()
-                                        .foregroundStyle(row.overdue || row.conflict ? row.ganttTone : Ink.secondary)
+                                        .foregroundStyle(row.overdue || row.conflict ? PlanCalendarLayout.amber : Ink.secondary)
                                 }
                             }
                             .padding(.trailing, UI.innerInset)
                             .frame(width: max(.zero, left - indent - UI.iconWidth), alignment: .leading)
-                            GanttTimeline(period: period, line: line)
+                            GanttTimeline(period: period, line: line, tone: tone)
                         }.contentShape(Rectangle())
                     }
                     .help(hint)
@@ -154,7 +172,12 @@ private struct GanttHostedRow: View {
             }
         }
         .buttonStyle(.plain).foregroundStyle(Ink.primary)
-        .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .overlay {
+            if enabled && hovered { tone.opacity(UI.hoverOpacity).allowsHitTesting(false) }
+        }
+        .overlay(alignment: .bottom) { Ink.edge.opacity(UI.gridOpacity).frame(height: UI.tick).allowsHitTesting(false) }
         .environment(\.paperStyle, style).environment(\.colorScheme, scheme)
         .disabled(!enabled)
     }
@@ -170,9 +193,15 @@ private struct GanttHostedRow: View {
         var dates = row.inherited ? UI.follows : ""
         if let plan = row.planned { dates += UI.shortDate(plan) }
         if let due = row.item.due {
-            dates += (row.planned == nil ? UI.due : (row.conflict ? UI.separator + UI.due : UI.range)) + UI.shortDate(due)
+            if let planned = row.planned {
+                if !PlanPolicy.calendar.isDate(planned, inSameDayAs: due) {
+                    dates += (row.conflict ? UI.separator + UI.due : UI.range) + UI.shortDate(due)
+                }
+            } else {
+                dates = UI.due + UI.shortDate(due)
+            }
         }
-        if dates.isEmpty { dates = row.item.completed.map { UI.done + UI.shortDate($0) } ?? UI.unscheduled }
+        if dates.isEmpty { dates = row.item.completed.map(UI.shortDate) ?? UI.unscheduled }
         return state + UI.separator + dates
     }
 

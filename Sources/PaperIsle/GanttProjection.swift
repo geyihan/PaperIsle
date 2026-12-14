@@ -13,6 +13,11 @@ struct GanttProjection: Sendable {
         static let followingYear = 1
     }
 
+    static func projectKey(for item: PlanItem) -> String {
+        let source: PlanOrigin = item.origin == .omniFocus ? .omniFocus : .local
+        return source.rawValue + Policy.separator + (item.project?.id ?? PlanProjection.unassigned)
+    }
+
     struct Row: Identifiable, Sendable {
         let item: PlanItem
         let depth: Int
@@ -159,8 +164,7 @@ struct GanttProjection: Sendable {
         func appendRoot(_ item: PlanItem) throws {
             guard !item.missing, item.status.countsAsWork, tree.parent(of: item) == nil else { return }
             let external = item.origin == .omniFocus
-            let source: PlanOrigin = external ? .omniFocus : .local
-            let key = source.rawValue + Policy.separator + (item.project?.id ?? PlanProjection.unassigned)
+            let key = projectKey(for: item)
             if groups[key] == nil {
                 let title = item.project?.fullName ?? (external ? Policy.inbox : PlanGroup.project.unassigned)
                 groups[key] = Project(id: key, title: title)

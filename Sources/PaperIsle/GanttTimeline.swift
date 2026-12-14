@@ -4,7 +4,7 @@ import SwiftUI
 /// symbols vertically, keeping the horizontal date stable at coarse scales.
 struct GanttPlot {
     private typealias UI = GanttUI
-    let window: Range<Double>?
+    let window: GanttBlock?
     let plan: CGPoint?
     let due: CGPoint?
     let done: CGPoint?
@@ -17,8 +17,8 @@ struct GanttPlot {
             done = nil
             return
         }
-        if let planned, let deadline { window = period.span(from: planned, to: deadline) }
-        else { window = nil }
+        let block = GanttBlock(period: period, size: size, planned: planned, deadline: deadline)
+        window = block
         let mid = size.height * UI.mid, lane = min(UI.markerLane, max(.zero, mid - UI.markerPad))
         let pad = min(UI.markerPad, size.width * UI.mid)
         func x(_ date: Date?) -> CGFloat? {
@@ -32,17 +32,13 @@ struct GanttPlot {
         let start = x(planned), end = x(deadline), finish = x(completed)
         plan = start.map { CGPoint(x: $0, y: mid - (close(start, end) ? lane : .zero)) }
         due = end.map { CGPoint(x: $0, y: mid) }
-        done = finish.map { CGPoint(x: $0, y: mid + (close(start, finish) || close(end, finish) ? lane : .zero)) }
-    }
-}
-
-extension GanttProjection.Row {
-    var ganttTone: Color {
-        if conflict || overdue { return PlanCalendarLayout.amber }
-        switch item.status {
-        case .done: return Ink.completion
-        case .doing: return PlanCalendarLayout.running
-        case .todo, .cancelled: return Ink.accent
+        // Actual completion has its own lane below the title, including
+        // when the completion date precedes or follows the scheduled block.
+        let dock = min(mid + UI.bar * UI.mid + UI.textGap, max(mid, size.height - UI.markerPad))
+        let labelled = block != nil || (planned == nil && end != nil)
+        done = finish.map { x in
+            let overlap = close(start, x) || close(end, x)
+            return CGPoint(x: x, y: labelled ? dock : mid + (overlap ? lane : .zero))
         }
     }
 }
@@ -51,57 +47,123 @@ struct GanttTimeline: View {
     private typealias UI = GanttUI
     let period: GanttPeriod
     var line: GanttLine?
+    var tone = GanttPalette.primary
 
     var body: some View {
         Canvas { context, size in
-            guard size.width > .zero, size.height > .zero else { return }
-            func fill(_ rect: CGRect, _ tone: Color) { context.fill(Path(rect), with: .color(tone)) }
-            func band(_ span: Range<Double>, _ height: CGFloat, _ tone: Color) {
-                let rect = CGRect(x: span.lowerBound * size.width, y: (size.height - height) * UI.mid,
-                                  width: (span.upperBound - span.lowerBound) * size.width, height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: UI.radius), with: .color(tone))
-            }
-            func mark(_ point: CGPoint?, symbol: String, tone: Color, width: CGFloat = UI.marker) {
-                guard let point else { return }
-                context.draw(Text(Image(systemName: symbol)).font(.system(size: width)).foregroundColor(tone), at: point)
-            }
-            for day in period.dayBands where day.today || day.weekend {
-                let rect = CGRect(x: day.start * size.width, y: .zero,
-                                  width: (day.end - day.start) * size.width, height: size.height)
-                fill(rect, day.today ? Ink.accent.opacity(UI.todayOpacity) : Ink.wash.opacity(UI.restOpacity))
-                if day.today && line != nil {
-                    fill(CGRect(x: rect.midX - UI.dayLine * UI.mid, y: .zero, width: UI.dayLine, height: size.height),
-                         Ink.accent.opacity(UI.lineOpacity))
-                }
-            }
-            for tick in period.ticks {
-                fill(CGRect(x: tick.start * size.width, y: .zero, width: UI.tick, height: size.height), Ink.edge)
-            }
+            guard size.width.isFinite, size.height.isFinite, size.width > .zero, size.height > .zero else { return }
+            grid(&context, size)
             switch line {
             case .project(let project, _):
-                if let first = project.summaryStart, let last = project.summaryEnd,
-                   let span = period.span(from: first, to: last) {
-                    band(span, UI.projectBar, Ink.secondary)
+                if let block = GanttBlock(period: period, size: size, planned: project.summaryStart,
+                                          deadline: project.summaryEnd, summary: true) {
+                    context.fill(block.bracket, with: .color(tone))
                 }
             case .task(let row, _):
-                let plot = GanttPlot(period: period, size: size, planned: row.planned,
-                                     deadline: row.item.due, completed: row.item.completed)
-                let tone = row.ganttTone
-                if let span = plot.window, !row.conflict { band(span, UI.bar, tone.opacity(UI.bandOpacity)) }
-                if row.inherited, let p = plot.plan {
-                    let radius = UI.marker * UI.mid
-                    let ring = Path(ellipseIn: CGRect(x: p.x - radius, y: p.y - radius, width: UI.marker, height: UI.marker))
-                    context.fill(ring, with: .color(Ink.sheet))
-                    context.stroke(ring, with: .color(tone), lineWidth: UI.markerStroke)
-                } else {
-                    mark(plot.plan, symbol: UI.planSymbol, tone: tone)
-                }
-                mark(plot.due, symbol: UI.dueSymbol, tone: tone)
-                mark(plot.done, symbol: UI.completionSymbol, tone: Ink.completion, width: UI.finishMarker)
+                task(row, in: &context, size: size)
             case nil: break
             }
         }
         .accessibilityHidden(true)
+    }
+
+    private func grid(_ context: inout GraphicsContext, _ size: CGSize) {
+        func fill(_ x: CGFloat, _ width: CGFloat, _ color: Color) {
+            context.fill(Path(CGRect(x: x, y: .zero, width: width, height: size.height)), with: .color(color))
+        }
+        for day in period.dayBands where day.today || (day.weekend && period.zoom == .day) {
+            let left = day.start * size.width, width = (day.end - day.start) * size.width
+            if day.weekend && period.zoom == .day {
+                fill(left, width, GanttPalette.weekend.opacity(UI.restOpacity))
+            }
+            if day.today {
+                if period.zoom == .day { fill(left, width, GanttPalette.primary.opacity(UI.todayOpacity)) }
+                if line != nil {
+                    fill(left + (width - UI.dayLine) * UI.mid, UI.dayLine, GanttPalette.primary.opacity(UI.lineOpacity))
+                }
+            }
+        }
+        for tick in period.ticks {
+            fill(tick.start * size.width, UI.tick, tick.start == .zero ? Ink.edge : Ink.edge.opacity(UI.gridOpacity))
+        }
+    }
+
+    private func task(_ row: GanttProjection.Row, in context: inout GraphicsContext, size: CGSize) {
+        let plot = GanttPlot(period: period, size: size, planned: row.planned,
+                             deadline: row.item.due, completed: row.item.completed)
+        func symbol(_ name: String, at point: CGPoint, color: Color, fontSize: CGFloat = UI.marker) {
+            context.draw(Text(Image(systemName: name)).font(.system(size: fontSize, weight: .semibold))
+                .foregroundColor(color), at: point)
+        }
+        func markBox(_ point: CGPoint) -> CGRect {
+            CGRect(x: point.x - UI.markerPad, y: point.y - UI.markerPad,
+                   width: UI.markerPad + UI.markerPad, height: UI.markerPad + UI.markerPad)
+        }
+
+        // No dots at either end of an ordinary span. Its edges already show
+        // both dates. Single dates and conflicts retain their own semantics.
+        if row.conflict {
+            if let start = plot.plan { symbol(UI.planSymbol, at: start, color: PlanCalendarLayout.amber) }
+            if let end = plot.due { symbol(UI.dueSymbol, at: end, color: PlanCalendarLayout.amber) }
+        } else if let block = plot.window {
+            context.fill(block.path, with: .color(tone))
+            let dateOnly = row.item.due == nil
+            if dateOnly && block.rect.width >= UI.legendWidth {
+                symbol(row.inherited ? UI.followsIcon : UI.daySymbol,
+                       at: CGPoint(x: block.rect.midX, y: block.rect.midY), color: GanttPalette.onBlock)
+            }
+            caption(row.item.title, target: block.rect, width: size.width, allowInside: !dateOnly, in: &context)
+        } else if let end = plot.due {
+            symbol(UI.dueSymbol, at: end, color: tone)
+            caption(row.item.title, target: markBox(end), width: size.width, allowInside: false, in: &context)
+        }
+        if let finish = plot.done {
+            if !row.conflict && plot.window == nil && plot.due == nil {
+                caption(row.item.title, target: markBox(finish), width: size.width, allowInside: false, in: &context)
+            }
+            context.fill(Path(ellipseIn: markBox(finish)), with: .color(Ink.sheet))
+            symbol(UI.completionSymbol, at: finish, color: Ink.completion, fontSize: UI.finishMarker)
+        }
+    }
+
+    private func caption(_ title: String, target: CGRect, width: CGFloat, allowInside: Bool,
+                         in context: inout GraphicsContext) {
+        func measure(_ value: String) -> CGFloat {
+            context.resolve(Text(verbatim: value).font(UI.blockLabel))
+                .measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: UI.bar)).width
+        }
+        let length = measure(title)
+        guard let slot = GanttCaption(target: target, width: width, textWidth: length, allowInside: allowInside)
+        else { return }
+        var label = title
+        if length > slot.available {
+            var low = Int.zero, high = title.count
+            while low + 1 < high {
+                let middle = low + (high - low) / 2
+                let sample = String(title.prefix(middle)) + UI.ellipsis
+                if measure(sample) <= slot.available { low = middle } else { high = middle }
+            }
+            guard low > .zero else { return }
+            label = String(title.prefix(low)) + UI.ellipsis
+        }
+        let x: CGFloat, anchor: UnitPoint
+        switch slot.position {
+        case .inside: x = target.midX; anchor = .center
+        case .after: x = target.maxX + UI.labelGap; anchor = .leading
+        case .before: x = target.minX - UI.labelGap; anchor = .trailing
+        }
+        // Keep a grid line or the today guide from cutting through a label.
+        if slot.position != .inside {
+            let textWidth = length > slot.available ? measure(label) : length
+            let origin = slot.position == .after ? x : x - textWidth
+            let box = CGRect(x: origin, y: target.midY - UI.captionHeight * UI.mid,
+                             width: textWidth, height: UI.captionHeight).insetBy(dx: -UI.textGap, dy: .zero)
+            context.fill(Path(roundedRect: box, cornerRadius: UI.blockInset),
+                         with: .color(Ink.sheet.opacity(UI.captionOpacity)))
+        }
+        let color = slot.position == .inside ? GanttPalette.onBlock : Ink.primary
+        context.draw(Text(verbatim: label).font(UI.blockLabel).foregroundColor(color),
+                     at: CGPoint(x: x, y: target.midY), anchor: anchor)
     }
 }
 
@@ -124,12 +186,15 @@ struct GanttHeader: View {
                 HStack(spacing: .zero) {
                     ForEach(period.ticks.indices, id: \.self) { index in
                         let tick = period.ticks[index]
+                        let highlight = tick.today && period.zoom == .day
                         VStack(spacing: UI.textGap) {
                             Text(tick.label).font(.callout.weight(.semibold))
-                            Text(tick.detail).font(.caption2)
+                                .frame(minWidth: UI.todayBadge, minHeight: UI.todayBadge)
+                                .foregroundStyle(highlight ? GanttPalette.onBlock : (tick.today ? Ink.accent : Ink.primary))
+                                .background(highlight ? GanttPalette.primary : .clear, in: Circle())
+                            Text(tick.detail).font(.caption2).foregroundStyle(tick.today ? Ink.accent : Ink.secondary)
                         }
                         .monospacedDigit().lineLimit(1)
-                        .foregroundStyle(tick.today ? Ink.accent : (tick.weekend ? Ink.secondary : Ink.primary))
                         .frame(width: width * (tick.end - tick.start), height: UI.dateHeight)
                     }
                 }.background(GanttTimeline(period: period))
@@ -140,22 +205,32 @@ struct GanttHeader: View {
 
 struct GanttLegend: View {
     private typealias UI = GanttUI
+    @Binding var colorByProject: Bool
+    let zoom: GanttZoom
 
     var body: some View {
         HStack(spacing: PlannerLayout.gap) {
-            Label(UI.window, systemImage: UI.windowSymbol).foregroundStyle(Ink.accent)
-            Label(UI.plan, systemImage: UI.planSymbol)
-            Label(UI.follows, systemImage: UI.followSymbol)
-            Label(UI.due, systemImage: UI.dueSymbol)
-            Label(UI.done, systemImage: UI.completionSymbol).foregroundStyle(Ink.completion)
-            Label(UI.overdue, systemImage: UI.alert).foregroundStyle(PlanCalendarLayout.amber)
-            Spacer()
             HStack(spacing: MistLayout.compact) {
-                Ink.wash.frame(width: UI.marker, height: UI.marker)
-                Text(UI.weekend)
-                Ink.accent.frame(width: UI.dayLine, height: UI.finishMarker)
+                RoundedRectangle(cornerRadius: UI.blockInset).fill(GanttPalette.primary)
+                    .frame(width: UI.legendWidth, height: UI.marker)
+                Text(UI.window)
+            }.help(UI.windowHelp)
+            Label(UI.follows, systemImage: UI.followsIcon)
+            Label(UI.dueOnly, systemImage: UI.dueSymbol)
+            Label(UI.done, systemImage: UI.completionSymbol).foregroundStyle(Ink.completion)
+            HStack(spacing: MistLayout.compact) {
+                GanttPalette.primary.frame(width: UI.dayLine, height: UI.finishMarker)
                 Text(UI.today)
             }
+            if zoom == .day {
+                HStack(spacing: MistLayout.compact) {
+                    GanttPalette.weekend.frame(width: UI.marker, height: UI.marker)
+                    Text(UI.weekend)
+                }
+            }
+            Spacer()
+            Toggle(UI.colorChoice, isOn: $colorByProject).toggleStyle(.checkbox)
+                .controlSize(.small).help(UI.colorHelp)
         }
         .font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
         .padding(.horizontal, PlannerLayout.margin).frame(height: UI.legend)

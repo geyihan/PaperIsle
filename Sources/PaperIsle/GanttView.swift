@@ -5,31 +5,42 @@ import OSLog
 
 enum GanttUI {
     static let title = "甘特图", icon = "chart.bar.xaxis"
-    static let hint = "点任务查看详情 · 色带表示计划至截止，不代表实际工期"
+    static let hint = "点任务查看详情 · 时间块表示排期，不代表实际工期"
     static let progressHint = "项目进度按筛选范围内的非临时末级任务计算，含未排期，不受折叠和时段影响。"
     static let empty = "当前时段没有匹配任务", emptyHint = "切换时段、项目或文件夹查看其他任务。"
     static let failure = "无法显示甘特图", retry = "重新载入"
     static let previous = "上一时段", next = "下一时段", today = "今天", scale = "刻度"
     static let projects = "筛选项目", allProjects = "全部项目", clearProjects = "清除项目选择"
     static let clearGroup = "清除日历分组筛选", column = "项目与任务", progress = "进度"
-    static let window = "计划至截止", plan = "计划", due = "截止", done = "完成", follows = "随上级"
+    static let window = "排期", plan = "计划", due = "截止", done = "实际完成", follows = "随上级"
+    static let projectColorsKey = "PaperIsle.gantt.colorByProject", colorChoice = "按项目配色"
+    static let colorHelp = "同一项目的任务和子任务始终使用同色。取消后统一使用界面主题色。"
+    static let windowHelp = "从计划日到截止日。只有计划日的任务只标出当天。"
+    static let dueOnly = "仅截止", ellipsis = "…"
     static let overdue = "已逾期", conflict = "日期冲突", unscheduled = "未排期", weekend = "周末"
     static let conflictHelp = "截止日早于计划日，请核对日期。"
     static let separator = " · ", range = " – ", dateFormat = "%d/%d"
     static let reset = "xmark.circle.fill", open = "展开", close = "收起", controls = "时间刻度"
     static let task = "任务详情", closed = "chevron.right", expanded = "chevron.down"
     static let noDate = "没有计划或截止日期", cell = NSUserInterfaceItemIdentifier("PaperIsle.Gantt.row")
-    static let row: CGFloat = 46, dateHeight: CGFloat = 46, bar: CGFloat = 15, projectBar: CGFloat = 5
+    static let row: CGFloat = 46, dateHeight: CGFloat = 46, bar: CGFloat = 26, projectBar: CGFloat = 6
     static let labelMin: CGFloat = 250, labelMax: CGFloat = 364, labelRatio = 0.305
-    static let marker: CGFloat = 8, finishMarker: CGFloat = 13, labelIndent: CGFloat = 12
-    static let maxIndents = 5, tick: CGFloat = 1, pointGap: CGFloat = 12, radius: CGFloat = 4
-    static let restOpacity = 0.5, todayOpacity = 0.09, bandOpacity = 0.24, lineOpacity = 0.6
-    static let markerPad: CGFloat = 7, mid: CGFloat = 0.5, segmentWidth: CGFloat = 42
-    static let rollupWidth: CGFloat = 56, strip: CGFloat = 44, legend: CGFloat = 32
+    static let marker: CGFloat = 11, finishMarker: CGFloat = 14, labelIndent: CGFloat = 12
+    static let maxIndents = 5, tick: CGFloat = 1, pointGap: CGFloat = 14, radius: CGFloat = 6
+    static let restOpacity = 0.65, todayOpacity = 0.055, gridOpacity = 0.48, lineOpacity = 0.70
+    static let labelGap: CGFloat = 8, blockInset: CGFloat = 3, minimumLabel: CGFloat = 36
+    static let blockLabel = Font.system(size: 12, weight: .medium)
+    static let todayBadge: CGFloat = 21, capHeight: CGFloat = 5, legendWidth: CGFloat = 22
+    static let progressHeight: CGFloat = 4, preferredLabel: CGFloat = 144
+    static let trackOpacity = 0.14, hoverOpacity = 0.055, captionOpacity = 0.91
+    static let captionHeight: CGFloat = 18
+    static let parentIcon = "folder.fill", daySymbol = "calendar", followsIcon = "arrow.turn.down.right"
+    static let markerPad: CGFloat = 8, mid: CGFloat = 0.5, segmentWidth: CGFloat = 42
+    static let rollupWidth: CGFloat = 58, strip: CGFloat = 48, legend: CGFloat = 36
     static let back = "chevron.left", alert = "exclamationmark.circle", folder = "folder"
     static let completionSymbol = "checkmark.circle.fill", dueSymbol = "diamond.fill"
-    static let planSymbol = "circle.fill", followSymbol = "circle", windowSymbol = "rectangle.fill"
-    static let markerStroke: CGFloat = 1.6, dayLine: CGFloat = 1.5
+    static let planSymbol = "circle.fill"
+    static let dayLine: CGFloat = 1.5
     static let textGap: CGFloat = 2, iconWidth: CGFloat = 22, headerInset: CGFloat = 14
     static let markerLane: CGFloat = 12, innerInset: CGFloat = 6
 
@@ -118,6 +129,7 @@ struct GanttView: View {
     let edit: (PlanItem) -> Void
     @UIState private var zoom = GanttZoom.day
     @UIState private var selection = GanttSelection()
+    @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
     @UIState private var picking = false
     @UIState private var clock = Date.now
     @UIState private var display: Display?
@@ -145,7 +157,8 @@ struct GanttView: View {
                     VStack(spacing: .zero) {
                         GanttHeader(period: listing.period)
                         Divider()
-                        GanttTable(listing: listing, toggleProject: foldProject, toggleParent: foldTask) { item in
+                        GanttTable(listing: listing, colorByProject: colorByProject,
+                                   toggleProject: foldProject, toggleParent: foldTask) { item in
                             guard request == display.request, store.generation == input.version else { return }
                             edit(item)
                         }
@@ -159,7 +172,7 @@ struct GanttView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            GanttLegend()
+            GanttLegend(colorByProject: $colorByProject, zoom: zoom)
         }
         .task(id: input) { await load(input) }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)) { _ in
@@ -219,23 +232,26 @@ struct GanttView: View {
             if !selection.projects.isEmpty {
                 IconButton(UI.reset, UI.clearProjects) { selection.projects.removeAll() }
             }
-            HStack(spacing: MistLayout.compact) {
+            HStack(spacing: .zero) {
                 ForEach(GanttZoom.allCases) { mode in
                     Button {
                         zoom = mode
                     } label: {
                         Text(mode.rawValue)
                             .frame(width: UI.segmentWidth, height: ControlLayout.height)
-                            .background(mode == zoom ? Ink.selected : Color.clear,
+                            .background(mode == zoom ? GanttPalette.primary : Color.clear,
                                         in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-                            .foregroundStyle(mode == zoom ? Ink.accent : Ink.secondary)
+                            .foregroundStyle(mode == zoom ? GanttPalette.onBlock : Ink.secondary)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).accessibilityLabel(mode.rawValue + UI.scale)
                     .accessibilityAddTraits(mode == zoom ? .isSelected : [])
                     .help(mode.rawValue + UI.scale)
                 }
-            }.accessibilityElement(children: .contain).accessibilityLabel(UI.controls)
+            }
+            .padding(UI.textGap)
+            .background(Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius + UI.textGap))
+            .accessibilityElement(children: .contain).accessibilityLabel(UI.controls)
         }
         .font(.callout).padding(.horizontal, PlannerLayout.margin).frame(height: UI.strip)
     }

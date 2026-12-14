@@ -171,8 +171,9 @@ struct GanttPeriod: Equatable, Sendable {
     /// A scheduled window includes both civil dates. The viewport excludes
     /// the next page's midnight. Clamp intersecting bars, never point markers.
     func span(from: Date, to: Date) -> Range<Double>? {
-        guard from <= to, from < interval.end, to >= interval.start,
-              (try? PlanPolicy.validateDate(from)) != nil, (try? PlanPolicy.validateDate(to)) != nil else { return nil }
+        guard from < interval.end, to >= interval.start,
+              (try? PlanPolicy.validateDate(from)) != nil, (try? PlanPolicy.validateDate(to)) != nil,
+              from <= to || calendar.isDate(from, inSameDayAs: to) else { return nil }
         return band(at: from).start..<band(at: to).end
     }
 }
