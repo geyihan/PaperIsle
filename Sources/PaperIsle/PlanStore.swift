@@ -319,7 +319,8 @@ final class PlanStore: ObservableObject {
 
     /// An external writer may have committed an unrelated change. Compare the
     /// draft against both revisions before replacing the in-memory baseline.
-    func reloadWeek(start: Date, notes: WeekNotes, draft: WeekScheduleDraft, version: UUID) throws -> WeekNotes {
+    func reloadWeek(start: Date, notes: WeekNotes, draft: WeekScheduleDraft, version: UUID,
+                    omniEnabled: Bool = false) throws -> WeekNotes {
         try checkWeek(start, version: version)
         do {
             try notes.validate()
@@ -340,7 +341,9 @@ final class PlanStore: ObservableObject {
                 guard original.count == affected.count,
                       latest.items.lazy.filter({ original[$0.id] == $0 }).count == affected.count
                 else { throw WeekPolicy.taskConflict }
-                _ = try WeekSchedule(items: latest.items, start: start).preview(draft)
+                let board = try WeekSchedule(items: latest.items, start: start, workScope: latest.preferences.workScope,
+                                             catalog: omniEnabled ? latest.catalog : nil)
+                _ = try board.preview(draft)
             }
             if bytes != baseline { syncActivity.clear() }
             taskLinks.reload()
@@ -356,12 +359,13 @@ final class PlanStore: ObservableObject {
 
     /// A saved review and its immediately preceding saved week are the only
     /// historical inputs. Never substitute the calendar's live comparison.
-    func weekReport(start: Date, version: UUID) throws -> WeekReportInput {
+    func weekReport(start: Date, version: UUID, omniEnabled: Bool = false) throws -> WeekReportInput {
         try checkWeek(start, version: version)
         guard let week = weeks.first(where: { $0.start == start }) else { throw WeekPolicy.notSaved }
         try checkRevision(version)
         let prior = WeekPolicy.shift(start, by: WeekPolicy.prior)
-        return WeekReportInput(week: week, previous: weeks.first { $0.start == prior }, items: items)
+        return WeekReportInput(week: week, previous: weeks.first { $0.start == prior }, items: items,
+                               workScope: preferences.workScope, catalog: omniEnabled ? catalog : nil)
     }
 
     func checkRevision(_ version: UUID) throws {
@@ -431,10 +435,19 @@ final class PlanStore: ObservableObject {
 
     /// Validate the complete assignment before staging it. Snapshot and moves
     /// share a single compare-and-replace, including the cross-process guard.
-    func reschedule(start: Date, changes: [UUID: Date], reason: String, version: UUID) throws {
+    func reschedule(start: Date, changes: [UUID: Date], reason: String, version: UUID,
+                    omniEnabled: Bool = false) throws {
         try checkWeek(start, version: version)
-        let board = try WeekSchedule(items: items, start: start)
-        let explanation = try board.validate(changes: changes, reason: reason)
+        let board: WeekSchedule
+        let explanation: String
+        do {
+            board = try WeekSchedule(items: items, start: start, workScope: preferences.workScope,
+                                     catalog: omniEnabled ? catalog : nil)
+            explanation = try board.validate(changes: changes, reason: reason)
+        } catch {
+            Config.log.warning("Rejected weekly schedule before saving, count \(changes.count, privacy: .public)")
+            throw error
+        }
         guard let nextStart = board.days.first else { throw WeekPolicy.invalidStart }
         let timestamp = Date()
         var updated = items, history = weeks

@@ -7,7 +7,7 @@ struct PlanWorkScope: Equatable, Sendable {
     static let invalid = Problem("工作范围包含无效或重复的标识，或同时纳入和排除了同一文件夹。")
     static let full = Problem("每类工作范围最多可选择 \(PlanPolicy.maxPreferences) 项。")
     static let unavailable = Problem("工作范围中的文件夹不可用。请检查 OmniFocus 扩展及同步目录，或在「工作范围」移除失效的条件。")
-    static let stale = Problem("计划、工作范围或当前周次已变化，请重新打开工作范围核对。")
+    static let stale = Problem("计划、工作范围、甘特图或当前周次已变化，请重新打开工作范围核对。")
     static let outside = Problem("所选项目不在工作范围内，请更换项目或调整工作范围。")
     var includedFolders = Set<String>()
     var excludedFolders = Set<String>()
@@ -31,6 +31,8 @@ struct PlanWorkScope: Equatable, Sendable {
         fileprivate let included: Set<String>?
         fileprivate let excluded: Set<String>
         fileprivate let visibleFolders: Set<String>?
+        // Only the impact preview requests the nearest matching ancestor.
+        fileprivate(set) var excludedByFolder = [String: String]()
 
         func allowsFolder(_ id: String) -> Bool {
             !unavailable && (visibleFolders?.contains(id) ?? true)
@@ -45,7 +47,7 @@ struct PlanWorkScope: Equatable, Sendable {
         func includes(_ item: PlanItem) -> Bool { allowsProject(item.project?.id) }
     }
 
-    func resolve(catalog: OmniCatalog?) throws -> Resolution {
+    func resolve(catalog: OmniCatalog?, explain: Bool = false) throws -> Resolution {
         try Task.checkCancellation()
         try validate()
         guard requiresCatalog else {
@@ -63,12 +65,14 @@ struct PlanWorkScope: Equatable, Sendable {
               excludedFolders.allSatisfy({ folders[$0] != nil }) else { return blocked }
 
         var selected = Set<String>(), visible = Set<String>()
+        var blockedBranches = [String: String]()
         for folder in catalog.folders {
             try Task.checkCancellation()
             var parent: String? = folder.id
             var include = includedFolders.isEmpty
             while let key = parent {
                 if excludedFolders.contains(key) {
+                    if explain { blockedBranches[folder.id] = key }
                     include = false
                     break
                 }
@@ -82,15 +86,19 @@ struct PlanWorkScope: Equatable, Sendable {
             while let key = parent, visible.insert(key).inserted { parent = folders[key]?.parentID }
         }
         var allowed = Set<String>(), denied = excludedProjects
+        var excludedByFolder = [String: String]()
         for project in catalog.projects {
             try Task.checkCancellation()
             guard let key = project.folderID else { continue }
             if selected.contains(key) { allowed.insert(project.id) }
-            else { denied.insert(project.id) }
+            else {
+                denied.insert(project.id)
+                if let root = blockedBranches[key] { excludedByFolder[project.id] = root }
+            }
         }
         return Resolution(active: true, unavailable: false,
                           included: includedFolders.isEmpty ? nil : allowed, excluded: denied,
-                          visibleFolders: visible)
+                          visibleFolders: visible, excludedByFolder: excludedByFolder)
     }
 }
 

@@ -4,7 +4,7 @@ import OSLog
 
 struct WeekScheduleView: View {
     private enum Layout {
-        static let sidebar: CGFloat = 270, rowHeight: CGFloat = 43, cellHeight: CGFloat = 55
+        static let sidebar: CGFloat = 270, rowHeight: CGFloat = 60, cellHeight: CGFloat = 55
         static let reason = "统一改期原因（必填）"
         static let hint = "首次跨周排期时保留调整前的周快照。仅修改纸屿本机计划。"
         static let sameWeek = "只调整下周已有任务，不更改周快照。仅修改纸屿本机计划。"
@@ -17,7 +17,13 @@ struct WeekScheduleView: View {
         static let timeline = "返回按日查看"
         static let reasonLabel = "改期原因"
         static let explanation = "下周数量包含临时工作，已完成、已取消及来源失联的任务不计入。"
-        static let apply = "应用排期"
+        static let preview = "预览排期", apply = "确认应用", back = "返回调整"
+        static let deadline = "截止 ", conflict = "超过截止", extra = "临时", locked = "改期已满"
+        static let reasonRequired = "填写统一改期原因后可确认应用。"
+        static let invalidScope = "待排任务已变化或离开工作范围。请重置排期后重新选择。"
+        static let lines = 1, pathDepth = 2
+        static func conflicts(_ count: Int) -> String { "\(count) 项超过截止日。请在预览中改选日期或移出本次调整。" }
+        static func saved(_ count: Int) -> String { "已调整 \(count) 项排期。" }
         static let error = "排期不可用"
         static let dateFormat = "%d/%d"
         static let log = Logger(subsystem: Policy.subsystem, category: "plan-schedule")
@@ -29,11 +35,14 @@ struct WeekScheduleView: View {
     }
 
     private struct Query: Sendable, Equatable {
-        let items: [PlanItem]
+        let version: UUID
         let start: Date
+        let omniEnabled: Bool
+        let zone = TimeZone.current
     }
 
     private let query: Query
+    private let store: PlanStore
     @Binding private var draft: WeekScheduleDraft
     private let commit: ([UUID: Date], String) throws -> Void
     @UIState private var loaded: Query?
@@ -46,9 +55,10 @@ struct WeekScheduleView: View {
     @UIState private var changedOnly = false
     @UIState private var confirming = false
 
-    init(items: [PlanItem], start: Date, draft: Binding<WeekScheduleDraft>,
+    init(store: PlanStore, start: Date, omniEnabled: Bool, draft: Binding<WeekScheduleDraft>,
          commit: @escaping ([UUID: Date], String) throws -> Void) {
-        query = Query(items: items, start: start)
+        self.store = store
+        query = Query(version: store.generation, start: start, omniEnabled: omniEnabled)
         _draft = draft
         self.commit = commit
     }
@@ -59,11 +69,23 @@ struct WeekScheduleView: View {
                 ProgressView().controlSize(.small)
             } else if let schedule, let page = try? schedule.preview(draft) {
                 VStack(spacing: .zero) {
-                    HStack(spacing: .zero) {
-                        waiting(page)
-                            .frame(width: Layout.sidebar)
-                        Divider()
-                        nextWeek(schedule, page)
+                    if confirming && !page.changed.isEmpty {
+                        WeekScheduleReview(board: schedule, page: page, changes: draft.changes) { row, day in
+                            if let day {
+                                if perform({ try schedule.assigning([row.id], to: day, draft: draft) }) { focus = day }
+                            } else {
+                                clear()
+                                draft.changes.removeValue(forKey: row.id)
+                            }
+                            if draft.changes.isEmpty { confirming = false; changedOnly = false }
+                        }
+                    } else {
+                        HStack(spacing: .zero) {
+                            waiting(page)
+                                .frame(width: Layout.sidebar)
+                            Divider()
+                            nextWeek(schedule, page)
+                        }
                     }
                     Divider()
                     controls(schedule, page)
@@ -71,7 +93,7 @@ struct WeekScheduleView: View {
             } else {
                 VStack {
                     BlankState(symbol: "calendar.badge.exclamationmark", title: Layout.error,
-                               detail: issue ?? PlanArchivePolicy.stale.message)
+                               detail: issue ?? Layout.invalidScope)
                     if draft.dirty { Button(Layout.reset, action: reset) }
                 }
             }
@@ -83,20 +105,23 @@ struct WeekScheduleView: View {
     }
 
     private func load(_ request: Query) async {
-        let work = Task.detached(priority: .userInitiated) {
-            try WeekSchedule(items: request.items, start: request.start)
+        guard request.version == store.generation else { return }
+        confirming = false
+        let catalog = request.omniEnabled ? store.catalog : nil
+        let work = Task.detached(priority: .userInitiated) { [items = store.items, scope = store.preferences.workScope] in
+            try WeekSchedule(items: items, start: request.start, workScope: scope, catalog: catalog)
         }
         do {
             let value = try await withTaskCancellationHandler(operation: { try await work.value },
                                                               onCancel: { work.cancel() })
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request.version == store.generation else { return }
             schedule = value
             session = UUID()
             focus = draft.changes.values.min() ?? value.days.first
             if loaded?.start != request.start { notice = nil }
             issue = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request.version == store.generation else { return }
             schedule = nil
             issue = error.localizedDescription
             Layout.log.error("Cannot prepare weekly schedule")
@@ -228,16 +253,29 @@ struct WeekScheduleView: View {
         var fields = [Layout.date(row.day)]
         if let day = draft.changes[row.id] { fields[.zero] += " → " + Layout.date(day) }
         fields.append(row.status.label)
-        if row.extra { fields.append("临时") }
+        if row.extra { fields.append(Layout.extra) }
         fields.append(row.origin.label)
-        if row.locked { fields.append("改期已满") }
+        if row.locked { fields.append(Layout.locked) }
         let detail = fields.joined(separator: PlanCalendarLayout.separator)
+        let conflict = draft.changes[row.id].map { row.conflicts(on: $0) } ?? false
+        let path = row.project?.path.suffix(Layout.pathDepth).joined(separator: PlanPolicy.separator)
+        let due = row.due.map { Layout.deadline + Layout.date($0) }
+        let help = [row.title, row.project?.fullName, detail, row.due.map(WeekPolicy.key),
+                    row.locked ? PlanArchivePolicy.historyFull.message : nil].compactMap { $0 }
         return VStack(alignment: .leading, spacing: MistLayout.compact) {
-            Text(verbatim: row.title).lineLimit(1)
-            Text(verbatim: detail).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
+            Text(verbatim: row.title)
+            HStack(spacing: MistLayout.gap) {
+                Text(verbatim: path ?? PlanGroup.project.unassigned).truncationMode(.middle)
+                if let due {
+                    Text(verbatim: conflict ? Layout.conflict : due)
+                        .foregroundStyle(conflict ? Color.red : Ink.secondary).fixedSize()
+                }
+            }.font(.caption).foregroundStyle(Ink.secondary)
+            Text(verbatim: detail).font(.caption).foregroundStyle(Ink.secondary)
         }
+        .lineLimit(Layout.lines)
         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        .help(row.locked ? PlanArchivePolicy.historyFull.message : row.title + PlanCalendarLayout.separator + detail)
+        .help(help.joined(separator: PlanCalendarLayout.separator))
     }
 
     private func planned(_ row: WeekSchedule.Row, _ index: WeekSchedule) -> some View {
@@ -276,33 +314,45 @@ struct WeekScheduleView: View {
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(spacing: MistLayout.interval) {
                 TextField(Layout.reason, text: Binding(get: { draft.reason }, set: { value in
+                    // AppKit may echo an empty value after rejecting a paste.
+                    // Keep the validation message until the next actual edit.
+                    guard !draft.reasonRejected || !value.isEmpty || !draft.reason.isEmpty else { return }
                     clear()
                     draft.editReason(value)
                 })).accessibilityLabel(Layout.reasonLabel)
-                Button(Layout.reset, action: reset).disabled(!draft.dirty && issue == nil)
-                Button(Layout.apply + " · \(draft.changes.count)") { confirming = true }
-                    .themedPrimary()
-                    .disabled(!draft.canApply)
+                if confirming {
+                    Button(Layout.back) { clear(); confirming = false }
+                    Button(Layout.apply + " · \(draft.changes.count)") { save(index) }
+                        .themedPrimary().disabled(!draft.canApply || !page.conflicts.isEmpty)
+                } else {
+                    Button(Layout.reset, action: reset).disabled(!draft.dirty && issue == nil)
+                    Button(Layout.preview + " · \(draft.changes.count)") {
+                        clear()
+                        confirming = true
+                        Layout.log.info("Weekly preview opened, changes=\(page.changed.count), conflicts=\(page.conflicts.count)")
+                    }
+                    .themedPrimary().disabled(draft.changes.isEmpty || !draft.selected.isEmpty)
+                }
             }
             if let issue = draft.reasonRejected ? PlanArchivePolicy.reason.message : issue {
                 Text(issue).foregroundStyle(.red).lineLimit(1).help(issue)
+            } else if !draft.selected.isEmpty && !draft.changes.isEmpty {
+                Text(Layout.selection).foregroundStyle(Ink.secondary)
+            } else if !page.conflicts.isEmpty {
+                Text(Layout.conflicts(page.conflicts.count)).foregroundStyle(.red)
             } else {
-                Text(notice ?? (!draft.selected.isEmpty && !draft.changes.isEmpty ? Layout.selection : hint))
-                    .foregroundStyle(Ink.secondary).lineLimit(1)
+                Text(notice ?? (confirming && !draft.canApply ? Layout.reasonRequired : hint))
+                    .foregroundStyle(Ink.secondary).lineLimit(Layout.lines)
             }
         }
         .font(.callout).padding(.horizontal, PlannerLayout.gap).padding(.vertical, MistLayout.interval)
-        .confirmationDialog("将 \(draft.changes.count) 项安排到下周", isPresented: $confirming,
-                            titleVisibility: .visible) {
-            Button(Layout.apply) { save(index) }
-            Button(PlannerLayout.cancel, role: .cancel) {}
-        } message: { Text(hint) }
     }
 
     private func clear() { issue = nil; notice = nil }
 
     private func reset() {
-        clear()
+        if schedule != nil { clear() }
+        confirming = false
         draft = WeekScheduleDraft()
         changedOnly = false
     }
@@ -319,14 +369,18 @@ struct WeekScheduleView: View {
     }
 
     private func save(_ index: WeekSchedule) {
-        guard loaded == query else { issue = PlanArchivePolicy.stale.message; return }
+        guard confirming, loaded == query, query.version == store.generation, query.zone == .current else {
+            issue = PlanArchivePolicy.stale.message
+            return
+        }
         var pending = draft
         let count = pending.changes.count
         do {
             try index.apply(&pending, commit: commit)
             draft = pending
             changedOnly = false
-            notice = "已调整 \(count) 项排期。"
+            confirming = false
+            notice = Layout.saved(count)
             issue = nil
             Layout.log.info("Weekly schedule applied, count \(count, privacy: .public)")
         } catch {

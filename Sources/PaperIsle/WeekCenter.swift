@@ -60,6 +60,7 @@ struct WeekCenter: View {
         static let reloadError = "未能重新载入本机计划"
         static let loaded = "已重新载入"
         static let scope = "整周 · 全部来源 · 不受工作范围和日历筛选影响"
+        static let scheduleScope = "工作范围内 · 全部来源 · 不受日历临时筛选影响"
         static let followArchive = "快照中的任务 · 按当前状态跟进"
         static let followLive = "所选周排期 · 按当前状态跟进"
         static let range = " – "
@@ -102,7 +103,7 @@ struct WeekCenter: View {
 
     private enum Exit { case close, move(Date, Tab, UUID? = nil) }
 
-    private let model: Workspace
+    @ObservedObject private var model: Workspace
     private let onNote: (Document) -> Void
     @ObservedObject private var store: PlanStore
     @Environment(\.dismiss) private var dismiss
@@ -165,7 +166,7 @@ struct WeekCenter: View {
                             .disabled(schedule.contains(receipt.id))
                     }
                 } else {
-                    Text(Layout.scope).foregroundStyle(Ink.secondary)
+                    Text(tab == .schedule ? Layout.scheduleScope : Layout.scope).foregroundStyle(Ink.secondary)
                 }
                 Spacer()
                 if dirty { Text(Layout.unsaved).foregroundStyle(Ink.accent) }
@@ -275,8 +276,10 @@ struct WeekCenter: View {
         if stale {
             Text(Layout.stale).foregroundStyle(.red)
         } else if tab == .schedule {
-            WeekScheduleView(items: store.items, start: start, draft: $schedule) { changes, reason in
-                try store.reschedule(start: start, changes: changes, reason: reason, version: version)
+            let enabled = model.omniEnabled
+            WeekScheduleView(store: store, start: start, omniEnabled: enabled, draft: $schedule) { changes, reason in
+                guard enabled == model.omniEnabled else { throw PlanArchivePolicy.stale }
+                try store.reschedule(start: start, changes: changes, reason: reason, version: version, omniEnabled: enabled)
                 version = store.generation
                 problem = nil
                 notice = nil
@@ -393,7 +396,7 @@ struct WeekCenter: View {
     private func openReport() {
         guard !dirty, !stale else { return }
         do {
-            let input = try store.weekReport(start: start, version: version)
+            let input = try store.weekReport(start: start, version: version, omniEnabled: model.omniEnabled)
             problem = nil
             report = Report(id: version, input: input)
         } catch { problem = error.localizedDescription }
@@ -436,7 +439,8 @@ struct WeekCenter: View {
 
     private func reload() {
         do {
-            notes = try store.reloadWeek(start: start, notes: notes, draft: schedule, version: version)
+            notes = try store.reloadWeek(start: start, notes: notes, draft: schedule, version: version,
+                                         omniEnabled: model.omniEnabled)
             version = store.generation
             refreshID = UUID()
             receipt = nil

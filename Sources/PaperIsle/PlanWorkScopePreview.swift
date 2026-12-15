@@ -14,6 +14,27 @@ extension PlanWorkScope {
         let projects: [Choice]
     }
 
+    struct GanttContext: Equatable, Sendable {
+        let filter: PlanFilter
+        let zoom: GanttZoom
+        let selection: GanttSelection
+    }
+
+    /// Plans and completions are independent. A task with both dates in the
+    /// same week still has just one identity in the impact list.
+    struct Activity {
+        let planned: Bool
+        let completed: Bool
+        var present: Bool { planned || completed }
+
+        init(_ item: PlanItem, in interval: DateInterval, now: Date) {
+            planned = item.planned.map { interval.start <= $0 && $0 < interval.end } ?? false
+            completed = item.status == .done && (item.completed.map {
+                interval.start <= $0 && $0 < interval.end && $0 <= now
+            } ?? false)
+        }
+    }
+
     struct Counts: Equatable, Sendable {
         let projects: Int
         let planned: Int
@@ -27,14 +48,11 @@ extension PlanWorkScope {
             for item in items {
                 try Task.checkCancellation()
                 guard !item.missing, item.status.countsAsWork, scope.includes(item) else { continue }
-                let here = item.planned.map { interval.start <= $0 && $0 < interval.end } ?? false
-                let done = item.status == .done && (item.completed.map {
-                    interval.start <= $0 && $0 < interval.end && $0 <= now
-                } ?? false)
-                guard here || done else { continue }
+                let activity = Activity(item, in: interval, now: now)
+                guard activity.present else { continue }
                 if let id = item.project?.id { ids.insert(id) }
-                if here { plannedItems.append(item) }
-                if done { actual += 1 }
+                if activity.planned { plannedItems.append(item) }
+                if activity.completed { actual += 1 }
             }
             let stats = PlanStats(plannedItems)
             projects = ids.count
@@ -50,6 +68,7 @@ extension PlanWorkScope {
         let before: Counts
         let after: Counts
         let week: Date
+        let impact: Impact
         fileprivate let token: UUID
     }
 
@@ -60,16 +79,23 @@ extension PlanWorkScope {
         }
         let id = UUID()
         let initial: PlanWorkScope
+        let proposed: PlanWorkScope?
         let hidden: String
         let version: UUID
+        private let preferences: PlanPreferences
+        private let gantt: GanttContext?
         private let omni: Bool
         private let items: [PlanItem]
         private let catalog: OmniCatalog?
         private let opened: Date
         private let zone: TimeZone
 
-        @MainActor init(store: PlanStore, omniEnabled: Bool, hidden: String, now: Date = .now) {
+        @MainActor init(store: PlanStore, omniEnabled: Bool, hidden: String, now: Date = .now,
+                        gantt: GanttContext? = nil, proposed: PlanWorkScope? = nil) {
             initial = store.preferences.workScope
+            preferences = store.preferences
+            self.gantt = gantt
+            self.proposed = proposed
             version = store.generation
             items = store.items
             omni = omniEnabled
@@ -79,9 +105,10 @@ extension PlanWorkScope {
             zone = .current
         }
 
-        @MainActor func isCurrent(store: PlanStore, omniEnabled: Bool, hidden: String) -> Bool {
+        @MainActor func isCurrent(store: PlanStore, omniEnabled: Bool, hidden: String,
+                                  gantt: GanttContext? = nil) -> Bool {
             store.issue == nil && store.generation == version && store.preferences.workScope == initial &&
-            omniEnabled == omni && self.hidden == hidden && zone == .current
+            omniEnabled == omni && self.hidden == hidden && self.gantt == gantt && zone == .current
         }
 
         func directory() throws -> Directory {
@@ -134,18 +161,25 @@ extension PlanWorkScope {
             guard draft.excludedProjects.isSubset(of: Set(options.projects.map(\.id))) else {
                 throw PlanWorkScope.invalid
             }
-            let prior = try initial.resolve(catalog: catalog), target = try draft.resolve(catalog: catalog)
+            let prior = try initial.resolve(catalog: catalog, explain: true)
+            let target = try draft.resolve(catalog: catalog, explain: true)
+            guard !target.unavailable else { throw PlanWorkScope.unavailable }
             let before = try Counts(items: items, scope: prior, interval: interval, now: opened)
             let after = try Counts(items: items, scope: target, interval: interval, now: opened)
+            let impact = try Impact(items: items, catalog: catalog, directory: options, preferences: preferences,
+                                    draft: draft, prior: prior, target: target, week: interval, now: opened,
+                                    context: gantt, hidden: hidden, zone: zone)
+            guard zone == .current else { throw PlanWorkScope.stale }
             PlanArchivePolicy.log.debug("Work scope preview, planned before=\(before.planned), after=\(after.planned)")
-            return Preview(initial: initial, draft: draft, before: before, after: after, week: interval.start, token: id)
+            return Preview(initial: initial, draft: draft, before: before, after: after, week: interval.start,
+                           impact: impact, token: id)
         }
 
         @MainActor func apply(_ preview: Preview, to store: PlanStore, omniEnabled: Bool,
-                              hidden: String, now: Date = .now) throws -> Undo {
+                              hidden: String, now: Date = .now, gantt: GanttContext? = nil) throws -> Undo {
             try PlanPolicy.validateDate(now)
             guard preview.token == id, preview.initial == initial, preview.draft != initial,
-                  isCurrent(store: store, omniEnabled: omniEnabled, hidden: hidden),
+                  isCurrent(store: store, omniEnabled: omniEnabled, hidden: hidden, gantt: gantt),
                   PlanFilter(scope: .week, focus: now).interval.start == preview.week else {
                 throw PlanWorkScope.stale
             }

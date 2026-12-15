@@ -29,6 +29,7 @@ struct GanttTable: NSViewRepresentable {
     var anchor: GanttScrollAnchor? = nil
     var move: ((PlanItem, Date) -> Void)? = nil
     let hideProject: (String) -> Void
+    let workAction: (GanttWorkAction, String) -> Void
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -142,6 +143,7 @@ struct GanttTable: NSViewRepresentable {
                                          createProject: parent.createProject,
                                          move: parent.move,
                                          hideProject: parent.hideProject,
+                                         workAction: parent.workAction,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
                                          edit: parent.edit)
             if let host = tableView.makeView(withIdentifier: UI.cell, owner: nil) as? NSHostingView<GanttHostedRow> {
@@ -170,6 +172,7 @@ private struct GanttHostedRow: View {
     let createProject: ((String) -> Void)?
     let move: ((PlanItem, Date) -> Void)?
     let hideProject: (String) -> Void
+    let workAction: (GanttWorkAction, String) -> Void
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -210,6 +213,11 @@ private struct GanttHostedRow: View {
                 .contextMenu {
                     if GanttVisibility.canHide(project.id) {
                         Button(GanttVisibilityUI.hideHere) { hideProject(project.id) }
+                        Divider()
+                        Button(GanttWorkAction.project.rawValue) { workAction(.project, project.id) }
+                        Button(GanttWorkAction.folder.rawValue) { workAction(.folder, project.id) }
+                            .disabled(project.folderID == nil)
+                        Button(GanttWorkAction.preview.rawValue) { workAction(.preview, project.id) }
                     }
                 }
                 .accessibilityLabel((folded ? UI.open : UI.close) + project.title)

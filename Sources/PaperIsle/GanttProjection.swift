@@ -84,6 +84,7 @@ struct GanttProjection: Sendable {
     struct Project: Identifiable, Sendable {
         let id: String
         fileprivate(set) var title: String
+        fileprivate(set) var folderID: String?
         fileprivate(set) var finished = Int.zero
         fileprivate(set) var total = Int.zero
         fileprivate(set) var rows = [Row]()
@@ -214,6 +215,12 @@ struct GanttProjection: Sendable {
                 try Task.checkCancellation()
                 guard let offset = remote[id] else { throw PlanArchivePolicy.invalidSync }
                 try appendRoot(items[offset])
+            }
+            // Only the validated directory can identify a direct parent.
+            // Local task paths may refer to an earlier name or folder.
+            for project in catalog.projects {
+                try Task.checkCancellation()
+                groups[project.id]?.folderID = project.folderID
             }
         }
         // Allocate same-name ordinals before dropping offscreen projects,

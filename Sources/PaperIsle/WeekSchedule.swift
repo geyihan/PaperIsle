@@ -14,6 +14,10 @@ struct WeekSchedule: Sendable {
         let status: PlanStatus
         let extra: Bool
         let locked: Bool
+        let project: PlanFacet?
+        let due: Date?
+
+        func conflicts(on day: Date) -> Bool { PlanDeadline.conflicts(day: day, due: due) }
     }
 
     struct Preview {
@@ -21,6 +25,7 @@ struct WeekSchedule: Sendable {
         var selectable = Set<UUID>()
         var byDay = [Date: [Row]]()
         var changed = [Row]()
+        var conflicts = Set<UUID>()
     }
 
     private enum Rules {
@@ -36,8 +41,10 @@ struct WeekSchedule: Sendable {
     private let rows: [Row]
     private let byID: [UUID: Row]
     private let next: Date
+    private let zone = TimeZone.current
 
-    init(items: [PlanItem], start: Date) throws {
+    init(items: [PlanItem], start: Date, workScope: PlanWorkScope = .init(), catalog: OmniCatalog? = nil) throws {
+        try Task.checkCancellation()
         let calendar = PlanPolicy.calendar
         try PlanPolicy.validateDate(start)
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
@@ -56,6 +63,12 @@ struct WeekSchedule: Sendable {
         }
         guard Set(dates).count == PlanPolicy.weekDays else { throw Rules.invalidWeek }
 
+        let work = try workScope.resolve(catalog: catalog)
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
+        // Use the latest directory for local and Markdown tasks too. A stored
+        // display path may predate a project rename or a change of customer.
+        var projects = [String: PlanFacet]()
+        for project in try catalog?.projectFacets() ?? [] { projects[project.id] = project }
         var seen = Set<UUID>(), rows = [Row](), byID = [UUID: Row]()
         for item in items {
             try Task.checkCancellation()
@@ -65,9 +78,11 @@ struct WeekSchedule: Sendable {
             guard planned >= start, planned < following.end, !item.missing,
                   item.status == .todo || item.status == .doing else { continue }
             try item.validate()
+            guard work.includes(item) else { continue }
+            let project = item.project.map { projects[$0.id] ?? $0 }
             let row = Row(id: item.id, title: item.title, day: calendar.startOfDay(for: planned),
                           origin: item.origin, status: item.status, extra: item.extra,
-                          locked: item.moves.count >= PlanPolicy.maxMoves)
+                          locked: item.moves.count >= PlanPolicy.maxMoves, project: project, due: item.due)
             rows.append(row)
             byID[item.id] = row
         }
@@ -90,14 +105,20 @@ struct WeekSchedule: Sendable {
         return row
     }
 
-    private func checkChanges(_ changes: [UUID: Date]) throws {
+    /// An invalid assignment must never be displayed as valid. A deadline
+    /// conflict, however, remains in the draft so it can be repaired in place.
+    private func checkChanges(_ changes: [UUID: Date]) throws -> Set<UUID> {
+        guard zone == .current else { throw PlanArchivePolicy.stale }
+        var conflicts = Set<UUID>()
         guard changes.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         for (id, target) in changes {
             try Task.checkCancellation()
             let row = try movable(id)
             guard days.contains(target) else { throw Rules.invalidTarget }
             guard target != row.day else { throw Rules.unchanged }
+            if row.conflicts(on: target) { conflicts.insert(id) }
         }
+        return conflicts
     }
 
     /// Returns the single-line reason used for every move. Check the original
@@ -107,13 +128,13 @@ struct WeekSchedule: Sendable {
         try Self.checkReason(reason)
         let cleaned = reason.clean
         guard !cleaned.isEmpty else { throw PlanArchivePolicy.reason }
-        try checkChanges(changes)
+        guard try checkChanges(changes).isEmpty else { throw PlanDeadline.exceeded }
         return cleaned
     }
 
     func preview(_ draft: WeekScheduleDraft) throws -> Preview {
-        try checkChanges(draft.changes)
-        var result = Preview()
+        guard draft.selected.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        var result = Preview(conflicts: try checkChanges(draft.changes))
         for row in rows {
             let date = draft.changes[row.id] ?? row.day
             if date < next {
@@ -132,6 +153,7 @@ struct WeekSchedule: Sendable {
 
     /// If a staged task is dragged back to its original day, drop the change.
     func assigning(_ ids: Set<UUID>, to day: Date, draft: WeekScheduleDraft) throws -> WeekScheduleDraft {
+        guard zone == .current else { throw PlanArchivePolicy.stale }
         guard days.contains(day) else { throw Rules.invalidTarget }
         guard !ids.isEmpty, ids.count <= PlanPolicy.maxItems else { throw Rules.empty }
         var updated = draft

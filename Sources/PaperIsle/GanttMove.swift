@@ -8,7 +8,6 @@ struct GanttMove: Identifiable {
     private enum Rule {
         static let unavailable = Problem("只能拖动有独立计划日、未完成且不重复的末级任务。")
         static let unchanged = Problem("计划日没有变化。")
-        static let deadline = Problem("新计划日不能晚于截止日。截止时间保持不变。")
         static let lateTime = Problem("原计划时刻晚于当天的截止时间，无法写回 OmniFocus。")
         static let zoneChanged = Problem("系统时区已改变，请重新打开改期预览。")
         static let clock = Problem("无法在新日期唯一确定原计划时刻，请在任务详情中核对。")
@@ -71,7 +70,7 @@ struct GanttMove: Identifiable {
         let day = calendar.startOfDay(for: date)
         try PlanPolicy.validateDate(day)
         guard let before = item.planned, !calendar.isDate(before, inSameDayAs: day) else { throw Rule.unchanged }
-        if let due = item.due, day > due { throw Rule.deadline }
+        if PlanDeadline.conflicts(day: day, due: item.due) { throw PlanDeadline.exceeded }
         return day
     }
 

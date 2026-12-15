@@ -215,15 +215,16 @@ struct GanttView: View {
     }
     @ObservedObject var store: PlanStore
     @Binding var filter: PlanFilter
+    @Binding var zoom: GanttZoom
+    @Binding var selection: GanttSelection
     let omniEnabled: Bool
     let edit: (PlanItem) -> Void
+    let workAction: (GanttWorkAction, String, GanttListing, UUID) -> Void
     var create: ((Date?, Set<String>) -> Void)? = nil
     var createdID: UUID? = nil
     var creationVisibility: ((UUID, Bool) -> Void)? = nil
     var anchor: GanttScrollAnchor? = nil
     var move: ((PlanItem, Date, UUID, String) -> Void)? = nil
-    @UIState private var zoom = GanttZoom.day
-    @UIState private var selection = GanttSelection()
     @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
     @AppStorage(GanttVisibility.storageKey) private var visibility = ""
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
@@ -279,6 +280,13 @@ struct GanttView: View {
                                        move?(item, day, input.version, project.label)
                                    },
                                    hideProject: { hide($0, in: listing) },
+                                   workAction: { action, id in
+                                       guard self.display?.listing.id == listing.id, request == display.request else {
+                                           PlanArchivePolicy.log.warning("Rejected outdated Gantt project menu")
+                                           return
+                                       }
+                                       workAction(action, id, listing, input.version)
+                                   },
                                    toggleProject: foldProject, toggleParent: foldTask) { item in
                             guard request == display.request, store.generation == input.version else { return }
                             edit(item)

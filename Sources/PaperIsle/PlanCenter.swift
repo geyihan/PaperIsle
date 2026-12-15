@@ -139,7 +139,7 @@ private enum PlanDialog: Identifiable {
     case settings(PlanTagTree)
     case groups([PlanBucket])
     case customer
-    case workScope(PlanWorkScope.Input)
+    case workScope(PlanWorkScope.Input, readOnly: Bool = false)
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workDay(WorkDayInput)
     case workWeek(WorkWeekInput)
@@ -155,7 +155,7 @@ private enum PlanDialog: Identifiable {
         case .settings: "plan-settings"
         case .groups: "plan-filter"
         case .customer: CustomerUI.title
-        case .workScope(let input): input.id.uuidString
+        case .workScope(let input, _): input.id.uuidString
         case .report: "plan-report"
         case .workDay: WorkDayUI.dialog
         case .workWeek: WorkWeekUI.dialog
@@ -179,6 +179,9 @@ struct PlanCenter: View {
     @UIState private var rendered: PlanRequest?
     @UIState private var dialog: PlanDialog?
     @UIState private var workUndo: PlanWorkScope.Undo?
+    @UIState private var pendingFolder: (input: PlanWorkScope.Input, folder: OmniCatalog.Folder)?
+    @UIState private var ganttZoom = GanttZoom.day
+    @UIState private var ganttSelection = GanttSelection()
     @AppStorage(GanttVisibility.storageKey) private var ganttHidden = ""
     @UIState private var reportDraft: Document?
     @UIState private var openedSeed = false
@@ -210,6 +213,9 @@ struct PlanCenter: View {
     private var viewingProjects: Bool { section == .projects && model.omniEnabled }
     private var viewingToday: Bool { section == .today && model.omniEnabled }
     private var viewingGantt: Bool { section == .gantt }
+    private var ganttContext: PlanWorkScope.GanttContext? {
+        viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
+    }
     private var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
@@ -256,7 +262,7 @@ struct PlanCenter: View {
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
-        if confirmClear || (seed != nil && !openedSeed) { return true }
+        if confirmClear || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
     }
@@ -268,7 +274,8 @@ struct PlanCenter: View {
                 Button("重新载入") { store.reload() }
             }
         } else if viewingGantt {
-            GanttView(store: store, filter: $filter, omniEnabled: model.omniEnabled, edit: edit,
+            GanttView(store: store, filter: $filter, zoom: $ganttZoom, selection: $ganttSelection,
+                      omniEnabled: model.omniEnabled, edit: edit, workAction: ganttWork,
                       create: { day, projects in
                           create(.init(version: store.generation, day: day, filter: filter, ganttProjects: projects))
                       }, createdID: createdID, creationVisibility: creationVisibility,
@@ -337,6 +344,11 @@ struct PlanCenter: View {
         .onChange(of: section) { _, current in
             createdID = nil
             if current != .today { createdToday = nil }
+            if current != .gantt {
+                ganttZoom = .day
+                ganttSelection = GanttSelection()
+                pendingFolder = nil
+            }
         }
         .onChange(of: model.omniEnabled) { _, enabled in
             workUndo = nil
@@ -368,6 +380,21 @@ struct PlanCenter: View {
         }
         .alert(PlanCreationUI.partial, isPresented: $associationFailed) {
             Button(PlanCreationUI.close, role: .cancel) {}
+        }
+        .alert(GanttWorkAction.confirm, isPresented: Binding(
+            get: { pendingFolder != nil }, set: { if !$0 { pendingFolder = nil } }
+        ), presenting: pendingFolder) { proposal in
+            Button(Layout.cancel, role: .cancel) {}
+            Button(GanttWorkAction.review) {
+                let input = proposal.input
+                perform {
+                    guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+                    guard dialog == nil, currentWork(input) else { throw PlanWorkScope.stale }
+                    dialog = .workScope(input)
+                }
+            }
+        } message: { proposal in
+            Text(verbatim: GanttWorkAction.warning(proposal.folder))
         }
         .alert("从 OmniFocus 读取计划", isPresented: $confirmSync) {
             Button(Layout.cancel, role: .cancel) {}
@@ -460,11 +487,12 @@ struct PlanCenter: View {
             }
         case .settings(let tree):
             PlanTagSettings(store: store, tree: tree)
-        case .workScope(let input):
-            PlanWorkScopeSheet(input: input, current: input.isCurrent(store: store, omniEnabled: model.omniEnabled,
-                                                                     hidden: ganttHidden)) { preview in
+        case .workScope(let input, let readOnly):
+            PlanWorkScopeSheet(input: input, current: currentWork(input), readOnly: readOnly) { preview in
+                guard !readOnly else { throw PlanWorkScope.stale }
                 guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
-                workUndo = try input.apply(preview, to: store, omniEnabled: model.omniEnabled, hidden: ganttHidden)
+                workUndo = try input.apply(preview, to: store, omniEnabled: model.omniEnabled,
+                                           hidden: ganttHidden, gantt: ganttContext)
                 feedback = Layout.Work.saved
             }
         case .groups(let buckets):
@@ -540,7 +568,31 @@ struct PlanCenter: View {
 
     private func manageWork() {
         clearFeedback()
-        dialog = .workScope(.init(store: store, omniEnabled: model.omniEnabled, hidden: ganttHidden))
+        dialog = .workScope(.init(store: store, omniEnabled: model.omniEnabled,
+                                  hidden: ganttHidden, gantt: ganttContext))
+    }
+
+    private func currentWork(_ input: PlanWorkScope.Input) -> Bool {
+        input.isCurrent(store: store, omniEnabled: model.omniEnabled, hidden: ganttHidden, gantt: ganttContext)
+    }
+
+    private func ganttWork(_ action: GanttWorkAction, id: String, listing: GanttListing, version: UUID) {
+        guard viewingGantt, dialog == nil, pendingFolder == nil, !confirmSync, !confirmClear else { return }
+        perform {
+            guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+            guard store.generation == version, store.issue == nil else { throw PlanWorkScope.stale }
+            let proposal = try action.proposal(for: id, in: listing, initial: store.preferences.workScope)
+            let input = PlanWorkScope.Input(store: store, omniEnabled: model.omniEnabled, hidden: ganttHidden,
+                                            gantt: ganttContext, proposed: proposal.draft)
+            if let folderID = proposal.confirmFolder {
+                guard model.omniEnabled, let folder = store.catalog?.folders.first(where: { $0.id == folderID })
+                else { throw PlanWorkScope.unavailable }
+                pendingFolder = (input, folder)
+            } else {
+                dialog = .workScope(input, readOnly: action == .preview)
+            }
+            PlanArchivePolicy.log.info("Gantt work scope requested, folder=\(action == .folder), readOnly=\(action == .preview)")
+        }
     }
 
     private var workButton: some View {

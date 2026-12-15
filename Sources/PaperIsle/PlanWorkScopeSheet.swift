@@ -55,13 +55,13 @@ private enum ScopeSheetUI {
     static let notice = "影响本机视图、统计和报告。保留原始任务及已保存的周快照。"
     static let failed = "无法更新工作范围", warning = "exclamationmark.triangle"
     static let preview = "预览影响", review = "工作范围预览", back = "返回修改", apply = "确认应用"
+    static let close = "关闭", readOnly = "仅预览排除项目后的变化，不修改工作范围。"
     static let metrics = "修改前  →  修改后", unavailable = "已失效", arrow = "arrow.right"
     static let projects = "涉及项目", planned = "计划内任务", completed = "实际完成", unfinished = "计划内未完成"
     static let definition = "项目按本周有排期或完成的任务去重。计划内只计独立排期，实际完成按完成时间统计。"
     static let add = "新增", remove = "移除"
     static func date(_ week: Date) -> String { "本周 · \(WeekPolicy.key(week)) 起 · 全部来源，不含临时筛选" }
     static func imported(_ count: Int) -> String { "已将 \(count) 个手动隐藏项目加入排除草稿。" }
-    static func changes(_ count: Int) -> String { "规则变更  \(count)" }
 }
 
 private struct ScopeSearch: Equatable, Sendable {
@@ -93,6 +93,7 @@ private struct ScopeReview: Sendable {
 
     let preview: PlanWorkScope.Preview
     let sections: [Section]
+    var ruleCount: Int { sections.reduce(.zero) { $0 + $1.choices.count } }
 
     init(_ preview: PlanWorkScope.Preview, directory: PlanWorkScope.Directory) throws {
         guard !preview.after.unavailable else { throw PlanWorkScope.unavailable }
@@ -118,6 +119,7 @@ struct PlanWorkScopeSheet: View {
     private typealias Scope = PlanWorkScope
     private let input: Scope.Input
     private let current: Bool
+    private let readOnly: Bool
     private let save: (Scope.Preview) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @UIState private var draft: Scope
@@ -134,11 +136,19 @@ struct PlanWorkScopeSheet: View {
     @UIState private var notice: String?
     @UIState private var failure: String?
 
-    init(input: PlanWorkScope.Input, current: Bool, save: @escaping (PlanWorkScope.Preview) throws -> Void) {
+    init(input: PlanWorkScope.Input, current: Bool, readOnly: Bool = false,
+         save: @escaping (PlanWorkScope.Preview) throws -> Void) {
         self.input = input
         self.current = current
+        self.readOnly = readOnly
         self.save = save
-        _draft = UIState(initialValue: input.initial)
+        _draft = UIState(initialValue: input.proposed ?? input.initial)
+        _previewing = UIState(initialValue: readOnly || input.proposed != nil)
+        if let proposed = input.proposed {
+            let project = proposed.excludedProjects != input.initial.excludedProjects
+            _rule = UIState(initialValue: project ? .project : .exclude)
+            _selectedOnly = UIState(initialValue: true)
+        }
     }
 
     private var blocked: String? { current ? failure : Scope.stale.message }
@@ -164,7 +174,8 @@ struct PlanWorkScopeSheet: View {
             } else if let review {
                 summary(review.preview)
                 Divider()
-                changes(review)
+                ScopeImpactView(impact: review.preview.impact, ruleCount: review.ruleCount,
+                                showChart: input.proposed != nil) { changes(review) }
             } else if previewing || directory == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -179,7 +190,7 @@ struct PlanWorkScopeSheet: View {
         .mistSheet().foregroundStyle(Ink.primary)
         .task(id: current) { await loadDirectory() }
         .task(id: request) { if let request { await find(request) } }
-        .task(id: previewing && current) { await prepare() }
+        .task(id: previewing && current && directory != nil) { await prepare() }
         .onChange(of: query) { _, _ in issue = nil }
     }
 
@@ -278,10 +289,11 @@ struct PlanWorkScopeSheet: View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             HStack {
                 Text(UI.review).font(.title3.weight(.semibold))
+                Text(UI.metrics).font(.callout).foregroundStyle(Ink.secondary)
                 Spacer()
                 Text(UI.date(preview.week)).font(.callout).foregroundStyle(Ink.secondary)
             }
-            Text(UI.metrics).font(.callout).foregroundStyle(Ink.secondary)
+
             HStack(spacing: .zero) {
                 metric(UI.projects, \.projects, preview)
                 Divider()
@@ -294,8 +306,8 @@ struct PlanWorkScopeSheet: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, PlannerLayout.gap)
             .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-            Text(UI.definition).font(.callout).foregroundStyle(Ink.secondary)
-        }.padding(PlannerLayout.margin)
+            .help(UI.definition)
+        }.padding(.horizontal, PlannerLayout.margin).padding(.vertical, PlannerLayout.gap)
     }
 
     private func metric(_ label: String, _ key: KeyPath<Scope.Counts, Int>, _ preview: Scope.Preview) -> some View {
@@ -314,7 +326,6 @@ struct PlanWorkScopeSheet: View {
     private func changes(_ review: ScopeReview) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
-                Text(UI.changes(review.sections.reduce(.zero) { $0 + $1.choices.count })).font(.headline)
                 ForEach(review.sections) { group in
                     ForEach(group.choices) { choice in
                         let added = review.preview.draft[keyPath: group.id.ids].contains(choice.id)
@@ -334,15 +345,15 @@ struct PlanWorkScopeSheet: View {
         HStack(spacing: MistLayout.interval) {
             if blocked == nil {
                 let problem = issue ?? (invalidFolders ? UI.resolve : nil)
-                Text(verbatim: problem ?? notice ?? UI.notice).font(.callout)
+                Text(verbatim: problem ?? notice ?? (readOnly ? UI.readOnly : UI.notice)).font(.callout)
                     .lineLimit(UI.messageLines).foregroundStyle(problem == nil ? Ink.secondary : .red)
             }
             Spacer(minLength: .zero)
-            Button(PlannerLayout.cancel, role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-            if blocked == nil, let review {
+            Button(readOnly ? UI.close : PlannerLayout.cancel, role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            if !readOnly, blocked == nil, let review {
                 Button(UI.back) { self.review = nil; previewing = false }
                 Button(UI.apply) { apply(review.preview) }.mistPrimaryAction()
-            } else if blocked == nil && !previewing {
+            } else if !readOnly, blocked == nil && !previewing {
                 Button(UI.preview) {
                     guard canPreview else { return }
                     issue = nil
@@ -436,14 +447,15 @@ struct PlanWorkScopeSheet: View {
             review = result
         } catch {
             guard !Task.isCancelled else { return }
-            issue = error.localizedDescription
+            if readOnly { failure = error.localizedDescription }
+            else { issue = error.localizedDescription }
             previewing = false
             PlanArchivePolicy.log.warning("Could not preview work scope")
         }
     }
 
     private func apply(_ preview: Scope.Preview) {
-        guard blocked == nil, previewing, preview.initial == input.initial, preview.draft == draft,
+        guard !readOnly, blocked == nil, previewing, preview.initial == input.initial, preview.draft == draft,
               !preview.after.unavailable else { return }
         do {
             try save(preview)

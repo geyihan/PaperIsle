@@ -13,6 +13,21 @@ struct WeekReportInput: Sendable {
     let week: WeekSnapshot
     let previous: WeekSnapshot?
     let items: [PlanItem]
+    let workScope: PlanWorkScope
+    private let catalog: OmniCatalog?
+
+    init(week: WeekSnapshot, previous: WeekSnapshot?, items: [PlanItem],
+         workScope: PlanWorkScope = .init(), catalog: OmniCatalog? = nil) {
+        self.week = week
+        self.previous = previous
+        self.items = items
+        self.workScope = workScope
+        self.catalog = workScope.requiresCatalog ? catalog : nil
+    }
+
+    func canReadSchedule(omniEnabled: Bool) -> Bool {
+        !workScope.requiresCatalog || (omniEnabled && catalog != nil)
+    }
 
     private typealias Format = PlanReport.Format
     private typealias Writer = PlanReport.Writer
@@ -198,7 +213,7 @@ struct WeekReportInput: Sendable {
     }
 
     private func nextWeek() throws -> (days: [Date], period: String, byDay: [Date: [WeekSchedule.Row]]) {
-        let schedule = try WeekSchedule(items: items, start: week.start)
+        let schedule = try WeekSchedule(items: items, start: week.start, workScope: workScope, catalog: catalog)
         let preview = try schedule.preview(WeekScheduleDraft())
         guard let first = schedule.days.first, let last = schedule.days.last else { throw WeekPolicy.invalidStart }
         return (schedule.days, Format.date(first) + Copy.range + Format.date(last), preview.byDay)

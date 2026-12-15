@@ -46,10 +46,10 @@ struct PlanReportSheet: View {
         static let notes = "手写复盘", details = "任务明细", nextWeek = "下周待办"
         static let notesHelp = "附上快照保存的工作总结、遇到的问题和改进事项。"
         static let detailsHelp = "附上整周快照中的任务标题和状态，含临时工作。"
-        static let nextHelp = "附上所选周的下一周当前仍未完成的任务，按本机排期列出。"
+        static let nextHelp = "按本机工作范围列出所选周的下一周仍未完成的任务。"
         static let summary = "仅含整周快照统计。手写内容和任务标题需要单独勾选。"
         static let check = "包含手写内容或任务标题，分享前请核对预览。"
-        static let current = "下周待办取自当前本机排期，包含任务标题。分享前请核对预览。"
+        static let current = "下周待办仅含工作范围内的实时排期。快照明细保留整周内容。"
         static let failed = "无法写入剪贴板。"
         static let saved = "已保存 Markdown 文件。"
         static let stale = "计划已变化或无法核对。请关闭报告，重新载入本机计划后再生成。"
@@ -252,6 +252,9 @@ struct PlanReportSheet: View {
 
     private var stale: Bool {
         if invalidated || store.generation != version || store.issue != nil { return true }
+        if case .week(let input) = source, options.week.includeNextWeek {
+            return !input.canReadSchedule(omniEnabled: model.omniEnabled)
+        }
         guard !model.omniEnabled else { return false }
         if case .calendar(let page, _, _) = source, page.workNeedsCatalog { return true }
         return customerSources != nil
@@ -344,6 +347,14 @@ struct PlanReportSheet: View {
                               isCurrent: { isCurrent(request) },
                               verifySource: { _ = try verifiedOriginal(request) },
                               apply: { try applyReport($0, to: request) })
+        }
+        .onChange(of: model.omniEnabled) { _, enabled in
+            guard case .week(let input) = source, options.week.includeNextWeek,
+                  !input.canReadSchedule(omniEnabled: enabled), composition == nil else { return }
+            preparing = nil
+            reportWriting = nil
+            preview = nil
+            options.week.includeNextWeek = false
         }
         .onChange(of: appleWritingEnabled) { _, enabled in
             if !enabled { writing = nil; preparing = nil; reportWriting = nil }
@@ -597,8 +608,10 @@ struct PlanReportSheet: View {
                 .help(Layout.notesHelp).disabled(input.week.notes == WeekNotes())
             Toggle(Layout.details, isOn: option(\.week.includeDetails))
                 .help(Layout.detailsHelp).disabled(input.week.entries.isEmpty)
+            let accessible = input.canReadSchedule(omniEnabled: model.omniEnabled)
             Toggle(Layout.nextWeek, isOn: option(\.week.includeNextWeek))
-                .help(Layout.nextHelp).disabled(WeekPolicy.shift(input.week.start, by: WeekPolicy.next) == nil)
+                .help(accessible ? Layout.nextHelp : PlanWorkScope.unavailable.message)
+                .disabled(!accessible || WeekPolicy.shift(input.week.start, by: WeekPolicy.next) == nil)
         case .workDay(let input):
             Text(WorkDayUI.synced(input.synced)).foregroundStyle(Ink.secondary)
         case .workWeek(let input):

@@ -66,6 +66,17 @@ enum PlanPolicy {
     }
 }
 
+/// Both local schedulers supply a validated civil day at midnight. Remote
+/// writeback additionally checks the exact time it will send to OmniFocus.
+enum PlanDeadline {
+    static let exceeded = Problem("新计划日不能晚于截止日。截止时间保持不变。")
+
+    static func conflicts(day: Date, due: Date?) -> Bool {
+        guard let due else { return false }
+        return day > due
+    }
+}
+
 enum PlanScope: String, CaseIterable, Identifiable, Sendable {
     case day = "日", week = "周", month = "月", unscheduled = "未排期", review = "复盘"
     var id: Self { self }
