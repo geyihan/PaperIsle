@@ -126,6 +126,28 @@ struct OmniSyncChanges: Sendable, Equatable {
         return counts[kind, default: .zero]
     }
 
+    /// Keep the committed comparison intact so undo can reveal the same batch.
+    /// Match both identities: another task with the same title is unrelated.
+    func retainingMissing(_ missing: [Row]) throws -> Self {
+        try Task.checkCancellation()
+        guard count(.missing) > .zero else { return self }
+        guard missing.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        var retained = [UUID: String]()
+        for row in missing {
+            try Task.checkCancellation()
+            guard row.kind == .missing, retained.updateValue(row.id, forKey: row.itemID) == nil
+            else { throw PlanArchivePolicy.invalidSync }
+        }
+        let visible = try rows.filter { row in
+            try Task.checkCancellation()
+            return row.kind != .missing || retained[row.itemID] == row.id
+        }
+        guard visible.count < rows.count else { return self }
+        var updated = counts
+        updated[.missing] = count(.missing) - (rows.count - visible.count)
+        return Self(at: at, firstRead: firstRead, taskCount: taskCount, rows: visible, counts: updated)
+    }
+
     func search(_ query: String, kind: Kind? = nil) throws -> [Row] {
         try Self.search(query, in: rows, kind: kind)
     }

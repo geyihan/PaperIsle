@@ -38,7 +38,7 @@ struct TaskLink: Identifiable, Codable, Equatable, Sendable {
 
     var observedAt: Date? { checked == created ? snapshotAt ?? checked : checked }
 
-    fileprivate func validate() throws {
+    func validate() throws {
         try TaskLinkPolicy.validateTitle(title)
         if let anchor {
             try anchor.validate()

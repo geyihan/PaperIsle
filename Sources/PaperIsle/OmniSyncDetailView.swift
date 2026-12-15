@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import OSLog
 
 enum OmniSyncUI {
     static let title = "OmniFocus 同步详情", shortTitle = "同步详情"
@@ -80,7 +81,10 @@ struct OmniSyncDetailView: View {
 
     @ObservedObject private var model: Workspace
     @ObservedObject private var store: PlanStore
+    @ObservedObject private var links: TaskLinkStore
     @ObservedObject private var sync: OmniRefreshController
+    @ObservedObject private var writes: OmniWriteback
+    @ObservedObject private var transfer: TaskTransfer
     @ObservedObject private var activity: OmniSyncActivity
     private let reveal: ((UUID) -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -95,16 +99,26 @@ struct OmniSyncDetailView: View {
     @UIState private var rows = [Row]()
     @UIState private var missing = [Row]()
     @UIState private var missingRevision: UUID?
+    @UIState private var displayedChanges: Changes?
+    @UIState private var cleanup: OmniCleanupUI.Request?
+    @UIState private var undo: PlanStore.MissingUndo?
 
     init(model: Workspace, reveal: ((UUID) -> Void)? = nil) {
         self.model = model
         self.store = model.plans
+        self.links = model.taskLinks
         self.activity = model.plans.syncActivity
         self.sync = model.omniRefresh
+        self.writes = model.omniWrites
+        self.transfer = model.taskTransfer
         self.reveal = reveal
     }
 
     private var batch: OmniSyncActivity.Batch? { activity.state.lastChanges }
+    private var canClean: Bool {
+        OmniCleanupUI.available(model)
+    }
+
     private var request: Request {
         Request(revision: store.generation, batch: batch?.id, tab: tab,
                 kind: tab == .changes ? kind : nil, query: query)
@@ -128,6 +142,19 @@ struct OmniSyncDetailView: View {
         .frame(width: UI.width, height: UI.height)
         .foregroundStyle(Ink.primary).background(Ink.sheet).paperTint()
         .onChange(of: model.omniEnabled) { _, active in if !active { dismiss() } }
+        .onChange(of: store.generation) { _, version in
+            if undo?.version != version { undo = nil }
+        }
+        // A link to a removed copy can change without affecting the remaining plan rows.
+        .onChange(of: links.items) { _, _ in undo = nil }
+        .sheet(item: $cleanup) { input in
+            OmniMissingCleanupSheet(model: model, request: input) { token in
+                undo = token
+                expanded = nil
+                actionIssue = nil
+                cleanup = nil
+            }
+        }
         .alert(UI.prompt, isPresented: $confirming) {
             Button(PlannerLayout.cancel, role: .cancel) {}
             Button(UI.confirm) {
@@ -150,7 +177,8 @@ struct OmniSyncDetailView: View {
     private var canReload: Bool {
         guard store.issue == nil else { return true }
         guard let error = actionIssue ?? sync.lastFailure else { return false }
-        return error == PlanArchivePolicy.stale.message || error == PlanArchivePolicy.unavailable.message
+        return error == PlanArchivePolicy.stale.message || error == PlanArchivePolicy.unavailable.message ||
+            error == TaskLinkArchivePolicy.stale.message || error == TaskLinkArchivePolicy.unavailable.message
     }
 
     private var status: String {
@@ -204,14 +232,14 @@ struct OmniSyncDetailView: View {
     private var filters: some View {
         HStack(spacing: PlannerLayout.gap) {
             Picker(UI.shortTitle, selection: $tab) {
-                Text(UI.count(UI.changes, batch?.changes.rows.count ?? .zero)).tag(Tab.changes)
+                Text(UI.count(UI.changes, displayedChanges?.rows.count ?? .zero)).tag(Tab.changes)
                 Text(UI.count(UI.missing, missing.count)).tag(Tab.missing)
             }.pickerStyle(.segmented).labelsHidden().frame(width: UI.tabs)
             if tab == .changes {
                 Picker(UI.kinds, selection: $kind) {
                     Text(UI.all).tag(Changes.Kind?.none)
                     ForEach(Changes.Kind.allCases) { category in
-                        Text(UI.count(category.label, batch?.changes.count(category) ?? .zero))
+                        Text(UI.count(category.label, displayedChanges?.count(category) ?? .zero))
                             .tag(Optional(category))
                     }
                 }.labelsHidden().frame(width: UI.picker).disabled(batch == nil)
@@ -280,23 +308,28 @@ struct OmniSyncDetailView: View {
 
     private func load(_ input: Request) async {
         guard model.omniEnabled, store.issue == nil, input == request else { return }
-        let tasks = store.items, source = batch?.changes.rows ?? []
+        let tasks = store.items, source = batch?.changes
         let cached = missingRevision == input.revision ? missing : nil
+        let compared = cached != nil && rendered?.batch == input.batch ? displayedChanges : nil
         let work = Task.detached(priority: .userInitiated) {
             let lost = try cached ?? Changes.missing(in: tasks)
-            let filtered = try Changes.search(input.query, in: input.tab == .changes ? source : lost, kind: input.kind)
-            return (lost, filtered)
+            let changes = try compared ?? source?.retainingMissing(lost)
+            let filtered = try Changes.search(input.query, in: input.tab == .changes ? changes?.rows ?? [] : lost,
+                                              kind: input.kind)
+            return (lost, changes, filtered)
         }
         let result = await withTaskCancellationHandler(operation: { await work.result }, onCancel: { work.cancel() })
         guard !Task.isCancelled, model.omniEnabled, input == request else { return }
         switch result {
-        case .success(let (lost, filtered)):
+        case .success(let (lost, changes, filtered)):
             issue = nil
             missing = lost
             missingRevision = input.revision
+            displayedChanges = changes
             rows = filtered
         case .failure(let error):
             issue = error.localizedDescription
+            displayedChanges = nil
             rows = []
         }
         if let expanded, !rows.contains(where: { $0.id == expanded }) { self.expanded = nil }
@@ -407,7 +440,12 @@ struct OmniSyncDetailView: View {
     private var footer: some View {
         HStack(spacing: MistLayout.interval) {
             if tab == .missing {
-                Text(UI.missingHelp)
+                if let undo, undo.version == store.generation {
+                    Text(OmniCleanupUI.cleaned(undo.count))
+                    Button(OmniCleanupUI.undo) { restore(undo) }.disabled(!canClean)
+                } else {
+                    Text(UI.missingHelp)
+                }
             } else if let batch {
                 Text(batch.source.rawValue + UI.separator + batch.changes.at.formatted(UI.date)).help(UI.session)
                 if activity.state.latest?.changes.rows.isEmpty == true {
@@ -417,9 +455,30 @@ struct OmniSyncDetailView: View {
             Spacer()
             if rendered == request, issue == nil, store.issue == nil {
                 Text(UI.found(rows.count)).monospacedDigit()
+                if tab == .missing && !missing.isEmpty {
+                    Button(OmniCleanupUI.entry) {
+                        guard canClean, rendered == request else { return }
+                        actionIssue = nil
+                        cleanup = .init(id: store.generation, query: query)
+                    }
+                    .disabled(!canClean || rows.isEmpty)
+                    .help(OmniCleanupUI.entryHelp)
+                }
             }
         }
         .font(.callout).foregroundStyle(Ink.secondary)
         .padding(.horizontal, UI.headerInset).padding(.vertical, PlannerLayout.gap)
+    }
+
+    private func restore(_ token: PlanStore.MissingUndo) {
+        guard canClean, undo?.version == token.version else { return }
+        do {
+            try store.undoMissing(token)
+            undo = nil
+            actionIssue = nil
+        } catch {
+            actionIssue = error.localizedDescription
+            PlanArchivePolicy.log.warning("Cannot restore removed missing copies")
+        }
     }
 }

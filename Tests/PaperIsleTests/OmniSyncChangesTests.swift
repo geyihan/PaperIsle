@@ -50,6 +50,26 @@ struct OmniSyncChangesTests {
         #expect(fromEmpty.rows.map(\.id) == [Fixture.root] && fromEmpty.count(.added) == 1)
     }
 
+    @Test("清理后同步详情按双重标识过滤最近失联项，撤销恢复原批次")
+    func removingAndRestoringMirrors() throws {
+        let old = [task(Fixture.root), task(Fixture.other)]
+        var missing = old
+        for index in missing.indices { missing[index].missing = true }
+        let batch = try compare(old, missing + [task(Fixture.child)])
+        let current = try Changes.missing(in: missing)
+        let reduced = try batch.retainingMissing(Changes.missing(in: [missing[1]]))
+        #expect(reduced.count(.missing) == 1 && reduced.count(nil) == 2)
+        #expect(try reduced.search(Fixture.title, kind: .missing).map(\.id) == [Fixture.other])
+        #expect(reduced.count(.added) == 1 && reduced.taskCount == batch.taskCount)
+        var reused = missing[1]
+        reused.remoteID = Fixture.missing
+        let replaced = try Changes.missing(in: [reused, task(Fixture.root, missing: true)])
+        #expect(try batch.retainingMissing(replaced).rows.map(\.id) == [Fixture.child])
+        #expect(try batch.retainingMissing(current).rows == batch.rows)
+        #expect(throws: Problem.self) { try batch.retainingMissing(current + current) }
+        #expect(throws: Problem.self) { try batch.retainingMissing(batch.rows) }
+    }
+
     @Test func statusAndAvailabilityTakePrecedenceOverConcurrentEdits() throws {
         let old = [task("finish"), task("resume", status: .done), task("cancel"), task("edit"),
                    task("absent"), task("restore", missing: true), task("uncancel", status: .cancelled)]

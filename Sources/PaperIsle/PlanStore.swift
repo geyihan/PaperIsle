@@ -460,6 +460,83 @@ final class PlanStore: ObservableObject {
         try publish(snapshot(items: next), operation: .remove)
     }
 
+    /// Owned by the open sync detail only. Keep original offsets so undo
+    /// restores interleaved records without sorting or rewriting live tasks.
+    struct MissingUndo {
+        fileprivate let removed: [(offset: Int, item: PlanItem)]
+        fileprivate let links: [TaskLink]
+        let version: UUID
+        var count: Int { removed.count }
+    }
+
+    func cleanMissing(_ preview: OmniMissingCleanup.Preview) throws -> MissingUndo {
+        guard !preview.items.isEmpty else { throw OmniMissingCleanup.empty }
+        guard preview.items.count <= items.count else { throw Config.stale }
+        try checkRevision(preview.version)
+        try taskLinks.checkRevision()
+        let selected = Set(preview.items.map(\.id))
+        let links = taskLinks.items
+        let review = try OmniMissingCleanup.Review(items: items, weeks: weeks, links: links, version: generation)
+        guard try review.preview(selection: selected).items == preview.items else { throw Config.stale }
+
+        var retained = [PlanItem](), removed = [(offset: Int, item: PlanItem)]()
+        for (offset, item) in items.enumerated() {
+            if selected.contains(item.id) { removed.append((offset, item)) }
+            else { retained.append(item) }
+        }
+        guard removed.count == preview.items.count else { throw Config.stale }
+        try commitMissing(retained, version: preview.version)
+        Config.log.info("Cleaned missing copies, count \(removed.count, privacy: .public)")
+        return MissingUndo(removed: removed, links: links, version: generation)
+    }
+
+    func undoMissing(_ token: MissingUndo) throws {
+        try checkRevision(token.version)
+        try taskLinks.checkRevision()
+        // A link for a removed task can change without projecting onto
+        // any remaining plan row, so a plan revision alone is insufficient.
+        guard token.links == taskLinks.items else { throw TaskLinkArchivePolicy.stale }
+        var restored = [PlanItem](), remaining = items[...]
+        restored.reserveCapacity(items.count + token.count)
+        for (offset, item) in token.removed {
+            let gap = offset - restored.count
+            guard gap >= .zero, gap <= remaining.count else { throw Config.stale }
+            restored.append(contentsOf: remaining.prefix(gap))
+            remaining = remaining.dropFirst(gap)
+            restored.append(item)
+        }
+        restored.append(contentsOf: remaining)
+        try commitMissing(restored, version: token.version)
+        Config.log.info("Restored missing copies, count \(token.count, privacy: .public)")
+    }
+
+    private func commitMissing(_ next: [PlanItem], version: UUID) throws {
+        try Task.checkCancellation()
+        let updated = snapshot(items: next)
+        do {
+            let lease = try OmniWriteCheckpoint(home: home).acquire()
+            defer { withExtendedLifetime(lease) {} }
+            guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+            let data = try encoded(updated)
+            let file = try File(home: home)
+            // Link writers use this same directory lock. Keep their final
+            // revision check and the plan compare-and-replace inseparable.
+            try file.exclusively {
+                try Task.checkCancellation()
+                guard issue == nil, generation == version else { throw Config.stale }
+                guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+                try taskLinks.checkRevision()
+                try file.replaceLocked(data, replacing: baseline)
+            }
+            install(updated, baseline: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Config.log.error("Missing copy commit rejected")
+            throw error as? Problem ?? Config.failed
+        }
+    }
+
     func clearRemote() throws {
         guard issue == nil else { throw Config.unavailable }
         let next = items.filter { $0.origin != .omniFocus }
@@ -684,17 +761,22 @@ final class PlanStore: ObservableObject {
         if items != snapshot.items { items = snapshot.items }
     }
 
+    private func encoded(_ snapshot: Archive) throws -> Data {
+        try snapshot.validate()
+        // Do not duplicate selected text in plans.json. Old archives with
+        // cached links are read normally and normalized on the next save.
+        var persisted = snapshot
+        ExistingTaskLink.project([], onto: &persisted.items)
+        let data = try JSONEncoder().encode(persisted)
+        guard data.count <= Config.maxBytes else { throw Config.full }
+        return data
+    }
+
     private func publish(_ snapshot: Archive, operation: Operation) throws {
         let trace = UUID().uuidString
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
-            try snapshot.validate()
-            // Do not duplicate selected text in plans.json. Old archives with
-            // cached links are read normally and normalized on the next save.
-            var persisted = snapshot
-            ExistingTaskLink.project([], onto: &persisted.items)
-            let data = try JSONEncoder().encode(persisted)
-            guard data.count <= Config.maxBytes else { throw Config.full }
+            let data = try encoded(snapshot)
             try File(home: home).publish(data, replacing: baseline)
             install(snapshot, baseline: data)
             Config.log.info("Plan commit \(trace, privacy: .public) finished, count \(snapshot.items.count, privacy: .public)")
