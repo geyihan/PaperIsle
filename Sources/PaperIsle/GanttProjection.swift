@@ -89,6 +89,8 @@ struct GanttProjection: Sendable {
         fileprivate(set) var summaryStart: Date?
         fileprivate(set) var summaryEnd: Date?
         fileprivate(set) var inScope = false
+        fileprivate var hasOpenWork = false
+        var allCompleted: Bool { inScope && !hasOpenWork }
 
         fileprivate mutating func visit(_ item: PlanItem, depth: Int, context: Context) throws {
             try Task.checkCancellation()
@@ -101,6 +103,9 @@ struct GanttProjection: Sendable {
                 return
             }
             inScope = true
+            // A full progress bar only covers regular leaves. Keep projects
+            // with open parents, extra work or work beyond the visible period.
+            if item.status != .done { hasOpenWork = true }
             if children.isEmpty && !item.extra {
                 total += 1
                 if item.status == .done { finished += 1 }

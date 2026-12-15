@@ -71,13 +71,16 @@ enum GanttLine: Sendable {
     case task(GanttProjection.Row, folded: Bool)
 }
 
-/// Keep table indexing constant-time. The project chooser sees the full
-/// set of matching projects, even while the user is viewing a subset.
+/// Exclude hidden projects before building the chooser and the table.
+/// Narrowing the temporary selection must never widen the visible scope.
 struct GanttListing: Sendable {
     let id = UUID()
     let period: GanttPeriod
     let lines: [GanttLine]
     let buckets: [PlanBucket]
+    let hiddenIDs: Set<String>
+    let creationProjects: Set<String>?
+    let visibility: GanttVisibility
 
     enum Location: Equatable, Sendable {
         case visible(Int)
@@ -85,10 +88,16 @@ struct GanttListing: Sendable {
         case outside
     }
 
-    init(period: GanttPeriod, projection: GanttProjection, selection: GanttSelection) throws {
+    init(period: GanttPeriod, projection: GanttProjection, selection: GanttSelection,
+         visibility: GanttVisibility = .init()) throws {
         var rows = [GanttLine](), choices = [PlanBucket]()
+        var hidden = Set<String>()
         for project in projection.projects {
             try Task.checkCancellation()
+            if visibility.hides(project) {
+                hidden.insert(project.id)
+                continue
+            }
             choices.append(PlanBucket(id: project.id, label: project.title, path: project.title,
                                       count: project.rows.count))
             guard selection.projects.isEmpty || selection.projects.contains(project.id) else { continue }
@@ -105,6 +114,10 @@ struct GanttListing: Sendable {
             }
         }
         self.period = period
+        self.visibility = visibility
+        hiddenIDs = hidden
+        let targets = selection.projects.subtracting(visibility.hidden).subtracting(hidden)
+        creationProjects = !selection.projects.isEmpty && targets.isEmpty ? nil : targets
         lines = rows
         buckets = choices
     }
@@ -119,6 +132,7 @@ struct GanttListing: Sendable {
         guard !selection.folded.isEmpty || !selection.collapsed.isEmpty else { return .outside }
         for project in projection.projects where selection.projects.isEmpty || selection.projects.contains(project.id) {
             try Task.checkCancellation()
+            guard !hiddenIDs.contains(project.id) else { continue }
             guard let index = project.rows.firstIndex(where: { $0.id == id }) else { continue }
             var next = selection
             next.folded.remove(project.id)
@@ -156,6 +170,7 @@ struct GanttView: View {
         let filter: PlanFilter
         let omni: Bool
         let selection: GanttSelection
+        let visibility: String
         let zoom: GanttZoom
         let clock: Date
         let zone: TimeZone
@@ -165,7 +180,8 @@ struct GanttView: View {
         let projection: GanttProjection
         let refresh: Date
     }
-    private struct Display {
+    private struct Display: Identifiable {
+        var id: UUID { listing.id }
         let request: Request
         let snapshot: Snapshot
         let listing: GanttListing
@@ -190,16 +206,19 @@ struct GanttView: View {
     @UIState private var zoom = GanttZoom.day
     @UIState private var selection = GanttSelection()
     @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
+    @AppStorage(GanttVisibility.storageKey) private var visibility = ""
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var highlight: Highlight?
     @UIState private var picking = false
+    @UIState private var managing: Display?
+    @UIState private var changeIssue: String?
     @UIState private var clock = Date.now
     @UIState private var display: Display?
     @UIState private var issue: String?
 
     private var request: Request {
         Request(version: store.generation, filter: filter, omni: omniEnabled, selection: selection,
-                zoom: zoom, clock: clock, zone: .current)
+                visibility: visibility, zoom: zoom, clock: clock, zone: .current)
     }
 
     var body: some View {
@@ -212,7 +231,11 @@ struct GanttView: View {
                 if let issue {
                     VStack(spacing: PlannerLayout.gap) {
                         BlankState(symbol: UI.alert, title: UI.failure, detail: issue)
-                        Button(UI.retry) { clock = .now }
+                        if (try? GanttVisibility.decode(visibility)) == nil {
+                            Button(GanttVisibilityUI.reset) { visibility = "" }
+                        } else {
+                            Button(UI.retry) { clock = .now }
+                        }
                     }
                 } else if let display, Self.sameScope(display.request, input), !display.listing.lines.isEmpty {
                     let listing = display.listing
@@ -235,12 +258,19 @@ struct GanttView: View {
                                        guard let project = listing.buckets.first(where: { $0.id == key }) else { return }
                                        move?(item, day, input.version, project.label)
                                    },
+                                   hideProject: { hide($0, in: listing) },
                                    toggleProject: foldProject, toggleParent: foldTask) { item in
                             guard request == display.request, store.generation == input.version else { return }
                             edit(item)
                         }
                     }
                     .disabled(page == nil)
+                } else if let page, !page.hiddenIDs.isEmpty {
+                    VStack(spacing: PlannerLayout.gap) {
+                        BlankState(symbol: GanttVisibilityUI.hiddenIcon, title: UI.empty,
+                                   detail: GanttVisibilityUI.empty(page.hiddenIDs.count))
+                        Button(GanttVisibilityUI.title) { managing = display }
+                    }
                 } else if page != nil {
                     BlankState(symbol: UI.icon, title: UI.empty, detail: UI.emptyHint)
                 } else {
@@ -274,6 +304,18 @@ struct GanttView: View {
             if filter.customer == nil { selection = GanttSelection() }
         }
         .onChange(of: store.generation) { _, _ in picking = false }
+        .onChange(of: visibility) { _, _ in picking = false; anchor?.clear() }
+        .alert(GanttVisibilityUI.failed, isPresented: Binding(get: { changeIssue != nil },
+                                                              set: { if !$0 { changeIssue = nil } })) {
+            Button(GanttVisibilityUI.title) { managing = display }
+            Button(PlannerLayout.cancel, role: .cancel) {}
+        } message: { Text(changeIssue ?? "") }
+        .sheet(item: $managing) { opened in
+            GanttVisibilitySheet(projects: opened.snapshot.projection.projects,
+                                 initial: opened.listing.visibility, current: opened.request == request) {
+                try saveVisibility($0, for: opened.request)
+            }.paperTint()
+        }
         .onDisappear { anchor?.clear() }
         .sheet(isPresented: $picking) {
             if let display, Self.sameScope(display.request, request) {
@@ -291,7 +333,23 @@ struct GanttView: View {
     }
 
     private static func sameScope(_ lhs: Request, _ rhs: Request) -> Bool {
-        sameSource(lhs, rhs) && lhs.selection.projects == rhs.selection.projects
+        sameSource(lhs, rhs) && lhs.selection.projects == rhs.selection.projects && lhs.visibility == rhs.visibility
+    }
+
+    private func saveVisibility(_ value: GanttVisibility, for expected: Request) throws {
+        guard request == expected, display?.request == expected else { throw GanttVisibilityUI.stale }
+        let encoded = try value.encoded()
+        visibility = encoded
+        PlanArchivePolicy.log.info("Gantt visibility changed, manual count \(value.hidden.count, privacy: .public)")
+    }
+
+    private func hide(_ id: String, in listing: GanttListing) {
+        guard let display, display.listing.id == listing.id, GanttVisibility.canHide(id),
+              listing.buckets.contains(where: { $0.id == id }) else { return }
+        var value = listing.visibility
+        value.hidden.insert(id)
+        do { try saveVisibility(value, for: display.request) }
+        catch { changeIssue = error.localizedDescription }
     }
 
     private func toolbar(_ listing: GanttListing?) -> some View {
@@ -317,6 +375,7 @@ struct GanttView: View {
                     Label(UI.group(store.preferences.group, count: filter.selected.count), systemImage: UI.reset)
                 }.buttonStyle(.plain).help(UI.clearGroup)
             }
+            GanttVisibilityButton(listing: listing) { managing = display }
             Button {
                 picking = true
             } label: {
@@ -348,11 +407,11 @@ struct GanttView: View {
             .accessibilityElement(children: .contain).accessibilityLabel(UI.controls)
             if create != nil {
                 Button {
-                    if let listing { startCreation(in: listing, projects: selection.projects) }
+                    if let listing, let projects = listing.creationProjects { startCreation(in: listing, projects: projects) }
                 } label: {
                     Label(UI.create, systemImage: UI.createIcon)
                 }
-                .themedPrimary().fixedSize().disabled(listing == nil)
+                .themedPrimary().fixedSize().disabled(listing?.creationProjects == nil)
             }
         }
         .font(.callout).padding(.horizontal, PlannerLayout.margin).frame(height: UI.strip)
@@ -412,14 +471,17 @@ struct GanttView: View {
                 ? previous.snapshot : nil
         }
         let worker = Task.detached(priority: .userInitiated) {
+            let options = try GanttVisibility.decode(input.visibility)
             if let cached, cached.refresh > .now {
-                return (cached, try GanttListing(period: cached.period, projection: cached.projection, selection: input.selection))
+                return (cached, try GanttListing(period: cached.period, projection: cached.projection,
+                                                 selection: input.selection, visibility: options))
             }
             let now = Date.now
             let period = try GanttPeriod(focus: input.filter.focus, zoom: input.zoom, now: now, timeZone: input.zone)
             let projection = try GanttProjection.make(items: items, catalog: catalog, preferences: preferences,
                                                       filter: input.filter, interval: period.interval, now: now)
-            let listing = try GanttListing(period: period, projection: projection, selection: input.selection)
+            let listing = try GanttListing(period: period, projection: projection, selection: input.selection,
+                                           visibility: options)
             guard var refresh = PlanPolicy.calendar.dateInterval(of: .day, for: now)?.end else {
                 throw PlanPolicy.invalid
             }

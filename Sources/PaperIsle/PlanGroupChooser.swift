@@ -1,7 +1,7 @@
 import SwiftUI
 import IsleCore
 
-private enum PlanChoiceLayout {
+enum PlanChoiceLayout {
     static let rowHeight: CGFloat = 36
     static let footerHeight: CGFloat = 56
     static let searchHint = "搜索名称或完整路径"
@@ -17,7 +17,7 @@ private enum PlanChoiceLayout {
     }
 }
 
-private struct PlanChoiceSearch: View {
+struct PlanChoiceSearch: View {
     @Binding var text: String
 
     var body: some View {
@@ -40,7 +40,7 @@ private struct PlanChoiceSearch: View {
     }
 }
 
-private struct PlanChoiceList<Content: View>: View {
+struct PlanChoiceList<Content: View>: View {
     let valid: Bool
     let empty: Bool
     let hint: String

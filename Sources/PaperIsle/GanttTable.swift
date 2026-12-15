@@ -28,6 +28,7 @@ struct GanttTable: NSViewRepresentable {
     var createProject: ((String) -> Void)? = nil
     var anchor: GanttScrollAnchor? = nil
     var move: ((PlanItem, Date) -> Void)? = nil
+    let hideProject: (String) -> Void
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -140,6 +141,7 @@ struct GanttTable: NSViewRepresentable {
                                          showOrigins: parent.showOrigins, highlighted: parent.highlightedRow == row,
                                          createProject: parent.createProject,
                                          move: parent.move,
+                                         hideProject: parent.hideProject,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
                                          edit: parent.edit)
             if let host = tableView.makeView(withIdentifier: UI.cell, owner: nil) as? NSHostingView<GanttHostedRow> {
@@ -167,6 +169,7 @@ private struct GanttHostedRow: View {
     let highlighted: Bool
     let createProject: ((String) -> Void)?
     let move: ((PlanItem, Date) -> Void)?
+    let hideProject: (String) -> Void
     let toggleProject: (String) -> Void
     let toggleParent: (UUID) -> Void
     let edit: (PlanItem) -> Void
@@ -204,6 +207,11 @@ private struct GanttHostedRow: View {
                     .font(.callout.weight(.semibold)).background(GanttPalette.group).contentShape(Rectangle())
                 }
                 .help(project.title + PlanReport.Format.newline + UI.progressHint)
+                .contextMenu {
+                    if GanttVisibility.canHide(project.id) {
+                        Button(GanttVisibilityUI.hideHere) { hideProject(project.id) }
+                    }
+                }
                 .accessibilityLabel((folded ? UI.open : UI.close) + project.title)
                 .accessibilityValue(UI.fraction(project.finished, project.total))
                 if let createProject {

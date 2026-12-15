@@ -4,6 +4,14 @@ import Testing
 
 @Suite("甘特图可见行和标记")
 struct GanttListingTests {
+    private enum Sample {
+        static let project = PlanFacet(id: "fair", path: ["书展"])
+        static let namesake = PlanFacet(id: "second", path: project.path)
+        static let other = PlanFacet(id: "printing", path: ["印刷"])
+        static let title = "核对清单", parent = "group", child = "leaf", missing = "missing"
+    }
+
+    private typealias S = Sample
     let day: Date
     let period: GanttPeriod
 
@@ -62,6 +70,86 @@ struct GanttListingTests {
         #expect(try listing(["missing"]).lines.isEmpty)
         #expect(try listing([]).lines.count == 4)
         #expect(try listing(Set(source.projects.map(\.id))).lines.count == 4)
+    }
+
+    @Test("手动隐藏按项目标识覆盖本地和同步来源，同名项目仍可选，混选只向可见项目新建")
+    func hiddenProjectIdentity() throws {
+        let local = PlanItem(title: S.title, planned: day, project: S.project)
+        let remote = PlanItem(title: S.title, origin: .omniFocus, planned: day, project: S.project, remoteID: S.parent)
+        let namesake = PlanItem(title: S.title, planned: day, project: S.namesake)
+        let other = PlanItem(title: S.title, planned: day, project: S.other)
+        let source = try projection([local, remote, namesake, other])
+        let selection = GanttSelection(projects: [S.project.id, S.namesake.id])
+        let listing = try GanttListing(period: period, projection: source, selection: selection,
+                                       visibility: .init(hidden: [S.project.id]))
+        #expect(listing.hiddenIDs == [S.project.id])
+        #expect(Set(listing.buckets.map(\.id)) == [S.namesake.id, S.other.id])
+        #expect(listing.creationProjects == [S.namesake.id])
+        #expect(listing.lines.count == 2)
+        #expect(try listing.locate(namesake.id, in: source, selection: selection) == .visible(1))
+        for task in [local, remote, other] {
+            #expect(try listing.locate(task.id, in: source, selection: selection) == .outside)
+        }
+    }
+
+    @Test("选定项目全部隐藏保持空结果，不回退全部项目，解除隐藏恢复原选择")
+    func hiddenSelection() throws {
+        let target = PlanItem(title: S.title, planned: day, project: S.project)
+        let other = PlanItem(title: S.title, planned: day, project: S.other)
+        let source = try projection([target, other])
+        let selection = GanttSelection(projects: [S.project.id])
+        let visibility = GanttVisibility(hidden: [S.project.id])
+        let empty = try GanttListing(period: period, projection: source, selection: selection, visibility: visibility)
+        #expect(empty.lines.isEmpty && empty.creationProjects == nil)
+        #expect(empty.buckets.map(\.id) == [S.other.id])
+        let unrestricted = try GanttListing(period: period, projection: source, selection: .init(), visibility: visibility)
+        #expect(unrestricted.creationProjects == [])
+        #expect(try unrestricted.locate(other.id, in: source, selection: .init()) == .visible(1))
+        let restored = try GanttListing(period: period, projection: source, selection: selection)
+        #expect(restored.creationProjects == selection.projects)
+        #expect(try restored.locate(target.id, in: source, selection: selection) == .visible(1))
+        #expect(try restored.locate(other.id, in: source, selection: selection) == .outside)
+    }
+
+    @Test("隐藏优先于展开定位，恢复项目后按原折叠状态展开到子任务")
+    func hiddenFoldedChild() throws {
+        let parent = PlanItem(title: S.title, origin: .omniFocus, planned: day, project: S.project, remoteID: S.parent)
+        let child = PlanItem(title: S.title, origin: .omniFocus, planned: day, project: S.project, remoteID: S.child)
+        let project = OmniCatalog.Project(id: S.project.id, name: S.project.name, folderID: nil)
+        let catalog = OmniCatalog(folders: [], projects: [project], taskIDs: [S.parent, S.child],
+                                  parents: [S.child: S.parent])
+        let source = try projection([parent, child], catalog: catalog)
+        let selection = GanttSelection(folded: [S.project.id, S.other.id], collapsed: [parent.id])
+        let listing = try GanttListing(period: period, projection: source, selection: selection,
+                                       visibility: .init(hidden: [S.project.id]))
+        #expect(listing.lines.isEmpty && listing.buckets.isEmpty)
+        #expect(try listing.locate(child.id, in: source, selection: selection) == .outside)
+        let restored = try GanttListing(period: period, projection: source, selection: selection)
+        #expect(restored.lines.count == 1 && restored.buckets.first?.count == 2)
+        let expanded = GanttSelection(folded: [S.other.id])
+        #expect(try restored.locate(child.id, in: source, selection: selection) == .expand(expanded))
+    }
+
+    @Test("仅计本期命中的隐藏项目，失联副本和跨期未完成项不产生虚假项目或完成状态")
+    func currentHiddenProjects() throws {
+        let done = PlanItem(title: S.title, status: .done, planned: day, completed: day, project: S.project)
+        let future = PlanItem(title: S.title, planned: period.interval.end, project: S.project)
+        let complete = PlanItem(title: S.title, status: .done, planned: day, completed: day, project: S.namesake)
+        let missing = PlanItem(title: S.title, origin: .omniFocus, planned: day, project: S.other,
+                               remoteID: S.missing, missing: true)
+        let later = try PlanFacet.local(S.title)
+        let outside = PlanItem(title: S.title, planned: period.interval.end, project: later)
+        let source = try projection([done, future, complete, missing, outside])
+        let selection = GanttSelection(folded: [S.namesake.id, S.other.id])
+        let listing = try GanttListing(period: period, projection: source, selection: selection,
+                                       visibility: .init(hidden: [S.other.id, later.id], hideCompleted: true))
+        #expect(listing.hiddenIDs == [S.namesake.id])
+        #expect(listing.buckets.map(\.id) == [S.project.id])
+        #expect(try listing.locate(complete.id, in: source, selection: selection) == .outside)
+        #expect(try listing.locate(missing.id, in: source, selection: selection) == .outside)
+        let restored = try GanttListing(period: period, projection: source, selection: selection)
+        #expect(Set(restored.buckets.map(\.id)) == [S.project.id, S.namesake.id])
+        #expect(try restored.locate(missing.id, in: source, selection: selection) == .outside)
     }
 
     @Test("新建子任务只展开所属项目和祖先，保留其他折叠与项目选择")
