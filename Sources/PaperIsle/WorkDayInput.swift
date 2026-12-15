@@ -91,6 +91,12 @@ struct WorkDayPage: Sendable {
                                   summary: draft.summary)
         return try input.make(options: draft.options)
     }
+
+    func writingMaterial(for draft: WorkDayDraft) throws -> String {
+        guard day.date == draft.date else { throw PlanReport.Format.stale }
+        let input = WorkDayReport(day: day, documents: [:], summary: draft.summary)
+        return try input.writingMaterial(options: draft.options)
+    }
 }
 
 struct WorkDayDraft: Equatable, Sendable {

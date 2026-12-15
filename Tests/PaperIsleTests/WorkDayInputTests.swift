@@ -104,6 +104,7 @@ struct WorkDayInputTests {
             #expect(planned.body.contains(S.early) && !planned.body.contains(S.cross))
             #expect(calendar.stats.finished == 2 && calendar.stats.total == 2)
             #expect(throws: Problem.self) { try previous.report(for: WorkDayDraft(date: S.today)) }
+            #expect(throws: Problem.self) { try previous.writingMaterial(for: WorkDayDraft(date: S.today)) }
             #expect(store.lastSync == input.synced && store.generation == input.version)
         }
     }
@@ -118,9 +119,13 @@ struct WorkDayInputTests {
             var draft = WorkDayDraft(date: S.today)
             draft.summary = S.summary
             let basic = try page.report(for: draft)
+            let material = try page.writingMaterial(for: draft)
             draft.options.includeNotes = true
             draft.options.includeLinks = true
             let detailed = try page.report(for: draft)
+            #expect(try page.writingMaterial(for: draft) == material)
+            #expect(material.contains(S.summary) && material.contains(S.current))
+            for hidden in [key.link, S.document, S.note, S.section, S.early] { #expect(!material.contains(hidden)) }
             let note = try detailed.draft()
             #expect(note.body == detailed.body && note.body.contains(key.link) && note.body.contains(S.note))
             #expect(note.body.contains(S.summary) && !note.body.contains(S.section))

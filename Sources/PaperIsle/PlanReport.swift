@@ -16,6 +16,7 @@ struct PlanReport: Sendable {
         // Folder, project and tag paths, plus disambiguation and headings.
         static let maxCustomer = OmniFolderIndex.labelLimit
         static let customer = "客户范围"
+        static let temporary = "临时工作"
         static let separator = " · ", union = "、", newline = "\n", paragraph = "\n\n"
         static let scope = "全部来源", all = "全部", heading = "# ", subheading = "### ", space = " "
         enum Section: String, CaseIterable {
@@ -73,6 +74,15 @@ struct PlanReport: Sendable {
         static func task(_ item: PlanItem, includeReasons: Bool, showOrigin: Bool = false) -> String {
             var fields = ["- **\(item.status.label)**", ClippingMarkdown.literal(item.title)]
             if showOrigin { fields.append(item.origin.label) }
+            fields += timing(item)
+            if includeReasons, let move = item.moves.last(where: { $0.from != nil }) {
+                fields.append("最近改期原因 " + ClippingMarkdown.literal(move.reason))
+            }
+            return fields.joined(separator: separator) + newline
+        }
+
+        static func timing(_ item: PlanItem) -> [String] {
+            var fields = [String]()
             if let original = item.original,
                item.planned.map({ PlanPolicy.calendar.isDate(original, inSameDayAs: $0) }) != true {
                 fields.append("原定 " + date(original))
@@ -82,10 +92,7 @@ struct PlanReport: Sendable {
             if item.status == .done {
                 fields.append(item.completed.map { "完成 " + date($0) } ?? "完成时间未知")
             }
-            if includeReasons, let move = item.moves.last(where: { $0.from != nil }) {
-                fields.append("最近改期原因 " + ClippingMarkdown.literal(move.reason))
-            }
-            return fields.joined(separator: separator) + newline
+            return fields
         }
     }
 
@@ -165,8 +172,7 @@ struct PlanReport: Sendable {
         }
     }
 
-    static func make(page: PlanProjection, filter: PlanFilter, group: PlanGroup,
-                     includeReasons: Bool = false) throws -> PlanReport {
+    private static func validatedTitle(page: PlanProjection, filter: PlanFilter) throws -> String {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(filter.focus)
         guard page.customer == filter.customer, (page.customerLabel == nil) == (filter.customer == nil),
@@ -205,13 +211,43 @@ struct PlanReport: Sendable {
         let stats = page.stats
         guard stats == PlanStats(page.rows) else { throw Format.stale }
         guard stats.hasReportRows else { throw Format.empty }
-        let title = try Format.name(filter)
+        return try Format.name(filter)
+    }
+
+    static func make(page: PlanProjection, filter: PlanFilter, group: PlanGroup,
+                     includeReasons: Bool = false) throws -> PlanReport {
+        let title = try validatedTitle(page: page, filter: filter)
         var output = Writer()
         try output.header(page: page, filter: filter, group: group)
         for kind in Format.Section.allCases {
-            try output.section(page.days, kind: kind, scheduled: scheduled, includeReasons: includeReasons,
+            try output.section(page.days, kind: kind, scheduled: filter.scope != .unscheduled, includeReasons: includeReasons,
                                showOrigin: filter.customer?.sources == .all)
         }
         return try output.finish(title: title)
+    }
+
+    /// Calendar reports are organized by scheduled day, not completion time.
+    /// Omit paths, grouping labels and free-form reasons, even if exported.
+    static func writingMaterial(page: PlanProjection, filter: PlanFilter) throws -> String {
+        guard ReportWritingScope(calendar: filter.scope) != nil else { throw Format.stale }
+        var result = ReportWritingMaterial()
+        try result.append(validatedTitle(page: page, filter: filter))
+        try result.append(Format.summary(page.stats, scope: filter.scope))
+        for day in page.days {
+            var header = false
+            for item in day.items where !item.missing {
+                if !header {
+                    try result.append(Format.date(day.date))
+                    header = true
+                }
+                var fields = [item.status.label]
+                if item.extra { fields.append(Format.temporary) }
+                if filter.customer?.sources == .all { fields.append(item.origin.label) }
+                fields.append(item.title)
+                fields += Format.timing(item)
+                try result.append(fields.joined(separator: Format.separator))
+            }
+        }
+        return try result.finish()
     }
 }

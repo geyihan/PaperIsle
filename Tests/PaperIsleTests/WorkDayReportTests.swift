@@ -27,6 +27,15 @@ struct WorkDayReportTests {
         static let time = "17:05", temporary = "临时"
         static let fullTitle = String(repeating: "题", count: PlanPolicy.maxTitle)
         static let overflowCount = AppleWritingPolicy.maxInput / PlanPolicy.maxTitle + 1
+        static let pending = "整理书单", overdue = "归还样书", supplement = "确认场地"
+        static let title = "工作日报 · " + date, zero = "实际完成 0 项", actual = "实际完成 3 项"
+        static let extra = "临时完成 1 项", deadline = "截止 " + date + " 09:05"
+        static let lateHeading = "已逾期 · 1 项", pendingHeading = "当日待办 · 1 项"
+        static let nextHeading = "下一工作日计划 · " + next, none = "暂无待办。"
+        static let manualLines = manual + "\n  \n " + supplement + "  "
+        static let plainTitle = "复核 [配图] & 尺寸"
+        static let plainMaterial = [title, "实际完成 1 项", "工作总结", summary, "已完成", plainTitle]
+            .joined(separator: PlanReport.Format.newline)
     }
 
     private typealias S = Sample
@@ -54,6 +63,87 @@ struct WorkDayReportTests {
         let catalog = OmniCatalog(folders: [S.folder], projects: projects, taskIDs: items.compactMap(\.remoteID),
                                   parents: [:], tags: [S.tag], plannedDates: [:], displayOnly: [])
         return try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date(), now: date(hour: S.end))
+    }
+
+    @Test("整份日报素材沿用可见任务范围、跨周末排期与去重，不包含客户、备注、链接和原文")
+    func materialRespectsScopeAndSelection() throws {
+        let key = EntryKey(library: UUID(), document: UUID())
+        let local = PlanItem(title: S.second, status: .done, completed: try date(), extra: true,
+                             project: S.project, note: S.note)
+        let markdown = PlanItem(title: S.other, origin: .markdown, status: .done, completed: try date(), key: key,
+                                project: S.project, markdown: .init(line: 1, text: S.secret, heading: nil))
+        let overdue = PlanItem(title: S.overdue, planned: try date(S.monday), due: try date(hour: S.early),
+                               project: S.project, note: S.secret)
+        let pending = PlanItem(title: S.pending, planned: try date(), project: S.project)
+        let excluded = try upcoming(S.excluded)
+        let items = try [completed(), local, markdown, overdue, pending, upcoming(), excluded, completed(S.inbox, project: nil)]
+        let filter = OmniTodayIndex.Filter(query: S.project.name, folderID: S.folder.id, sources: .all)
+        let day = try workDay(items, filter: filter)
+        let doc = try Ref(title: S.document, url: #require(URL(string: key.link)))
+        let input = WorkDayReport(day: day, documents: [key: doc], summary: S.summary)
+        var options = WorkDayOptions(includeLinks: true, includeNotes: true, includePending: true,
+                                     includeUpcoming: true, excludedUpcoming: [excluded.id], upcomingNote: S.manualLines)
+        let preview = try input.make(options: options)
+        let text = try input.writingMaterial(options: options)
+        #expect(preview.body.contains(S.note) && preview.body.contains(key.link))
+        #expect(text.hasPrefix(S.title))
+        for visible in [S.actual, S.extra, S.first, S.second, S.other, S.summary, S.lateHeading, S.overdue, S.deadline,
+                        S.pendingHeading, S.pending, S.nextHeading, S.later, S.manual, S.supplement] {
+            #expect(preview.body.contains(visible))
+            #expect(text.components(separatedBy: visible).count == 2)
+        }
+        for label in PlanOrigin.allCases.map(\.label) + [S.time] { #expect(text.contains(label)) }
+        let hidden = [S.secret, S.note, S.document, key.link, S.excluded, S.inbox, S.folder.name, S.folder.id,
+                      S.project.id, S.project.name, S.tag.name, S.tag.id] + items.compactMap(\.remoteID)
+        for value in hidden + items.map({ $0.id.uuidString }) { #expect(!text.contains(value)) }
+        options.includePending = false
+        let upcomingOnly = try input.writingMaterial(options: options)
+        #expect(upcomingOnly.contains(S.overdue) && !upcomingOnly.contains(S.pending))
+        #expect(!upcomingOnly.contains(S.deadline) && !upcomingOnly.contains(S.lateHeading))
+        options.includeUpcoming = false
+        let completedOnly = try input.writingMaterial(options: options)
+        for hidden in [S.next, S.overdue, S.pending, S.later, S.manual, S.supplement] {
+            #expect(!completedOnly.contains(hidden))
+        }
+    }
+
+    @Test("纯文本素材隐藏项目和关闭的时间、临时标记及未启用的私有调整")
+    func materialUsesPlainTitlesAndIgnoresHiddenEdits() throws {
+        let task = try completed(S.plainTitle, extra: true)
+        let day = try workDay([task, upcoming()])
+        let input = WorkDayReport(day: day, documents: [:], summary: S.summary)
+        var options = WorkDayOptions(showTime: false, showExtra: false,
+                                     excludedUpcoming: [task.id], upcomingNote: S.invalid)
+        #expect(try input.writingMaterial(options: options) == S.plainMaterial)
+        options.groupByProject = false
+        #expect(try input.writingMaterial(options: options) == S.plainMaterial)
+        options.includePending = true
+        #expect(throws: Problem.self) { try input.writingMaterial(options: options) }
+        options.includePending = false
+        options.includeUpcoming = true
+        #expect(throws: Problem.self) { try input.writingMaterial(options: options) }
+        options.upcomingNote = ""
+        #expect(throws: Problem.self) { try input.writingMaterial(options: options) }
+        options.excludedUpcoming = Set(day.upcoming.map(\.id))
+        let none = try input.writingMaterial(options: options)
+        #expect(none.contains(S.nextHeading) && none.contains(S.none) && !none.contains(S.later))
+    }
+
+    @Test("日报素材沿用空日报限制，拒绝非法、超长和超出写作容量的输入")
+    func materialRejectsInvalidAndOversizedInput() throws {
+        let day = try workDay([upcoming()])
+        let options = WorkDayOptions(includeUpcoming: true, upcomingNote: S.manual)
+        for invalid in [S.blank, S.long, S.invalid] {
+            let input = WorkDayReport(day: day, documents: [:], summary: invalid)
+            #expect(throws: Problem.self) { try input.writingMaterial(options: options) }
+        }
+        let manual = WorkDayReport(day: day, documents: [:], summary: S.summary)
+        let text = try manual.writingMaterial(options: options)
+        #expect(text.contains(S.zero) && text.contains(S.summary) && text.contains(S.later))
+        let tasks = try (.zero..<S.overflowCount).map { _ in try completed(S.fullTitle) }
+        let large = try WorkDayReport(day: workDay(tasks), documents: [:], summary: S.summary)
+        #expect(try large.make(options: .init()).body.count > AppleWritingPolicy.maxInput)
+        #expect(throws: Problem.self) { try large.writingMaterial(options: .init()) }
     }
 
     @Test("写作工具只接收选中的总结或已完成明细，混合来源必须先核对当前预览")
@@ -422,5 +512,10 @@ struct WorkDayReportTests {
             return try input.make(options: .init())
         }
         await #expect(throws: CancellationError.self) { try await task.value }
+        let writing = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try input.writingMaterial(options: .init())
+        }
+        await #expect(throws: CancellationError.self) { try await writing.value }
     }
 }

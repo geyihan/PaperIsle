@@ -11,6 +11,8 @@ private enum AppleWritingLayout {
     static let progress = "系统正在处理，请先完成或取消本次修改。"
     static let disabled = "Apple 智能扩展已关闭。"
     static let countSeparator = " / "
+    static let attachmentTimeout: Duration = .seconds(2)
+    static let attachmentInterval: Duration = .milliseconds(40)
 }
 
 /// A private undo history cannot affect the parent Markdown or report editor.
@@ -70,15 +72,20 @@ struct AppleWritingSheet: View {
     @Environment(\.appleWritingEnabled) private var enabled
     @StateObject private var session: AppleWritingSession
     @UIState private var tools: AppleIntelligenceStatus.Tools?
+    @UIState private var pendingOpening: Bool
     let context: AppleWritingContext
     let isCurrent: () -> Bool
+    let verifySource: (() throws -> Void)?
     let apply: ((String) throws -> Void)?
 
-    init(context: AppleWritingContext, text: String, isCurrent: @escaping () -> Bool,
+    init(context: AppleWritingContext, text: String, openAutomatically: Bool = false,
+         isCurrent: @escaping () -> Bool, verifySource: (() throws -> Void)? = nil,
          apply: ((String) throws -> Void)? = nil) {
         self.context = context
         self.isCurrent = isCurrent
+        self.verifySource = verifySource
         self.apply = apply
+        _pendingOpening = UIState(initialValue: openAutomatically)
         _session = StateObject(wrappedValue: AppleWritingSession(text: text))
     }
 
@@ -103,7 +110,7 @@ struct AppleWritingSheet: View {
                 Spacer()
                 if current && session.inputError == nil {
                     if tools == .available {
-                        Button(UI.open) { perform { try session.present(isCurrent: { current }) } }
+                        Button(UI.open) { openTools() }
                             .disabled(!valid || session.busy).themedPrimary()
                     } else {
                         Button(UI.retry) { refresh() }
@@ -131,7 +138,8 @@ struct AppleWritingSheet: View {
             }
             HStack(spacing: MistLayout.interval) {
                 Spacer()
-                Button(PlannerLayout.cancel, role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(PlannerLayout.cancel, role: .cancel) { pendingOpening = false; dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 if current && session.inputError == nil {
                     Button(context.action) { finish() }.disabled(!canApply)
                 }
@@ -141,7 +149,8 @@ struct AppleWritingSheet: View {
         .frame(width: UI.width, height: UI.height)
         .foregroundStyle(Ink.primary).mistSheet()
         .onAppear { refresh() }
-        .onChange(of: enabled) { _, active in if !active { dismiss() } }
+        .task { await openWhenReady() }
+        .onChange(of: enabled) { _, active in if !active { pendingOpening = false; dismiss() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
@@ -163,6 +172,38 @@ struct AppleWritingSheet: View {
     private func refresh() {
         guard enabled else { return }
         tools = AppleIntelligenceStatus.writingTools()
+    }
+
+    // A sheet may appear before its AppKit document view has a window.
+    // Only a direct request from the report toolbar arms this one-shot action.
+    @MainActor private func openWhenReady() async {
+        guard pendingOpening else { return }
+        defer { pendingOpening = false }
+        guard current, session.inputError == nil, AppleIntelligenceStatus.writingTools() == .available else { return }
+        let deadline = ContinuousClock.now + UI.attachmentTimeout
+        while !Task.isCancelled && pendingOpening && current && !changed && !session.busy {
+            if let editor = session.editor, let window = editor.window,
+               window.isVisible, !window.isMiniaturized, !editor.isHiddenOrHasHiddenAncestor,
+               !editor.visibleRect.isEmpty {
+                openTools()
+                return
+            }
+            guard ContinuousClock.now < deadline else {
+                session.issue = AppleWritingUI.unavailable.message
+                Desktop.log.warning("Writing editor did not become visible in time")
+                return
+            }
+            do { try await Task.sleep(for: UI.attachmentInterval) } catch { return }
+        }
+    }
+
+    private func openTools() {
+        pendingOpening = false
+        perform {
+            guard current else { throw AppleWritingUI.stale }
+            try verifySource?()
+            try session.present(isCurrent: { current })
+        }
     }
 
     private func perform(_ action: () throws -> Void) {

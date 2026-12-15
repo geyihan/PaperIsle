@@ -14,7 +14,7 @@ struct ExtensionSettings: View {
     private enum UI {
         static let iconSide: CGFloat = 42, iconSize: CGFloat = 21, inset: CGFloat = 16
         static let subtitle = "在计划中心同步项目、标签与任务，支持多级子任务。"
-        static let writing = "选中文字、整理工作日报或周复盘时，先预览草稿，再打开系统写作工具。"
+        static let writing = "润色选区、总结和复盘。日报、周报可一键整理素材并打开系统写作工具。"
         static let writingNotice = "只控制纸屿新增的入口。选择千问等扩展时，内容可能交给第三方处理。"
         static let enabled = "已启用", disabled = "未启用", enable = "启用 "
         static let version = "需要 Mac 版 OmniFocus 4 Pro"

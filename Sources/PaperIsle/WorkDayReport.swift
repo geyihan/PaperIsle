@@ -11,6 +11,11 @@ struct WorkDayOptions: Equatable, Sendable {
     var includeUpcoming = false
     var excludedUpcoming = Set<UUID>()
     var upcomingNote = ""
+
+    fileprivate var manualLines: [String] {
+        guard includeUpcoming else { return [] }
+        return upcomingNote.split(whereSeparator: \.isNewline).map { String($0).clean }.filter { !$0.isEmpty }
+    }
 }
 
 /// Build the preview, Markdown and draft from the same filtered snapshot.
@@ -47,13 +52,14 @@ struct WorkDayReport: Sendable {
         static let writingLarge = Problem("已完成明细超过写作工具的 \(AppleWritingPolicy.maxInput) 字上限。请缩小日报范围。")
 
         static func actual(_ count: Int) -> String { "实际完成 \(count) 项" }
+        static func temporaryCount(_ items: [PlanItem]) -> String { "临时完成 \(items.lazy.filter(\.extra).count) 项" }
 
         static func totals(_ items: [PlanItem], options: WorkDayOptions) -> String {
             let projects = Set(items.compactMap { $0.project?.id })
             let inbox = items.lazy.filter { $0.project == nil }.count
             var fields = [actual(items.count), "涉及 \(projects.count) 个项目"]
             if inbox > .zero { fields.append(OmniSyncUI.inbox + " \(inbox) 项") }
-            if options.showExtra { fields.append("临时完成 \(items.lazy.filter(\.extra).count) 项") }
+            if options.showExtra { fields.append(temporaryCount(items)) }
             return fields.joined(separator: Format.separator)
         }
 
@@ -63,8 +69,12 @@ struct WorkDayReport: Sendable {
             return "按当前未完成状态重算。以\(cutoff)为界，截止时间早于该时刻的列为逾期，其余当日截止或计划的列为待办。"
         }
 
+        static func counted(_ title: String, count: Int) -> String {
+            title + Format.separator + "\(count) 项"
+        }
+
         static func heading(_ title: String, count: Int) -> String {
-            Format.paragraph + MarkdownFormat.section.rawValue + title + Format.separator + "\(count) 项"
+            Format.paragraph + MarkdownFormat.section.rawValue + counted(title, count: count)
         }
 
         static func clock(_ date: Date) -> String {
@@ -116,14 +126,72 @@ struct WorkDayReport: Sendable {
         return fields
     }
 
+    /// Share task selection with the preview, but only collect plain text.
+    /// Project grouping, document links, task notes and scope stay local.
+    func writingMaterial(options: WorkDayOptions) throws -> String {
+        try Task.checkCancellation()
+        try Self.validateSummary(summary)
+        let (hasSummary, upcoming, overlaps) = try selection(options)
+        var material = ReportWritingMaterial()
+        try material.append(Copy.title + Format.separator + Format.date(day.date))
+        var counts = [Copy.actual(day.completed.count)]
+        if options.showExtra { counts.append(Copy.temporaryCount(day.completed)) }
+        try material.append(counts.joined(separator: Format.separator))
+        if hasSummary {
+            try material.append(Copy.summary)
+            try material.append(summary)
+        }
+        if !day.completed.isEmpty {
+            try material.append(Copy.completed)
+            try append(day.completed, section: .completed, options: options, to: &material)
+        }
+        if options.includePending {
+            try material.append(Copy.counted(Copy.overdue, count: day.overdue.count))
+            try append(day.overdue, section: .pending, options: options, to: &material)
+            try material.append(Copy.counted(Copy.pending, count: day.pending.count))
+            try append(day.pending, section: .pending, options: options, to: &material)
+        }
+        if options.includeUpcoming {
+            try material.append(Copy.upcoming + Format.separator + Format.date(day.nextDate))
+            if overlaps { try material.append(Copy.repeated) }
+            try append(upcoming, section: .upcoming, options: options, to: &material)
+            let manual = options.manualLines
+            if !manual.isEmpty {
+                try material.append(Copy.manual)
+                for line in manual { try material.append(line) }
+            } else if upcoming.isEmpty && !overlaps {
+                try material.append(Copy.noPlans)
+            }
+        }
+        return try material.finish()
+    }
+
+    private func append(_ items: [PlanItem], section: Section, options: WorkDayOptions,
+                        to material: inout ReportWritingMaterial) throws {
+        for item in items {
+            try Task.checkCancellation()
+            let fields = taskFields(item, title: item.title, section: section, options: options)
+            try material.append(fields.joined(separator: Format.separator))
+        }
+    }
+
+    private func taskFields(_ item: PlanItem, title: String, section: Section, options: WorkDayOptions) -> [String] {
+        if section == .completed {
+            return Self.completedFields(item, title: title, sources: day.filter.sources, options: options)
+        }
+        var fields = day.filter.sources == .all ? [item.origin.label, title] : [title]
+        if section == .pending, let due = item.due {
+            fields.append(Copy.deadline + Format.date(due, time: true))
+        }
+        if options.showExtra, item.extra { fields.append(Copy.temporary) }
+        return fields
+    }
+
     func make(options: WorkDayOptions) throws -> PlanReport {
         try Task.checkCancellation()
         try Self.validateSummary(summary)
         try PlanPolicy.check(day.scope, Copy.scope, limit: Format.maxCustomer)
-        guard !options.includePending || day.filter.folderID != nil else { throw Format.stale }
-        let hasSummary = !summary.clean.isEmpty
-        guard hasSummary || !day.completed.isEmpty else { throw Copy.empty }
-        let upcoming = try selectedUpcoming(options)
+        let (hasSummary, upcoming, overlaps) = try selection(options)
         let unfinished = options.includePending ? day.overdue + day.pending : []
         let labels = try projectLabels(day.completed + unfinished + upcoming)
         var writer = Writer(overflow: Copy.large)
@@ -147,17 +215,14 @@ struct WorkDayReport: Sendable {
         if options.includeUpcoming {
             try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.upcoming +
                               Format.separator + Format.date(day.nextDate))
-            let overlaps = options.includePending && !day.overlappingUpcoming.isSubset(of: options.excludedUpcoming)
             if overlaps { try writer.append(Format.paragraph + Copy.repeated) }
             try write(upcoming, section: .upcoming, labels: labels, options: options, to: &writer)
-            if !options.upcomingNote.clean.isEmpty {
+            let manual = options.manualLines
+            if !manual.isEmpty {
                 try writer.append(Format.paragraph + Format.subheading + Copy.manual)
                 try writer.append(Format.newline)
-                for line in options.upcomingNote.split(whereSeparator: \.isNewline) {
-                    let value = String(line).clean
-                    if !value.isEmpty {
-                        try writer.append(Format.newline + MarkdownFormat.list.rawValue + ClippingMarkdown.literal(value))
-                    }
+                for value in manual {
+                    try writer.append(Format.newline + MarkdownFormat.list.rawValue + ClippingMarkdown.literal(value))
                 }
             } else if upcoming.isEmpty && !overlaps {
                 try writer.append(Format.paragraph + Copy.noPlans)
@@ -166,15 +231,21 @@ struct WorkDayReport: Sendable {
         return try writer.finish(title: Copy.title + Format.separator + Format.date(day.date))
     }
 
-    private func selectedUpcoming(_ options: WorkDayOptions) throws -> [PlanItem] {
-        guard options.includeUpcoming else { return [] }
+    private func selection(_ options: WorkDayOptions) throws -> (hasSummary: Bool, upcoming: [PlanItem], overlaps: Bool) {
+        guard !options.includePending || day.filter.folderID != nil else { throw Format.stale }
+        let hasSummary = !summary.clean.isEmpty
+        guard hasSummary || !day.completed.isEmpty else { throw Copy.empty }
+        guard options.includeUpcoming else { return (hasSummary, [], false) }
         try Self.validateUpcomingNote(options.upcomingNote)
         guard options.excludedUpcoming.count <= day.upcoming.count,
               options.excludedUpcoming.isSubset(of: Set(day.upcoming.map(\.id))) else { throw Copy.changed }
-        return day.upcoming.filter {
-            !options.excludedUpcoming.contains($0.id) &&
+        let upcoming = try day.upcoming.filter {
+            try Task.checkCancellation()
+            return !options.excludedUpcoming.contains($0.id) &&
                 !(options.includePending && day.overlappingUpcoming.contains($0.id))
         }
+        let overlaps = options.includePending && !day.overlappingUpcoming.isSubset(of: options.excludedUpcoming)
+        return (hasSummary, upcoming, overlaps)
     }
 
     /// Different project IDs may have identical paths. Number only the visible
@@ -221,17 +292,8 @@ struct WorkDayReport: Sendable {
             var divider = Format.paragraph
             for item in groups[id] ?? [] {
                 try Task.checkCancellation()
-                let title = ClippingMarkdown.literal(item.title)
-                var fields: [String]
-                if section == .completed {
-                    fields = Self.completedFields(item, title: title, sources: day.filter.sources, options: options)
-                } else {
-                    fields = day.filter.sources == .all ? [item.origin.label, title] : [title]
-                    if section == .pending, let due = item.due {
-                        fields.append(Copy.deadline + Format.date(due, time: true))
-                    }
-                    if options.showExtra, item.extra { fields.append(Copy.temporary) }
-                }
+                var fields = taskFields(item, title: ClippingMarkdown.literal(item.title),
+                                        section: section, options: options)
                 if !options.groupByProject { fields.append(item.project.flatMap { labels[$0.id] } ?? OmniSyncUI.inbox) }
                 try writer.append(divider + MarkdownFormat.list.rawValue + fields.joined(separator: Format.separator))
                 divider = Format.newline

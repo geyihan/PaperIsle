@@ -53,8 +53,22 @@ struct PlanReportSheet: View {
         static let failed = "无法写入剪贴板。"
         static let saved = "已保存 Markdown 文件。"
         static let stale = "计划已变化或无法核对。请关闭报告，重新载入本机计划后再生成。"
+        static let expiredDraft = "报告已过期。写作稿包含旧任务信息，已停止展示和输出。关闭后未另存的写作稿会丢失。"
         static let opening = "正在生成报告…"
         static let unavailable = "无法生成报告"
+        static let compose = "Apple 智能写作", revise = "继续写作", composing = "整理中…"
+        static let result = "写作稿", restore = "恢复原报告"
+        static let resultHint = "当前仅输出写作稿。请核对数字与日期，原报告和任务保持不变。"
+        static let reviseHelp = "用当前写作稿再次打开系统写作工具。"
+        static let dailyHelp = "整理完成明细、工作总结和勾选的待办及计划，打开系统写作工具。不附备注、文档链接和项目路径。"
+        static let weekHelp = "整理周统计和勾选的内容，打开系统写作工具。勾选任务明细时包含项目名称与进展。"
+        static let projectNotice = "写作素材含项目名称与进展，不含上级路径。请核对标题和勾选项。"
+        static let calendarHelp = "整理当前日历范围的统计、任务和排期，打开系统写作工具。不附分组路径和改期原因。"
+        static let discardResult = "放弃写作稿？", discardReport = "放弃未保存的报告修改？"
+        static let restoreDetail = "未另存的写作稿会丢失。原报告保留在当前窗口。"
+        static let closeDetail = "未另存的写作稿或原日报修改会丢失。原始计划和已保存的复盘不会改变。"
+        static let noteDetail = "仅转入当前写作稿。原日报中未另存的手写内容和待办调整不会单独保留。"
+        static let noteTitle = "仅将写作稿转为笔记？"
         static let log = Logger(subsystem: Policy.subsystem, category: "plan-report")
     }
 
@@ -62,6 +76,13 @@ struct PlanReportSheet: View {
         let id = UUID()
         let report: PlanReport
         let paragraphs: [Paragraph]
+        let writingText: String?
+
+        init(_ report: PlanReport, writingText: String? = nil) {
+            self.report = report
+            self.paragraphs = Paragraph.parse(report.markdown)
+            self.writingText = writingText
+        }
     }
 
     private struct Options: Equatable, Sendable {
@@ -70,12 +91,40 @@ struct PlanReportSheet: View {
         var daily = WorkDayDraft(date: .distantPast)
     }
 
-    private enum Exit { case close, changeDay(Date), note }
+    private enum Exit { case close, changeDay(Date), note, restore }
 
     private enum Source: Sendable {
         case calendar(PlanProjection, PlanFilter, PlanGroup)
         case week(WeekReportInput)
         case workDay(WorkDayInput)
+
+        var writingScope: ReportWritingScope? {
+            switch self {
+            case .calendar(_, let filter, _): ReportWritingScope(calendar: filter.scope)
+            case .week: .week
+            case .workDay: .day
+            }
+        }
+
+        var writingHelp: String {
+            switch self {
+            case .calendar: Layout.calendarHelp
+            case .week: Layout.weekHelp
+            case .workDay: Layout.dailyHelp
+            }
+        }
+
+        func material(_ options: Options, day: WorkDayPage?) throws -> String {
+            switch self {
+            case let .calendar(page, filter, _):
+                return try PlanReport.writingMaterial(page: page, filter: filter)
+            case .week(let input):
+                return try input.writingMaterial(options: options.week)
+            case .workDay:
+                guard let day else { throw PlanReport.Format.stale }
+                return try day.writingMaterial(for: options.daily)
+            }
+        }
 
         var customerSources: CustomerSources? {
             switch self {
@@ -137,6 +186,10 @@ struct PlanReportSheet: View {
     @UIState private var verifiedLinks = false
     @UIState private var consent = CustomerReportConsent()
     @UIState private var writing: WorkDayWriting?
+    @UIState private var preparing: ReportWritingTicket?
+    @UIState private var reportWriting: ReportWritingRequest?
+    @UIState private var composition: Preview?
+    @UIState private var savedComposition: UUID?
 
     init(model: Workspace, workDay: WorkDayInput, onNote: @escaping (Document) -> Void) {
         self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, onNote: onNote)
@@ -171,35 +224,48 @@ struct PlanReportSheet: View {
         invalidated || store.generation != version || store.issue != nil ||
             (source.customerSources != nil && !model.omniEnabled)
     }
-    private var edited: Bool { daily != nil && options.daily.needsConfirmation(saved: savedEdits) }
-    private var omittingEdits: Bool {
-        if case .note = pendingExit { return true }
-        return false
+    private var sourceEdited: Bool { daily != nil && options.daily.needsConfirmation(saved: savedEdits) }
+    private var unsavedComposition: Bool { composition != nil && composition?.id != savedComposition }
+    private var edited: Bool { sourceEdited || unsavedComposition }
+    private var canCompose: Bool { appleWritingEnabled && source.writingScope != nil }
+    private var active: Preview? { composition ?? preview }
+    private var approved: Bool { consent.allows(source.customerSources, preview: active?.id) }
+    private var available: PlanReport? { stale || saving || !approved ? nil : active?.report }
+
+    private var exitPrompt: (title: String, detail: String) {
+        switch pendingExit {
+        case .restore: return (Layout.discardResult, Layout.restoreDetail)
+        case .note:
+            return composition == nil ? (WorkDayUI.hiddenTitle, WorkDayUI.hiddenDetail) : (Layout.noteTitle, Layout.noteDetail)
+        default:
+            return composition == nil ? (WorkDayUI.discard, WorkDayUI.discardHint) : (Layout.discardReport, Layout.closeDetail)
+        }
     }
-    private var approved: Bool { consent.allows(source.customerSources, preview: preview?.id) }
-    private var available: PlanReport? { stale || saving || !approved ? nil : preview?.report }
 
     var body: some View {
         let size = daily == nil ? Layout.size : WorkDayUI.size
         VStack(spacing: .zero) {
             HStack(spacing: Layout.gap) {
                 Text(source.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                if let daily {
+                if composition != nil {
+                    Text(Layout.result).font(.callout.weight(.medium)).foregroundStyle(Ink.accent)
+                } else if let daily {
                     WorkDayNavigation(date: options.daily.date, opened: daily.opened, select: select)
                         .disabled(stale)
-                    Spacer()
                 }
+                if daily != nil { Spacer() }
                 Picker(Layout.view, selection: $showSource) {
                     Text(Layout.preview).tag(false)
                     Text(Layout.source).tag(true)
                 }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(daily != nil && stale)
                 if daily == nil { Spacer() }
+                if canCompose && !stale { composeButton }
                 Button(Layout.close) { request(.close) }.keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, Layout.margin).frame(height: PaperLayout.barHeight)
             Divider()
             HStack(spacing: .zero) {
-                if daily != nil && !stale {
+                if daily != nil && !stale && composition == nil {
                     WorkDayControls(draft: dailyBinding, day: page?.day, linkIssue: store.taskLinks.issue,
                                     canWrite: available != nil, write: openWriting)
                         .id(options.daily.date)
@@ -214,36 +280,55 @@ struct PlanReportSheet: View {
         }
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
-        .disabled(saving)
-        .interactiveDismissDisabled(writing != nil || saving || edited)
+        .disabled(saving || preparing != nil)
+        .interactiveDismissDisabled(writing != nil || reportWriting != nil || preparing != nil || saving || edited)
         .sheet(item: $writing) { request in
             AppleWritingSheet(context: request.mode == .summary ? .dailySummary : .dailyReport,
                               text: request.text, isCurrent: { isCurrent(request) },
                               apply: { try applyWriting($0, to: request) })
         }
-        .onChange(of: appleWritingEnabled) { _, enabled in
-            if !enabled { writing = nil }
-            // Existing output consent must never silently expand to writing tools.
-            if daily != nil { consent.set(false, for: nil) }
+        .sheet(item: $reportWriting) { request in
+            AppleWritingSheet(context: request.ticket.scope.context, text: request.text, openAutomatically: true,
+                              isCurrent: { isCurrent(request) },
+                              verifySource: { _ = try verifiedOriginal(request) },
+                              apply: { try applyReport($0, to: request) })
         }
-        .alert(omittingEdits ? WorkDayUI.hiddenTitle : WorkDayUI.discard, isPresented: Binding(get: { pendingExit != nil },
+        .onChange(of: appleWritingEnabled) { _, enabled in
+            if !enabled { writing = nil; preparing = nil; reportWriting = nil }
+            // Existing output consent must never silently expand to writing tools.
+            if source.writingScope != nil { consent.set(false, for: nil) }
+        }
+        .alert(exitPrompt.title, isPresented: Binding(get: { pendingExit != nil },
                set: { if !$0 { pendingExit = nil } }), presenting: pendingExit) { action in
-            Button(omittingEdits ? WorkDayUI.continueToNote : WorkDayUI.discardAction, role: .destructive) { proceed(action) }
-            Button(stale ? WorkDayUI.stay : WorkDayUI.keep, role: .cancel) {}
-        } message: { _ in Text(omittingEdits ? WorkDayUI.hiddenDetail : WorkDayUI.discardHint) }
+            if case .note = action {
+                Button(WorkDayUI.continueToNote, role: .destructive) { proceed(action) }
+            } else {
+                Button(WorkDayUI.discardAction, role: .destructive) { proceed(action) }
+            }
+            Button(stale && composition != nil ? PlannerLayout.cancel :
+                   (stale ? WorkDayUI.stay : WorkDayUI.keep), role: .cancel) {}
+        } message: { _ in Text(exitPrompt.detail) }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
-            if daily != nil { invalidated = true; preview = nil }
+            if source.writingScope != nil { invalidated = true; preview = nil; preparing = nil }
         }
         .task(id: options) { await generate(options) }
+        .task(id: preparing?.id) { if let preparing { await prepareWriting(preparing) } }
     }
 
     @ViewBuilder private var reportContent: some View {
-        if stale && daily != nil {
-            WorkDayRecovery(draft: options.daily)
-        } else if stale {
-            Text(Layout.stale).foregroundStyle(Ink.secondary)
-        } else if let preview {
-            content(preview)
+        if stale {
+            VStack(alignment: .leading, spacing: Layout.gap) {
+                if composition != nil {
+                    Text(Layout.expiredDraft).foregroundStyle(Ink.secondary).padding(.horizontal, Layout.margin)
+                }
+                if daily != nil {
+                    WorkDayRecovery(draft: options.daily)
+                } else {
+                    Text(Layout.stale).foregroundStyle(Ink.secondary).padding(.horizontal, Layout.margin)
+                }
+            }.padding(.vertical, Layout.gap)
+        } else if let preview = active {
+            content(preview).id(preview.id)
         } else if let issue {
             BlankState(symbol: PlannerLayout.reportIcon, title: Layout.unavailable, detail: issue)
         } else if page?.day.completed.isEmpty == true, options.daily.summary.clean.isEmpty {
@@ -255,7 +340,7 @@ struct PlanReportSheet: View {
 
     private var dailyBinding: Binding<WorkDayDraft> {
         Binding(get: { options.daily }, set: { next in
-            guard !stale, !saving, next != options.daily else { return }
+            guard !stale, !saving, composition == nil, next != options.daily else { return }
             if !next.options.includeLinks { verifiedLinks = false }
             preview = nil
             consent.set(false, for: nil)
@@ -271,6 +356,7 @@ struct PlanReportSheet: View {
     }
 
     private func request(_ action: Exit) {
+        if case .restore = action, !unsavedComposition { proceed(action); return }
         if edited { pendingExit = action } else { proceed(action) }
     }
 
@@ -279,6 +365,11 @@ struct PlanReportSheet: View {
         switch action {
         case .close: dismiss()
         case .note: makeNote()
+        case .restore:
+            composition = nil
+            savedComposition = nil
+            resetOutput()
+            Layout.log.info("Restored original report")
         case .changeDay(let date):
             page = nil
             savedEdits = nil
@@ -340,32 +431,35 @@ struct PlanReportSheet: View {
             if !stale {
                 HStack(spacing: Layout.gap) {
                     if source.customerSources == .all {
-                        let token = preview?.id
-                        let withWriting = daily != nil && appleWritingEnabled
-                        Toggle(withWriting ? WorkDayUI.writingConsent : Layout.approve,
+                        let token = active?.id
+                        Toggle(canCompose ? WorkDayUI.writingConsent : Layout.approve,
                                isOn: Binding(get: { approved }, set: { granted in
-                            guard token == preview?.id else { return }
+                            guard token == active?.id else { return }
                             consent.set(granted, for: token)
                             Layout.log.info("Mixed customer report output consent changed, allowed=\(granted, privacy: .public)")
                         }))
                         .toggleStyle(.checkbox).fixedSize().disabled(token == nil)
-                        .help(withWriting ? WorkDayUI.writingConsentHint : Layout.approveHint)
+                        .help(canCompose ? WorkDayUI.writingConsentHint : Layout.approveHint)
                     }
                     if let issue, preview != nil {
                         Text(issue).foregroundStyle(.red).lineLimit(2).help(issue)
                     } else {
-                        let hint = notice ?? source.hint(options)
+                        let hint = notice ?? outputHint
                         Text(hint).foregroundStyle(Ink.secondary).lineLimit(2).help(hint)
                     }
                 }
             }
             HStack(spacing: Layout.gap) {
-                switches.disabled(stale)
+                if composition != nil {
+                    Button(Layout.restore) { request(.restore) }.disabled(stale)
+                } else {
+                    switches.disabled(stale)
+                }
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
                 HStack(spacing: Layout.gap) {
                     Button(Layout.note) {
-                        if edited && options.daily.edits != options.daily.exportedEdits {
+                        if sourceEdited && (composition != nil || options.daily.edits != options.daily.exportedEdits) {
                             request(.note)
                         } else { makeNote() }
                     }.help(Layout.noteHint)
@@ -378,6 +472,18 @@ struct PlanReportSheet: View {
     }
 
     private func resetFeedback() { issue = nil; notice = nil }
+
+    private var outputHint: String {
+        if composition != nil { return Layout.resultHint }
+        if case .week = source, canCompose, options.week.includeDetails { return Layout.projectNotice }
+        return source.hint(options)
+    }
+
+    private func resetOutput() {
+        consent.set(false, for: nil)
+        showSource = false
+        resetFeedback()
+    }
 
     @ViewBuilder private var switches: some View {
         switch source {
@@ -399,8 +505,10 @@ struct PlanReportSheet: View {
 
     private func option(_ key: WritableKeyPath<Options, Bool>) -> Binding<Bool> {
         Binding(get: { options[keyPath: key] }, set: { value in
+            guard composition == nil, !stale, !saving, options[keyPath: key] != value else { return }
             // No export may observe the previous, possibly more sensitive preview.
             preview = nil
+            consent.set(false, for: nil)
             resetFeedback()
             options[keyPath: key] = value
         })
@@ -426,7 +534,7 @@ struct PlanReportSheet: View {
             let work = Task.detached(priority: .userInitiated) { [source, page] in
                 let report = try source.make(input, day: page)
                 try Task.checkCancellation()
-                return Preview(report: report, paragraphs: Paragraph.parse(report.markdown))
+                return Preview(report)
             }
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
                                                             onCancel: { work.cancel() })
@@ -464,8 +572,81 @@ struct PlanReportSheet: View {
         }
     }
 
+    private var composeButton: some View {
+        Button(action: startWriting) {
+            if preparing != nil {
+                ProgressView().controlSize(.small).accessibilityLabel(Layout.composing)
+            } else {
+                Label(composition == nil ? Layout.compose : Layout.revise, systemImage: AppleWritingUI.symbol)
+                    .labelStyle(.titleAndIcon)
+            }
+        }
+        .fixedSize()
+        .disabled(available == nil || preparing != nil || writing != nil || reportWriting != nil)
+        .help(!approved && source.customerSources == .all ? WorkDayUI.writingConsentHint :
+                (composition == nil ? source.writingHelp : Layout.reviseHelp))
+    }
+
+    private func startWriting() {
+        guard canCompose, let scope = source.writingScope, writing == nil, reportWriting == nil,
+              preparing == nil, checkedReport() != nil else { return }
+        resetFeedback()
+        do {
+            preparing = try ReportWritingTicket(scope: scope, preview: active?.id,
+                                                sources: source.customerSources, consent: consent)
+            Layout.log.info("Preparing writing material for \(source.title, privacy: .public)")
+        } catch {
+            issue = error.localizedDescription
+            Layout.log.warning("Report writing permission unavailable")
+        }
+    }
+
+    private func matches(_ ticket: ReportWritingTicket) -> Bool {
+        canCompose && available != nil &&
+            ticket.matches(preview: active?.id, sources: source.customerSources, consent: consent)
+    }
+
+    private func prepareWriting(_ ticket: ReportWritingTicket) async {
+        defer { if preparing?.id == ticket.id { preparing = nil } }
+        guard matches(ticket), preparing?.id == ticket.id else { return }
+        do {
+            let work = Task.detached(priority: .userInitiated) { [source, page, options, text = composition?.writingText] in
+                let material = try text ?? source.material(options, day: page)
+                return try ReportWritingRequest(ticket: ticket, text: material)
+            }
+            let request = try await withTaskCancellationHandler(operation: { try await work.value },
+                                                                 onCancel: { work.cancel() })
+            guard !Task.isCancelled, preparing?.id == ticket.id, matches(ticket), checkedReport() != nil else { return }
+            reportWriting = request
+            Layout.log.info("Report writing material ready")
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, preparing?.id == ticket.id, matches(ticket) else { return }
+            issue = error.localizedDescription
+            Layout.log.warning("Rejected report writing material")
+        }
+    }
+
+    private func isCurrent(_ request: ReportWritingRequest) -> Bool {
+        reportWriting?.id == request.id && matches(request.ticket)
+    }
+
+    private func verifiedOriginal(_ request: ReportWritingRequest) throws -> PlanReport {
+        guard isCurrent(request), let report = checkedReport() else { throw AppleWritingUI.stale }
+        return report
+    }
+
+    private func applyReport(_ text: String, to request: ReportWritingRequest) throws {
+        let current = try verifiedOriginal(request)
+        let result = try request.applying(text, to: current, preview: active?.id,
+                                          sources: source.customerSources, consent: consent)
+        composition = Preview(result, writingText: text)
+        resetOutput()
+        Layout.log.info("Confirmed writing draft opened as a separate report")
+    }
+
     private func openWriting(_ mode: WorkDayWriting.Mode) {
-        guard appleWritingEnabled, let page, checkedReport() != nil else { return }
+        guard appleWritingEnabled, composition == nil, preparing == nil, reportWriting == nil,
+              let page, checkedReport() != nil else { return }
         resetFeedback()
         do {
             writing = try WorkDayWriting(mode: mode, draft: options.daily, page: page,
@@ -505,11 +686,10 @@ struct PlanReportSheet: View {
 
     private func makeNote() {
         guard let report = checkedReport() else { return }
-        if daily != nil {
-            guard !model.inProgress, model.writable.contains(where: { $0.mode == .local }) else {
-                issue = PlannerLayout.noteUnavailable
-                return
-            }
+        guard !model.inProgress, model.writable.contains(where: { $0.mode == .local }) else {
+            issue = PlannerLayout.noteUnavailable
+            Layout.log.warning("Report retained because the personal library is unavailable")
+            return
         }
         do {
             onNote(try report.draft())
@@ -534,7 +714,8 @@ struct PlanReportSheet: View {
                 try await Task.detached(priority: .userInitiated) {
                     try MarkdownExport.report.write(report.markdown, to: file, excluding: protected)
                 }.value
-                if daily != nil { savedEdits = options.daily.exportedEdits }
+                if let composition { savedComposition = composition.id }
+                else if daily != nil { savedEdits = options.daily.exportedEdits }
                 notice = Layout.saved
                 Layout.log.info("Report saved to Markdown")
             } catch {

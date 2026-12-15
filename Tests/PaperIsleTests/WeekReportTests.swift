@@ -227,4 +227,143 @@ struct WeekReportTests {
         }
         await #expect(throws: CancellationError.self) { try await task.value }
     }
+
+    @Test("写作素材默认只含跨年周统计，三个勾选项独立控制快照、复盘与实时排期")
+    func writingScope() throws {
+        let monday = try day(), sunday = try day(Sample.last), next = try day(Sample.next)
+        let previousDay = try day(-Sample.next)
+        let earlier = PlanItem(title: "保密上周任务", status: .done, planned: previousDay, completed: previousDay)
+        let previous = try snapshot([earlier], offset: -Sample.next, notes: Sample.previous)
+        let key = EntryKey(library: UUID(), document: UUID())
+        let project = PlanFacet(id: "privateID", path: ["保密客户", "文案校对"])
+        let tag = PlanFacet(id: "privateTag", path: ["保密标签"])
+        let source = PlanMarkdown(line: 1, text: "保密原文", heading: "保密小节")
+        let item = PlanItem(title: "正文核对", origin: .markdown, status: .done, planned: monday, completed: sunday,
+                            key: key, libraryName: "保密文档库", project: project, tags: [tag], markdown: source, note: "保密备注")
+        let rows = [item, PlanItem(title: "未开始事项", planned: sunday),
+                    PlanItem(title: "临时支援", status: .done, planned: sunday, completed: sunday, extra: true),
+                    PlanItem(title: "已撤销事项", status: .cancelled, planned: monday)]
+        let week = try snapshot(rows, notes: Sample.notes)
+        let future = PlanItem(title: "下周排版", origin: .omniFocus, planned: next, original: monday,
+                              project: PlanFacet(id: "privateLive", path: ["保密实时项目"]), tags: [tag],
+                              remoteID: "privateRemote", moves: [.init(from: monday, to: next, reason: "保密原因", at: monday)])
+        let input = WeekReportInput(week: week, previous: previous, items: [future])
+        let preview = try input.make(options: .init())
+        let comparison = try #require(preview.body.split(whereSeparator: \.isNewline).first { $0.hasPrefix("上周快照") })
+        for notes in [false, true] {
+            for details in [false, true] {
+                for following in [false, true] {
+                    let options = WeekReportOptions(includeNotes: notes, includeDetails: details, includeNextWeek: following)
+                    let text = try input.writingMaterial(options: options)
+                    try AppleWritingPolicy.validateInput(text)
+                    #expect(text.split(whereSeparator: \.isNewline).contains(comparison))
+                    for value in [Sample.monday, Sample.sunday, "计划内完成 1/2", "计划完成率 50%", "临时完成 1/1",
+                                  "未完成 1", "延期 1", "已取消 1", "上周快照", "100%"] {
+                        #expect(text.contains(value))
+                    }
+                    for field in WeekNotes.Field.allCases {
+                        #expect(text.contains(Sample.notes[keyPath: field.key]) == notes)
+                        #expect(!text.contains(Sample.previous[keyPath: field.key]))
+                    }
+                    for value in rows.map(\.title) + [project.name, WeekDelay.late.label, "项目进展"] {
+                        #expect(text.contains(value) == details)
+                    }
+                    #expect(text.contains(future.title) == following)
+                    #expect(text.contains(WeekPolicy.key(next)) == following)
+                    for hidden in ["保密", "private", item.id.uuidString, future.id.uuidString, key.library.uuidString,
+                                   key.document.uuidString, PlanPolicy.separator, "## ", "**", "18:25"] {
+                        #expect(!text.contains(hidden))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("快照项目按 ID 汇总去重，重名叶子独立编号，取消项不进入进度分母")
+    func writingProjects() throws {
+        let monday = try day(), next = try day(Sample.next)
+        let first = PlanFacet(id: "firstProject", path: ["内部客户甲", "联调"])
+        let second = PlanFacet(id: "secondProject", path: ["内部客户乙", "联调"])
+        var moved = PlanItem(title: "核对组件", status: .doing, planned: monday, project: second)
+        let items = [
+            PlanItem(title: "演示", status: .done, planned: monday, completed: monday, project: first),
+            moved,
+            PlanItem(title: "暂停评估", status: .cancelled, planned: monday, project: first),
+            PlanItem(title: "临时协调", status: .done, planned: monday, completed: monday, extra: true, project: first)
+        ]
+        let week = try snapshot(items)
+        moved.planned = next
+        moved.title = "现时标题"
+        moved.project = .init(id: first.id, path: ["内部现时项目"])
+        let input = WeekReportInput(week: week, previous: nil, items: [moved])
+        let text = try input.writingMaterial(options: .init(includeDetails: true))
+        let lines = text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(first.name) }
+        try #require(lines.count == 2)
+        for value in ["同名项目 1", "计划内完成 1/1", "临时完成 1/1", "已取消 1"] {
+            #expect(lines.first?.contains(value) == true)
+        }
+        for value in ["同名项目 2", "计划内完成 0/1", "未完成 1", "延期 1"] {
+            #expect(lines.last?.contains(value) == true)
+        }
+        for hidden in ["内部", first.id, second.id, moved.title] { #expect(!text.contains(hidden)) }
+        #expect(text.contains("核对组件") && text.contains(PlanStatus.doing.label) && text.contains(WeekDelay.overdue.label))
+        let combined = try input.writingMaterial(options: Sample.all)
+        #expect(combined.contains("核对组件") && combined.contains(moved.title))
+        #expect(!combined.contains("内部"))
+        let export = try input.make(options: Sample.all)
+        #expect(!export.body.contains(first.name) && !export.body.contains("项目进展"))
+    }
+
+    @Test("无任务快照需选中实际内容，下周仅限实时未完成排期，按自然日顺序")
+    func writingEmptyScope() throws {
+        let monday = try day(), next = try day(Sample.next), end = try day(Sample.next + Sample.last)
+        let previous = try snapshot([PlanItem(title: "私有上周", planned: try day(-Sample.next))], offset: -Sample.next)
+        let week = try snapshot([], notes: Sample.notes)
+        let early = PlanItem(title: "周一待办", planned: next)
+        let late = PlanItem(title: "周日待办", status: .doing, planned: end, extra: true)
+        let hidden = [
+            PlanItem(title: "私有本周", planned: monday), PlanItem(title: "私有仅截止", due: next),
+            PlanItem(title: "私有下下周", planned: try day(Sample.next + Sample.next)),
+            PlanItem(title: "私有已完成", status: .done, planned: next, completed: next),
+            PlanItem(title: "私有取消", status: .cancelled, planned: next),
+            PlanItem(title: "私有失联", origin: .omniFocus, planned: next, remoteID: "gone", missing: true)
+        ]
+        let input = WeekReportInput(week: week, previous: previous, items: [late, early] + hidden)
+        #expect(throws: Problem.self) { try input.writingMaterial(options: .init()) }
+        #expect(throws: Problem.self) { try input.writingMaterial(options: .init(includeDetails: true)) }
+        let notes = try input.writingMaterial(options: .init(includeNotes: true))
+        #expect(notes.contains(Sample.notes.summary) && !notes.contains(early.title))
+        let text = try input.writingMaterial(options: .init(includeNextWeek: true))
+        let a = try #require(text.range(of: early.title))
+        let b = try #require(text.range(of: late.title))
+        #expect(a.upperBound <= b.lowerBound)
+        #expect(text.contains(WeekPolicy.key(end)) && !text.contains("私有") && !text.contains(Sample.notes.summary))
+        let empty = try WeekReportInput(week: snapshot([]), previous: nil, items: hidden)
+        #expect(throws: Problem.self) { try empty.writingMaterial(options: Sample.all) }
+        let cancelled = PlanItem(title: "取消项", status: .cancelled, planned: monday)
+        let history = try WeekReportInput(week: snapshot([cancelled]), previous: nil, items: [])
+        let cancelledOnly = try history.writingMaterial(options: .init())
+        #expect(cancelledOnly.contains("已取消 1 项") && !cancelledOnly.contains("0/0") && !cancelledOnly.contains("%"))
+    }
+
+    @Test("不读取未选的无效栏或实时数据，超限、过期与取消不返回部分素材")
+    func writingFailures() async throws {
+        let title = String(repeating: "字", count: PlanPolicy.maxTitle)
+        let monday = try day()
+        let rows = (0...(AppleWritingPolicy.maxInput / PlanPolicy.maxTitle)).map { _ in PlanItem(title: title, planned: monday) }
+        let week = try snapshot(rows, notes: .init(summary: "错误\u{0}文本"))
+        let input = WeekReportInput(week: week, previous: nil, items: [rows[0], rows[0]])
+        let text = try input.writingMaterial(options: .init())
+        #expect(text.contains("0/\(rows.count)") && !text.contains(title))
+        #expect(throws: Problem.self) { try input.writingMaterial(options: .init(includeNotes: true)) }
+        #expect(throws: Problem.self) { try input.writingMaterial(options: .init(includeDetails: true)) }
+        #expect(throws: Problem.self) { try input.writingMaterial(options: .init(includeNextWeek: true)) }
+        let invalid = WeekReportInput(week: week, previous: week, items: [])
+        #expect(throws: Problem.self) { try invalid.writingMaterial(options: .init()) }
+        let task = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try input.writingMaterial(options: .init())
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
 }

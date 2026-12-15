@@ -17,6 +17,7 @@ enum AppleWritingUI {
 
 enum AppleWritingContext: String, Sendable {
     case reading, markdown, dailySummary, dailyReport, weekly
+    case reportDay, reportWeek
 
     var heading: String {
         switch self {
@@ -25,6 +26,8 @@ enum AppleWritingContext: String, Sendable {
         case .dailySummary: "工作总结"
         case .dailyReport: "已完成明细"
         case .weekly: "周复盘"
+        case .reportDay: "日报写作"
+        case .reportWeek: "周报写作"
         }
     }
 
@@ -35,6 +38,7 @@ enum AppleWritingContext: String, Sendable {
         case .dailySummary: "核对修改后再写入工作总结。任务状态和统计保持不变。"
         case .dailyReport: "核对明细，使用系统的摘要或改写功能。写入时将替换原工作总结，统计与任务保持不变。"
         case .weekly: "仅更新当前复盘字段。关闭后仍需保存复盘。"
+        case .reportDay, .reportWeek: "可在系统面板中改写或总结。请核对数字和日期，预览写作稿后再导出。原报告保留。"
         }
     }
 
@@ -44,12 +48,13 @@ enum AppleWritingContext: String, Sendable {
         case .markdown: "替换选区"
         case .dailySummary, .dailyReport: "写入总结"
         case .weekly: "应用修改"
+        case .reportDay, .reportWeek: "预览写作稿"
         }
     }
 
     var limit: Int {
         switch self {
-        case .reading, .markdown: AppleWritingPolicy.maxInput
+        case .reading, .markdown, .reportDay, .reportWeek: AppleWritingPolicy.maxInput
         case .dailySummary, .dailyReport, .weekly: PlanPolicy.maxNote
         }
     }
@@ -58,7 +63,7 @@ enum AppleWritingContext: String, Sendable {
 enum AppleWritingPolicy {
     static let chinese = Locale(identifier: "zh-Hans-CN")
     static let maxInput = 8_000
-    private static let maxBytes = maxInput * MemoryLayout<Unicode.Scalar>.size
+    static let maxBytes = maxInput * MemoryLayout<Unicode.Scalar>.size
     static let tooLong = Problem("一次最多处理 \(maxInput) 字。请缩小范围后重试。")
     static let tooLarge = Problem("草稿超出文字容量，无法继续插入。")
 
