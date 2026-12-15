@@ -11,6 +11,8 @@ enum CustomerUI {
     static let help = "包含子文件夹。选择项目或标签可进一步缩小范围。"
     static let notice = "应用后替换日历和今日任务的筛选条件，保留日历日期。"
     static let empty = "当前目录没有文件夹。可关闭面板，刷新 OmniFocus 后再试。"
+    static let scopedEmpty = "工作范围内没有可选的文件夹。"
+    static let outOfScope = "所选条件已失效或不在工作范围内，请重新选择。"
     static let orphan = "所选条件已失效", chooseAgain = "重新选择文件夹"
     static let reset = "清除文件夹筛选", apply = "应用筛选"
     static let workspace = "客户工作视图", fullFolder = "查看整个文件夹的任务、进度和关联文档"
@@ -131,7 +133,9 @@ struct OmniCustomerSheet: View {
                 Button(PlannerLayout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(UI.apply) {
                     perform { version in
-                        guard let draft, try store.catalog?.contains(draft) == true else { throw OmniFolderIndex.unavailable }
+                        guard valid, let draft, try store.catalog?.contains(draft) == true else {
+                            throw OmniFolderIndex.unavailable
+                        }
                         try store.checkRevision(version)
                         apply(draft)
                     }
@@ -222,9 +226,12 @@ struct OmniCustomerSheet: View {
                 }
             }
             Group {
-                if index.folders.isEmpty { Text(UI.empty) }
-                else if current == nil { Text(UI.loading) }
-                else if draft != nil && !valid { Text(OmniFolderIndex.unavailable.message).foregroundStyle(.red) }
+                if current == nil { Text(UI.loading) }
+                else if draft != nil && !valid {
+                    Text(store.preferences.workScope.active ? UI.outOfScope : OmniFolderIndex.unavailable.message)
+                        .foregroundStyle(.red)
+                }
+                else if index.folders.isEmpty { Text(store.preferences.workScope.active ? UI.scopedEmpty : UI.empty) }
                 else if let ids {
                     Text(UI.count(ids.count) + (draft?.sources == .all ? PlanReport.Format.separator + UI.mixed : ""))
                 }
@@ -235,7 +242,7 @@ struct OmniCustomerSheet: View {
                 TextField(UI.placeholder, text: $name).textFieldStyle(.roundedBorder)
                     .accessibilityLabel(OmniSavedCustomer.nameField)
                 Button(UI.save) {
-                    guard let draft else { return }
+                    guard valid, let draft else { return }
                     perform {
                         try store.saveCustomer(name: name, scope: draft, version: $0)
                         name = ""
@@ -259,9 +266,10 @@ struct OmniCustomerSheet: View {
 
     private func load(_ input: Request) async {
         guard let catalog = store.catalog else { issue = OmniFolderIndex.unavailable.message; return }
+        let workScope = store.preferences.workScope
         let previous = version == input.version ? directory : nil
         let task = Task.detached(priority: .userInitiated) {
-            let index = try previous ?? OmniFolderIndex(catalog: catalog)
+            let index = try previous ?? OmniFolderIndex(catalog: catalog, work: workScope.resolve(catalog: catalog))
             let ids = try input.folder.flatMap { try index.projectIDs(in: $0) }
             let projects = ids.map { selected in index.projects.filter { selected.contains($0.id) } } ?? []
             let labels = ids.map { selected in index.projectNames.filter { selected.contains($0.key) } } ?? [:]
@@ -324,9 +332,11 @@ struct CustomerScopeBar: View {
         .frame(height: PlannerLayout.footer).background(Ink.wash)
         .task(id: input) {
             let catalog = store.catalog
+            let workScope = store.preferences.workScope
             let worker = Task.detached(priority: .userInitiated) { () throws -> String? in
                 guard let catalog else { return nil }
-                return try OmniFolderIndex(catalog: catalog).resolve(input.scope)?.label
+                let work = try workScope.resolve(catalog: catalog)
+                return try OmniFolderIndex(catalog: catalog, work: work).resolve(input.scope)?.label
             }
             let result = try? await withTaskCancellationHandler(operation: { try await worker.value },
                                                                  onCancel: { worker.cancel() })

@@ -80,7 +80,11 @@ struct GanttListing: Sendable {
     let buckets: [PlanBucket]
     let hiddenIDs: Set<String>
     let creationProjects: Set<String>?
+    // The sheet receives only the in-scope IDs. Resetting its manual list
+    // must not forget preferences for projects outside this work scope.
     let visibility: GanttVisibility
+    let reservedHidden: Set<String>
+    private let work: PlanWorkScope.Resolution
 
     enum Location: Equatable, Sendable {
         case visible(Int)
@@ -114,12 +118,27 @@ struct GanttListing: Sendable {
             }
         }
         self.period = period
-        self.visibility = visibility
+        let work = projection.workScope
+        self.work = work
+        let reserved = visibility.hidden.filter { !work.allowsProject($0) }
+        reservedHidden = reserved
+        self.visibility = GanttVisibility(hidden: visibility.hidden.subtracting(reserved),
+                                          hideCompleted: visibility.hideCompleted)
         hiddenIDs = hidden
-        let targets = selection.projects.subtracting(visibility.hidden).subtracting(hidden)
+        let targets = selection.projects.subtracting(visibility.hidden).subtracting(hidden).filter { id in
+            let unassigned = id == GanttProjection.unassignedKey(for: .omniFocus)
+                || id == GanttProjection.unassignedKey(for: .local)
+            return work.allowsProject(unassigned ? nil : id)
+        }
         creationProjects = !selection.projects.isEmpty && targets.isEmpty ? nil : targets
         lines = rows
         buckets = choices
+    }
+
+    func merging(_ draft: GanttVisibility) throws -> GanttVisibility {
+        guard draft.hidden.allSatisfy({ work.allowsProject($0) }) else { throw GanttVisibility.stale }
+        guard draft.hidden.count + reservedHidden.count <= PlanPolicy.maxPreferences else { throw GanttVisibility.full }
+        return GanttVisibility(hidden: draft.hidden.union(reservedHidden), hideCompleted: draft.hideCompleted)
     }
 
     /// Reveal only ancestors of the saved task. A different project, customer,
@@ -321,6 +340,8 @@ struct GanttView: View {
         .sheet(item: $managing) { opened in
             GanttVisibilitySheet(projects: opened.snapshot.projection.projects,
                                  items: store.items, catalog: opened.request.omni ? store.catalog : nil,
+                                 scoped: opened.snapshot.projection.workScope.active,
+                                 reserved: opened.listing.reservedHidden.count,
                                  initial: opened.listing.visibility, current: opened.request == request) {
                 try saveVisibility($0, for: opened.request)
             }.paperTint()
@@ -345,8 +366,9 @@ struct GanttView: View {
         sameSource(lhs, rhs) && lhs.selection.projects == rhs.selection.projects && lhs.visibility == rhs.visibility
     }
 
-    private func saveVisibility(_ value: GanttVisibility, for expected: Request) throws {
-        guard request == expected, display?.request == expected else { throw GanttVisibility.stale }
+    private func saveVisibility(_ draft: GanttVisibility, for expected: Request) throws {
+        guard request == expected, let display, display.request == expected else { throw GanttVisibility.stale }
+        let value = try display.listing.merging(draft)
         guard let change = try GanttVisibility.Change(previous: visibility, next: value, version: expected.version)
         else { return }
         lastChange = change

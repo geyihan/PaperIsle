@@ -162,6 +162,7 @@ private struct WorkWeekFilterSheet: View {
 
     private var valid: Bool {
         guard let page, !page.folderUnavailable, (try? WorkWeekInput.validate(draft)) != nil else { return false }
+        if draft.project == .inbox && !page.selection.allowsInbox { return false }
         if let id = draft.projectID, page.projectLabel(id) == nil { return false }
         if let id = draft.tagID, page.tagLabel(id) == nil { return false }
         return true

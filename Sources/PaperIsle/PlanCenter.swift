@@ -4,6 +4,15 @@ import IsleCore
 import OSLog
 
 enum PlannerLayout {
+    enum Work {
+        static let title = "工作范围", active = "已限定工作范围"
+        static let icon = "line.3.horizontal.decrease.circle"
+        static let selectedIcon = "line.3.horizontal.decrease.circle.fill"
+        static let hint = "按文件夹和项目限定计划、进度与工作报告。保留原任务与整周快照。"
+        static let undo = "撤销工作范围修改", undoIcon = "arrow.uturn.backward"
+        static let saved = "范围已更新", restored = "范围已还原"
+        static let clearNotice = "工作范围设置会保留，目录不可用时可在「工作范围」移除失效的文件夹。"
+    }
     static let base = CGSize(width: 1_078, height: 656)
     static let min = CGSize(width: 840, height: 504)
     static let max = CGSize(width: 1_500, height: 910)
@@ -13,6 +22,9 @@ enum PlannerLayout {
     static let gap: CGFloat = 12
     static let stripHeight: CGFloat = 30
     static let pickerWidth: CGFloat = 248
+    static let compactPicker: CGFloat = 216
+    static let dateSeparator = "/", rangeSeparator = " – "
+    static let previousDay = -1
     static let periodScale = 0.85
     static let filterWidth: CGFloat = 100
     static let pillLabelWidth: CGFloat = 62
@@ -32,7 +44,6 @@ enum PlannerLayout {
     enum Plain {
         static let title: CGFloat = 22
         static let compactTitle: CGFloat = 19
-        static let compactPicker: CGFloat = 216
         static let periodScale = 0.82
         static let filterSpacing: CGFloat = 8
         static let countTint = 0.8
@@ -114,6 +125,7 @@ enum PlanProjectStrip {
 
 private struct PlanRequest: Equatable {
     let version: UUID
+    let restricted: Bool
     let filter: PlanFilter
     let omniEnabled: Bool
     let projectDisplay: PlanProjectDisplay
@@ -127,6 +139,7 @@ private enum PlanDialog: Identifiable {
     case settings(PlanTagTree)
     case groups([PlanBucket])
     case customer
+    case workScope(PlanWorkScope.Input)
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workDay(WorkDayInput)
     case workWeek(WorkWeekInput)
@@ -142,6 +155,7 @@ private enum PlanDialog: Identifiable {
         case .settings: "plan-settings"
         case .groups: "plan-filter"
         case .customer: CustomerUI.title
+        case .workScope(let input): input.id.uuidString
         case .report: "plan-report"
         case .workDay: WorkDayUI.dialog
         case .workWeek: WorkWeekUI.dialog
@@ -164,6 +178,8 @@ struct PlanCenter: View {
     @UIState private var result: PlanProjection?
     @UIState private var rendered: PlanRequest?
     @UIState private var dialog: PlanDialog?
+    @UIState private var workUndo: PlanWorkScope.Undo?
+    @AppStorage(GanttVisibility.storageKey) private var ganttHidden = ""
     @UIState private var reportDraft: Document?
     @UIState private var openedSeed = false
     @UIState private var problem: String?
@@ -213,12 +229,14 @@ struct PlanCenter: View {
     }
 
     private var request: PlanRequest {
-        PlanRequest(version: store.generation, filter: filter, omniEnabled: model.omniEnabled,
+        PlanRequest(version: store.generation, restricted: store.preferences.workScope.active,
+                    filter: filter, omniEnabled: model.omniEnabled,
                     projectDisplay: model.appearance.projectDisplay)
     }
     private var group: PlanGroup { store.preferences.group }
     private var plain: Bool { paperStyle == .plain }
     private var compact: Bool { size.width < Layout.workArea }
+    private var compactHeader: Bool { size.width < Layout.base.width }
     private var activeCustomer: OmniCustomerScope? {
         guard model.omniEnabled, !viewingProjects else { return nil }
         if viewingToday {
@@ -231,6 +249,7 @@ struct PlanCenter: View {
     }
 
     private var canShowSnapshot: Bool {
+        if request.restricted || rendered?.restricted == true { return rendered == request }
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
     }
@@ -307,6 +326,9 @@ struct PlanCenter: View {
         .onChange(of: sync.reading) { _, state in
             if state != nil { clearFeedback() }
         }
+        .onChange(of: store.generation) { _, version in
+            if workUndo?.version != version { workUndo = nil }
+        }
         .task(id: createdID) {
             guard let id = createdID, viewingCalendar else { return }
             do { try await Task.sleep(for: PlanCreationUI.highlightDuration) } catch { return }
@@ -317,6 +339,7 @@ struct PlanCenter: View {
             if current != .today { createdToday = nil }
         }
         .onChange(of: model.omniEnabled) { _, enabled in
+            workUndo = nil
             if !enabled {
                 if !viewingGantt { section = .calendar }
                 todayFilter = .init()
@@ -369,7 +392,7 @@ struct PlanCenter: View {
                 }
             }
         } message: {
-            Text(Layout.clearNotice)
+            Text(Layout.clearNotice + (store.preferences.workScope.requiresCatalog ? Layout.Work.clearNotice : ""))
         }
     }
 
@@ -437,6 +460,13 @@ struct PlanCenter: View {
             }
         case .settings(let tree):
             PlanTagSettings(store: store, tree: tree)
+        case .workScope(let input):
+            PlanWorkScopeSheet(input: input, current: input.isCurrent(store: store, omniEnabled: model.omniEnabled,
+                                                                     hidden: ganttHidden)) { preview in
+                guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+                workUndo = try input.apply(preview, to: store, omniEnabled: model.omniEnabled, hidden: ganttHidden)
+                feedback = Layout.Work.saved
+            }
         case .groups(let buckets):
             PlanGroupChooser(group: group, buckets: buckets, selected: $filter.selected)
         case .customer:
@@ -492,6 +522,7 @@ struct PlanCenter: View {
             Text(sectionTitle)
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
+            workButton
             if viewingToday || viewingGantt { folderButton }
             if viewingGantt && filter.customer == nil { sourceMenu }
             if viewingToday, store.catalog?.supportsWriting == true, !sync.requiresRefresh {
@@ -507,10 +538,47 @@ struct PlanCenter: View {
         .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight).background(Ink.sheet)
     }
 
+    private func manageWork() {
+        clearFeedback()
+        dialog = .workScope(.init(store: store, omniEnabled: model.omniEnabled, hidden: ganttHidden))
+    }
+
+    private var workButton: some View {
+        let active = store.preferences.workScope.active
+        let title = active ? Layout.Work.active : Layout.Work.title
+        let symbol = active ? Layout.Work.selectedIcon : Layout.Work.icon
+        return Button(action: manageWork) {
+            ViewThatFits(in: .horizontal) {
+                if !compactHeader || !viewingCalendar {
+                    Label(Layout.Work.title, systemImage: symbol).fixedSize()
+                }
+                Image(systemName: symbol)
+            }
+        }
+        .buttonStyle(.plain).foregroundStyle(active ? Ink.accent : Ink.secondary)
+        .accessibilityLabel(title).help(title + PlanReport.Format.separator + Layout.Work.hint)
+        .disabled(importing || writes.busy || store.issue != nil)
+    }
+
+    private func restoreWork() {
+        guard let undo = workUndo, !importing, !writes.busy else { return }
+        perform {
+            do {
+                try undo.restore(in: store)
+                workUndo = nil
+                feedback = Layout.Work.restored
+            } catch {
+                workUndo = nil
+                PlanArchivePolicy.log.warning("Rejected work scope undo")
+                throw error
+            }
+        }
+    }
+
     @ViewBuilder private var folderButton: some View {
         if model.omniEnabled && store.catalog != nil && activeCustomer == nil {
             Button { dialog = .customer } label: {
-                if compact && viewingCalendar { Image(systemName: CustomerUI.icon) }
+                if compactHeader && viewingCalendar { Image(systemName: CustomerUI.icon) }
                 else { Label(CustomerUI.title, systemImage: CustomerUI.icon) }
             }
             .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
@@ -520,7 +588,7 @@ struct PlanCenter: View {
     }
 
     private var header: some View {
-        HStack(spacing: MistLayout.interval) {
+        HStack(spacing: MistLayout.gap) {
             if plain {
                 Text(PlanPolicy.groupLabel)
                     .font(.system(size: compact ? Layout.Plain.compactTitle : Layout.Plain.title, weight: .semibold))
@@ -528,7 +596,7 @@ struct PlanCenter: View {
             } else {
                 Label(PlanPolicy.groupLabel, systemImage: PlanPolicy.symbol)
                     .font(.title3.weight(.semibold)).fixedSize()
-                Spacer(minLength: .zero)
+                if !compactHeader { Spacer(minLength: .zero) }
             }
             if filter.scope != .unscheduled {
                 if plain {
@@ -540,16 +608,17 @@ struct PlanCenter: View {
                 }
             }
             Spacer(minLength: .zero)
+            workButton
             folderButton
             Picker("计划视图", selection: $filter.scope) {
                 ForEach(PlanScope.allCases) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
-                .frame(width: plain && compact ? Layout.Plain.compactPicker : Layout.pickerWidth)
+                .frame(width: compactHeader ? Layout.compactPicker : Layout.pickerWidth)
             Button {
                 clearFeedback()
                 section = .gantt
             } label: {
-                if compact { Image(systemName: GanttUI.icon) }
+                if compactHeader { Image(systemName: GanttUI.icon) }
                 else { Label(GanttUI.title, systemImage: GanttUI.icon) }
             }
             .fixedSize().help(GanttUI.title).accessibilityLabel(GanttUI.title)
@@ -575,12 +644,36 @@ struct PlanCenter: View {
         .onChange(of: filter.focus) { _, _ in if createdID == nil { clearFeedback() } }
     }
 
+    private var shortPeriod: String {
+        let cal = Layout.calendar
+        func date(_ date: Date, year: Bool) -> String {
+            let components: [Calendar.Component] = year ? [.year, .month, .day] : [.month, .day]
+            return components.map { String(cal.component($0, from: date)) }.joined(separator: Layout.dateSeparator)
+        }
+        switch filter.scope {
+        case .month, .unscheduled: return filter.title
+        case .day: return date(filter.focus, year: true)
+        case .week, .review:
+            if filter.isDailyReview { return date(filter.focus, year: true) }
+            let first = filter.interval.start
+            guard let last = cal.date(byAdding: .day, value: Layout.previousDay, to: filter.interval.end) else {
+                return filter.title
+            }
+            let cross = !cal.isDate(first, equalTo: last, toGranularity: .year)
+            return date(first, year: cross || !cal.isDate(first, equalTo: .now, toGranularity: .year))
+                + Layout.rangeSeparator + date(last, year: cross)
+        }
+    }
+
     private var period: some View {
         HStack(spacing: MistLayout.compact) {
             IconButton("chevron.left", "上一时段") { shift(-1) }.disabled(filter.shifting(-1) == nil)
-            Text(filter.title).fontWeight(.medium).lineLimit(PlanCalendarLayout.secondaryLines)
+            ViewThatFits(in: .horizontal) {
+                Text(filter.title).fixedSize()
+                Text(shortPeriod)
+            }.fontWeight(.medium).lineLimit(PlanCalendarLayout.secondaryLines)
                 .minimumScaleFactor(plain ? Layout.Plain.periodScale : Layout.periodScale)
-                .help(filter.title)
+                .help(filter.title).accessibilityLabel(filter.title)
             IconButton("chevron.right", "下一时段") { shift(1) }.disabled(filter.shifting(1) == nil)
         }
     }
@@ -826,7 +919,8 @@ struct PlanCenter: View {
             } else if viewingGantt {
                 Text(GanttUI.hint).help(GanttUI.progressHint)
             } else if viewingToday {
-                Text(todayFilter.folderID == nil ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
+                let includesInbox = todayFilter.folderID == nil && store.preferences.workScope.includedFolders.isEmpty
+                Text(includesInbox ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
             } else if let action = cancellationAction {
@@ -841,6 +935,16 @@ struct PlanCenter: View {
                 Text(compact && model.omniEnabled ? Layout.compactHint : Layout.calendarHint)
             }
             Spacer(minLength: .zero)
+            if workUndo?.version == store.generation {
+                Button(action: restoreWork) {
+                    ViewThatFits(in: .horizontal) {
+                        Label(Layout.Work.undo, systemImage: Layout.Work.undoIcon).fixedSize()
+                        Image(systemName: Layout.Work.undoIcon)
+                    }
+                }
+                .accessibilityLabel(Layout.Work.undo).help(Layout.Work.undo)
+                .disabled(importing || writes.busy || store.issue != nil)
+            }
             if viewingToday { workReportButtons }
             if model.omniEnabled {
                 Button { dialog = .syncDetails } label: {
@@ -875,6 +979,13 @@ struct PlanCenter: View {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                Button(Layout.Work.title, action: manageWork)
+                    .disabled(writes.busy || store.issue != nil)
+                if workUndo?.version == store.generation {
+                    Button(Layout.Work.undo, action: restoreWork)
+                        .disabled(writes.busy || store.issue != nil)
+                }
+                Divider()
                 if (viewingGantt || (viewingCalendar && filter.scope != .review)) && filter.customer?.sources != .all {
                     Toggle(PlanCreationUI.showOrigins, isOn: $showOrigins)
                 }

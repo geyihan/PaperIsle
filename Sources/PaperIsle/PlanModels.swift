@@ -145,9 +145,16 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var hideEmpty = true
     // Optional so archives saved before folder filtering decode unchanged.
     var savedCustomers: [OmniSavedCustomer]?
+    // Absent in legacy archives and when there are no work restrictions.
+    var workRules: PlanWorkScope?
+    var workScope: PlanWorkScope {
+        get { workRules ?? .init() }
+        set { workRules = newValue.active ? newValue : nil }
+    }
 
     func validate() throws {
         try OmniSavedCustomer.validate(savedCustomers ?? [])
+        try workRules?.validate()
         let error = Problem("标签显示设置无效或超过 \(PlanPolicy.maxPreferences) 项。")
         guard max(pinned.count, hidden.count, collapsed.count) <= PlanPolicy.maxPreferences,
               Set(pinned).count == pinned.count, hidden.isDisjoint(with: pinned),

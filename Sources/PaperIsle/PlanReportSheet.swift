@@ -251,8 +251,10 @@ struct PlanReportSheet: View {
     private var hasNavigation: Bool { daily != nil || workWeek != nil }
 
     private var stale: Bool {
-        invalidated || store.generation != version || store.issue != nil ||
-            (customerSources != nil && !model.omniEnabled)
+        if invalidated || store.generation != version || store.issue != nil { return true }
+        guard !model.omniEnabled else { return false }
+        if case .calendar(let page, _, _) = source, page.workNeedsCatalog { return true }
+        return customerSources != nil
     }
     private var sourceEdited: Bool {
         if workWeek != nil {

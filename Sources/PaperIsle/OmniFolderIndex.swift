@@ -83,11 +83,25 @@ struct OmniFolderIndex: Sendable {
     private let children: [String: [String]]
     private let assignments: [String: [String]]
 
-    init(catalog: OmniCatalog) throws {
+    init(catalog: OmniCatalog, work: PlanWorkScope.Resolution? = nil) throws {
         try Task.checkCancellation()
         let directory = try catalog.directoryFacets(includeFolders: true)
-        folders = directory.folders
-        projects = directory.projects
+        // Validate the complete tree before deriving the visible directory.
+        // An excluded project must not return via a parent folder or saved view.
+        if let work, work.active {
+            guard !work.unavailable else { throw PlanWorkScope.unavailable }
+            folders = try directory.folders.filter {
+                try Task.checkCancellation()
+                return work.allowsFolder($0.id)
+            }
+            projects = try directory.projects.filter {
+                try Task.checkCancellation()
+                return work.allowsProject($0.id)
+            }
+        } else {
+            folders = directory.folders
+            projects = directory.projects
+        }
         tags = catalog.tags ?? []
         _ = try OmniCatalog.tagPaths(tags)
         func labels(_ facets: [PlanFacet]) throws -> [String: String] {
@@ -98,10 +112,10 @@ struct OmniFolderIndex: Sendable {
         projectNames = try labels(projects)
         tagNames = try labels(tags)
         var branches = [String: [String]](), members = [String: [String]]()
-        for folder in catalog.folders {
+        for folder in catalog.folders where folderNames[folder.id] != nil {
             if let parent = folder.parentID { branches[parent, default: []].append(folder.id) }
         }
-        for project in catalog.projects {
+        for project in catalog.projects where projectNames[project.id] != nil {
             if let folder = project.folderID { members[folder, default: []].append(project.id) }
         }
         children = branches

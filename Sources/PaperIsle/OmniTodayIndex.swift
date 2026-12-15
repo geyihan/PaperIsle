@@ -82,6 +82,8 @@ struct OmniTodayIndex: Sendable {
         let folderUnavailable: Bool
         let projectUnavailable: Bool
         let tagUnavailable: Bool
+        let workScoped: Bool
+        let allowsInbox: Bool
         fileprivate let filter: Filter
         fileprivate let term: String
         fileprivate let foundProjects: Set<String>
@@ -217,16 +219,24 @@ struct OmniTodayIndex: Sendable {
     let folders: OmniFolderIndex
     private let projects: Choices
     private let tags: Choices
+    private let workScoped: Bool
+    private let allowsInbox: Bool
 
-    init(catalog: OmniCatalog, items: [PlanItem]) throws {
+    init(catalog: OmniCatalog, items: [PlanItem], workScope: PlanWorkScope = .init()) throws {
         try Task.checkCancellation()
         try catalog.validate(items: items)
+        let work = try workScope.resolve(catalog: catalog)
+        folders = try OmniFolderIndex(catalog: catalog, work: work)
+        workScoped = work.active
+        allowsInbox = work.allowsProject(nil)
         var positions = [String: Int](), ids = Set<UUID>()
         for (offset, item) in items.enumerated() where item.origin == .omniFocus && !item.missing {
             try Task.checkCancellation()
             try item.validate()
             guard let id = item.remoteID, ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
-            if item.status.countsAsWork { positions[id] = offset }
+            // The validated catalog disallows cross-project parent edges.
+            // Select entire project trees before search, grouping or totals.
+            if item.status.countsAsWork && work.includes(item) { positions[id] = offset }
         }
 
         let schedules = try OmniPlanSchedules(validated: catalog, items: items)
@@ -261,7 +271,6 @@ struct OmniTodayIndex: Sendable {
             return Entry(item: items[offset], project: items[offset].project, parentTitle: title,
                          hasChildren: groups.contains(id), schedule: schedules[items[offset]])
         }
-        folders = try OmniFolderIndex(catalog: catalog)
         projects = try Choices(folders.projects)
         tags = try Choices(catalog.tags ?? legacyTags)
         // A customer only owns tasks linked by an exact live project ID.
@@ -296,7 +305,7 @@ struct OmniTodayIndex: Sendable {
         var projectUnavailable = false, tagUnavailable = false
         switch filter.project {
         case .all: break
-        case .inbox: projectUnavailable = filter.folderID != nil
+        case .inbox: projectUnavailable = filter.folderID != nil || !allowsInbox
         case .project(let id): projectUnavailable = try scoped.unavailable(id)
         }
         if case .tag(let id) = filter.tag { tagUnavailable = try tags.unavailable(id) }
@@ -304,7 +313,8 @@ struct OmniTodayIndex: Sendable {
         let term = filter.query.clean
         return try Selection(projectChoices: scoped, tagChoices: tags, folderLabel: folderLabel,
                              folderUnavailable: folderUnavailable, projectUnavailable: projectUnavailable,
-                             tagUnavailable: tagUnavailable, filter: filter, term: term,
+                             tagUnavailable: tagUnavailable, workScoped: workScoped,
+                             allowsInbox: allowsInbox && filter.folderID == nil, filter: filter, term: term,
                              foundProjects: scoped.matching(term), foundTags: tags.matching(term),
                              includeInbox: Policy.inbox.localizedCaseInsensitiveContains(term))
     }

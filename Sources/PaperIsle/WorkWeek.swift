@@ -45,7 +45,7 @@ struct WorkWeek: Sendable {
     }
 
     static func make(items: [PlanItem], catalog: OmniCatalog, filter: OmniTodayIndex.Filter,
-                     start: Date, now: Date) throws -> Self {
+                     start: Date, now: Date, workScope: PlanWorkScope = .init()) throws -> Self {
         try Task.checkCancellation()
         try WeekPolicy.validate(start)
         try PlanPolicy.validateDate(now)
@@ -53,7 +53,7 @@ struct WorkWeek: Sendable {
         guard let end = WeekPolicy.shift(start, by: WeekPolicy.next),
               let following = WeekPolicy.shift(end, by: WeekPolicy.next) else { throw WeekPolicy.invalidStart }
         try filter.validateSources()
-        let index = try OmniTodayIndex(catalog: catalog, items: items)
+        let index = try OmniTodayIndex(catalog: catalog, items: items, workScope: workScope)
         let cutoff = min(now, end)
         var completed = [PlanItem](), scheduled = [PlanItem]()
         var overdue = [PlanItem](), upcoming = [PlanItem]()

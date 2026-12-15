@@ -60,13 +60,22 @@ struct PlanCreationRequest: Identifiable, Sendable {
         }
         let selection = try filter.validatedSelection(preferences: preferences)
         let directory = enabled ? catalog : nil
-        let customer = try filter.customerResolution(in: directory)
+        let work = try preferences.workScope.resolve(catalog: directory)
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
+        let customer = try filter.customerResolution(in: directory, work: work)
         let projects = try directory?.projectFacets() ?? []
         let tags = directory?.tags ?? []
         _ = try OmniCatalog.tagPaths(tags)
         let choices = PlanWorkflow.facets(items, group: .project, catalogProjects: projects)
-        let allowed = try scope(group: preferences.group, selected: selection, customer: customer,
-                                available: Set(choices.map(\.id)))
+            .filter { work.allowsProject($0.id) }
+        let available = Set(choices.map(\.id))
+        var allowed = try scope(group: preferences.group, selected: selection, customer: customer,
+                                available: available)
+        if !work.allowsProject(nil) {
+            guard !available.isEmpty else { throw OmniWritePolicy.emptyScope }
+            if allowed == nil { allowed = available }
+        }
+        if let project = seed?.project, !work.allowsProject(project.id) { throw OmniWritePolicy.invalidChoice }
         let limited = allowed.map { ids in choices.filter { ids.contains($0.id) } } ?? choices
         // No automatic destination for a multi-selection, even if just one
         // candidate remains after intersecting the calendar and timeline.
@@ -108,7 +117,7 @@ struct PlanCreationRequest: Identifiable, Sendable {
             let target = OmniEditTarget.scheduled(project: item.project?.id, tag: tagIDs.first,
                 planned: try PlanCreationDraft.instant(day, clock: now), folderID: filter.customer?.folderID,
                 requireProject: allowed != nil, projectIDs: allowed)
-            var remote = try OmniEditDraft(target: target, catalog: directory, items: items, version: version)
+            var remote = try OmniEditDraft(target: target, catalog: directory, items: items, version: version, work: work)
             remote.values.title = item.title
             remote.values.tagIDs = tagIDs
             draft.omni = remote

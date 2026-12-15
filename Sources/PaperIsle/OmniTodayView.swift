@@ -7,8 +7,8 @@ enum OmniTodayUI {
     static let shortTitle = "今日任务", title = "OmniFocus 今日任务"
     static let icon = "calendar.day.timeline.left", add = "plus", newTask = "新建今日任务"
     static let newOther = "新建 OmniFocus 任务…", highlightDuration = Duration.seconds(3)
-    static let hint = "汇总项目和收件箱中的逾期、今日截止、今日计划和今日完成任务。同一任务只列一次。"
-    static let createHint = "预填今天的计划时间和已选项目、标签。未选项目时放入收件箱。"
+    static let hint = "汇总范围内的逾期、今日截止、今日计划和今日完成任务。同一任务只列一次。"
+    static let createHint = "预填今天的计划时间和已选项目、标签。在允许使用收件箱时，未选项目的任务放入收件箱。"
     static let footer = "包含收件箱 · 截止优先 · 按任务去重"
     static let group = "任务范围", allProjects = "全部项目", allTags = "全部标签"
     static let chooseProject = "folder", chooseTag = "tag", chevron = "chevron.down"
@@ -189,10 +189,10 @@ struct OmniTodayView: View {
     private func load(_ input: Request) async {
         issue = nil
         guard let catalog = store.catalog else { display = nil; return }
-        let items = store.items
+        let items = store.items, workScope = store.preferences.workScope
         let cached = display?.request.version == input.version ? display?.index : nil
         let job = Task.detached(priority: .userInitiated) {
-            let index = try cached ?? Index(catalog: catalog, items: items)
+            let index = try cached ?? Index(catalog: catalog, items: items, workScope: workScope)
             let now = Date.now
             return try (index, index.page(now: now, filter: input.filter), now)
         }
@@ -266,11 +266,13 @@ struct OmniTodayView: View {
             let page = display.page
             Group {
                 if page.folderUnavailable {
-                    BlankState(symbol: OmniSyncUI.warning, title: UI.missingFolder, detail: UI.folderHint)
+                    BlankState(symbol: OmniSyncUI.warning, title: UI.missingFolder,
+                               detail: page.selection.workScoped ? CustomerUI.outOfScope : UI.folderHint)
                 } else if page.unavailable {
                     VStack {
                         let outside = filter.folderID != nil && page.projectUnavailable
-                        BlankState(symbol: OmniSyncUI.warning, title: outside ? UI.outside : UI.removed, detail: UI.removedHint)
+                        BlankState(symbol: OmniSyncUI.warning, title: outside ? UI.outside : UI.removed,
+                                   detail: page.selection.workScoped ? CustomerUI.outOfScope : UI.removedHint)
                         Button(UI.reset, action: reset).help(resetHelp)
                     }
                 } else if scope.count(in: page) == .zero {
@@ -479,7 +481,7 @@ struct TodayChoice: View {
             if let page {
                 OmniFacetPopover(options: project ? page.projects : page.tags, selected: selected, single: true,
                                  limit: TaskFacetSelection.projectLimit, close: { presenting = false },
-                                 filters: .init(all: all, unassigned: project && filter.folderID != nil ? nil : special,
+                                 filters: .init(all: all, unassigned: project && !page.selection.allowsInbox ? nil : special,
                                                 onlyUnassigned: onlySpecial) {
                                      if project { filter.project = .inbox } else { filter.tag = .untagged }
                                  })

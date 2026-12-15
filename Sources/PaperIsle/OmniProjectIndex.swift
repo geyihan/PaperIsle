@@ -112,10 +112,13 @@ struct OmniProjectIndex: Sendable {
     private let allProjects: Span
     private let sources: CustomerSources
 
-    init(catalog: OmniCatalog, items: [PlanItem], sources: CustomerSources = .omni) throws {
+    init(catalog: OmniCatalog, items: [PlanItem], sources: CustomerSources = .omni,
+         workScope: PlanWorkScope = .init()) throws {
         try Task.checkCancellation()
         // Also bounds both graph depths, rejects cycles and cross-project edges.
         try catalog.validate(items: items)
+        let work = try workScope.resolve(catalog: catalog)
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
         self.sources = sources
         var offsets = [String: Int](), ids = Set<UUID>()
         var local = [String: [Int]]()
@@ -134,9 +137,12 @@ struct OmniProjectIndex: Sendable {
         }
         let schedules = try OmniPlanSchedules(validated: catalog, items: items)
         var children = [String: [Int]](), roots = [Key: [Int]]()
+        var remoteCount = Int.zero
         for id in catalog.taskIDs {
             try Task.checkCancellation()
             guard let offset = offsets[id] else { throw PlanArchivePolicy.invalidSync }
+            guard work.includes(items[offset]) else { continue }
+            remoteCount += 1
             if let parent = catalog.parents[id] {
                 children[parent, default: []].append(offset)
             } else {
@@ -145,8 +151,12 @@ struct OmniProjectIndex: Sendable {
             }
         }
 
-        let folders = Dictionary(grouping: catalog.folders, by: \.parentID)
-        let assignments = Dictionary(grouping: catalog.projects, by: \.folderID)
+        // Filter before building spans, so counts, progress, search and linked
+        // documents all receive the same project IDs, including empty projects.
+        let folderRows = work.active ? catalog.folders.filter { work.allowsFolder($0.id) } : catalog.folders
+        let projectRows = work.active ? catalog.projects.filter { work.allowsProject($0.id) } : catalog.projects
+        let folders = Dictionary(grouping: folderRows, by: \.parentID)
+        let assignments = Dictionary(grouping: projectRows, by: \.folderID)
         var nodes = [Node](), projects = [ProjectProgress](), tasks = [Row](), spans = [Key: Span]()
         let writable = catalog.supportsWriting
 
@@ -228,14 +238,16 @@ struct OmniProjectIndex: Sendable {
             }
         }
 
-        // Inbox is a separate root even when empty. Its rows must never enter
+        // When in scope, inbox is a separate root even when empty. It must never enter
         // the project rollup or acquire an artificial project/document ID.
-        try appendTasks(roots[.inbox] ?? [])
-        nodes.append(Node(id: .inbox, name: Labels.inbox, ancestors: [], hasChildren: false, count: visibleCount))
-        spans[.inbox] = Span(projects: projects.indices, tasks: tasks.indices)
+        if work.allowsProject(nil) {
+            try appendTasks(roots[.inbox] ?? [])
+            nodes.append(Node(id: .inbox, name: Labels.inbox, ancestors: [], hasChildren: false, count: visibleCount))
+            spans[.inbox] = Span(projects: projects.indices, tasks: tasks.indices)
+        }
         let firstProjectTask = tasks.count
         try visit(nil, path: [])
-        guard tasks.count == catalog.taskIDs.count + localCount else { throw PlanArchivePolicy.invalidSync }
+        guard tasks.count == remoteCount + localCount else { throw PlanArchivePolicy.invalidSync }
         self.allProjects = Span(projects: projects.indices, tasks: firstProjectTask..<tasks.count)
         self.nodes = nodes
         self.projects = projects

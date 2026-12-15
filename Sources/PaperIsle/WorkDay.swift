@@ -27,12 +27,12 @@ struct WorkDay: Sendable {
     }
 
     static func make(items: [PlanItem], catalog: OmniCatalog, filter: OmniTodayIndex.Filter,
-                     date: Date, now: Date = .now) throws -> Self {
+                     date: Date, now: Date = .now, workScope: PlanWorkScope = .init()) throws -> Self {
         try Task.checkCancellation()
         try filter.validateSources()
         let start = try selectedDay(date, now: now)
         let next = try nextWorkday(after: start)
-        let index = try OmniTodayIndex(catalog: catalog, items: items)
+        let index = try OmniTodayIndex(catalog: catalog, items: items, workScope: workScope)
         let day = try Self(index: index, filter: filter, start: start, next: next, now: now)
         Desktop.log.debug("Daily report prepared, sources \(filter.sources.rawValue, privacy: .public), completed \(day.completed.count, privacy: .public), pending \(day.pending.count, privacy: .public), overdue \(day.overdue.count, privacy: .public), upcoming \(day.upcoming.count, privacy: .public)")
         return day
@@ -120,6 +120,7 @@ struct WorkDay: Sendable {
         // The external scope exposes only names and the presence of a query.
         guard !page.unavailable else { throw Rules.unavailable }
         var parts = [String]()
+        if page.workScoped { parts.append(PlanReport.Format.workScope) }
         if let folder = page.folderLabel {
             parts.append(filter.sources.label)
             parts.append(Rules.folder + PlanReport.Format.space + folder)

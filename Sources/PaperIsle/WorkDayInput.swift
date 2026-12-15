@@ -7,6 +7,7 @@ struct WorkDayInput: Sendable {
     static let unavailable = Problem("请先在计划中心完整读取 OmniFocus，再生成工作日报。")
     private let items: [PlanItem]
     private let catalog: OmniCatalog
+    private let workScope: PlanWorkScope
     private let shelves: [Shelf]
     let filter: OmniTodayIndex.Filter
     let version: UUID
@@ -22,6 +23,7 @@ struct WorkDayInput: Sendable {
         try store.checkRevision(store.generation)
         self.items = store.items
         self.catalog = catalog
+        self.workScope = store.preferences.workScope
         self.shelves = shelves
         self.filter = filter
         self.version = store.generation
@@ -31,7 +33,8 @@ struct WorkDayInput: Sendable {
 
     func load(date: Date) throws -> WorkDayPage {
         guard zone == TimeZone.current else { throw PlanReport.Format.stale }
-        let day = try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date, now: opened)
+        let day = try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date, now: opened,
+                                   workScope: workScope)
         return try WorkDayPage(day: day, shelves: shelves, version: version)
     }
 

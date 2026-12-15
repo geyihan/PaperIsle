@@ -77,10 +77,12 @@ struct PlanFilter: Hashable, Sendable {
         return preferences.group == .tag ? selected.subtracting(preferences.hidden) : selected
     }
 
-    func customerResolution(in catalog: OmniCatalog?) throws -> OmniFolderIndex.Resolution? {
+    func customerResolution(in catalog: OmniCatalog?,
+                            work: PlanWorkScope.Resolution? = nil) throws -> OmniFolderIndex.Resolution? {
+        if work?.unavailable == true { throw PlanWorkScope.unavailable }
         guard let customer else { return nil }
         guard source == nil || source == customer.sources.planOrigin, let catalog,
-              let scope = try OmniFolderIndex(catalog: catalog).resolve(customer) else {
+              let scope = try OmniFolderIndex(catalog: catalog, work: work).resolve(customer) else {
             PlanArchivePolicy.log.error("Plan customer scope unavailable")
             throw OmniFolderIndex.unavailable
         }
@@ -194,6 +196,33 @@ struct PlanTagTree: Sendable {
     let parent: [String: String]
     static let treePrefix = "tree_"
 
+    /// A tag has no folder membership of its own. Only in-scope tasks
+    /// can supply a tag when a work or customer restriction is active.
+    static func directory(for items: [PlanItem], catalog: OmniCatalog?,
+                          customer: OmniFolderIndex.Resolution?, work: PlanWorkScope.Resolution) throws -> [PlanFacet] {
+        if let customer { return try customer.currentTags(in: catalog, for: items) }
+        let tags = catalog?.tags ?? []
+        _ = try OmniCatalog.tagPaths(tags)
+        guard work.active, !tags.isEmpty else { return tags }
+        var present = Set<String>()
+        for item in items {
+            try Task.checkCancellation()
+            present.formUnion(item.tags.lazy.map(\.id))
+        }
+        return tags.filter { present.contains($0.id) }
+    }
+
+    /// Use the same grouping for post-save reveal and collapsed Gantt tags.
+    static func scoped(_ items: [PlanItem], catalog: OmniCatalog?, customer: OmniFolderIndex.Resolution?,
+                       work: PlanWorkScope.Resolution) throws -> Self {
+        let visible = try items.filter { item in
+            try Task.checkCancellation()
+            return !item.missing && work.includes(item) && (customer?.includes(item) ?? true)
+        }
+        let tags = try directory(for: visible, catalog: catalog, customer: customer, work: work)
+        return Self(visible, catalogTags: tags)
+    }
+
     init(_ items: [PlanItem], catalogTags: [PlanFacet] = []) {
         tags = PlanWorkflow.facets(items, group: .tag, catalogTags: catalogTags)
         let roots = Dictionary(grouping: tags, by: { $0.path.first ?? $0.name })
@@ -226,6 +255,8 @@ struct PlanProjection: Sendable {
     let rows: [PlanItem]
     let customer: OmniCustomerScope?
     let customerLabel: String?
+    let workScope: PlanWorkScope.Resolution
+    let workNeedsCatalog: Bool
 
     /// The Gantt chart and the calendar's post-save reveal must respect the
     /// same collapsed tag branches and unassigned buckets.
@@ -260,35 +291,26 @@ struct PlanProjection: Sendable {
         let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
             filter.scope != .month &&
             (filter.source == nil || filter.source == .omniFocus)
-        let items: [PlanItem], catalogTags: [PlanFacet], customerLabel: String?
-        if let scope = try filter.customerResolution(in: catalog), let catalog {
-            // OmniTaskTree validates the full snapshot below. Flat calendars
-            // must also reject stale membership, even for out-of-scope tasks.
-            if !useHierarchy { try catalog.validate(items: snapshot) }
-            var seen = Set<UUID>()
-            items = try snapshot.filter { item in
-                try Task.checkCancellation()
+        let work = try preferences.workScope.resolve(catalog: catalog)
+        let customer = try filter.customerResolution(in: catalog, work: work)
+        // Validate the entire directory before reducing it. The hierarchy
+        // below still needs every row to verify parent links and schedules.
+        let restricted = work.active || customer != nil
+        if restricted && !useHierarchy { try catalog?.validate(items: snapshot) }
+        var seen = Set<UUID>()
+        let items = try snapshot.filter { item in
+            try Task.checkCancellation()
+            if restricted {
                 guard seen.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
-                if scope.sources == .all && item.origin != .omniFocus { try item.validate() }
-                return scope.includes(item)
+                if work.active || (customer?.sources == .all && item.origin != .omniFocus) { try item.validate() }
             }
-            // The global tag directory has no folder membership. Only rows
-            // in this scope can supply tag shortcuts, including zero-count days.
-            catalogTags = try scope.currentTags(in: catalog, for: items)
-            customerLabel = scope.label
-            PlanArchivePolicy.log.debug("Calendar customer scope resolved, tasks=\(items.count), projects=\(scope.projectIDs.count)")
-        } else {
-            // Keep the complete snapshot for hierarchy validation. Recovery
-            // copies must not supply calendar rows, labels or filter counts.
-            items = try snapshot.filter { item in
-                try Task.checkCancellation()
-                return !item.missing
-            }
-            customerLabel = nil
-            catalogTags = catalog?.tags ?? []
-            // Reject inconsistent paths before an ID merge can conceal duplicates.
-            _ = try OmniCatalog.tagPaths(catalogTags)
+            return !item.missing && work.includes(item) && (customer?.includes(item) ?? true)
         }
+        let catalogTags = try PlanTagTree.directory(for: items, catalog: catalog, customer: customer, work: work)
+        if let customer {
+            PlanArchivePolicy.log.debug("Calendar customer scope resolved, tasks=\(items.count), projects=\(customer.projectIDs.count)")
+        }
+        if work.active { PlanArchivePolicy.log.debug("Calendar work scope resolved, tasks=\(items.count)") }
         let tree = PlanTagTree(items, catalogTags: catalogTags)
         try Task.checkCancellation()
         let cal = PlanPolicy.calendar
@@ -437,7 +459,8 @@ struct PlanProjection: Sendable {
                     projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
                     hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all,
-                    customer: filter.customer, customerLabel: customerLabel)
+                    customer: filter.customer, customerLabel: customer?.label, workScope: work,
+                    workNeedsCatalog: preferences.workScope.requiresCatalog)
     }
 
     private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {

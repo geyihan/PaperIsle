@@ -158,6 +158,8 @@ struct PlanCreationView: View {
 
     private func prepareLocal(_ item: PlanItem) throws -> PlanItem {
         try preflight()
+        let work = try model.plans.preferences.workScope.resolve(catalog: model.omniEnabled ? model.plans.catalog : nil)
+        guard work.includes(item) else { throw PlanWorkScope.outside }
         var next = item
         next.key = document?.id
         next.libraryName = document?.libraryName

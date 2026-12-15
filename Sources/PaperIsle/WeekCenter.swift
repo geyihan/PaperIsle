@@ -59,7 +59,7 @@ struct WeekCenter: View {
         static let reload = "重新载入本机计划，保留无冲突的草稿"
         static let reloadError = "未能重新载入本机计划"
         static let loaded = "已重新载入"
-        static let scope = "整周 · 全部来源 · 不受日历筛选影响"
+        static let scope = "整周 · 全部来源 · 不受工作范围和日历筛选影响"
         static let followArchive = "快照中的任务 · 按当前状态跟进"
         static let followLive = "所选周排期 · 按当前状态跟进"
         static let range = " – "

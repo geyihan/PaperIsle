@@ -11,7 +11,9 @@ extension PlanFilter {
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try item.validate()
         let selection = try validatedSelection(preferences: preferences)
-        let customer = try customerResolution(in: catalog)
+        let work = try preferences.workScope.resolve(catalog: catalog)
+        guard !work.unavailable else { return false }
+        let customer = try customerResolution(in: catalog, work: work)
         var match: PlanItem?
         for saved in items where saved.id == item.id {
             guard match == nil else { throw PlanArchivePolicy.invalidSync }
@@ -21,7 +23,7 @@ extension PlanFilter {
             throw PlanArchivePolicy.stale
         }
         try saved.validate()
-        guard !saved.missing, source == nil || source == saved.origin,
+        guard work.includes(saved), !saved.missing, source == nil || source == saved.origin,
               saved.status.countsAsWork || showCancelled,
               customer?.includes(saved) ?? true else { return false }
 
@@ -29,9 +31,7 @@ extension PlanFilter {
         // Resolve the tree only when a collapsed tag can affect membership.
         var parents = [String: String]()
         if preferences.group == .tag && !selection.isEmpty && !preferences.collapsed.isEmpty {
-            let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
-            let tags = try customer?.currentTags(in: catalog, for: scoped) ?? catalog?.tags ?? []
-            parents = PlanTagTree(scoped, catalogTags: tags).parent
+            parents = try PlanTagTree.scoped(items, catalog: catalog, customer: customer, work: work).parent
         }
         func matchesGroup(_ task: PlanItem) -> Bool {
             PlanProjection.matchesGroup(task, preferences: preferences, selected: selection, tagParents: parents)

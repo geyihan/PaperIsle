@@ -53,7 +53,7 @@ struct OmniProjectsView: View {
         static let inboxHint = "尚未分配项目的 OmniFocus 任务。"
         static let noProjectHint = "未分配项目的任务请在收件箱查看。"
         static let create = "新建任务…", createIcon = "plus"
-        static let createHint = "默认放入收件箱，也可以选择其他项目。"
+        static let createHint = "可选择范围内的项目。允许使用收件箱时，未选项目的任务放入收件箱。"
         static let createProjectHint = "默认放入当前项目。"
         static let actions = "任务操作", menu = "ellipsis.circle"
         static let local = "本地详情…", sync = "编辑并同步…", child = "新建子任务…"
@@ -70,7 +70,7 @@ struct OmniProjectsView: View {
         static let progressSize = CGSize(width: 398, height: 304)
         static let pendingHelp = "包含已逾期、今日截止和今日计划。同一任务只计一次。"
         static let overdueHelp = "已超过截止时间且尚未完成的任务，包含在今日待办中。"
-        static let noProjects = "此文件夹下还没有项目。"
+        static let noProjects = "当前范围内，此文件夹下没有可用项目。"
         static let folderCalendar = "日历", folderToday = "今日任务", folderReport = "工作日报"
         static let open = "打开"
         static let calendarIcon = "calendar", todayIcon = "checklist", reportIcon = "doc.text"
@@ -177,7 +177,10 @@ struct OmniProjectsView: View {
                 .onAppear {
                     guard !initialized else { return }
                     if let initialFolderID { select(.folder(initialFolderID)) }
-                    else { select(catalog.projects.isEmpty ? .inbox : nil) }
+                    else {
+                        let showInbox = catalog.projects.isEmpty && store.preferences.workScope.includedFolders.isEmpty
+                        select(showInbox ? .inbox : nil)
+                    }
                 }
             } else {
                 VStack(spacing: UI.inset) {
@@ -239,7 +242,7 @@ struct OmniProjectsView: View {
                             detail(listing, page: page, proxy: proxy).disabled(input != rendered)
                         } else {
                             VStack(spacing: UI.inset) {
-                                Text(UI.removed).font(.headline)
+                                Text(store.preferences.workScope.active ? CustomerUI.outOfScope : UI.removed).font(.headline)
                                 Text(UI.chooseAgain).foregroundStyle(Ink.secondary)
                                 Button(UI.reset) { select(nil); scope = .all; documents = false; query = "" }
                             }
@@ -700,10 +703,10 @@ struct OmniProjectsView: View {
     private func load(_ request: Request, catalog: OmniCatalog) async {
         let cached = rendered?.version == request.version && rendered?.zone == request.zone &&
             rendered?.sources == request.sources ? listing?.index : nil
-        let items = store.items
+        let items = store.items, workScope = store.preferences.workScope
         let job = Task.detached(priority: .userInitiated) {
             if !request.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
-            let index = try cached ?? Index(catalog: catalog, items: items, sources: request.sources)
+            let index = try cached ?? Index(catalog: catalog, items: items, sources: request.sources, workScope: workScope)
             let visible = try index.visibleNodes(collapsed: request.folded, query: request.query,
                                                  sourceFolderID: request.sourceFolderID)
             let current = request.selected.flatMap { id in index.nodes.first { $0.id == id } }

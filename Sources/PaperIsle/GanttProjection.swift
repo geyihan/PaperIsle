@@ -6,6 +6,7 @@ import OSLog
 /// ancestor context are display-only, never additional assignments.
 struct GanttProjection: Sendable {
     let projects: [Project]
+    let workScope: PlanWorkScope.Resolution
 
     private enum Policy {
         static let inbox = "收件箱"
@@ -165,7 +166,8 @@ struct GanttProjection: Sendable {
               let upper = PlanPolicy.calendar.date(byAdding: .year, value: Policy.followingYear, to: PlanPolicy.latest),
               interval.end <= upper else { throw PlanPolicy.invalid }
         let selected = try filter.validatedSelection(preferences: preferences)
-        let customer = try filter.customerResolution(in: catalog)
+        let work = try preferences.workScope.resolve(catalog: catalog)
+        let customer = try filter.customerResolution(in: catalog, work: work)
         var identities = Set<UUID>(), remote = [String: Int]()
         for (offset, item) in items.enumerated() {
             try Task.checkCancellation()
@@ -180,16 +182,17 @@ struct GanttProjection: Sendable {
         let directory = try projectDirectory(items, catalog: catalog)
         var tagParents = [String: String]()
         if preferences.group == .tag && !selected.isEmpty && !preferences.collapsed.isEmpty {
-            let scoped = customer.map { scope in items.filter(scope.includes) } ?? items
-            let tags = try customer?.currentTags(in: catalog, for: scoped) ?? catalog?.tags ?? []
-            tagParents = PlanTagTree(scoped, catalogTags: tags).parent
+            tagParents = try PlanTagTree.scoped(items, catalog: catalog, customer: customer, work: work).parent
         }
         let context = Context(tree: tree, moves: GanttMove.Access(catalog: catalog, items: items),
                               filter: filter, preferences: preferences, selected: selected,
                               customer: customer, tagParents: tagParents, interval: interval, now: now)
         var groups = [String: Project]()
         func appendRoot(_ item: PlanItem) throws {
-            guard !item.missing, item.status.countsAsWork, tree.parent(of: item) == nil else { return }
+            // The validated hierarchy requires every descendant to have
+            // its root's project. Drop the branch before progress or titles.
+            guard !item.missing, item.status.countsAsWork, work.includes(item),
+                  tree.parent(of: item) == nil else { return }
             let external = item.origin == .omniFocus
             let key = projectKey(for: item)
             let project = directory[key] ?? item.project
@@ -233,7 +236,7 @@ struct GanttProjection: Sendable {
             return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
         }
         PlanArchivePolicy.log.debug("Timeline resolved, projects=\(projects.count), items=\(items.count)")
-        return Self(projects: projects)
+        return Self(projects: projects, workScope: work)
     }
 }
 

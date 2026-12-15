@@ -13,6 +13,9 @@ enum GanttVisibilityUI {
     static let reset = "重置甘特图显示设置", failed = "无法更改项目显示"
     static let range = "项目范围", period = "本期项目", manualSearch = "搜索名称、路径或 ID"
     static let manualScope = "列出所有时段和文件夹的手动隐藏记录。恢复后仍遵循时段、筛选和自动隐藏规则。"
+    static let workScope = "仅列出工作范围内的项目。恢复全部会保留范围外的手动隐藏，自动隐藏开关仍全局生效。"
+    static let scopedRestore = "清除工作范围内的手动隐藏记录，并关闭自动隐藏已完成项目"
+    static let scopedRestoreManual = "清除工作范围内的手动隐藏记录，保留自动隐藏设置"
     static let noHidden = "没有手动隐藏的项目", noResults = "请检查项目名称、路径或 ID。"
     static let emptyHelp = "可在「本期项目」中勾选隐藏。仅由完成状态自动隐藏的项目不会列在这里。"
     static let restoreOne = "恢复", keep = "撤回", pending = "待恢复", restoreSearch = "恢复搜索结果"
@@ -61,6 +64,8 @@ struct GanttVisibilitySheet: View {
     private let projects: [Project]
     private let items: [PlanItem]
     private let catalog: OmniCatalog?
+    private let scoped: Bool
+    private let reserved: Int
     private let current: Bool
     private let save: (GanttVisibility) throws -> Void
     @Environment(\.dismiss) private var dismiss
@@ -75,11 +80,14 @@ struct GanttVisibilitySheet: View {
     @UIState private var indexIssue: String?
 
     init(projects: [GanttProjection.Project], items: [PlanItem], catalog: OmniCatalog?,
+         scoped: Bool, reserved: Int,
          initial: GanttVisibility, current: Bool,
          save: @escaping (GanttVisibility) throws -> Void) {
         self.projects = projects.filter { GanttVisibility.canHide($0.id) }
         self.items = items
         self.catalog = catalog
+        self.scoped = scoped
+        self.reserved = reserved
         self.current = current
         self.save = save
         _draft = UIState(initialValue: initial)
@@ -101,7 +109,8 @@ struct GanttVisibilitySheet: View {
                     Toggle(UI.completed, isOn: $draft.hideCompleted).toggleStyle(.checkbox)
                         .help(UI.completedHelp).disabled(!current)
                 }
-                Text(manual ? UI.manualScope : UI.scope).font(.callout).foregroundStyle(Ink.secondary)
+                Text(scoped ? UI.workScope : (manual ? UI.manualScope : UI.scope))
+                    .font(.callout).foregroundStyle(Ink.secondary)
                 HStack(spacing: MistLayout.interval) {
                     Picker(UI.range, selection: Binding(get: { tab }, set: select)) {
                         Text(UI.period).tag(Tab.period)
@@ -142,11 +151,11 @@ struct GanttVisibilitySheet: View {
             if tab == .manual {
                 Button(UI.restoreManual) { restore(listed) }
                     .disabled(draft.hidden.isEmpty || !current || index == nil || !valid)
-                    .help(UI.restoreManualHelp)
+                    .help(scoped ? UI.scopedRestoreManual : UI.restoreManualHelp)
             } else {
                 Button(UI.restore) { draft = GanttVisibility(); listed = []; issue = nil }
                     .disabled(draft == GanttVisibility() || !current)
-                    .help(UI.restoreHelp)
+                    .help(scoped ? UI.scopedRestore : UI.restoreHelp)
             }
             if let problem = current ? issue : GanttVisibility.stale.message {
                 Text(verbatim: problem).foregroundStyle(.red).font(.callout)
@@ -269,7 +278,7 @@ struct GanttVisibilitySheet: View {
     private func hide(_ matches: [Project]) {
         guard current, !matches.isEmpty else { return }
         let next = draft.hidden.union(matches.map(\.id))
-        guard next.count <= PlanPolicy.maxPreferences else { issue = GanttVisibility.full.message; return }
+        guard next.count + reserved <= PlanPolicy.maxPreferences else { issue = GanttVisibility.full.message; return }
         if next != draft.hidden {
             draft.hidden = next
             listed = next

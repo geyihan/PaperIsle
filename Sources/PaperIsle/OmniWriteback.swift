@@ -101,14 +101,21 @@ struct OmniEditDraft {
     private let parentIDs: Set<String>
     private let schedules: OmniPlanSchedules
 
-    init(target: OmniEditTarget, catalog: OmniCatalog?, items: [PlanItem], version: UUID) throws {
+    init(target: OmniEditTarget, catalog: OmniCatalog?, items: [PlanItem], version: UUID,
+         work: PlanWorkScope.Resolution? = nil) throws {
         guard let catalog, catalog.supportsWriting, let tags = catalog.tags else { throw Rule.refresh }
         try catalog.validate(items: items)
         self.schedules = try OmniPlanSchedules(validated: catalog, items: items, remoteOnly: true)
         self.catalog = catalog
         self.version = version
         self.tags = tags
-        let choices = try target.projectChoices(catalog)
+        var choices = try target.projectChoices(catalog)
+        if let work, work.active {
+            guard !work.unavailable else { throw PlanWorkScope.unavailable }
+            choices.projects.removeAll { !work.allowsProject($0.id) }
+            choices.required = choices.required || !work.allowsProject(nil)
+            guard !choices.required || !choices.projects.isEmpty else { throw Rule.emptyScope }
+        }
         self.projects = choices.projects
         self.requiresProject = choices.required
         // An ID may share its full path with a project outside this sheet.

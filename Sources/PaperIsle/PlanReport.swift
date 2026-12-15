@@ -16,6 +16,7 @@ struct PlanReport: Sendable {
         // Folder, project and tag paths, plus disambiguation and headings.
         static let maxCustomer = OmniFolderIndex.labelLimit
         static let customer = "客户范围"
+        static let workScope = "已应用工作范围"
         static let temporary = "临时工作"
         static let separator = " · ", union = "、", newline = "\n", paragraph = "\n\n"
         static let scope = "全部来源", all = "全部", heading = "# ", subheading = "### ", space = " "
@@ -126,6 +127,7 @@ struct PlanReport: Sendable {
         mutating func header(page: PlanProjection, filter: PlanFilter, group: PlanGroup) throws {
             let source = page.customer?.sources.label ?? filter.source?.label ?? Format.scope
             try append(source + Format.separator)
+            if page.workScope.active { try append(Format.workScope + Format.separator) }
             if let label = page.customerLabel {
                 try PlanPolicy.check(label, Format.customer, limit: Format.maxCustomer)
                 try append(Format.customer + Format.space + ClippingMarkdown.literal(label) + Format.separator)
@@ -196,7 +198,7 @@ struct PlanReport: Sendable {
                         throw Format.stale
                     }
                 }
-                guard !item.missing, item.status.countsAsWork || filter.includesCancelled,
+                guard !item.missing, page.workScope.includes(item), item.status.countsAsWork || filter.includesCancelled,
                       ids.insert(item.id).inserted, filter.source == nil || filter.source == item.origin else {
                     throw Format.stale
                 }

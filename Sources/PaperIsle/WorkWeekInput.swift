@@ -8,6 +8,7 @@ struct WorkWeekInput: Sendable {
     static let invalidWeek = Problem("请选择本周或之前的有效周次。")
     private let items: [PlanItem]
     private let catalog: OmniCatalog
+    private let workScope: PlanWorkScope
     private let zone = TimeZone.current
     let version: UUID
     let synced: Date
@@ -23,6 +24,7 @@ struct WorkWeekInput: Sendable {
         try store.checkRevision(store.generation)
         self.items = store.items
         self.catalog = catalog
+        self.workScope = store.preferences.workScope
         self.version = store.generation
         self.synced = synced
         self.opened = now
@@ -53,14 +55,15 @@ struct WorkWeekInput: Sendable {
         try Self.validate(filter)
         try WeekPolicy.validate(start)
         guard zone == TimeZone.current, start <= self.start else { throw Self.invalidWeek }
-        return try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: start, now: opened)
+        return try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: start, now: opened,
+                                 workScope: workScope)
     }
 
     /// Keep the full directory out of the writing material and exported files.
     func choices() throws -> (OmniFolderIndex, OmniTodayIndex) {
         try Task.checkCancellation()
         guard zone == TimeZone.current else { throw PlanReport.Format.stale }
-        let index = try OmniTodayIndex(catalog: catalog, items: items)
+        let index = try OmniTodayIndex(catalog: catalog, items: items, workScope: workScope)
         return (index.folders, index)
     }
 
