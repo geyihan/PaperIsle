@@ -102,19 +102,49 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         return Int(info.st_size)
     }
 
-    /// Pin the same private regular file as read(). A replacement unlinks
-    /// that inode, so the caller must reopen the monitor after notification.
-    func observeChanges(_ notify: @escaping @Sendable () -> Void) throws -> DispatchSourceFileSystemObject {
-        let fd = openat(directory, Settings.file, Mode.readOnly)
-        guard fd >= .zero else { throw Settings.unavailable }
-        do { _ = try checkedSize(fd) }
-        catch { close(fd); throw error }
+    /// Pin the same private regular file as read(). Before the first save,
+    /// watch the already validated directory for creation without writing it.
+    /// The source owns its descriptor even after this archive is released.
+    func observeChanges(allowMissing: Bool = false, _ notify: @escaping @Sendable () -> Void) throws
+        -> DispatchSourceFileSystemObject {
+        let opened = openat(directory, Settings.file, Mode.readOnly)
+        let fd: Int32
+        if opened < .zero {
+            guard errno == ENOENT, allowMissing else { throw Settings.unavailable }
+            fd = fcntl(directory, F_DUPFD_CLOEXEC, Int32.zero)
+            guard fd >= .zero else { throw Settings.unavailable }
+        } else {
+            do { _ = try checkedSize(opened) }
+            catch { close(opened); throw error }
+            fd = opened
+        }
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: Mode.reportChanges,
                                                                queue: .main)
         source.setCancelHandler { close(fd) }
         source.setEventHandler(handler: notify)
         source.activate()
+        guard owns(directory, in: AT_FDCWD, name: path) else {
+            source.cancel()
+            throw Settings.stale
+        }
         return source
+    }
+
+    /// Arm first, then check the snapshot. A replacement unlinks the watched
+    /// inode, so repeat both steps after every signal. For an absent baseline,
+    /// unrelated writes in the directory must not invalidate the snapshot.
+    @MainActor
+    static func monitor(home: URL, allowMissing: Bool, check: @MainActor () throws -> Void) async throws {
+        guard !Task.isCancelled else { return }
+        let archive = try Self(home: home)
+        while !Task.isCancelled {
+            let (events, signal) = AsyncStream<Void>.makeStream()
+            let monitor = try archive.observeChanges(allowMissing: allowMissing) { signal.finish() }
+            defer { monitor.cancel() }
+            try check()
+            var iterator = events.makeAsyncIterator()
+            _ = await iterator.next()
+        }
     }
 
     private func owns(_ fd: Int32, in parent: Int32, name: String) -> Bool {

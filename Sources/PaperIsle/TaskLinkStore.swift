@@ -140,6 +140,16 @@ final class TaskLinkStore: ObservableObject {
         guard try File(home: home).read() == baseline else { throw Settings.stale }
     }
 
+    /// Local saves advance the in-memory baseline too. Keep the original
+    /// revision so a write from this same store cannot validate its old view.
+    func monitorRevision() async throws {
+        let original = baseline
+        try await File.monitor(home: home, allowMissing: original == nil) {
+            guard baseline == original else { throw Settings.stale }
+            try checkRevision()
+        }
+    }
+
     func reserve(id: UUID, key: EntryKey, anchor: Clipping?, title: String) throws {
         let link = TaskLink(id: id, key: key, anchor: anchor, title: title, created: Date())
         try insert(link, operation: .reserve)

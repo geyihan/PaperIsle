@@ -141,6 +141,7 @@ private enum PlanDialog: Identifiable {
     case customer
     case workScope(PlanWorkScope.Input, readOnly: Bool = false)
     case report(PlanProjection, PlanRequest, PlanGroup)
+    case workload(WorkloadInput)
     case workDay(WorkDayInput)
     case workWeek(WorkWeekInput)
     case week(Date)
@@ -157,6 +158,7 @@ private enum PlanDialog: Identifiable {
         case .customer: CustomerUI.title
         case .workScope(let input, _): input.id.uuidString
         case .report: "plan-report"
+        case .workload(let input): input.id.uuidString
         case .workDay: WorkDayUI.dialog
         case .workWeek: WorkWeekUI.dialog
         case .week: "week-center"
@@ -351,6 +353,7 @@ struct PlanCenter: View {
             }
         }
         .onChange(of: model.omniEnabled) { _, enabled in
+            if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
                 if !viewingGantt { section = .calendar }
@@ -502,6 +505,8 @@ struct PlanCenter: View {
                 setCustomer(scope)
                 dialog = nil
             }
+        case .workload(let input):
+            WorkloadSheet(store: store, input: input, size: size, edit: edit)
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
         case .syncDetails:
@@ -550,6 +555,7 @@ struct PlanCenter: View {
             Text(sectionTitle)
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
+            if viewingProjects, projectEntry != nil { workloadButton }
             workButton
             if viewingToday || viewingGantt { folderButton }
             if viewingGantt && filter.customer == nil { sourceMenu }
@@ -909,6 +915,35 @@ struct PlanCenter: View {
         return Layout.revealCancelled(result.hiddenCancelled)
     }
 
+    private var workloadButton: some View {
+        Button(action: showWorkload) {
+            if viewingCalendar && compact && model.omniEnabled {
+                Image(systemName: WorkloadUI.symbol)
+            } else {
+                Label(WorkloadUI.entry, systemImage: WorkloadUI.symbol)
+            }
+        }
+        .fixedSize().accessibilityLabel(WorkloadUI.entry)
+        .help(viewingProjects ? WorkloadUI.customerHelp : WorkloadUI.entryHelp)
+        .disabled(importing || writes.busy || store.issue != nil)
+    }
+
+    private func showWorkload() {
+        perform {
+            guard !importing, !writes.busy, dialog == nil else { throw OmniWritePolicy.busy }
+            let selection: PlanFilter
+            if viewingProjects {
+                guard let projectEntry else { throw OmniFolderIndex.unavailable }
+                let customer = OmniCustomerScope(folderID: projectEntry, sources: projectSources)
+                selection = PlanFilter(customer: customer)
+            } else {
+                guard viewingCalendar else { throw PlanArchivePolicy.stale }
+                selection = filter
+            }
+            dialog = .workload(try WorkloadInput(store: store, filter: selection, omniEnabled: model.omniEnabled))
+        }
+    }
+
     private var reportButton: some View {
         Button {
             guard let snapshot = reportPage else { return }
@@ -978,13 +1013,17 @@ struct PlanCenter: View {
             } else if let action = cancellationAction {
                 Button(action) { cancellationVisibility.wrappedValue.toggle() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).help(Layout.cancellationHelp)
-                if !compact { Text(Layout.compactHint) }
+                if !compact && !model.omniEnabled { Text(Layout.compactHint) }
             } else if filter.scope == .unscheduled {
                 Text("没有计划日的任务 · 点标题排期，截止日期单独保留")
             } else if store.items.allSatisfy(\.missing) {
                 Text(Layout.empty)
             } else {
-                Text(compact && model.omniEnabled ? Layout.compactHint : Layout.calendarHint)
+                ViewThatFits(in: .horizontal) {
+                    Text(Layout.calendarHint).fixedSize()
+                    Text(Layout.compactHint).fixedSize()
+                    Image(systemName: WorkloadUI.details).help(Layout.calendarHint).accessibilityLabel(Layout.calendarHint)
+                }
             }
             Spacer(minLength: .zero)
             if workUndo?.version == store.generation {
@@ -1000,7 +1039,7 @@ struct PlanCenter: View {
             if viewingToday { workReportButtons }
             if model.omniEnabled {
                 Button { dialog = .syncDetails } label: {
-                    if let date = store.lastSync, !compact, !importing {
+                    if let date = store.lastSync, !compact, !importing, !viewingCalendar || size.width > Layout.base.width {
                         Label(OmniSyncUI.shortTitle + OmniSyncUI.separator + date.formatted(TaskPanelLayout.date),
                               systemImage: OmniSyncUI.symbol)
                     } else {
@@ -1012,6 +1051,7 @@ struct PlanCenter: View {
                 .help(OmniSyncUI.entryHint)
             }
             if viewingCalendar {
+                workloadButton
                 if filter.customer == nil {
                     Button {
                         clearFeedback()
@@ -1031,6 +1071,10 @@ struct PlanCenter: View {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                if viewingCalendar || (viewingProjects && projectEntry != nil) {
+                    Button(WorkloadUI.entry, action: showWorkload)
+                        .disabled(importing || writes.busy || store.issue != nil)
+                }
                 Button(Layout.Work.title, action: manageWork)
                     .disabled(writes.busy || store.issue != nil)
                 if workUndo?.version == store.generation {
