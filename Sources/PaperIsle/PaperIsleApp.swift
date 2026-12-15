@@ -327,6 +327,7 @@ struct RootView: View {
             Button("知道了", role: .cancel) {}
         } message: { Text(model.errorMessage ?? "") }
         .environment(\.paperStyle, model.appearance.style)
+        .environment(\.appleWritingEnabled, model.appleWritingEnabled)
     }
 
     @ViewBuilder private func sheet(_ panel: Panel) -> some View {

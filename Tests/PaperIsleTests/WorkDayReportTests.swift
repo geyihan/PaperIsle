@@ -22,6 +22,11 @@ struct WorkDayReportTests {
         static let document = "阅读笔记", secret = "不应出现"
         static let badMarkup = "![图](https://example.org)"
         static let long = String(repeating: "字", count: WorkDayReport.summaryLimit + 1)
+        static let writing = "手稿已校对，插图已补充。"
+        static let blank = " \n", invalid = "未接受\u{0}"
+        static let time = "17:05", temporary = "临时"
+        static let fullTitle = String(repeating: "题", count: PlanPolicy.maxTitle)
+        static let overflowCount = AppleWritingPolicy.maxInput / PlanPolicy.maxTitle + 1
     }
 
     private typealias S = Sample
@@ -49,6 +54,82 @@ struct WorkDayReportTests {
         let catalog = OmniCatalog(folders: [S.folder], projects: projects, taskIDs: items.compactMap(\.remoteID),
                                   parents: [:], tags: [S.tag], plannedDates: [:], displayOnly: [])
         return try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date(), now: date(hour: S.end))
+    }
+
+    @Test("写作工具只接收选中的总结或已完成明细，混合来源必须先核对当前预览")
+    func writingUsesOnlyApprovedFields() throws {
+        let key = EntryKey(library: UUID(), document: UUID())
+        let local = PlanItem(title: S.second, status: .done, completed: try date(), extra: true,
+                             key: key, project: S.project, note: S.note)
+        let rows = try [local, completed(), upcoming(), completed(S.excluded, project: nil)]
+        let day = try workDay(rows, filter: .init(folderID: S.folder.id, sources: .all))
+        let page = try WorkDayPage(day: day, shelves: [], version: UUID())
+        let options = WorkDayOptions(includeLinks: true, includeNotes: true, includePending: true,
+                                     includeUpcoming: true, upcomingNote: S.manual)
+        let draft = WorkDayDraft(date: day.date, options: options, summary: S.summary)
+        let preview = UUID()
+        var consent = CustomerReportConsent()
+        func prepare(_ mode: WorkDayWriting.Mode) throws -> WorkDayWriting {
+            try WorkDayWriting(mode: mode, draft: draft, page: page, preview: preview, consent: consent)
+        }
+        #expect(throws: Problem.self) { try prepare(.details) }
+        #expect(throws: Problem.self) { try prepare(.summary) }
+        consent.set(true, for: preview)
+        let summary = try prepare(.summary), details = try prepare(.details)
+        #expect(summary.text == S.summary)
+        for visible in [S.first, S.second, S.time, S.temporary, PlanOrigin.local.label, PlanOrigin.omniFocus.label] {
+            #expect(details.text.contains(visible))
+        }
+        for privateValue in [S.summary, S.note, S.later, S.manual, S.excluded, S.folder.name, S.project.name,
+                             S.project.id, S.tag.name, key.link] + rows.compactMap(\.remoteID) {
+            #expect(!details.text.contains(privateValue))
+        }
+        let next = try details.applying(S.writing, draft: draft, page: page, preview: preview, consent: consent)
+        #expect(next.summary == S.writing && next.options == options && next.date == day.date)
+        #expect(next.needsConfirmation(saved: draft.exportedEdits))
+        #expect(!details.matches(draft: next, preview: preview, consent: consent))
+        #expect(!details.matches(draft: draft, preview: UUID(), consent: consent))
+        #expect(!details.matches(draft: draft, preview: nil, consent: consent))
+        #expect(!consent.allows(.all, preview: UUID()))
+        let original = try page.report(for: draft), updated = try page.report(for: next)
+        #expect(updated.body == original.body.replacingOccurrences(of: S.summary, with: S.writing))
+        consent.set(false, for: preview)
+        #expect(throws: Problem.self) {
+            try details.applying(S.writing, draft: draft, page: page, preview: preview, consent: consent)
+        }
+    }
+
+    @Test("写作明细随可见标记变化，空输入、超长、原样写回和失效页面均被拒绝")
+    func writingRejectsUnsafeChanges() throws {
+        let day = try workDay([completed(extra: true)])
+        let page = try WorkDayPage(day: day, shelves: [], version: UUID())
+        let draft = WorkDayDraft(date: day.date, options: .init(showTime: false, showExtra: false))
+        let preview = UUID(), consent = CustomerReportConsent()
+        func prepare(_ mode: WorkDayWriting.Mode, _ page: WorkDayPage) throws -> WorkDayWriting {
+            try WorkDayWriting(mode: mode, draft: draft, page: page, preview: preview, consent: consent)
+        }
+        #expect(throws: Problem.self) { try prepare(.summary, page) }
+        let details = try prepare(.details, page)
+        #expect(details.text.contains(S.first) && !details.text.contains(S.time) && !details.text.contains(S.temporary))
+        for invalid in [S.long, S.invalid, S.blank, details.text] {
+            #expect(throws: Problem.self) {
+                try details.applying(invalid, draft: draft, page: page, preview: preview, consent: consent)
+            }
+        }
+        var changed = draft
+        changed.options.includeNotes.toggle()
+        #expect(throws: Problem.self) {
+            try details.applying(S.writing, draft: changed, page: page, preview: preview, consent: consent)
+        }
+        let replaced = try WorkDayPage(day: day, shelves: [], version: UUID())
+        #expect(throws: Problem.self) {
+            try details.applying(S.writing, draft: draft, page: replaced, preview: preview, consent: consent)
+        }
+        let many = try (.zero..<S.overflowCount).map { _ in try completed(S.fullTitle) }
+        for rows in [many, []] {
+            let other = try WorkDayPage(day: workDay(rows), shelves: [], version: UUID())
+            #expect(throws: Problem.self) { try prepare(.details, other) }
+        }
     }
 
     @Test("混合日报标记来源，按当前目录合并改名项目，去重待办并排除无关资料")
@@ -147,6 +228,16 @@ struct WorkDayReportTests {
         let report = try input.make(options: .init(includeUpcoming: true, upcomingNote: S.manual + "\n" + S.other))
         #expect(report.body.contains(S.later) && report.body.contains("- " + S.manual + "\n- " + S.other))
         #expect(!report.body.contains("## 已完成") && !report.body.contains(S.first))
+        let page = try WorkDayPage(day: day, shelves: [], version: UUID())
+        let manual = WorkDayDraft(date: day.date, summary: S.summary)
+        let preview = UUID(), consent = CustomerReportConsent()
+        let writing = try WorkDayWriting(mode: .summary, draft: manual, page: page, preview: preview, consent: consent)
+        #expect(writing.text == S.summary)
+        let next = try writing.applying(S.writing, draft: manual, page: page, preview: preview, consent: consent)
+        #expect(next.summary == S.writing && day.completed.isEmpty)
+        #expect(throws: Problem.self) {
+            try WorkDayWriting(mode: .details, draft: manual, page: page, preview: preview, consent: consent)
+        }
     }
 
     @Test func upcomingPlansAloneCannotSubstituteForAWorkSummary() throws {

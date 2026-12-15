@@ -2,6 +2,43 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+/// Keep the full draft only for conflict detection. The writing panel
+/// receives a single field and cannot update a saved snapshot.
+struct WeekWriting: Identifiable {
+    let id = UUID()
+    private let field: WeekNotes.Field
+    private let original: WeekNotes
+    private let start: Date
+    private let version: UUID
+    private let zone = TimeZone.current
+    var text: String { original[keyPath: field.key] }
+
+    @MainActor init(field: WeekNotes.Field, notes: WeekNotes, start: Date, version: UUID, store: PlanStore) throws {
+        try WeekPolicy.validate(start)
+        try field.validate(notes[keyPath: field.key], allowEmpty: false)
+        try store.checkRevision(version)
+        self.field = field
+        self.original = notes
+        self.start = start
+        self.version = version
+    }
+
+    func matches(notes: WeekNotes, start: Date, version: UUID) -> Bool {
+        self.start == start && self.version == version && zone == TimeZone.current && original == notes
+    }
+
+    @MainActor func applying(_ result: String, notes: WeekNotes, start: Date, version: UUID,
+                             store: PlanStore) throws -> WeekNotes {
+        guard matches(notes: notes, start: start, version: version) else { throw AppleWritingUI.stale }
+        try field.validate(result, allowEmpty: false)
+        guard result != text else { throw AppleWritingUI.unchanged }
+        try store.checkRevision(version)
+        var next = notes
+        next[keyPath: field.key] = result
+        return next
+    }
+}
+
 /// The calendar's original-date review and a saved weekly inventory have
 /// different time bases. This sheet always follows the selected scheduling week.
 struct WeekCenter: View {
@@ -69,10 +106,12 @@ struct WeekCenter: View {
     private let onNote: (Document) -> Void
     @ObservedObject private var store: PlanStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var start: Date
     @UIState private var version: UUID
     @UIState private var tab: Tab
     @UIState private var notes: WeekNotes
+    @UIState private var writing: WeekWriting?
     @UIState private var schedule = WeekScheduleDraft()
     @UIState private var rendered: Request?
     @UIState private var comparison: Comparison?
@@ -147,8 +186,15 @@ struct WeekCenter: View {
         }
         .frame(width: Layout.width, height: Layout.height)
         .mistSheet().foregroundStyle(Ink.primary)
-        .interactiveDismissDisabled(dirty)
+        // Read the presented session in the parent body so SwiftUI refreshes
+        // the sheet's live validation closure when the session changes.
+        .interactiveDismissDisabled(writing != nil || dirty)
         .task(id: request) { await prepare(request) }
+        .sheet(item: $writing) { session in
+            AppleWritingSheet(context: .weekly, text: session.text,
+                              isCurrent: { isCurrent(session) }, apply: { try applyWriting($0, to: session) })
+        }
+        .onChange(of: appleWritingEnabled) { _, enabled in if !enabled { writing = nil } }
         .sheet(item: $report, onDismiss: forwardDraft) { request in
             PlanReportSheet(model: model, week: request.input, version: request.id) { draft in
                 reportDraft = draft
@@ -250,7 +296,7 @@ struct WeekCenter: View {
                 VStack(spacing: .zero) {
                     WeekReviewView(week: comparison.week, previous: comparison.previous,
                                    previousSaved: comparison.previousSaved, notes: $notes,
-                                   category: $category, anchor: choice.id) { id in
+                                   category: $category, anchor: choice.id, write: openWriting) { id in
                         choice = .showing(id)
                         tab = .followUp
                     }
@@ -317,6 +363,31 @@ struct WeekCenter: View {
         taskNotice = message
         notice = nil
         problem = nil
+    }
+
+    private func openWriting(_ field: WeekNotes.Field) {
+        guard appleWritingEnabled, tab == .review, rendered == request, !stale else { return }
+        do {
+            writing = try WeekWriting(field: field, notes: notes, start: start, version: version, store: store)
+            problem = nil
+            Desktop.log.info("Weekly writing preview opened")
+        } catch {
+            problem = error.localizedDescription
+            Desktop.log.warning("Rejected weekly writing input")
+        }
+    }
+
+    private func isCurrent(_ session: WeekWriting) -> Bool {
+        appleWritingEnabled && writing?.id == session.id && tab == .review && rendered == request && !stale &&
+            session.matches(notes: notes, start: start, version: version)
+    }
+
+    private func applyWriting(_ text: String, to session: WeekWriting) throws {
+        guard isCurrent(session) else { throw AppleWritingUI.stale }
+        notes = try session.applying(text, notes: notes, start: start, version: version, store: store)
+        notice = nil
+        problem = nil
+        Desktop.log.info("Weekly writing result applied to draft")
     }
 
     private func openReport() {

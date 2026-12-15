@@ -62,6 +62,7 @@ struct WorkDayInput: Sendable {
 /// Keep the expensive index independent of the text being edited. Only
 /// resolve completed items by the exact library/document ID pair.
 struct WorkDayPage: Sendable {
+    let id = UUID()
     let day: WorkDay
     let version: UUID
     let documents: [EntryKey: WorkDayReport.DocumentReference]
@@ -125,6 +126,55 @@ struct WorkDayDraft: Equatable, Sendable {
         next.options.groupByProject = options.groupByProject
         next.options.showTime = options.showTime
         next.options.showExtra = options.showExtra
+        return next
+    }
+}
+
+/// One writing session is tied to the exact report the user reviewed.
+/// Only text is handed to the system writing tools.
+struct WorkDayWriting: Identifiable {
+    enum Mode { case summary, details }
+    let id = UUID()
+    let mode: Mode
+    let text: String
+    private let original: WorkDayDraft
+    private let preview: UUID
+    private let pageID: UUID
+    private let sources: CustomerSources
+
+    init(mode: Mode, draft: WorkDayDraft, page: WorkDayPage, preview: UUID?,
+         consent: CustomerReportConsent) throws {
+        let sources = page.day.filter.sources
+        guard let preview, consent.allows(sources, preview: preview), page.day.date == draft.date
+        else { throw AppleWritingUI.stale }
+        self.mode = mode
+        self.original = draft
+        self.preview = preview
+        pageID = page.id
+        self.sources = sources
+        switch mode {
+        case .summary:
+            try PlanPolicy.check(draft.summary, WorkDayUI.summary, limit: WorkDayReport.summaryLimit, lines: true)
+            text = draft.summary
+        case .details:
+            text = try WorkDayReport.writingDetails(day: page.day, options: draft.options)
+        }
+    }
+
+    func matches(draft: WorkDayDraft, preview: UUID?, consent: CustomerReportConsent) -> Bool {
+        self.preview == preview && consent.allows(sources, preview: preview) && original == draft
+    }
+
+    func applying(_ result: String, draft: WorkDayDraft, page: WorkDayPage, preview: UUID?,
+                  consent: CustomerReportConsent) throws -> WorkDayDraft {
+        guard matches(draft: draft, preview: preview, consent: consent),
+              pageID == page.id else { throw AppleWritingUI.stale }
+        try PlanPolicy.check(result, WorkDayUI.summary, limit: WorkDayReport.summaryLimit, lines: true)
+        guard result != original.summary, result != text else { throw AppleWritingUI.unchanged }
+        var next = draft
+        next.summary = result
+        // Markdown escaping and optional sections share the report's size limit.
+        _ = try page.report(for: next)
         return next
     }
 }

@@ -299,6 +299,7 @@ struct ReadingText: NSViewRepresentable {
     let capture: (NSRange) -> Void
     var createTask: ((NSRange) -> Void)? = nil
     var planSelection: ((NSRange) -> Void)? = nil
+    var writing: ((UUID, NSRange) -> Void)? = nil
     var articleActions: PaperArticleActions? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -329,7 +330,7 @@ struct ReadingText: NSViewRepresentable {
 
     func updateNSView(_ scroll: PageScrollView, context: Context) {
         context.coordinator.update(session: session, format: format, action: action, capture: capture, createTask: createTask, planSelection: planSelection,
-                                   articleActions: articleActions)
+                                   writing: writing, articleActions: articleActions)
     }
 
     static func dismantleNSView(_ scroll: PageScrollView, coordinator: Coordinator) {
@@ -351,6 +352,11 @@ struct ReadingText: NSViewRepresentable {
         private var capture: ((NSRange) -> Void)?
         private var createTask: ((NSRange) -> Void)?
         private var planSelection: ((NSRange) -> Void)?
+        private var writing: ((UUID, NSRange) -> Void)?
+        private struct WritingTarget {
+            let page: UUID
+            let range: NSRange
+        }
         private var dispatchPending = false
         private var positioning = false
         private var action: ((ReadingLink) -> Void)?
@@ -374,11 +380,13 @@ struct ReadingText: NSViewRepresentable {
 
         func detach() {
             NotificationCenter.default.removeObserver(self)
+            if session?.selectionSource === self { session?.selectionSource = nil }
             session = nil
             action = nil
             capture = nil
             createTask = nil
             planSelection = nil
+            writing = nil
             actionBar?.removeFromSuperview()
             actionBar = nil
         }
@@ -409,8 +417,39 @@ struct ReadingText: NSViewRepresentable {
                 plan.target = self
                 menu.insertItem(plan, at: .zero)
             }
+            if writing != nil, let pageID, pageID == session?.page.id {
+                let tools = NSMenuItem(title: AppleWritingUI.title, action: #selector(writeText(_:)), keyEquivalent: "")
+                tools.target = self
+                tools.representedObject = WritingTarget(page: pageID, range: textView.selectedRange())
+                menu.insertItem(tools, at: .zero)
+            }
             menu.insertItem(item, at: .zero)
             return menu
+        }
+
+        @objc private func writeText(_ sender: NSMenuItem) {
+            guard let target = sender.representedObject as? WritingTarget,
+                  target.page == pageID, pageID == session?.page.id,
+                  view?.selectedRanges.count == 1, view?.selectedRange() == target.range else { return }
+            writing?(target.page, target.range)
+        }
+
+        // The SwiftUI toolbar follows selection notifications one run loop later.
+        // Recheck the native selection and viewport for both entry points.
+        func writingSelection(page: UUID, range: NSRange) -> WritingTextSelection? {
+            guard writing != nil, let session, session.selectionSource === self,
+                  page == pageID, page == session.page.id,
+                  let view, !view.isEditable, !view.isHiddenOrHasHiddenAncestor,
+                  view.selectedRanges.count == 1, range == view.selectedRange(),
+                  let selection = WritingTextSelection(in: view.string, range: range, revision: page),
+                  selection.matches(session.page.text, range: range, revision: page),
+                  let manager = view.layoutManager, let container = view.textContainer else { return nil }
+            let origin = view.textContainerOrigin
+            let viewport = view.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+            guard !viewport.isEmpty else { return nil }
+            let glyphs = manager.glyphRange(forBoundingRect: viewport, in: container)
+            let visible = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            return NSIntersectionRange(range, visible).length > .zero ? selection : nil
         }
 
         @objc private func planText() {
@@ -439,13 +478,17 @@ struct ReadingText: NSViewRepresentable {
 
         func update(session: ReadingSession, format: ReadingFormat, action: @escaping (ReadingLink) -> Void,
                     capture: @escaping (NSRange) -> Void, createTask: ((NSRange) -> Void)? = nil,
-                    planSelection: ((NSRange) -> Void)? = nil, articleActions: PaperArticleActions? = nil) {
+                    planSelection: ((NSRange) -> Void)? = nil, writing: ((UUID, NSRange) -> Void)? = nil,
+                    articleActions: PaperArticleActions? = nil) {
             guard let view, let manager = view.layoutManager else { return }
+            if self.session !== session, self.session?.selectionSource === self { self.session?.selectionSource = nil }
             self.session = session
+            session.selectionSource = self
             self.action = action
             self.capture = capture
             self.createTask = createTask
             self.planSelection = planSelection
+            self.writing = writing
             let pageChanged = pageID != session.page.id
             if pageChanged || !format.sharesTypesetting(with: self.format) {
                 positioning = true

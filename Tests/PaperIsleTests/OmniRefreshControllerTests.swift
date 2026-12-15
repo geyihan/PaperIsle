@@ -146,6 +146,27 @@ struct OmniRefreshControllerTests {
         #expect(controller.reading == nil && driver.calls == [.automatic])
     }
 
+    @Test("切换 Apple 智能不中断、不重发已获授权的 OmniFocus 读取")
+    func writingToolsLeaveAutomaticReadsAlone() async throws {
+        let driver = Driver()
+        var options = try Fixture.timed()
+        let controller = driver.controller()
+        defer { controller.stop(); driver.release() }
+        driver.holdNext = true
+        controller.configure(options, foreground: false, blocked: false)
+        try await waitUntil { driver.waiting != nil }
+        options.set(.appleIntelligence, enabled: true)
+        controller.configure(options, foreground: false, blocked: false)
+        driver.release()
+        try await waitUntil { controller.reading == nil }
+        let next = try #require(controller.nextAttempt)
+        driver.now.addTimeInterval(Fixture.second)
+        options.set(.appleIntelligence, enabled: false)
+        controller.configure(options, foreground: false, blocked: false)
+        #expect(controller.nextAttempt == next && controller.reading == nil)
+        #expect(driver.calls == [.automatic] && driver.cancelled.isEmpty)
+    }
+
     @Test func closingPlannerDoesNotInterruptOrDuplicateAnAuthorizedBackgroundRead() async throws {
         let driver = Driver(), options = try Fixture.timed()
         let controller = driver.controller()

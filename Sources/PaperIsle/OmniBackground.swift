@@ -21,7 +21,7 @@ extension Workspace {
             guard !omniBlocked else { throw CancellationError() }
             if trigger == .automatic {
                 guard (extensions.background || (plannerVisible && NSApp?.isActive == true)),
-                      (try? LocalState.read().extensions) == extensions else {
+                      (try? LocalState.read().extensions?.sameOmniSettings(as: extensions)) == true else {
                     throw ExtensionPreferences.unavailable
                 }
             }

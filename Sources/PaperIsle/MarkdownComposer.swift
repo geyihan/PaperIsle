@@ -18,6 +18,7 @@ private enum MarkdownLayout {
     static let undoName = "正文修改"
     static let formatName = "Markdown 格式"
     static let replaceName = "替换正文"
+    static let writingName = "替换所选文字"
     static let log = Logger(subsystem: Policy.subsystem, category: "editor")
 }
 
@@ -26,6 +27,7 @@ struct MarkdownComposer: View {
     let placeholder: String
     let active: Bool
     var theme: DocumentTheme = .standard
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @StateObject private var session = MarkdownSession()
     @FocusState private var findFocus: Field?
     @UIState private var confirm = false
@@ -55,6 +57,17 @@ struct MarkdownComposer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: active) { _, visible in
             if !visible { findFocus = nil; confirm = false }
+        }
+        .onChange(of: appleWritingEnabled) { _, enabled in
+            if !enabled { session.cancelWriting() }
+        }
+        .sheet(item: $session.writing) { selection in
+            AppleWritingSheet(context: .markdown, text: selection.text,
+                              isCurrent: { appleWritingEnabled && session.writing?.id == selection.id && session.isCurrent(selection) },
+                              apply: { text in
+                guard appleWritingEnabled, session.writing?.id == selection.id else { throw AppleWritingUI.stale }
+                try session.applyWritingResult(text, to: selection)
+            })
         }
         .confirmationDialog("替换当前正文中的全部 \(session.count) 处匹配？",
                             isPresented: $confirm, titleVisibility: .visible) {
@@ -90,6 +103,12 @@ struct MarkdownComposer: View {
             IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
             IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
             Spacer(minLength: .zero)
+            if appleWritingEnabled {
+                IconButton(AppleWritingUI.symbol, AppleWritingUI.title) {
+                    guard appleWritingEnabled else { return }
+                    session.writing = session.writingSelection()
+                }
+            }
             IconButton("magnifyingglass", "在正文中查找与替换 ⌘F", active: session.finding) {
                 openSearch()
             }.keyboardShortcut(Layout.find)
@@ -260,12 +279,16 @@ private struct MarkdownCanvas: NSViewRepresentable {
 }
 
 @MainActor final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
-    weak var view: MarkdownTextView?
+    weak var view: MarkdownTextView? {
+        didSet { if view !== oldValue { writingRevision = UUID() } }
+    }
+    private var writingRevision = UUID()
     private var binding: Binding<String>?
     private var requestedTheme: DocumentTheme = .standard
     private var updating = false
     private var lookup: MarkdownLookup?
     @Published private(set) var composing = false
+    @Published var writing: WritingTextSelection?
     @Published private(set) var finding = false
     @Published private(set) var issue: String?
     @Published private var index = 0
@@ -285,10 +308,12 @@ private struct MarkdownCanvas: NSViewRepresentable {
         self.binding = binding
         requestedTheme = theme
         updateTheme()
+        if !active && view.isEditable { writingRevision = UUID() }
         if !active && view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
         defer { if view.isEditable != active { view.isEditable = active } }
         guard !view.hasMarkedText(), !view.updatingMark,
               !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
+        writingRevision = UUID()
         let full = NSRange(location: 0, length: view.string.utf16.count)
         let next = binding.wrappedValue
         let end = NSRange(location: next.utf16.count, length: 0)
@@ -322,7 +347,10 @@ private struct MarkdownCanvas: NSViewRepresentable {
         }
     }
 
-    func textDidChange(_ notification: Notification) { commit() }
+    func textDidChange(_ notification: Notification) {
+        writingRevision = UUID()
+        commit()
+    }
 
     func commit() {
         guard let view, let binding, !updating else { return }
@@ -342,6 +370,49 @@ private struct MarkdownCanvas: NSViewRepresentable {
             view.string = binding.wrappedValue
             issue = error.localizedDescription
         }
+    }
+
+    private var writingTarget: MarkdownTextView? {
+        guard let view, let binding, view.isEditable, view.delegate === self,
+              !view.hasMarkedText(), !view.updatingMark,
+              view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return nil }
+        return view
+    }
+
+    func cancelWriting() {
+        writing = nil
+        writingRevision = UUID()
+        if issue == AppleWritingUI.selectionHint { issue = nil }
+    }
+
+    func writingSelection() -> WritingTextSelection? {
+        guard let view = writingTarget else {
+            issue = view?.hasMarkedText() == true || view?.updatingMark == true
+                ? MarkdownPolicy.composition.localizedDescription : AppleWritingUI.stale.localizedDescription
+            return nil
+        }
+        guard view.selectedRanges.count == 1,
+              let selection = WritingTextSelection(in: view.string, range: view.selectedRange(), revision: writingRevision)
+        else { issue = AppleWritingUI.selectionHint; return nil }
+        issue = nil
+        return selection
+    }
+
+    func isCurrent(_ selection: WritingTextSelection) -> Bool {
+        guard let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+        return selection.matches(view.string, range: view.selectedRange(), revision: writingRevision)
+    }
+
+    func applyWritingResult(_ text: String, to selection: WritingTextSelection) throws {
+        guard let view, isCurrent(selection) else { throw AppleWritingUI.stale }
+        try AppleWritingPolicy.validateInput(selection.text)
+        try AppleWritingPolicy.validateResult(text, context: .markdown)
+        guard !selection.text.utf8.elementsEqual(text.utf8) else { return }
+        let range = NSRange(location: selection.range.location, length: text.utf16.count)
+        let edit = MarkdownEdit(range: selection.range, replacement: text, selection: range)
+        _ = try edit.applying(to: view.string)
+        try apply(edit, label: MarkdownLayout.writingName, focus: false)
+        MarkdownLayout.log.info("Applied confirmed writing result to Markdown selection")
     }
 
     func format(_ item: MarkdownFormat) {

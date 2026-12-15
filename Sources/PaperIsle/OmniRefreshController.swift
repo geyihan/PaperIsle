@@ -51,7 +51,7 @@ final class OmniRefreshController: ObservableObject {
 
     func configure(_ prefs: ExtensionPreferences, foreground: Bool, blocked: Bool) {
         guard !stopped else { return }
-        let changed = options != prefs
+        let changed = !options.sameOmniSettings(as: prefs)
         options = prefs
         self.foreground = foreground
         self.blocked = blocked

@@ -44,11 +44,14 @@ struct WorkDayReport: Sendable {
         static let changed = Problem("下一工作日的待办已变化，请重新核对选择。")
         static let invalidLink = Problem("关联文档链接与当前文档不符，请重新载入或关闭文档链接。")
         static let large = Problem("日报超过 \(Policy.maxNote) 字，请缩小筛选范围或减少附加内容。")
+        static let writingLarge = Problem("已完成明细超过写作工具的 \(AppleWritingPolicy.maxInput) 字上限。请缩小日报范围。")
+
+        static func actual(_ count: Int) -> String { "实际完成 \(count) 项" }
 
         static func totals(_ items: [PlanItem], options: WorkDayOptions) -> String {
             let projects = Set(items.compactMap { $0.project?.id })
             let inbox = items.lazy.filter { $0.project == nil }.count
-            var fields = ["实际完成 \(items.count) 项", "涉及 \(projects.count) 个项目"]
+            var fields = [actual(items.count), "涉及 \(projects.count) 个项目"]
             if inbox > .zero { fields.append(OmniSyncUI.inbox + " \(inbox) 项") }
             if options.showExtra { fields.append("临时完成 \(items.lazy.filter(\.extra).count) 项") }
             return fields.joined(separator: Format.separator)
@@ -84,6 +87,33 @@ struct WorkDayReport: Sendable {
 
     static func validateUpcomingNote(_ text: String) throws {
         try PlanPolicy.check(text, Copy.upcoming, limit: summaryLimit, lines: true, empty: true)
+    }
+
+    /// Use a field allowlist, never the Markdown body. Even an approved
+    /// report may contain private notes, library links and customer paths.
+    static func writingDetails(day: WorkDay, options: WorkDayOptions) throws -> String {
+        guard !day.completed.isEmpty else { throw Copy.empty }
+        var text = Copy.actual(day.completed.count)
+        var count = text.count
+        for item in day.completed {
+            let fields = completedFields(item, title: item.title, sources: day.filter.sources, options: options)
+            let line = Format.newline + MarkdownFormat.list.rawValue + fields.joined(separator: Format.separator)
+            count += line.count
+            guard count <= AppleWritingPolicy.maxInput else { throw Copy.writingLarge }
+            text += line
+        }
+        try PlanPolicy.check(text, Copy.completed, limit: AppleWritingPolicy.maxInput, lines: true)
+        return text
+    }
+
+    private static func completedFields(_ item: PlanItem, title: String, sources: CustomerSources,
+                                        options: WorkDayOptions) -> [String] {
+        var fields = [String]()
+        if options.showTime, let completed = item.completed { fields.append(Copy.clock(completed)) }
+        if sources == .all { fields.append(item.origin.label) }
+        fields.append(title)
+        if options.showExtra, item.extra { fields.append(Copy.temporary) }
+        return fields
     }
 
     func make(options: WorkDayOptions) throws -> PlanReport {
@@ -191,14 +221,17 @@ struct WorkDayReport: Sendable {
             var divider = Format.paragraph
             for item in groups[id] ?? [] {
                 try Task.checkCancellation()
-                var fields = [String]()
-                if section == .completed, options.showTime, let completed = item.completed { fields.append(Copy.clock(completed)) }
-                if day.filter.sources == .all { fields.append(item.origin.label) }
-                fields.append(ClippingMarkdown.literal(item.title))
-                if section == .pending, let due = item.due {
-                    fields.append(Copy.deadline + Format.date(due, time: true))
+                let title = ClippingMarkdown.literal(item.title)
+                var fields: [String]
+                if section == .completed {
+                    fields = Self.completedFields(item, title: title, sources: day.filter.sources, options: options)
+                } else {
+                    fields = day.filter.sources == .all ? [item.origin.label, title] : [title]
+                    if section == .pending, let due = item.due {
+                        fields.append(Copy.deadline + Format.date(due, time: true))
+                    }
+                    if options.showExtra, item.extra { fields.append(Copy.temporary) }
                 }
-                if options.showExtra, item.extra { fields.append(Copy.temporary) }
                 if !options.groupByProject { fields.append(item.project.flatMap { labels[$0.id] } ?? OmniSyncUI.inbox) }
                 try writer.append(divider + MarkdownFormat.list.rawValue + fields.joined(separator: Format.separator))
                 divider = Format.newline

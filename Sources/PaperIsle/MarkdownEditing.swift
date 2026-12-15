@@ -1,6 +1,29 @@
 import Foundation
 import IsleCore
 
+/// Only the selected plain text crosses into the writing sheet. AppKit ranges
+/// must also be whole Swift characters, including joined emoji and CRLF.
+struct WritingTextSelection: Identifiable {
+    let id = UUID()
+    let revision: UUID
+    let range: NSRange
+    let text: String
+
+    init?(in body: String, range: NSRange, revision: UUID) {
+        guard range.length > .zero, (try? MarkdownPolicy.check(range, in: body)) != nil,
+              let indices = Range(range, in: body) else { return nil }
+        self.revision = revision
+        self.range = range
+        text = String(body[indices])
+    }
+
+    func matches(_ body: String, range: NSRange, revision: UUID) -> Bool {
+        guard revision == self.revision, range == self.range,
+              let indices = Range(range, in: body) else { return false }
+        return text.utf8.elementsEqual(body[indices].utf8)
+    }
+}
+
 enum MarkdownPolicy {
     static let invalid = CharacterSet.controlCharacters.subtracting(.whitespacesAndNewlines)
     static let fieldBytes = Policy.maxQuery * MemoryLayout<Unicode.Scalar>.size
@@ -28,7 +51,10 @@ enum MarkdownPolicy {
         let body = text as NSString
         let length = body.length
         func boundary(_ offset: Int) -> Bool {
-            offset == length || body.rangeOfComposedCharacterSequence(at: offset).location == offset
+            // NSString treats CR and LF as separate boundaries. Swift and the
+            // editor treat the pair as a single character.
+            offset == length || (body.rangeOfComposedCharacterSequence(at: offset).location == offset &&
+                String.Index(utf16Offset: offset, in: text).samePosition(in: text) != nil)
         }
         guard range.location >= 0, range.location <= length, range.length >= 0,
               range.length <= length - range.location,

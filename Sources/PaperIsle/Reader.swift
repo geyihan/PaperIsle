@@ -2,11 +2,16 @@ import SwiftUI
 import IsleCore
 
 struct Reader: View {
+    private enum SelectionLayout {
+        static let horizontal: CGFloat = 12
+        static let vertical: CGFloat = 7
+    }
     @ObservedObject var model: Workspace
     let entry: Entry
     @StateObject private var session: ReadingSession
     @ObservedObject private var clippings: ClippingStore
     @UIState private var previewSource: Source?
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var recognized: OCRFocus?
     @UIState private var recognitionJump = UUID()
     private var recognitionTarget: OCRFocus? {
@@ -40,12 +45,22 @@ struct Reader: View {
             }
         }
         .sheet(item: $previewSource) { source in AttachmentSheet(library: entry.library, source: source) }
+        .sheet(item: $session.writing) { selection in
+            AppleWritingSheet(context: .reading, text: selection.text, isCurrent: {
+                guard session.writing?.id == selection.id,
+                      let current = writingSelection(page: selection.revision, range: selection.range) else { return false }
+                return selection.text.utf8.elementsEqual(current.text.utf8)
+            })
+        }
+        .onChange(of: appleWritingEnabled) { _, enabled in
+            if !enabled { session.writing = nil }
+        }
         .onChange(of: recognitionTarget, initial: true) { prior, target in
             if let target { recognized = target }
             else if prior != nil { recognized = nil }
         }
         .onReceive(model.readingActions) { action in
-            guard model.panel == nil, previewSource == nil else { return }
+            guard model.panel == nil, previewSource == nil, session.writing == nil else { return }
             if action == .searchResult, let target = recognitionTarget {
                 recognitionJump = UUID()
                 recognized = target
@@ -58,6 +73,7 @@ struct Reader: View {
             session.perform(action, target: searchTarget)
         }
         .onReceive(model.captureSelection) { _ in
+            guard session.writing == nil else { return }
             guard result == nil else { model.notify("识别结果可复制，摘录需在原文中选取。"); return }
             guard let range = session.selectedText else { model.notify("先在正文或原文中选取文字"); return }
             capture(range)
@@ -135,20 +151,30 @@ struct Reader: View {
 
     private var readingSurface: some View {
         let actions = model.focus && model.appearance.style == .plain && session.page.sourceID == nil
+        let page = session.page.id
         return ReadingText(session: session, format: .init(size: model.local.size, serif: model.serif,
                         focus: model.focus, dark: colorScheme == .dark, style: model.appearance.style,
                         hasActions: actions, theme: model.appearance.documentTheme),
                         action: follow, capture: capture, createTask: model.omniEnabled ? createTask : nil,
-                        planSelection: addToPlan,
+                        planSelection: addToPlan, writing: appleWritingEnabled ? openWriting : nil,
                         articleActions: actions ? PaperArticleActions(model: model, entry: entry) : nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .bottomTrailing) {
                     if let range = session.selectedText {
-                        Button { capture(range) } label: {
-                            Label("摘录　⇧⌘H", systemImage: "highlighter")
-                                .padding(.horizontal, 12).padding(.vertical, 7)
-                        }.buttonStyle(.plain).foregroundStyle(Ink.accent)
-                            .mistCapsule().padding(MistLayout.toolbarInset)
+                        HStack(spacing: MistLayout.gap) {
+                            if appleWritingEnabled {
+                                Button { openWriting(page: page, range: range) } label: {
+                                    Label(AppleWritingUI.title, systemImage: AppleWritingUI.symbol)
+                                        .padding(.horizontal, SelectionLayout.horizontal)
+                                        .padding(.vertical, SelectionLayout.vertical)
+                                }.mistCapsule()
+                            }
+                            Button { capture(range) } label: {
+                                Label("摘录　⇧⌘H", systemImage: "highlighter")
+                                    .padding(.horizontal, SelectionLayout.horizontal)
+                                    .padding(.vertical, SelectionLayout.vertical)
+                            }.mistCapsule()
+                        }.buttonStyle(.plain).foregroundStyle(Ink.accent).padding(MistLayout.toolbarInset)
                     }
                 }
     }
@@ -156,6 +182,22 @@ struct Reader: View {
     private struct MarkRequest: Equatable {
         let page: UUID
         let items: [Clipping]
+    }
+
+    private func writingSelection(page: UUID, range: NSRange) -> WritingTextSelection? {
+        guard appleWritingEnabled, result == nil, previewSource == nil, model.panel == nil,
+              !model.browsing, let current = model.selected,
+              ReadingRevision(current) == ReadingRevision(entry) else { return nil }
+        return session.selectionSource?.writingSelection(page: page, range: range)
+    }
+
+    private func openWriting(page: UUID, range: NSRange) {
+        guard appleWritingEnabled, session.writing == nil else { return }
+        guard let selection = writingSelection(page: page, range: range) else {
+            model.notify(AppleWritingUI.stale.message)
+            return
+        }
+        session.writing = selection
     }
 
     private func addToPlan(_ selection: NSRange) {

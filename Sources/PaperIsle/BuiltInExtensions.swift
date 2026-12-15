@@ -5,13 +5,19 @@ import OSLog
 /// Local feature registrations only. A mounted library cannot install code,
 /// turn on an extension, or supply an automation target.
 enum BuiltInExtension: String, CaseIterable, Identifiable, Codable, Sendable {
-    case omniFocus
+    case omniFocus, appleIntelligence
     var id: Self { self }
     var title: String {
-        switch self { case .omniFocus: "OmniFocus" }
+        switch self {
+        case .omniFocus: "OmniFocus"
+        case .appleIntelligence: "Apple 智能"
+        }
     }
     var symbol: String {
-        switch self { case .omniFocus: "checklist" }
+        switch self {
+        case .omniFocus: "checklist"
+        case .appleIntelligence: AppleWritingUI.symbol
+        }
     }
 }
 
@@ -74,8 +80,15 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
             case .omniFocus:
                 refresh = .manual
                 background = false
+            case .appleIntelligence: break
             }
         }
+    }
+
+    /// Other extensions can be switched while an OmniFocus read is in flight.
+    func sameOmniSettings(as other: Self) -> Bool {
+        enabled.contains(.omniFocus) == other.enabled.contains(.omniFocus) &&
+            refresh == other.refresh && background == other.background
     }
 
     mutating func setRefresh(_ interval: OmniRefresh) throws {
@@ -94,14 +107,16 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
 extension Workspace {
     var extensions: ExtensionPreferences { local.extensions ?? ExtensionPreferences() }
     var omniEnabled: Bool { extensions.enabled.contains(.omniFocus) }
+    var appleWritingEnabled: Bool { extensions.enabled.contains(.appleIntelligence) }
 
     func configureExtensions(_ change: (inout ExtensionPreferences) throws -> Void) throws {
         var next = extensions
         try change(&next)
         guard next != extensions else { return }
+        let refreshChanged = !extensions.sameOmniSettings(as: next)
         update { $0.extensions = next }
         guard extensions == next else { throw ExtensionPreferences.saveFailed }
         Desktop.log.info("Extension preferences saved, enabled count \(next.enabled.count, privacy: .public), read interval \(next.refresh.rawValue, privacy: .public), background \(next.background, privacy: .public)")
-        self.updateOmniRefresh()
+        if refreshChanged { self.updateOmniRefresh() }
     }
 }

@@ -124,6 +124,11 @@ struct WorkDayInputTests {
             let note = try detailed.draft()
             #expect(note.body == detailed.body && note.body.contains(key.link) && note.body.contains(S.note))
             #expect(note.body.contains(S.summary) && !note.body.contains(S.section))
+            let writing = try WorkDayWriting(mode: .details, draft: draft, page: page, preview: UUID(), consent: .init())
+            #expect(writing.text.contains(S.current))
+            for hidden in [key.link, S.document, S.note, S.section, S.summary] {
+                #expect(!writing.text.contains(hidden))
+            }
             draft.options.includeNotes = false
             draft.options.includeLinks = false
             let again = try page.report(for: draft)

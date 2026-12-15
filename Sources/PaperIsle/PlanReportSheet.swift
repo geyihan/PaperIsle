@@ -123,6 +123,7 @@ struct PlanReportSheet: View {
     private let source: Source
     private let onNote: (Document) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var showSource: Bool
     @UIState private var options = Options()
     @UIState private var preview: Preview?
@@ -135,6 +136,7 @@ struct PlanReportSheet: View {
     @UIState private var pendingExit: Exit?
     @UIState private var verifiedLinks = false
     @UIState private var consent = CustomerReportConsent()
+    @UIState private var writing: WorkDayWriting?
 
     init(model: Workspace, workDay: WorkDayInput, onNote: @escaping (Document) -> Void) {
         self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, onNote: onNote)
@@ -198,7 +200,8 @@ struct PlanReportSheet: View {
             Divider()
             HStack(spacing: .zero) {
                 if daily != nil && !stale {
-                    WorkDayControls(draft: dailyBinding, day: page?.day, linkIssue: store.taskLinks.issue)
+                    WorkDayControls(draft: dailyBinding, day: page?.day, linkIssue: store.taskLinks.issue,
+                                    canWrite: available != nil, write: openWriting)
                         .id(options.daily.date)
                         .disabled(page == nil)
                     Divider()
@@ -212,7 +215,17 @@ struct PlanReportSheet: View {
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .disabled(saving)
-        .interactiveDismissDisabled(saving || edited)
+        .interactiveDismissDisabled(writing != nil || saving || edited)
+        .sheet(item: $writing) { request in
+            AppleWritingSheet(context: request.mode == .summary ? .dailySummary : .dailyReport,
+                              text: request.text, isCurrent: { isCurrent(request) },
+                              apply: { try applyWriting($0, to: request) })
+        }
+        .onChange(of: appleWritingEnabled) { _, enabled in
+            if !enabled { writing = nil }
+            // Existing output consent must never silently expand to writing tools.
+            if daily != nil { consent.set(false, for: nil) }
+        }
         .alert(omittingEdits ? WorkDayUI.hiddenTitle : WorkDayUI.discard, isPresented: Binding(get: { pendingExit != nil },
                set: { if !$0 { pendingExit = nil } }), presenting: pendingExit) { action in
             Button(omittingEdits ? WorkDayUI.continueToNote : WorkDayUI.discardAction, role: .destructive) { proceed(action) }
@@ -245,6 +258,7 @@ struct PlanReportSheet: View {
             guard !stale, !saving, next != options.daily else { return }
             if !next.options.includeLinks { verifiedLinks = false }
             preview = nil
+            consent.set(false, for: nil)
             resetFeedback()
             options.daily = next
         })
@@ -327,12 +341,15 @@ struct PlanReportSheet: View {
                 HStack(spacing: Layout.gap) {
                     if source.customerSources == .all {
                         let token = preview?.id
-                        Toggle(Layout.approve, isOn: Binding(get: { approved }, set: { granted in
+                        let withWriting = daily != nil && appleWritingEnabled
+                        Toggle(withWriting ? WorkDayUI.writingConsent : Layout.approve,
+                               isOn: Binding(get: { approved }, set: { granted in
                             guard token == preview?.id else { return }
                             consent.set(granted, for: token)
                             Layout.log.info("Mixed customer report output consent changed, allowed=\(granted, privacy: .public)")
                         }))
-                        .toggleStyle(.checkbox).fixedSize().disabled(token == nil).help(Layout.approveHint)
+                        .toggleStyle(.checkbox).fixedSize().disabled(token == nil)
+                        .help(withWriting ? WorkDayUI.writingConsentHint : Layout.approveHint)
                     }
                     if let issue, preview != nil {
                         Text(issue).foregroundStyle(.red).lineLimit(2).help(issue)
@@ -445,6 +462,31 @@ struct PlanReportSheet: View {
             Layout.log.warning("Plan archive could not be verified before report output")
             return nil
         }
+    }
+
+    private func openWriting(_ mode: WorkDayWriting.Mode) {
+        guard appleWritingEnabled, let page, checkedReport() != nil else { return }
+        resetFeedback()
+        do {
+            writing = try WorkDayWriting(mode: mode, draft: options.daily, page: page,
+                                         preview: preview?.id, consent: consent)
+            Layout.log.info("Daily writing preview opened")
+        } catch {
+            issue = error.localizedDescription
+            Layout.log.warning("Rejected daily writing input")
+        }
+    }
+
+    private func isCurrent(_ request: WorkDayWriting) -> Bool {
+        appleWritingEnabled && writing?.id == request.id && available != nil &&
+            request.matches(draft: options.daily, preview: preview?.id, consent: consent)
+    }
+
+    private func applyWriting(_ text: String, to request: WorkDayWriting) throws {
+        guard isCurrent(request), let page, checkedReport() != nil else { throw AppleWritingUI.stale }
+        dailyBinding.wrappedValue = try request.applying(text, draft: options.daily, page: page,
+                                                        preview: preview?.id, consent: consent)
+        Layout.log.info("Daily writing result applied to draft")
     }
 
     private func copy() {

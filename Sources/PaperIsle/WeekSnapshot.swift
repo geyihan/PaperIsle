@@ -52,24 +52,41 @@ struct WeekNotes: Codable, Equatable, Sendable {
     var problems = ""
     var improvements = ""
 
+    enum Field: String, CaseIterable, Sendable {
+        case summary = "工作总结", problems = "遇到的问题", improvements = "改进事项"
+
+        var key: WritableKeyPath<WeekNotes, String> {
+            switch self {
+            case .summary: \.summary
+            case .problems: \.problems
+            case .improvements: \.improvements
+            }
+        }
+
+        func validate(_ text: String, allowEmpty: Bool) throws {
+            try PlanPolicy.check(text, rawValue, limit: PlanPolicy.maxNote, lines: true, empty: allowEmpty)
+        }
+    }
+
     /// Keep independent edits, but never choose between competing versions of a field.
     func merging(original: Self, latest: Self) throws -> Self {
         try validate()
         var result = latest
-        for field in [\Self.summary, \Self.problems, \Self.improvements] {
-            let value = self[keyPath: field], before = original[keyPath: field]
+        for field in Field.allCases {
+            let key = field.key
+            let value = self[keyPath: key], before = original[keyPath: key]
             guard value != before else { continue }
-            guard latest[keyPath: field] == before || latest[keyPath: field] == value else {
+            guard latest[keyPath: key] == before || latest[keyPath: key] == value else {
                 throw WeekPolicy.noteConflict
             }
-            result[keyPath: field] = value
+            result[keyPath: key] = value
         }
         return result
     }
 
     func validate() throws {
-        for (field, value) in [("工作总结", summary), ("遇到的问题", problems), ("改进事项", improvements)] {
-            try PlanPolicy.check(value, field, limit: PlanPolicy.maxNote, lines: true, empty: true)
+        for field in Field.allCases {
+            try field.validate(self[keyPath: field.key], allowEmpty: true)
         }
     }
 }

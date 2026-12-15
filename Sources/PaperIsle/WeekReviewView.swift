@@ -2,19 +2,21 @@ import SwiftUI
 import IsleCore
 
 struct WeekReviewView: View {
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     let week: WeekSnapshot
     let previous: WeekSnapshot?
     let previousSaved: Bool
     @Binding var notes: WeekNotes
     @Binding var category: Category
     let anchor: UUID?
+    let write: (WeekNotes.Field) -> Void
     let follow: (UUID) -> Void
 
     private enum Layout {
         static let notesWidth: CGFloat = 314, inset: CGFloat = 14, gap: CGFloat = 10
         static let small: CGFloat = 5, rowHeight: CGFloat = 35, radius: CGFloat = 7
         static let number: CGFloat = 25, dateWidth: CGFloat = 36, meter: CGFloat = 4
-        static let summary = "工作总结", problems = "遇到的问题", improvements = "改进事项"
+        static func writing(_ field: WeekNotes.Field) -> String { "润色\(field.rawValue)…" }
         static let current = "本周", archived = "上周快照", live = "上周实时"
         static let empty = "没有符合条件的任务"
         static let progressHelp = "完成率只计算计划内任务。已取消任务和临时工作单独列出。"
@@ -68,9 +70,7 @@ struct WeekReviewView: View {
             .padding(.horizontal, Layout.inset).padding(.top, Layout.inset)
             Divider()
             VStack(alignment: .leading, spacing: Layout.gap) {
-                field(Layout.summary, value: $notes.summary)
-                field(Layout.problems, value: $notes.problems)
-                field(Layout.improvements, value: $notes.improvements)
+                ForEach(WeekNotes.Field.allCases, id: \.self) { field($0) }
                 if let noteIssue { Text(noteIssue).font(.caption).foregroundStyle(.red) }
             }
             .padding(Layout.inset).frame(width: Layout.notesWidth)
@@ -158,18 +158,29 @@ struct WeekReviewView: View {
         .contentShape(Rectangle())
     }
 
-    private func field(_ label: String, value: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: Layout.small) {
-            Text(label).font(.headline)
+    private func field(_ field: WeekNotes.Field) -> some View {
+        let value = $notes[dynamicMember: field.key]
+        return VStack(alignment: .leading, spacing: Layout.small) {
+            HStack(spacing: Layout.small) {
+                Text(field.rawValue).font(.headline)
+                if appleWritingEnabled {
+                    Button { write(field) } label: {
+                        Label(Layout.writing(field), systemImage: AppleWritingUI.symbol).labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    .accessibilityLabel(Layout.writing(field)).help(Layout.writing(field))
+                    .disabled(value.wrappedValue.clean.isEmpty)
+                }
+            }
             TextEditor(text: Binding(get: { value.wrappedValue }, set: { text in
                 do {
-                    try PlanPolicy.check(text, label, limit: PlanPolicy.maxNote, lines: true, empty: true)
+                    try field.validate(text, allowEmpty: true)
                     value.wrappedValue = text
                     noteIssue = nil
                 } catch { noteIssue = error.localizedDescription }
             }))
             .font(.body).scrollContentBackground(.hidden)
-            .accessibilityLabel(label)
+            .accessibilityLabel(field.rawValue)
             .padding(Layout.small).frame(maxHeight: .infinity)
             .overlay { RoundedRectangle(cornerRadius: Layout.radius).stroke(Ink.edge) }
         }

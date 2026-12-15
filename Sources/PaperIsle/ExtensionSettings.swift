@@ -14,6 +14,8 @@ struct ExtensionSettings: View {
     private enum UI {
         static let iconSide: CGFloat = 42, iconSize: CGFloat = 21, inset: CGFloat = 16
         static let subtitle = "在计划中心同步项目、标签与任务，支持多级子任务。"
+        static let writing = "选中文字、整理工作日报或周复盘时，先预览草稿，再打开系统写作工具。"
+        static let writingNotice = "只控制纸屿新增的入口。选择千问等扩展时，内容可能交给第三方处理。"
         static let enabled = "已启用", disabled = "未启用", enable = "启用 "
         static let version = "需要 Mac 版 OmniFocus 4 Pro"
         static let read = "读取范围", create = "写入任务", cache = "本机副本"
@@ -30,7 +32,7 @@ struct ExtensionSettings: View {
         static let confirm = "允许自动读取 OmniFocus？"
         static let details = "读取全部项目、标签和任务，在本机保存明文副本。不会自动上传本机计划。可能启动 OmniFocus，首次使用需要系统自动化授权。" + PlannerLayout.upgrade
         static let allow = "允许自动读取"
-        static let privacy = "使用说明"
+        static let privacy = "OmniFocus 使用说明"
     }
 
     private struct Consent {
@@ -58,6 +60,11 @@ struct ExtensionSettings: View {
                             if model.omniEnabled {
                                 Divider()
                                 refreshOptions
+                            }
+                        case .appleIntelligence:
+                            if model.appleWritingEnabled {
+                                Divider()
+                                AppleIntelligenceSettings()
                             }
                         }
                     }
@@ -110,6 +117,10 @@ struct ExtensionSettings: View {
                 case .omniFocus:
                     Text(UI.subtitle).fixedSize(horizontal: false, vertical: true)
                     Text(UI.version).font(.callout).foregroundStyle(Ink.secondary)
+                case .appleIntelligence:
+                    Text(UI.writing).fixedSize(horizontal: false, vertical: true)
+                    Text(UI.writingNotice).font(.callout).foregroundStyle(Ink.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer()

@@ -31,7 +31,7 @@ enum OmniPlanSync {
         Desktop.log.info("Planner import started (\(trigger.rawValue, privacy: .public))")
         let snapshot = try await reader.readSnapshot()
         try Task.checkCancellation()
-        guard initial == preferences() else { throw CancellationError() }
+        guard initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
         try store.checkRevision(version)
         let associations = try links()
         try Task.checkCancellation()

@@ -15,6 +15,9 @@ struct WeekStoreTests {
         static let day = "day", status = "status", moveCount = "moveCount"
         static let reason = "联调环境推迟", remoteID = "of_week_1", remoteTitle = "外部联调"
         static let summary = "完成准备\n核对排期", problems = "等待联调", improvements = "提前预约"
+        static let rewritten = "已确认排期，提前预约。"
+        static let blank = " \n", invalid = "不合法\u{0}"
+        static let long = String(repeating: "字", count: PlanPolicy.maxNote + 1)
         static let next = PlanPolicy.weekDays
         static let later = next + next
     }
@@ -41,6 +44,61 @@ struct WeekStoreTests {
     private func remote(_ date: Date) -> OmniPlanRecord {
         OmniPlanRecord(id: Sample.remoteID, title: Sample.remoteTitle, project: nil, tags: [],
                        planned: date, due: nil, completed: nil, status: .open)
+    }
+
+    @Test("周复盘写作只读取和修改指定草稿，保留其他两栏和已保存快照")
+    func writingUpdatesOnlySelectedDraft() throws {
+        try isolated { store, _, file in
+            let start = try day()
+            let notes = WeekNotes(summary: Sample.summary, problems: Sample.problems, improvements: Sample.improvements)
+            try store.saveWeek(start: start, notes: notes, version: store.generation)
+            let bytes = try Data(contentsOf: file)
+            let version = store.generation
+            for field in WeekNotes.Field.allCases {
+                let request = try WeekWriting(field: field, notes: notes, start: start, version: version, store: store)
+                #expect(request.text == notes[keyPath: field.key])
+                let next = try request.applying(Sample.rewritten, notes: notes, start: start, version: version, store: store)
+                var expected = notes
+                expected[keyPath: field.key] = Sample.rewritten
+                #expect(next == expected)
+                #expect(!request.matches(notes: next, start: start, version: version))
+                #expect(throws: Problem.self) {
+                    try WeekWriting(field: field, notes: .init(), start: start, version: version, store: store)
+                }
+            }
+            #expect(store.weeks.first?.notes == notes && version == store.generation)
+            #expect(try Data(contentsOf: file) == bytes)
+        }
+    }
+
+    @Test("周复盘写作拒绝非法结果、切周、版本冲突、并发草稿和外部修改")
+    func writingRejectsStaleOrInvalidReviews() throws {
+        try isolated { store, home, _ in
+            let start = try day(), next = try day(Sample.next)
+            let version = store.generation
+            let notes = WeekNotes(summary: Sample.summary)
+            let request = try WeekWriting(field: .summary, notes: notes, start: start, version: version, store: store)
+            for invalid in [Sample.blank, Sample.invalid, Sample.long, Sample.summary] {
+                #expect(throws: Problem.self) {
+                    try request.applying(invalid, notes: notes, start: start, version: version, store: store)
+                }
+            }
+            #expect(!request.matches(notes: notes, start: next, version: version))
+            #expect(!request.matches(notes: notes, start: start, version: UUID()))
+            var changed = notes
+            changed.problems = Sample.problems
+            #expect(throws: Problem.self) {
+                try request.applying(Sample.rewritten, notes: changed, start: start, version: version, store: store)
+            }
+            let other = PlanStore(home: home)
+            try other.save(PlanItem(title: Sample.remoteTitle, planned: next), replacing: nil)
+            #expect(throws: Problem.self) {
+                try request.applying(Sample.rewritten, notes: notes, start: start, version: version, store: store)
+            }
+            #expect(throws: Problem.self) {
+                try WeekWriting(field: .summary, notes: notes, start: start, version: version, store: store)
+            }
+        }
     }
 
     @Test func snapshotDistinguishesDelayedStatesAndOmitsPrivateSourceFields() throws {

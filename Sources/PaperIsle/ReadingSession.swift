@@ -36,6 +36,8 @@ final class ReadingSession: ObservableObject {
     @Published var findText = ""
     @Published var focusedField = UUID()
     @Published var selectedText: NSRange?
+    @Published var writing: WritingTextSelection?
+    weak var selectionSource: ReadingText.Coordinator?
     @Published var markedText = [NSRange]()
     @Published var clippingRange: NSRange?
     var visibleTarget: NSRange? { match ?? clippingRange }
@@ -101,6 +103,7 @@ final class ReadingSession: ObservableObject {
         if page.sourceID != id {
             clearResults()
             selectedText = nil
+            writing = nil
             markedText = []
             page = ReadingPage(entry: entry, sourceID: id)
             locator = nil

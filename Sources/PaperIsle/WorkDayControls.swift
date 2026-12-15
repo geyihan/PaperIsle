@@ -17,6 +17,10 @@ enum WorkDayUI {
     static let scheduleHint = "按本机排期列出下一工作日的待办，跳过周六、周日。调整只影响本次日报。"
     static let noTasks = "当前范围内没有待办，可在下方补充。"
     static let summary = "工作总结", placeholder = "补充处理结果或遗留问题…"
+    static let polish = "仅润色工作总结…", compose = "从已完成明细起草…"
+    static let writingHint = "可仅润色手写总结，或使用已完成任务的数量、标题和可见标记起草总结。"
+    static let writingConsent = "已核对本机和 Markdown 任务，允许输出和使用写作工具"
+    static let writingConsentHint = "全部来源可能含私人任务。勾选后才可使用写作工具、复制、另存或转为笔记。内容改动后需重新核对。"
     static let nextPlaceholder = "每行一项，不写入计划…"
     static let localOnly = "基于本机副本，按实际完成时间统计。转为笔记并保存后可长期保留。"
     static let privateHint = "包含可选的工作资料，分享前请核对预览。"
@@ -105,9 +109,12 @@ struct WorkDayNavigation: View {
 
 struct WorkDayControls: View {
     private typealias UI = WorkDayUI
+    @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @Binding var draft: WorkDayDraft
     let day: WorkDay?
     let linkIssue: String?
+    let canWrite: Bool
+    let write: (WorkDayWriting.Mode) -> Void
     @UIState private var adjusting = false
 
     var body: some View {
@@ -148,11 +155,34 @@ struct WorkDayControls: View {
             }
             Divider()
             WorkDayText(title: UI.summary, placeholder: UI.placeholder, text: $draft.summary,
-                        validate: WorkDayReport.validateSummary)
+                        validate: WorkDayReport.validateSummary,
+                        writing: appleWritingEnabled ? WorkDayWritingMenu(
+                            enabled: canWrite, hasSummary: !draft.summary.clean.isEmpty,
+                            hasDetails: day?.completed.isEmpty == false, write: write
+                        ) : nil)
                 .frame(minHeight: UI.summaryHeight)
         }
         .toggleStyle(.checkbox)
         .padding(UI.inset).frame(width: UI.column)
+    }
+}
+
+private struct WorkDayWritingMenu: View {
+    let enabled: Bool
+    let hasSummary: Bool
+    let hasDetails: Bool
+    let write: (WorkDayWriting.Mode) -> Void
+
+    var body: some View {
+        Menu {
+            Button(WorkDayUI.polish) { write(.summary) }.disabled(!hasSummary)
+            Button(WorkDayUI.compose) { write(.details) }.disabled(!hasDetails)
+        } label: {
+            Label(AppleWritingUI.title, systemImage: AppleWritingUI.symbol).labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .foregroundStyle(Ink.accent).accessibilityLabel(AppleWritingUI.title)
+        .help(WorkDayUI.writingHint).disabled(!enabled || (!hasSummary && !hasDetails))
     }
 }
 
@@ -210,13 +240,15 @@ private struct WorkDayText: View {
     let placeholder: String
     @Binding var text: String
     let validate: (String) throws -> Void
+    var writing: WorkDayWritingMenu?
     @UIState private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: UI.small) {
-            HStack {
+            HStack(spacing: UI.small) {
                 Text(title).font(.headline)
-                Spacer()
+                writing
+                Spacer(minLength: .zero)
                 Text(UI.count(text)).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
             }
             TextEditor(text: Binding(get: { text }, set: { value in
