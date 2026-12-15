@@ -82,7 +82,7 @@ struct MarkdownEdit {
 
 enum MarkdownFormat: String, CaseIterable {
     case title = "# ", section = "## ", subsection = "### "
-    case bold = "**", italic = "_", code = "\u{60}"
+    case bold = "**", italic = "_", strike = "~~", code = "\u{60}"
     case quote = "> ", list = "- ", task = "- [ ] "
 
     func edit(in text: String, selection: NSRange) throws -> MarkdownEdit {
@@ -90,7 +90,7 @@ enum MarkdownFormat: String, CaseIterable {
         try MarkdownPolicy.check(selection, in: text)
         let result: MarkdownEdit
         switch self {
-        case .bold, .italic, .code: result = try inline(text, selection)
+        case .bold, .italic, .strike, .code: result = try inline(text, selection)
         case .task: result = try taskEdit(text, selection)
         case .title, .section, .subsection, .quote, .list: result = block(text, selection)
         }

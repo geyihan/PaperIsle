@@ -1,4 +1,4 @@
-# 纸屿 0.31.0 · 文档主题与全局界面风格
+# 纸屿 0.47.0 · 文档主题与全局界面风格
 
 ## 文档主题
 
@@ -14,7 +14,7 @@
 | [Mdmdt 深色](Images/Theme-mdmdtDark.png) | 炭黑纸、浅灰字 | 深蓝引用和浅蓝代码，左对齐标题 |
 | [Phycat Cherry](Images/Theme-cherry.png) | 白纸、深灰字 | 居中短线、红粉渐变二级标题、樱红竖线和浅粉引用 |
 
-阅读页按正文字号缩放六级标题，文档标题采用一级样式。开启「宋体阅读」时优先使用宋体。编辑区以纯文本保留 Markdown 标记和编辑字号，只切换配色。分栏、完整预览和草稿预览可查看排版。中文输入法还在组合文字时，编辑区等上屏后再应用最后一次选择。
+阅读页按正文字号缩放六级标题，文档标题采用一级样式。开启「宋体阅读」时优先使用宋体。[即时编辑](MarkdownEditor.md)使用主题正文字体、标题比例和强调色，行首靠左以便定位光标。源码与分栏左侧保留完整标记和编辑字号。分栏右侧、完整预览和草稿预览沿用阅读排版。中文输入法还在组合文字时，编辑区等上屏后再应用最后一次选择。
 
 ![Phycat Cherry 的源码与分栏预览](Images/Theme-split.png)
 
@@ -28,7 +28,7 @@
 
 ![简白专注阅读与本文目录](Images/Plain-focus.png)
 
-[知识库首页](Images/Plain-home.png) · [空库](Images/Plain-empty-home.png) · [三栏浏览](Images/Plain-columns.png) · [计划中心](Images/Plain-week.png) · [编辑器](Images/Plain-editor.png) · [深色](Images/Plain-dark.png) · [窄窗口](Images/Plain-narrow.png) · [只读长标题](Images/Plain-long-title.png)
+[知识库首页](Images/Plain-home.png) · [空库](Images/Plain-empty-home.png) · [三栏浏览](Images/Plain-columns.png) · [计划中心](Images/Plain-week.png) · [编辑器](Images/Live-edit.png) · [深色](Images/Plain-dark.png) · [窄窗口](Images/Plain-narrow.png) · [只读长标题](Images/Plain-long-title.png)
 
 ## 简白
 

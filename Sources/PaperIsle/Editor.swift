@@ -10,6 +10,13 @@ enum WritingLayout {
     static let pointSize: CGFloat = 15
     static let lineSpacing: CGFloat = 4
     static let stripHeight: CGFloat = 24
+    static let titleSize: CGFloat = 27
+    static let pageMargin: CGFloat = 24
+    static let libraryWidth: CGFloat = 202
+    static let liveHint = "开始写作，输入 # 加空格创建标题，或选中文字设置格式…"
+    static let sourceHint = "输入 Markdown 正文…"
+    static let titleHint = "输入标题"
+    static let modeHint = "即时排版，编辑标记时显示原文。源码和分栏始终显示完整 Markdown。"
     static let reviewWidth: CGFloat = 346
     static let attachmentListHeight: CGFloat = 136
     static let messageLines = 2
@@ -18,17 +25,17 @@ enum WritingLayout {
 }
 
 private enum WritingMode: String, CaseIterable {
-    case edit = "编辑", split = "分栏", preview = "预览"
+    case live = "即时", source = "源码", split = "分栏", preview = "预览"
 }
 
 struct EditorSheet: View {
     @EnvironmentObject private var workspace: Workspace
-    @Environment(\.paperStyle) private var paperStyle
+    @StateObject private var markdown = MarkdownSession()
     @StateObject private var session: EditorSession
     @UIState private var previewSource: Source?
     @UIState private var deciding = false
     @UIState private var reviewingFiles = false
-    @UIState private var mode = WritingMode.edit
+    @UIState private var mode = WritingMode.live
     @FocusState private var naming: Bool
 
     init(library: Library, document: Document, files: [URL], recovered: DraftRecord? = nil, asCopy: Bool = false) {
@@ -44,24 +51,34 @@ struct EditorSheet: View {
     }
     private var busy: Bool { session.closing || workspace.inProgress }
     private var placeholder: String {
-        session.attachmentCount == 0 ? "写下笔记，或在下方添加资料…" : "可以留空。保存后可预览原件、搜索文件名和可提取的文字。"
+        if session.attachmentCount > .zero { return "可以留空。保存后可预览原件、搜索文件名和可提取的文字。" }
+        return mode == .live ? WritingLayout.liveHint : WritingLayout.sourceHint
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: WritingLayout.gap) {
             header
-            Divider()
-            toolbar
-            writing
+            MarkdownControls(session: markdown, active: mode != .preview) {
+                if let target {
+                    EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
+                        try append($0, in: target)
+                    }
+                }
+            }
+            page
+            destination
             if !session.input.files.isEmpty || !session.original.sources.isEmpty { attachments }
-            Divider()
             feedback
             actions
         }
         .padding(WritingLayout.inset).frame(width: WritingLayout.width, height: WritingLayout.height)
         .disabled(busy)
-        .interactiveDismissDisabled(session.needsDecision || busy)
-        .onAppear { session.attach(to: workspace); naming = session.input.title.isEmpty }
+        .interactiveDismissDisabled(session.needsDecision || busy || markdown.composing)
+        .onAppear {
+            session.markdown = markdown
+            session.attach(to: workspace)
+            if session.input.title.isEmpty { naming = true } else { focusBody() }
+        }
         .onDisappear { session.detach() }
         .sheet(item: $previewSource) { source in
             if let target { AttachmentSheet(library: target, source: source) }
@@ -76,35 +93,47 @@ struct EditorSheet: View {
         }
     }
 
+    private func focusBody() {
+        if mode == .preview { mode = .live }
+        naming = false
+        DispatchQueue.main.async { [weak markdown] in
+            guard let view = markdown?.view, view.isEditable else { return }
+            view.window?.makeFirstResponder(view)
+        }
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: WritingLayout.compact) {
-            HStack {
-                Text(heading).font(paperStyle == .plain ? PaperLayout.smallHeader : .title2.weight(.semibold))
-                    .foregroundStyle(paperStyle == .plain ? Ink.secondary : Ink.primary)
-                if session.draftIssue.isEmpty {
-                    Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary)
-                        .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
-                }
-                Spacer()
+        HStack(spacing: WritingLayout.gap) {
+            Text(heading).font(.headline)
+            if session.draftIssue.isEmpty {
+                Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary)
+                    .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
+            }
+            Spacer()
+            Picker("视图", selection: $mode) {
+                ForEach(WritingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.labelsHidden().pickerStyle(.segmented).fixedSize().help(WritingLayout.modeHint)
+            DocumentThemeMenu(model: workspace)
+        }
+    }
+
+    @ViewBuilder private var destination: some View {
+        if let target {
+            HStack(spacing: WritingLayout.gap) {
                 if session.existing {
-                    Text(target?.name ?? "").foregroundStyle(.secondary).lineLimit(1)
+                    Label(target.name, systemImage: "books.vertical").lineLimit(1)
+                        .frame(maxWidth: WritingLayout.libraryWidth, alignment: .leading)
                 } else {
                     Picker("保存到", selection: $session.input.libraryID) {
                         ForEach(workspace.writable) { shelf in Text(shelf.displayName).lineLimit(1).tag(shelf.id) }
-                    }.frame(maxWidth: WritingLayout.reviewWidth)
+                    }.frame(maxWidth: WritingLayout.libraryWidth)
                 }
+                FolderPicker(library: target, selection: $session.input.folderID)
+                TagField(text: $session.input.tags)
+                MCPDestinationNotice(library: target, folderID: session.input.folderID)
             }
-            TextField("文档标题", text: $session.input.title).focused($naming)
-                .textFieldStyle(.plain).font(paperStyle == .plain ? PaperLayout.heading : WritingLayout.headingFont).padding(.vertical, WritingLayout.compact)
-            if let target {
-                HStack(spacing: WritingLayout.gap) {
-                    FolderPicker(library: target, selection: $session.input.folderID)
-                    TagField(text: $session.input.tags)
-                    MCPDestinationNotice(library: target, folderID: session.input.folderID)
-                }
-                if let notice {
-                    Text(notice).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1).help(notice)
-                }
+            if let notice {
+                Text(notice).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1).help(notice)
             }
         }
     }
@@ -118,35 +147,44 @@ struct EditorSheet: View {
         return nil
     }
 
-    private var toolbar: some View {
-        HStack {
-            Picker("视图", selection: $mode) {
-                ForEach(WritingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
-            DocumentThemeMenu(model: workspace)
-            Spacer()
-            if let target {
-                EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
-                    try append($0, in: target)
-                }
-            }
-            Spacer()
-            let count = session.input.body.count
-            Text("\(count) / \(Policy.maxNote)").font(.caption.monospacedDigit())
-                .foregroundStyle(count > Policy.maxNote ? Color.red : Ink.secondary)
+    private var page: some View {
+        let palette = workspace.appearance.documentTheme.palette
+        let outline = RoundedRectangle(cornerRadius: DocumentMetrics.radius)
+        return VStack(alignment: .leading, spacing: WritingLayout.compact) {
+            TextField(WritingLayout.titleHint, text: $session.input.title)
+                .focused($naming).accessibilityLabel("文档标题")
+                .textFieldStyle(.plain).font(.system(size: WritingLayout.titleSize, weight: .bold))
+                .foregroundStyle(Color(nsColor: palette?.heading ?? .labelColor))
+                .padding(.horizontal, MarkdownLayout.inset).onSubmit { focusBody() }
+            writing
+        }
+        .padding(.horizontal, WritingLayout.pageMargin)
+        .padding(.top, WritingLayout.inset)
+        .padding(.bottom, WritingLayout.gap)
+        .background(Color(nsColor: palette?.canvas ?? .textBackgroundColor), in: outline)
+        .overlay { outline.strokeBorder(Ink.edge, lineWidth: DocumentMetrics.rule).allowsHitTesting(false) }
+        .transformEnvironment(\.colorScheme) { scheme in
+            if let palette { scheme = palette.isDark ? .dark : .light }
         }
     }
 
     private var writing: some View {
         HStack(spacing: .zero) {
-            MarkdownComposer(text: $session.input.body, placeholder: placeholder, active: mode != .preview,
-                             theme: workspace.appearance.documentTheme)
+            MarkdownCanvas(text: $session.input.body, session: markdown, active: mode != .preview,
+                           live: mode == .live, theme: workspace.appearance.documentTheme)
+                .overlay(alignment: .topLeading) {
+                    if session.input.body.isEmpty && !markdown.composing {
+                        Text(placeholder).font(.system(size: WritingLayout.pointSize))
+                            .foregroundStyle(Color(nsColor: workspace.appearance.documentTheme.palette?.secondary ?? .placeholderTextColor))
+                            .padding(MarkdownLayout.inset).allowsHitTesting(false)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .frame(width: mode == .preview ? .zero : nil)
                 .opacity(mode == .preview ? 0 : 1).clipped()
                 .accessibilityHidden(mode == .preview).allowsHitTesting(mode != .preview)
             if mode == .split { Divider().padding(.horizontal, WritingLayout.gap) }
-            if mode != .edit {
+            if mode == .split || mode == .preview {
                 WritingPreview(text: session.input.body, live: mode == .split,
                                theme: workspace.appearance.documentTheme, serif: workspace.serif)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -237,9 +275,13 @@ struct EditorSheet: View {
         HStack {
             Button { append(FilePanels.documents()) } label: { Label("添加资料", systemImage: "paperclip") }
                 .disabled(session.available <= 0)
-            Text("资料 \(session.attachmentCount) / \(Policy.maxFiles) · 文本、PDF、图片、Office")
+            Text("资料 \(session.attachmentCount) / \(Policy.maxFiles)")
                 .font(.caption).foregroundStyle(.secondary).help(AttachmentFormat.supported)
             Spacer()
+            let count = session.input.body.count
+            Text("\(count) / \(Policy.maxNote)").font(.caption.monospacedDigit())
+                .foregroundStyle(count > Policy.maxNote ? Color.red : Ink.secondary)
+                .help("Markdown 原文字符数，包含格式标记")
             if busy { ProgressView().controlSize(.small) }
             Button("存为草稿") { finish(.keep) }.disabled(!session.canKeep)
                 .help(WritingPolicy.newAttachment)
@@ -255,6 +297,7 @@ struct EditorSheet: View {
     }
 
     private func append(_ addition: DocumentAddition, in library: Library) throws {
+        guard !markdown.hasPendingInput else { throw MarkdownPolicy.composition }
         if case .personal(let pattern) = addition {
             var state = session.input
             let input = Document(title: state.title, body: state.body, tags: try LibraryTags.parse(state.tags),
@@ -268,7 +311,7 @@ struct EditorSheet: View {
         } else {
             session.input.body = try addition.appending(to: session.input.body, from: session.original, in: library)
         }
-        if mode == .preview { mode = .edit }
+        if mode == .preview { mode = .live }
     }
 
     private func append(_ urls: [URL]) {

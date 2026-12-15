@@ -82,13 +82,15 @@ final class EditorSession: ObservableObject {
     private let id: UUID
     private let resumed: Bool
     private weak var workspace: Workspace?
+    weak var markdown: MarkdownSession?
     private var operation: Task<Void, Never>?
     private var lastRecord: DraftRecord?
     private var storedInput: EditorInput?
 
     @Published var input: EditorInput {
         didSet {
-            guard workspace != nil, !closing else { return }
+            guard workspace != nil, !closing,
+                  input != oldValue || !input.body.utf8.elementsEqual(oldValue.body.utf8) else { return }
             error = ""
             schedule()
         }
@@ -210,6 +212,10 @@ final class EditorSession: ObservableObject {
     @discardableResult
     func finish(_ action: Action, dismiss: Bool = true) async -> Bool {
         guard let workspace, !closing, !workspace.inProgress else { return false }
+        guard markdown?.hasPendingInput != true else {
+            error = MarkdownPolicy.composition.localizedDescription
+            return false
+        }
         closing = true
         operation?.cancel()
         await operation?.value
@@ -246,7 +252,7 @@ final class EditorSession: ObservableObject {
     }
 
     func requestTermination(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard !closing else { return .terminateCancel }
+        guard !closing, markdown?.hasPendingInput != true else { return .terminateCancel }
         guard needsDecision else { return .terminateNow }
         let prompt = NSAlert()
         prompt.messageText = "保留当前编辑并退出？"

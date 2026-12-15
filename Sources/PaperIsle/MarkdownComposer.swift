@@ -3,7 +3,7 @@ import AppKit
 import OSLog
 import IsleCore
 
-private enum MarkdownLayout {
+enum MarkdownLayout {
     static let gap: CGFloat = 6
     static let inset: CGFloat = 5
     static let dividerHeight: CGFloat = 16
@@ -18,17 +18,19 @@ private enum MarkdownLayout {
     static let undoName = "正文修改"
     static let formatName = "Markdown 格式"
     static let replaceName = "替换正文"
+    static let strikeSymbol = "strikethrough"
+    static let strikeLabel = "删除线"
+    static let continuationName = "列表与引用换行"
+    static let toggleName = "切换任务完成状态"
     static let writingName = "替换所选文字"
     static let log = Logger(subsystem: Policy.subsystem, category: "editor")
 }
 
-struct MarkdownComposer: View {
-    @Binding var text: String
-    let placeholder: String
+struct MarkdownControls<Details: View>: View {
+    @ObservedObject var session: MarkdownSession
     let active: Bool
-    var theme: DocumentTheme = .standard
+    @ViewBuilder let details: () -> Details
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
-    @StateObject private var session = MarkdownSession()
     @FocusState private var findFocus: Field?
     @UIState private var confirm = false
 
@@ -37,24 +39,18 @@ struct MarkdownComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Layout.gap) {
+            HStack {
+                if active { controls } else { Spacer() }
+                details()
+            }
             if active {
-                controls
                 if session.finding { searchBar }
                 if let issue = session.issue {
                     Text(issue).font(.callout).foregroundStyle(Ink.accent)
                         .lineLimit(2).help(issue)
                 }
             }
-            MarkdownCanvas(text: $text, session: session, active: active, theme: theme)
-                .overlay(alignment: .topLeading) {
-                    if text.isEmpty && !session.composing {
-                        Text(placeholder).font(.system(size: WritingLayout.pointSize))
-                            .foregroundStyle(theme.palette.map { Color(nsColor: $0.secondary) } ?? .secondary)
-                            .padding(Layout.inset).allowsHitTesting(false)
-                    }
-                }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: active) { _, visible in
             if !visible { findFocus = nil; confirm = false }
         }
@@ -92,6 +88,7 @@ struct MarkdownComposer: View {
             Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
             IconButton("bold", "加粗 ⌘B") { session.format(.bold) }.keyboardShortcut(Layout.bold)
             IconButton("italic", "斜体 ⌘I") { session.format(.italic) }.keyboardShortcut(Layout.italic)
+            IconButton(Layout.strikeSymbol, Layout.strikeLabel) { session.format(.strike) }
             IconButton("chevron.left.forwardslash.chevron.right", "行内代码") { session.format(.code) }
             Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
             IconButton("text.quote", "引用") { session.format(.quote) }
@@ -159,6 +156,7 @@ struct MarkdownComposer: View {
 }
 
 @MainActor final class MarkdownTextView: NSTextView {
+    let typography = MarkdownTypesetter()
     private let history = UndoManager()
     private lazy var canvas = DocumentCanvas(self)
     private lazy var originalCursor = insertionPointColor
@@ -208,7 +206,29 @@ struct MarkdownComposer: View {
         scrollRangeToVisible(selectedRange())
     }
 
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        _ = typography.decorations(in: self, rect: rect)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isEditable, typography.live, event.clickCount == 1,
+           let session = delegate as? MarkdownSession,
+           let prefix = typography.decorations(in: self, rect: visibleRect,
+                                               hit: convert(event.locationInWindow, from: nil)) {
+            session.toggleTask(at: prefix)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        if (delegate as? MarkdownSession)?.continueLine() == true { return }
+        super.insertNewline(sender)
+    }
+
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        typography.suspend()
         updatingMark = true
         defer { updatingMark = false }
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
@@ -220,10 +240,11 @@ struct MarkdownComposer: View {
     }
 }
 
-private struct MarkdownCanvas: NSViewRepresentable {
+struct MarkdownCanvas: NSViewRepresentable {
     @Binding var text: String
     let session: MarkdownSession
     let active: Bool
+    let live: Bool
     let theme: DocumentTheme
     @Environment(\.isEnabled) private var enabled
 
@@ -268,10 +289,11 @@ private struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.update(binding: $text, active: active && enabled, theme: theme)
+        context.coordinator.update(binding: $text, active: active && enabled, theme: theme, live: live)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
+        coordinator.view?.typography.stop()
         coordinator.view?.delegate = nil
         coordinator.view?.didUnmark = nil
         coordinator.view = nil
@@ -285,6 +307,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
     private var writingRevision = UUID()
     private var binding: Binding<String>?
     private var requestedTheme: DocumentTheme = .standard
+    private var requestedLive = false
     private var updating = false
     private var lookup: MarkdownLookup?
     @Published private(set) var composing = false
@@ -296,6 +319,10 @@ private struct MarkdownCanvas: NSViewRepresentable {
     @Published var matchCase = false { didSet { search() } }
     @Published var replacement = ""
 
+    var hasPendingInput: Bool {
+        composing || view?.updatingMark == true || view?.hasMarkedText() == true
+    }
+
     var count: Int { lookup?.hits.count ?? 0 }
     var counter: String { count == 0 ? "0" : "\(index + 1)/\(count)" }
 
@@ -303,9 +330,24 @@ private struct MarkdownCanvas: NSViewRepresentable {
         if view?.applyTheme(requestedTheme) == true && finding { highlight(scroll: false) }
     }
 
-    func update(binding: Binding<String>, active: Bool, theme: DocumentTheme) {
+    private func render() {
+        guard let view else { return }
+        view.typography.update(view, live: requestedLive, finding: finding)
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard !updating, let view else { return }
+        view.typography.reveal(in: view)
+    }
+
+    func update(binding: Binding<String>, active: Bool, theme: DocumentTheme, live: Bool = false) {
         guard let view else { return }
         self.binding = binding
+        if live != requestedLive {
+            MarkdownLayout.log.debug("Instant Markdown layout enabled: \(live, privacy: .public)")
+        }
+        requestedLive = live
+        defer { render() }
         requestedTheme = theme
         updateTheme()
         if !active && view.isEditable { writingRevision = UUID() }
@@ -357,6 +399,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
         let marked = view.hasMarkedText() || view.updatingMark
         if composing != marked { composing = marked }
         if !marked { updateTheme() }
+        defer { if !marked { render() } }
         guard !marked, !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
         do {
             try MarkdownPolicy.validate(view.string)
@@ -368,6 +411,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
             defer { updating = false }
             view.undoManager?.removeAllActions()
             view.string = binding.wrappedValue
+            MarkdownLayout.log.info("Restored committed editor text after rejected input")
             issue = error.localizedDescription
         }
     }
@@ -415,6 +459,38 @@ private struct MarkdownCanvas: NSViewRepresentable {
         MarkdownLayout.log.info("Applied confirmed writing result to Markdown selection")
     }
 
+    func continueLine() -> Bool {
+        guard requestedLive, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+        do {
+            guard let edit = try MarkdownContinuation.edit(in: view.string, selection: view.selectedRange())
+            else { return false }
+            try apply(edit, label: MarkdownLayout.continuationName)
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected Markdown continuation")
+        }
+        return true
+    }
+
+    func toggleTask(at prefix: NSRange) {
+        guard requestedLive, let view = writingTarget, view.selectedRanges.count == 1 else { return }
+        do {
+            let text = view.string
+            try MarkdownPolicy.check(prefix, in: text)
+            guard let item = try ChecklistParser.tasks(in: text).first(where: {
+                NSLocationInRange($0.markerRange.location, prefix)
+            }) else { throw ChecklistSyntax.stale }
+            let next = try item.toggled(in: text)
+            let replacement = (next as NSString).substring(with: item.markerRange)
+            let edit = MarkdownEdit(range: item.markerRange, replacement: replacement, selection: view.selectedRange())
+            _ = try edit.applying(to: text)
+            // Clicking a task after scrolling must not jump back to a
+            // distant insertion point or change the selected text.
+            try apply(edit, label: MarkdownLayout.toggleName, revealSelection: false)
+            MarkdownLayout.log.debug("Toggled Markdown task in editor")
+        } catch { issue = error.localizedDescription }
+    }
+
     func format(_ item: MarkdownFormat) {
         guard let view, view.isEditable else { return }
         do {
@@ -428,7 +504,8 @@ private struct MarkdownCanvas: NSViewRepresentable {
         } catch { issue = error.localizedDescription }
     }
 
-    private func apply(_ edit: MarkdownEdit, label: String, focus: Bool = true) throws {
+    private func apply(_ edit: MarkdownEdit, label: String, focus: Bool = true,
+                       revealSelection: Bool = true) throws {
         guard let view, view.isEditable, let storage = view.textStorage else { throw MarkdownPolicy.stale }
         guard !view.hasMarkedText(), !view.updatingMark else { throw MarkdownPolicy.composition }
         if focus { view.window?.makeFirstResponder(view) }
@@ -437,7 +514,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
         storage.replaceCharacters(in: edit.range, with: edit.replacement)
         view.didChangeText()
         view.setSelectedRange(edit.selection)
-        view.scrollRangeToVisible(edit.selection)
+        if revealSelection { view.scrollRangeToVisible(edit.selection) }
         view.undoManager?.setActionName(label)
         view.breakUndoCoalescing()
     }
@@ -445,6 +522,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
     func startSearch() {
         guard let view else { return }
         finding = true
+        render()
         let selection = view.selectedRange()
         if selection.length > 0, selection.length <= MarkdownPolicy.fieldBytes,
            (try? MarkdownPolicy.check(selection, in: view.string)) != nil {
@@ -456,6 +534,7 @@ private struct MarkdownCanvas: NSViewRepresentable {
 
     func endSearch() {
         finding = false
+        render()
         clearHighlight()
         issue = nil
         view?.window?.makeFirstResponder(view)
