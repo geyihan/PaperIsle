@@ -43,7 +43,7 @@ enum WorkDayUI {
     static let popoverWidth: CGFloat = 356, popoverHeight: CGFloat = 312, noteHeight: CGFloat = 72
     static let syncedFormat = Desktop.dateFormat.year().hour().minute()
     static func synced(_ date: Date) -> String { "上次同步 " + date.formatted(syncedFormat) }
-    static func count(_ text: String) -> String { "\(text.count)/\(WorkDayReport.summaryLimit)" }
+    static func count(_ text: String, limit: Int) -> String { "\(text.count)/\(limit)" }
     static func hint(_ draft: WorkDayDraft) -> String {
         let options = draft.options
         if draft.edits != draft.exportedEdits { return hiddenEdits }
@@ -167,7 +167,7 @@ struct WorkDayControls: View {
     }
 }
 
-private struct WorkDayWritingMenu: View {
+struct WorkDayWritingMenu: View {
     let enabled: Bool
     let hasSummary: Bool
     let hasDetails: Bool
@@ -234,12 +234,13 @@ private struct WorkDayAdjustments: View {
     }
 }
 
-private struct WorkDayText: View {
+struct WorkDayText: View {
     private typealias UI = WorkDayUI
     let title: String
     let placeholder: String
     @Binding var text: String
     let validate: (String) throws -> Void
+    var limit = WorkDayReport.summaryLimit
     var writing: WorkDayWritingMenu?
     @UIState private var problem: String?
 
@@ -249,7 +250,7 @@ private struct WorkDayText: View {
                 Text(title).font(.headline)
                 writing
                 Spacer(minLength: .zero)
-                Text(UI.count(text)).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
+                Text(UI.count(text, limit: limit)).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
             }
             TextEditor(text: Binding(get: { text }, set: { value in
                 do { try validate(value); text = value }

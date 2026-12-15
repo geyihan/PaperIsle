@@ -1,0 +1,100 @@
+import Foundation
+import IsleCore
+
+/// A single read of the plan backs all week and scope changes in this window.
+/// The report never starts a sync or captures a review snapshot.
+struct WorkWeekInput: Sendable {
+    static let unavailable = Problem("请先在计划中心完整读取 OmniFocus，再生成工作周报。")
+    static let invalidWeek = Problem("请选择本周或之前的有效周次。")
+    private let items: [PlanItem]
+    private let catalog: OmniCatalog
+    private let zone = TimeZone.current
+    let version: UUID
+    let synced: Date
+    let opened: Date
+    let start: Date
+    let filter: OmniTodayIndex.Filter
+
+    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, now: Date = .now) throws {
+        guard let catalog = store.catalog, let synced = store.lastSync else { throw Self.unavailable }
+        try Self.validate(filter)
+        try PlanPolicy.validateDate(synced)
+        start = try Self.monday(containing: now, through: now)
+        try store.checkRevision(store.generation)
+        self.items = store.items
+        self.catalog = catalog
+        self.version = store.generation
+        self.synced = synced
+        self.opened = now
+        self.filter = filter
+    }
+
+    static func monday(containing date: Date, through now: Date) throws -> Date {
+        try PlanPolicy.validateDate(date)
+        try PlanPolicy.validateDate(now)
+        let calendar = PlanPolicy.calendar
+        guard calendar.startOfDay(for: date) <= now,
+              let week = calendar.dateInterval(of: .weekOfYear, for: date) else { throw invalidWeek }
+        try WeekPolicy.validate(week.start)
+        return week.start
+    }
+
+    static func validate(_ filter: OmniTodayIndex.Filter) throws {
+        try filter.validateSources()
+        try PlanPolicy.checkInput(filter.query, OmniTodayUI.search, limit: PlannerLayout.filterLimit)
+        for id in [filter.folderID, filter.projectID, filter.tagID].compactMap({ $0 }) {
+            guard TaskLinkPolicy.validID(id) else { throw OmniFolderIndex.unavailable }
+        }
+        if filter.folderID != nil, filter.project == .inbox { throw OmniFolderIndex.unavailable }
+    }
+
+    func load(start: Date, filter: OmniTodayIndex.Filter) throws -> WorkWeek {
+        try Task.checkCancellation()
+        try Self.validate(filter)
+        try WeekPolicy.validate(start)
+        guard zone == TimeZone.current, start <= self.start else { throw Self.invalidWeek }
+        return try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: start, now: opened)
+    }
+
+    /// Keep the full directory out of the writing material and exported files.
+    func choices() throws -> (OmniFolderIndex, OmniTodayIndex) {
+        try Task.checkCancellation()
+        guard zone == TimeZone.current else { throw PlanReport.Format.stale }
+        let index = try OmniTodayIndex(catalog: catalog, items: items)
+        return (index.folders, index)
+    }
+
+    @MainActor func verifyOutput(store: PlanStore, page: WorkWeekPage, draft: WorkWeekDraft,
+                                 filter: OmniTodayIndex.Filter) throws {
+        guard version == page.version, zone == TimeZone.current, page.week.opened == opened,
+              page.matches(start: draft.start, filter: filter) else { throw PlanReport.Format.stale }
+        try store.checkRevision(version)
+    }
+}
+
+/// Aggregate counts once per range, independently of the summary editor.
+struct WorkWeekPage: Sendable {
+    let week: WorkWeek
+    let version: UUID
+    let customers: Int
+    let projects: Int
+    let extras: Int
+
+    init(input: WorkWeekInput, start: Date, filter: OmniTodayIndex.Filter) throws {
+        week = try input.load(start: start, filter: filter)
+        version = input.version
+        let report = WorkWeekReport(week: week)
+        customers = report.customerCount
+        projects = report.projectCount
+        extras = report.extraCount
+    }
+
+    func matches(start: Date, filter: OmniTodayIndex.Filter) -> Bool {
+        week.start == start && week.filter == filter
+    }
+
+    func report(for draft: WorkWeekDraft, filter: OmniTodayIndex.Filter) throws -> WorkWeekReport {
+        guard matches(start: draft.start, filter: filter) else { throw PlanReport.Format.stale }
+        return WorkWeekReport(week: week)
+    }
+}

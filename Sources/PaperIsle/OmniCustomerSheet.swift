@@ -26,7 +26,7 @@ enum CustomerUI {
     static func count(_ value: Int) -> String { "含子文件夹，共 \(value) 个项目" }
 }
 
-private struct CustomerPicker: View {
+struct CustomerPicker: View {
     let name: String
     let empty: String
     let choices: [PlanFacet]

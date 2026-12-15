@@ -66,8 +66,8 @@ struct PlanReportSheet: View {
         static let calendarHelp = "整理当前日历范围的统计、任务和排期，打开系统写作工具。不附分组路径和改期原因。"
         static let discardResult = "放弃写作稿？", discardReport = "放弃未保存的报告修改？"
         static let restoreDetail = "未另存的写作稿会丢失。原报告保留在当前窗口。"
-        static let closeDetail = "未另存的写作稿或原日报修改会丢失。原始计划和已保存的复盘不会改变。"
-        static let noteDetail = "仅转入当前写作稿。原日报中未另存的手写内容和待办调整不会单独保留。"
+        static let closeDetail = "未另存的写作稿或原报告修改会丢失。原始计划和已保存的复盘不会改变。"
+        static let noteDetail = "仅转入当前写作稿。原报告中未另存的手写内容和待办调整不会单独保留。"
         static let noteTitle = "仅将写作稿转为笔记？"
         static let log = Logger(subsystem: Policy.subsystem, category: "plan-report")
     }
@@ -89,19 +89,22 @@ struct PlanReportSheet: View {
         var reasons = false
         var week = WeekReportOptions()
         var daily = WorkDayDraft(date: .distantPast)
+        var work = WorkWeekDraft(start: .distantPast)
+        var workFilter = OmniTodayIndex.Filter()
     }
 
-    private enum Exit { case close, changeDay(Date), note, restore }
+    private enum Exit { case close, changeDay(Date), changeWeek(Date, OmniTodayIndex.Filter), note, restore }
 
     private enum Source: Sendable {
         case calendar(PlanProjection, PlanFilter, PlanGroup)
         case week(WeekReportInput)
         case workDay(WorkDayInput)
+        case workWeek(WorkWeekInput)
 
         var writingScope: ReportWritingScope? {
             switch self {
             case .calendar(_, let filter, _): ReportWritingScope(calendar: filter.scope)
-            case .week: .week
+            case .week, .workWeek: .week
             case .workDay: .day
             }
         }
@@ -111,10 +114,11 @@ struct PlanReportSheet: View {
             case .calendar: Layout.calendarHelp
             case .week: Layout.weekHelp
             case .workDay: Layout.dailyHelp
+            case .workWeek: WorkWeekUI.writingHelp
             }
         }
 
-        func material(_ options: Options, day: WorkDayPage?) throws -> String {
+        func material(_ options: Options, day: WorkDayPage?, work: WorkWeekPage?) throws -> String {
             switch self {
             case let .calendar(page, filter, _):
                 return try PlanReport.writingMaterial(page: page, filter: filter)
@@ -123,13 +127,17 @@ struct PlanReportSheet: View {
             case .workDay:
                 guard let day else { throw PlanReport.Format.stale }
                 return try day.writingMaterial(for: options.daily)
+            case .workWeek:
+                guard let work else { throw PlanReport.Format.stale }
+                return try work.report(for: options.work, filter: options.workFilter).writingMaterial(options.work)
             }
         }
 
-        var customerSources: CustomerSources? {
+        func sources(_ options: Options) -> CustomerSources? {
             switch self {
             case .calendar(_, let filter, _): filter.customer?.sources
             case .workDay(let input): input.filter.sources
+            case .workWeek: options.workFilter.sources
             case .week: nil
             }
         }
@@ -139,6 +147,7 @@ struct PlanReportSheet: View {
             case .calendar: return Layout.title
             case .week: return Layout.weekTitle
             case .workDay: return WorkDayUI.title
+            case .workWeek: return WorkWeekUI.title
             }
         }
 
@@ -146,6 +155,7 @@ struct PlanReportSheet: View {
             switch self {
             case .calendar: return options.reasons ? Layout.sensitive : Layout.scope
             case .workDay: return WorkDayUI.hint(options.daily)
+            case .workWeek: return WorkWeekUI.hint
             case .week:
                 if options.week.includeNextWeek { return Layout.current }
                 if options.week.includeNotes || options.week.includeDetails { return Layout.check }
@@ -153,7 +163,7 @@ struct PlanReportSheet: View {
             }
         }
 
-        func make(_ options: Options, day: WorkDayPage?) throws -> PlanReport {
+        func make(_ options: Options, day: WorkDayPage?, work: WorkWeekPage?) throws -> PlanReport {
             switch self {
             case let .calendar(page, filter, group):
                 return try PlanReport.make(page: page, filter: filter, group: group, includeReasons: options.reasons)
@@ -162,6 +172,9 @@ struct PlanReportSheet: View {
             case .workDay:
                 guard let day else { throw PlanReport.Format.stale }
                 return try day.report(for: options.daily)
+            case .workWeek:
+                guard let work else { throw PlanReport.Format.stale }
+                return try work.report(for: options.work, filter: options.workFilter).make(options.work)
             }
         }
     }
@@ -181,6 +194,8 @@ struct PlanReportSheet: View {
     @UIState private var saving = false
     @UIState private var invalidated = false
     @UIState private var page: WorkDayPage?
+    @UIState private var weekPage: WorkWeekPage?
+    @UIState private var savedWeekSummary = ""
     @UIState private var savedEdits: WorkDayDraft.Edits?
     @UIState private var pendingExit: Exit?
     @UIState private var verifiedLinks = false
@@ -194,6 +209,13 @@ struct PlanReportSheet: View {
     init(model: Workspace, workDay: WorkDayInput, onNote: @escaping (Document) -> Void) {
         self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, onNote: onNote)
         _options = UIState(initialValue: Options(daily: WorkDayDraft(date: PlanPolicy.calendar.startOfDay(for: workDay.opened))))
+    }
+
+    init(model: Workspace, workWeek: WorkWeekInput, onNote: @escaping (Document) -> Void) {
+        self.init(model: model, source: .workWeek(workWeek), version: workWeek.version,
+                  showSource: false, onNote: onNote)
+        _options = UIState(initialValue: Options(work: WorkWeekDraft(start: workWeek.start),
+                                                workFilter: workWeek.filter))
     }
 
     init(model: Workspace, page: PlanProjection, filter: PlanFilter, group: PlanGroup, version: UUID,
@@ -220,16 +242,29 @@ struct PlanReportSheet: View {
         return nil
     }
 
+    private var workWeek: WorkWeekInput? {
+        if case .workWeek(let input) = source { return input }
+        return nil
+    }
+
+    private var customerSources: CustomerSources? { source.sources(options) }
+    private var hasNavigation: Bool { daily != nil || workWeek != nil }
+
     private var stale: Bool {
         invalidated || store.generation != version || store.issue != nil ||
-            (source.customerSources != nil && !model.omniEnabled)
+            (customerSources != nil && !model.omniEnabled)
     }
-    private var sourceEdited: Bool { daily != nil && options.daily.needsConfirmation(saved: savedEdits) }
+    private var sourceEdited: Bool {
+        if workWeek != nil {
+            return !options.work.summary.clean.isEmpty && !options.work.summary.utf8.elementsEqual(savedWeekSummary.utf8)
+        }
+        return daily != nil && options.daily.needsConfirmation(saved: savedEdits)
+    }
     private var unsavedComposition: Bool { composition != nil && composition?.id != savedComposition }
     private var edited: Bool { sourceEdited || unsavedComposition }
     private var canCompose: Bool { appleWritingEnabled && source.writingScope != nil }
     private var active: Preview? { composition ?? preview }
-    private var approved: Bool { consent.allows(source.customerSources, preview: active?.id) }
+    private var approved: Bool { consent.allows(customerSources, preview: active?.id) }
     private var available: PlanReport? { stale || saving || !approved ? nil : active?.report }
 
     private var exitPrompt: (title: String, detail: String) {
@@ -238,12 +273,13 @@ struct PlanReportSheet: View {
         case .note:
             return composition == nil ? (WorkDayUI.hiddenTitle, WorkDayUI.hiddenDetail) : (Layout.noteTitle, Layout.noteDetail)
         default:
+            if workWeek != nil, composition == nil { return (WorkWeekUI.discard, WorkWeekUI.detail) }
             return composition == nil ? (WorkDayUI.discard, WorkDayUI.discardHint) : (Layout.discardReport, Layout.closeDetail)
         }
     }
 
     var body: some View {
-        let size = daily == nil ? Layout.size : WorkDayUI.size
+        let size = workWeek != nil ? WorkWeekUI.size : (daily == nil ? Layout.size : WorkDayUI.size)
         VStack(spacing: .zero) {
             HStack(spacing: Layout.gap) {
                 Text(source.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
@@ -252,13 +288,16 @@ struct PlanReportSheet: View {
                 } else if let daily {
                     WorkDayNavigation(date: options.daily.date, opened: daily.opened, select: select)
                         .disabled(stale)
+                } else if let workWeek {
+                    WorkWeekNavigation(input: workWeek, start: options.work.start, select: selectWeek)
+                        .disabled(stale)
                 }
-                if daily != nil { Spacer() }
+                if hasNavigation { Spacer() }
                 Picker(Layout.view, selection: $showSource) {
                     Text(Layout.preview).tag(false)
                     Text(Layout.source).tag(true)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(daily != nil && stale)
-                if daily == nil { Spacer() }
+                }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(hasNavigation && stale)
+                if !hasNavigation { Spacer() }
                 if canCompose && !stale { composeButton }
                 Button(Layout.close) { request(.close) }.keyboardShortcut(.cancelAction)
             }
@@ -272,7 +311,18 @@ struct PlanReportSheet: View {
                         .disabled(page == nil)
                     Divider()
                 }
-                reportContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let workWeek, !stale, composition == nil {
+                    WorkWeekControls(input: workWeek, filter: options.workFilter, page: weekPage,
+                                     draft: workBinding, select: selectFilter)
+                    Divider()
+                }
+                VStack(spacing: .zero) {
+                    if let weekPage, !stale, composition == nil, !showSource {
+                        WorkWeekMetrics(page: weekPage)
+                        Divider()
+                    }
+                    reportContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.sheet)
             Divider()
@@ -295,6 +345,10 @@ struct PlanReportSheet: View {
         }
         .onChange(of: appleWritingEnabled) { _, enabled in
             if !enabled { writing = nil; preparing = nil; reportWriting = nil }
+            if !enabled && options.work.includeNames {
+                if composition == nil { preview = nil }
+                options.work.includeNames = false
+            }
             // Existing output consent must never silently expand to writing tools.
             if source.writingScope != nil { consent.set(false, for: nil) }
         }
@@ -323,6 +377,13 @@ struct PlanReportSheet: View {
                 }
                 if daily != nil {
                     WorkDayRecovery(draft: options.daily)
+                } else if workWeek != nil, !options.work.summary.clean.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Layout.gap) {
+                            Text(WorkWeekUI.recovery).foregroundStyle(Ink.secondary)
+                            Text(verbatim: options.work.summary).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(Layout.margin)
+                    }
                 } else {
                     Text(Layout.stale).foregroundStyle(Ink.secondary).padding(.horizontal, Layout.margin)
                 }
@@ -331,6 +392,8 @@ struct PlanReportSheet: View {
             content(preview).id(preview.id)
         } else if let issue {
             BlankState(symbol: PlannerLayout.reportIcon, title: Layout.unavailable, detail: issue)
+        } else if let weekPage, !WorkWeekReport(week: weekPage.week).hasContent(options.work) {
+            BlankState(symbol: WorkWeekUI.symbol, title: WorkWeekUI.empty, detail: WorkWeekUI.emptyHint)
         } else if page?.day.completed.isEmpty == true, options.daily.summary.clean.isEmpty {
             BlankState(symbol: WorkDayUI.icon, title: WorkDayUI.noResults, detail: WorkDayUI.emptyHint)
         } else {
@@ -347,6 +410,34 @@ struct PlanReportSheet: View {
             resetFeedback()
             options.daily = next
         })
+    }
+
+    private var workBinding: Binding<WorkWeekDraft> {
+        Binding(get: { options.work }, set: { next in
+            guard !stale, !saving, composition == nil, next.start == options.work.start,
+                  !next.includeNames || appleWritingEnabled, next != options.work else { return }
+            preview = nil
+            consent.set(false, for: nil)
+            resetFeedback()
+            options.work = next
+        })
+    }
+
+    private func selectWeek(_ date: Date) {
+        guard let workWeek, !stale, !saving, composition == nil else { return }
+        do {
+            let start = try WorkWeekInput.monday(containing: date, through: workWeek.opened)
+            guard start != options.work.start else { return }
+            request(.changeWeek(start, options.workFilter))
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func selectFilter(_ filter: OmniTodayIndex.Filter) {
+        guard workWeek != nil, !stale, !saving, composition == nil, filter != options.workFilter else { return }
+        do {
+            try WorkWeekInput.validate(filter)
+            request(.changeWeek(options.work.start, filter))
+        } catch { issue = error.localizedDescription }
     }
 
     private func select(_ date: Date) {
@@ -374,6 +465,13 @@ struct PlanReportSheet: View {
             page = nil
             savedEdits = nil
             dailyBinding.wrappedValue = options.daily.moving(to: date)
+        case .changeWeek(let start, let filter):
+            guard !stale, !saving, composition == nil else { return }
+            weekPage = nil
+            preview = nil
+            savedWeekSummary = ""
+            resetOutput()
+            options = Options(work: WorkWeekDraft(start: start), workFilter: filter)
         }
     }
 
@@ -430,7 +528,7 @@ struct PlanReportSheet: View {
         VStack(alignment: .leading, spacing: Layout.gap) {
             if !stale {
                 HStack(spacing: Layout.gap) {
-                    if source.customerSources == .all {
+                    if customerSources == .all {
                         let token = active?.id
                         Toggle(canCompose ? WorkDayUI.writingConsent : Layout.approve,
                                isOn: Binding(get: { approved }, set: { granted in
@@ -475,6 +573,7 @@ struct PlanReportSheet: View {
 
     private var outputHint: String {
         if composition != nil { return Layout.resultHint }
+        if workWeek != nil, canCompose { return options.work.includeNames ? WorkWeekUI.namedHint : WorkWeekUI.privateHint }
         if case .week = source, canCompose, options.week.includeDetails { return Layout.projectNotice }
         return source.hint(options)
     }
@@ -500,6 +599,8 @@ struct PlanReportSheet: View {
                 .help(Layout.nextHelp).disabled(WeekPolicy.shift(input.week.start, by: WeekPolicy.next) == nil)
         case .workDay(let input):
             Text(WorkDayUI.synced(input.synced)).foregroundStyle(Ink.secondary)
+        case .workWeek(let input):
+            Text(WorkDayUI.synced(input.synced)).foregroundStyle(Ink.secondary)
         }
     }
 
@@ -517,6 +618,16 @@ struct PlanReportSheet: View {
     private func generate(_ input: Options) async {
         guard !stale else { return }
         do {
+            if let workWeek, weekPage?.matches(start: input.work.start, filter: input.workFilter) != true {
+                let load = Task.detached(priority: .userInitiated) {
+                    try WorkWeekPage(input: workWeek, start: input.work.start, filter: input.workFilter)
+                }
+                let result = try await withTaskCancellationHandler(operation: { try await load.value },
+                                                                    onCancel: { load.cancel() })
+                guard !Task.isCancelled, input == options, !stale else { return }
+                weekPage = result
+            }
+            if let weekPage, !WorkWeekReport(week: weekPage.week).hasContent(input.work) { return }
             if let daily, page?.day.date != input.daily.date {
                 let load = Task.detached(priority: .userInitiated) { try daily.load(date: input.daily.date) }
                 let result = try await withTaskCancellationHandler(operation: { try await load.value },
@@ -531,8 +642,8 @@ struct PlanReportSheet: View {
                 try daily.verifyLinks(store: store, day: day, current: model.shelves)
                 verifiedLinks = true
             }
-            let work = Task.detached(priority: .userInitiated) { [source, page] in
-                let report = try source.make(input, day: page)
+            let work = Task.detached(priority: .userInitiated) { [source, page, weekPage] in
+                let report = try source.make(input, day: page, work: weekPage)
                 try Task.checkCancellation()
                 return Preview(report)
             }
@@ -540,10 +651,10 @@ struct PlanReportSheet: View {
                                                             onCancel: { work.cancel() })
             guard !Task.isCancelled, input == options, !stale else { return }
             preview = next
-            if daily == nil {
+            if !hasNavigation {
                 Layout.log.info("Report prepared for \(source.title, privacy: .public)")
             } else {
-                Layout.log.debug("Prepared work day preview")
+                Layout.log.debug("Prepared work report preview")
             }
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, input == options, !stale else { return }
@@ -558,6 +669,9 @@ struct PlanReportSheet: View {
             if let daily {
                 guard let page else { throw PlanReport.Format.stale }
                 try daily.verifyOutput(store: store, page: page, draft: options.daily, current: model.shelves)
+            } else if let workWeek {
+                guard let weekPage else { throw PlanReport.Format.stale }
+                try workWeek.verifyOutput(store: store, page: weekPage, draft: options.work, filter: options.workFilter)
             } else {
                 try store.checkRevision(version)
                 if case .calendar(_, _, .library) = source { try store.taskLinks.checkRevision() }
@@ -583,7 +697,7 @@ struct PlanReportSheet: View {
         }
         .fixedSize()
         .disabled(available == nil || preparing != nil || writing != nil || reportWriting != nil)
-        .help(!approved && source.customerSources == .all ? WorkDayUI.writingConsentHint :
+        .help(!approved && customerSources == .all ? WorkDayUI.writingConsentHint :
                 (composition == nil ? source.writingHelp : Layout.reviseHelp))
     }
 
@@ -593,7 +707,7 @@ struct PlanReportSheet: View {
         resetFeedback()
         do {
             preparing = try ReportWritingTicket(scope: scope, preview: active?.id,
-                                                sources: source.customerSources, consent: consent)
+                                                sources: customerSources, consent: consent)
             Layout.log.info("Preparing writing material for \(source.title, privacy: .public)")
         } catch {
             issue = error.localizedDescription
@@ -603,15 +717,15 @@ struct PlanReportSheet: View {
 
     private func matches(_ ticket: ReportWritingTicket) -> Bool {
         canCompose && available != nil &&
-            ticket.matches(preview: active?.id, sources: source.customerSources, consent: consent)
+            ticket.matches(preview: active?.id, sources: customerSources, consent: consent)
     }
 
     private func prepareWriting(_ ticket: ReportWritingTicket) async {
         defer { if preparing?.id == ticket.id { preparing = nil } }
         guard matches(ticket), preparing?.id == ticket.id else { return }
         do {
-            let work = Task.detached(priority: .userInitiated) { [source, page, options, text = composition?.writingText] in
-                let material = try text ?? source.material(options, day: page)
+            let work = Task.detached(priority: .userInitiated) { [source, page, weekPage, options, text = composition?.writingText] in
+                let material = try text ?? source.material(options, day: page, work: weekPage)
                 return try ReportWritingRequest(ticket: ticket, text: material)
             }
             let request = try await withTaskCancellationHandler(operation: { try await work.value },
@@ -638,7 +752,7 @@ struct PlanReportSheet: View {
     private func applyReport(_ text: String, to request: ReportWritingRequest) throws {
         let current = try verifiedOriginal(request)
         let result = try request.applying(text, to: current, preview: active?.id,
-                                          sources: source.customerSources, consent: consent)
+                                          sources: customerSources, consent: consent)
         composition = Preview(result, writingText: text)
         resetOutput()
         Layout.log.info("Confirmed writing draft opened as a separate report")
@@ -716,6 +830,7 @@ struct PlanReportSheet: View {
                 }.value
                 if let composition { savedComposition = composition.id }
                 else if daily != nil { savedEdits = options.daily.exportedEdits }
+                else if workWeek != nil { savedWeekSummary = options.work.summary }
                 notice = Layout.saved
                 Layout.log.info("Report saved to Markdown")
             } catch {

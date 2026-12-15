@@ -429,11 +429,12 @@ struct OmniTodayView: View {
     }
 }
 
-private struct TodayChoice: View {
+struct TodayChoice: View {
     private typealias UI = OmniTodayUI
     let project: Bool
     @Binding var filter: OmniTodayIndex.Filter
     let page: OmniTodayIndex.Page?
+    var width: CGFloat = OmniTodayUI.filterWidth
     @UIState private var presenting = false
 
     private var selected: Binding<[String]> {
@@ -468,7 +469,7 @@ private struct TodayChoice: View {
             }
             .foregroundStyle(active ? Ink.accent : Ink.secondary)
             .padding(.horizontal, MistLayout.gap)
-            .frame(width: UI.filterWidth, height: PlannerLayout.stripHeight)
+            .frame(width: width, height: PlannerLayout.stripHeight)
             .background(active ? Ink.selected : Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
             .contentShape(Rectangle())
         }

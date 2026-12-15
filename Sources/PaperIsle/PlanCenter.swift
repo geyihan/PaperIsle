@@ -129,6 +129,7 @@ private enum PlanDialog: Identifiable {
     case customer
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workDay(WorkDayInput)
+    case workWeek(WorkWeekInput)
     case week(Date)
     case syncDetails(showMissing: Bool)
 
@@ -143,6 +144,7 @@ private enum PlanDialog: Identifiable {
         case .customer: CustomerUI.title
         case .report: "plan-report"
         case .workDay: WorkDayUI.dialog
+        case .workWeek: WorkWeekUI.dialog
         case .week: "week-center"
         case .syncDetails: "omni-sync-details"
         }
@@ -454,6 +456,8 @@ struct PlanCenter: View {
                             version: input.version, onNote: acceptReportDraft)
         case .workDay(let input):
             PlanReportSheet(model: model, workDay: input, onNote: acceptReportDraft)
+        case .workWeek(let input):
+            PlanReportSheet(model: model, workWeek: input, onNote: acceptReportDraft)
         }
     }
 
@@ -773,16 +777,18 @@ struct PlanCenter: View {
         .help(reportPage == nil ? Layout.emptyReport : Layout.reportHint)
     }
 
-    private var workDayButton: some View {
+    private var workReportButtons: some View {
         let ready = store.catalog != nil && store.lastSync != nil
-        return Button {
-            showWorkDay(todayFilter)
-        } label: {
-            Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
+        return Group {
+            Button { showWorkDay(todayFilter) } label: {
+                Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
+            }.help(ready && !sync.requiresRefresh ? WorkDayUI.entryHelp : WorkDayInput.unavailable.message)
+            Button { showWorkWeek(todayFilter) } label: {
+                Label(WorkWeekUI.entry, systemImage: WorkWeekUI.symbol)
+            }.help(ready && !sync.requiresRefresh ? WorkWeekUI.entryHelp : WorkWeekInput.unavailable.message)
         }
         .fixedSize()
         .disabled(!ready || importing || writes.busy || sync.requiresRefresh || store.issue != nil)
-        .help(ready && !sync.requiresRefresh ? WorkDayUI.entryHelp : WorkDayInput.unavailable.message)
     }
 
     private var footer: some View {
@@ -842,7 +848,7 @@ struct PlanCenter: View {
                 Text(compact && model.omniEnabled ? Layout.compactHint : Layout.calendarHint)
             }
             Spacer(minLength: .zero)
-            if viewingToday { workDayButton }
+            if viewingToday { workReportButtons }
             if model.omniEnabled {
                 Button { dialog = .syncDetails(showMissing: false) } label: {
                     if let date = store.lastSync, !compact, !importing {
@@ -956,6 +962,8 @@ struct PlanCenter: View {
                 section = .today
             case .report:
                 showWorkDay(.init(customer: scope))
+            case .workWeek:
+                showWorkWeek(.init(customer: scope))
             }
         }
     }
@@ -966,6 +974,14 @@ struct PlanCenter: View {
                 throw WorkDayInput.unavailable
             }
             dialog = .workDay(try WorkDayInput(store: store, filter: selection, shelves: model.shelves))
+        }
+    }
+
+    private func showWorkWeek(_ selection: OmniTodayIndex.Filter) {
+        perform {
+            guard model.omniEnabled, !importing, !writes.busy, !sync.requiresRefresh,
+                  store.issue == nil else { throw WorkWeekInput.unavailable }
+            dialog = .workWeek(try WorkWeekInput(store: store, filter: selection))
         }
     }
 

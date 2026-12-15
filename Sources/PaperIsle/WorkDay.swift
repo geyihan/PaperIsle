@@ -45,7 +45,7 @@ struct WorkDay: Sendable {
         nextDate = next.start
         self.filter = filter
         let selected = try index.page(now: start, filter: filter)
-        scope = try Self.scope(for: filter, in: selected)
+        scope = try Self.scope(for: filter, in: selected.selection)
         completed = selected.rows(in: .completed).map(\.reportItem)
 
         // The selected page was evaluated at local midnight. Its dueToday
@@ -115,7 +115,7 @@ struct WorkDay: Sendable {
         throw PlanPolicy.invalid
     }
 
-    private static func scope(for filter: OmniTodayIndex.Filter, in page: OmniTodayIndex.Page) throws -> String {
+    static func scope(for filter: OmniTodayIndex.Filter, in page: OmniTodayIndex.Selection) throws -> String {
         // Picker labels can include raw identifiers for duplicate paths.
         // The external scope exposes only names and the presence of a query.
         guard !page.unavailable else { throw Rules.unavailable }

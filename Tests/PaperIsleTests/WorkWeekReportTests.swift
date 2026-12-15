@@ -1,0 +1,199 @@
+import Foundation
+import IsleCore
+import Testing
+@testable import PaperIsle
+
+@Suite("工作周报和写作素材")
+struct WorkWeekReportTests {
+    private enum Sample {
+        static let start = "2026-12-28", last = "2027-01-03", following = "2027-01-04"
+        static let next = PlanPolicy.weekDays, sunday = next - WeekPolicy.next
+        static let title = "工作周报 · " + start + " 至 " + last
+        static let parent = OmniCatalog.Folder(id: "topFolder", name: "上级目录", parentID: nil)
+        static let client = OmniCatalog.Folder(id: "leafFolder", name: "读书会", parentID: parent.id)
+        static let twin = OmniCatalog.Folder(id: "sameFolder", name: client.name, parentID: parent.id)
+        static let project = OmniCatalog.Project(id: "projectOne", name: "新书发布", folderID: client.id)
+        static let other = OmniCatalog.Project(id: "projectTwo", name: project.name, folderID: twin.id)
+        static let root = OmniCatalog.Project(id: "atRoot", name: "公共资料", folderID: nil)
+        static let main = PlanFacet(id: project.id, path: [parent.name, client.name, project.name])
+        static let second = PlanFacet(id: other.id, path: main.path)
+        static let common = PlanFacet(id: root.id, path: [root.name])
+        static let tag = PlanFacet(id: "remoteTag", path: ["筛选关键词"])
+        static let first = "核对手稿", cross = "确认排版", extra = "临时答疑", team = "整理共享资料"
+        static let pending = "准备活动", late = "归还书籍", later = "确认场地"
+        static let note = "保密备注", source = "原文不可附加", reason = "内部改期原因"
+        static let summary = "完成排版\n确认场地需求"
+        static let invalid = "非法\u{0}内容", blank = "  \n "
+        static let long = String(repeating: "字", count: WorkWeekReport.summaryLimit + 1)
+        static let full = String(repeating: "题", count: PlanPolicy.maxTitle)
+        static let script = "<script>脚本</script>", link = "[外部](https://example.org)"
+        static let injection = "# 标题\n- [ ] 勾选\n" + script + "\n" + link
+        static let escaped = ["\\# 标题", "\\- \\[ \\] 勾选", "&lt;script&gt;脚本&lt;/script&gt;",
+                              "\\[外部\\]\\(https\\://example.org\\)"].joined(separator: "  \n")
+        static let markdownLine = 1
+        static let counts = ["实际完成 4 项", "涉及 2 个客户", "涉及 3 个项目", "临时完成 1 项",
+                             "本周排期 2 项", "跨周完成 1 项", "未排期完成 1 项", "计划内完成 2/3 项", "计划完成率 67%"]
+        static let aliases = ["客户 1", "客户 2", "项目 1", "项目 2", "项目 3"]
+        static let clientLabels = ["客户 1 · 读书会 · 1 项", "客户 2 · 读书会 · 1 项"]
+        static let otherGroup = "其他工作", empty = "实际完成 0 项", plannedOnly = "计划内完成 0/1 项"
+        static let repeated = "其中 1 项已在逾期任务中列出", overdue = "逾期任务", upcoming = "下周待办"
+    }
+
+    private typealias S = Sample
+
+    private func day(_ offset: Int = .zero) throws -> Date {
+        let monday = try WeekPolicy.decode(S.start)
+        return try #require(WeekPolicy.calendar.date(byAdding: .day, value: offset, to: monday))
+    }
+
+    private func task(_ title: String, planned: Date? = nil, completed: Date? = nil, due: Date? = nil,
+                      extra: Bool = false, project: PlanFacet? = S.main) -> PlanItem {
+        PlanItem(title: title, origin: .omniFocus, status: completed == nil ? .todo : .done,
+                 planned: planned, completed: completed, due: due, extra: extra, project: project,
+                 tags: [S.tag], remoteID: UUID().uuidString, note: S.note)
+    }
+
+    private func report(_ items: [PlanItem], filter: OmniTodayIndex.Filter = .init()) throws -> WorkWeekReport {
+        let catalog = OmniCatalog(folders: [S.parent, S.client, S.twin], projects: [S.project, S.other, S.root],
+                                  taskIDs: items.compactMap(\.remoteID), parents: [:], tags: [S.tag],
+                                  plannedDates: [:], displayOnly: [])
+        let week = try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: day(), now: day(S.next))
+        return WorkWeekReport(week: week)
+    }
+
+    @Test("跨年周按完成时间分组，根项目与收件箱不计入客户数，写作默认使用序号")
+    func actualAndScheduledCounts() throws {
+        let monday = try day(), sunday = try day(S.sunday)
+        let rows = try [
+            task(S.first, planned: monday, completed: sunday),
+            task(S.cross, planned: day(WeekPolicy.prior), completed: monday, project: S.second),
+            task(S.extra, completed: sunday, extra: true, project: nil),
+            task(S.team, planned: monday, completed: monday, project: S.common),
+            task(S.pending, planned: sunday)
+        ]
+        let input = try report(rows)
+        var draft = WorkWeekDraft(start: monday)
+        let original = try input.make(draft)
+        let material = try input.writingMaterial(draft)
+        #expect(input.customerCount == 2 && input.projectCount == 3 && input.extraCount == 1)
+        #expect(original.title == S.title && material.hasPrefix(S.title))
+        #expect(try original.draft().body == original.body)
+        for visible in S.counts + [S.first, S.cross, S.extra, S.team, S.otherGroup, OmniSyncUI.inbox] {
+            #expect(original.body.contains(visible) && material.contains(visible))
+        }
+        for alias in S.aliases { #expect(material.contains(alias)) }
+        for hidden in [S.pending, S.note, S.parent.name, S.project.id, S.tag.name] + rows.compactMap(\.remoteID) {
+            #expect(!original.markdown.contains(hidden) && !material.contains(hidden))
+        }
+        draft.includeNames = true
+        let named = try input.writingMaterial(draft)
+        for label in S.clientLabels { #expect(original.body.contains(label) && named.contains(label)) }
+        for real in [S.client.name, S.project.name, S.root.name] {
+            #expect(original.body.contains(real) && !material.contains(real) && named.contains(real))
+        }
+        #expect(!named.contains(S.parent.name))
+        #expect(try input.make(draft).markdown == original.markdown)
+    }
+
+    @Test("混合来源逐项标识，勾选名称后仍不提供路径、标识、筛选词、原文或备注")
+    func mixedSourcePrivacy() throws {
+        let monday = try day(), key = EntryKey(library: UUID(), document: UUID())
+        let local = PlanItem(title: S.team, status: .done, planned: monday, completed: monday,
+                             project: S.main, tags: [S.tag], note: S.note,
+                             moves: [.init(from: nil, to: monday, reason: S.reason, at: monday)])
+        let markdown = PlanItem(title: S.cross, origin: .markdown, status: .done, completed: monday, key: key,
+                                project: S.main, tags: [S.tag], markdown: .init(line: S.markdownLine, text: S.source, heading: nil))
+        let rows = [local, markdown, task(S.first, completed: monday), task(S.pending, completed: monday, project: S.second)]
+        let filter = OmniTodayIndex.Filter(query: S.tag.name, folderID: S.client.id, sources: .all)
+        let input = try report(rows, filter: filter)
+        let draft = WorkWeekDraft(start: monday, includeNames: true, summary: S.summary)
+        let output = try input.make(draft)
+        let text = try input.writingMaterial(draft)
+        for token in PlanOrigin.allCases.map(\.label) + [S.first, S.team, S.cross, S.client.name, S.project.name] {
+            #expect(output.body.contains(token) && text.contains(token))
+        }
+        #expect(text.contains(S.summary) && !text.contains(S.parent.name))
+        let hidden = [S.source, S.note, S.reason, S.tag.name, S.tag.id, S.project.id, S.client.id, key.link, S.pending]
+        for token in hidden + rows.compactMap(\.remoteID) + rows.map({ $0.id.uuidString }) {
+            #expect(!output.markdown.contains(token) && !text.contains(token))
+        }
+    }
+
+    @Test("逾期和下周待办可单独成报，同时勾选时只列一次，未选内容不影响编号")
+    func optionalSectionsDeduplicate() throws {
+        let monday = try day(), next = try day(S.next)
+        let late = task(S.late, planned: next, due: monday, project: S.second)
+        let future = task(S.later, planned: next)
+        let input = try report([late, future])
+        var draft = WorkWeekDraft(start: monday)
+        #expect(!input.hasContent(draft))
+        #expect(throws: Problem.self) { try input.make(draft) }
+        #expect(throws: Problem.self) { try input.writingMaterial(draft) }
+        draft.includeOverdue = true
+        #expect(input.hasContent(draft))
+        let overdue = try input.writingMaterial(draft)
+        #expect(overdue.contains(S.overdue) && overdue.contains(S.late) && !overdue.contains(S.later))
+        #expect(!overdue.contains(S.client.name) && !overdue.contains(S.project.name) && !overdue.contains(S.following))
+        draft.includeOverdue = false
+        draft.includeUpcoming = true
+        let upcoming = try input.writingMaterial(draft)
+        #expect(upcoming.contains(S.upcoming) && upcoming.contains(S.following))
+        #expect(upcoming.contains(S.late) && upcoming.contains(S.later) && !upcoming.contains(S.overdue))
+        draft.includeOverdue = true
+        let both = try [input.make(draft).body, input.writingMaterial(draft)]
+        for result in both {
+            #expect(result.contains(S.repeated) && result.contains(S.empty))
+            #expect(result.components(separatedBy: S.late).count == 2)
+            #expect(result.components(separatedBy: S.later).count == 2)
+        }
+        draft.includeNames = true
+        let named = try input.writingMaterial(draft)
+        #expect(named.contains(S.client.name) && named.contains(S.project.name) && !named.contains(S.parent.name))
+    }
+
+    @Test("支持只有计划或总结的周报，拒绝空稿、无效字段和跨周套用")
+    func contentAndDraftBounds() throws {
+        let input = try report([])
+        var draft = WorkWeekDraft(start: try day(), summary: S.blank)
+        #expect(!input.hasContent(draft))
+        let planned = try report([task(S.pending, planned: day())])
+        #expect(planned.hasContent(draft))
+        #expect(try planned.make(draft).body.contains(S.plannedOnly))
+        draft.summary = S.summary
+        #expect(input.hasContent(draft))
+        #expect(try input.writingMaterial(draft).contains(S.summary))
+        draft.start = try day(S.next)
+        #expect(!input.hasContent(draft))
+        #expect(throws: Problem.self) { try input.make(draft) }
+        #expect(throws: Problem.self) { try input.writingMaterial(draft) }
+        for value in [S.invalid, S.long] {
+            let invalid = WorkWeekDraft(start: try day(), summary: value)
+            #expect(throws: Problem.self) { try input.make(invalid) }
+            #expect(throws: Problem.self) { try input.writingMaterial(invalid) }
+        }
+    }
+
+    @Test("任务名和多行总结以文本输出，写作容量与报告容量独立，取消不返回部分结果")
+    func escapingAndLimits() async throws {
+        let monday = try day()
+        let draft = WorkWeekDraft(start: monday, summary: S.injection)
+        let input = try report([task(S.link, completed: monday)])
+        let original = try input.make(draft)
+        #expect(!original.body.contains(S.link) && !original.body.contains(S.script))
+        #expect(original.body.contains(S.escaped))
+        #expect(try input.writingMaterial(draft).contains(S.injection))
+        func many(_ limit: Int) throws -> WorkWeekReport {
+            try report((.zero...(limit / PlanPolicy.maxTitle)).map { _ in task(S.full, completed: monday) })
+        }
+        let medium = try many(AppleWritingPolicy.maxInput)
+        #expect(try medium.make(draft).body.count > AppleWritingPolicy.maxInput)
+        #expect(throws: Problem.self) { try medium.writingMaterial(draft) }
+        let large = try many(Policy.maxNote)
+        #expect(throws: Problem.self) { try large.make(draft) }
+        let cancelled = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try input.writingMaterial(draft)
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+    }
+}
