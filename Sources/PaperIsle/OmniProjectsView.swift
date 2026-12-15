@@ -38,6 +38,8 @@ extension OmniProjectIndex {
 struct OmniProjectsView: View {
     private typealias Index = OmniProjectIndex
     private enum UI {
+        static let back = "返回工作台", navigation = "客户工作台分区"
+        static let reload = "重新载入本机计划", changed = "计划存档已变化或无法核对，已停止显示旧的客户资料。"
         static let sidebar: CGFloat = 254, step: CGFloat = 14, maxSteps = 6
         static let height: CGFloat = 32, icon: CGFloat = 16, taskIndent: CGFloat = 18
         static let inset: CGFloat = 14, bar: CGFloat = 96, title: CGFloat = 19
@@ -93,6 +95,13 @@ struct OmniProjectsView: View {
             if case .folder(let id) = selected { return id }
             return projectFolderID
         }
+        var customer: CustomerWorkbenchKey? {
+            guard case .folder(let id) = selected else { return nil }
+            return CustomerWorkbenchKey(version: version, folderID: id, sources: sources, zone: zone, clock: clock)
+        }
+        var location: CustomerWorkbenchLocation {
+            CustomerWorkbenchLocation(folderID: sourceFolderID, sources: sources)
+        }
     }
 
     private struct Listing: Sendable {
@@ -100,13 +109,14 @@ struct OmniProjectsView: View {
         let visible: [Index.Node]
         let current: Index.Node?
         let page: Index.Page?
+        let workbench: CustomerWorkbench?
         let day: Date
     }
 
     private struct Creation: Equatable {
         let id: UUID
         let request: Request
-        let documents: Bool
+        let pane: CustomerWorkbenchPane
     }
 
     let model: Workspace
@@ -123,6 +133,7 @@ struct OmniProjectsView: View {
     var createdID: UUID? = nil
     var creationVisibility: ((UUID, Bool) -> Void)? = nil
     var sourcesChanged: ((CustomerSources) -> Void)? = nil
+    var folderChanged: ((String?) -> Void)? = nil
     @UIState private var initialized = false
     @UIState private var clock = UUID()
     @UIState private var selection: Index.Key?
@@ -132,7 +143,8 @@ struct OmniProjectsView: View {
     @UIState private var folded = Set<Index.Key>()
     @UIState private var collapsed = Set<UUID>()
     @UIState private var query = ""
-    @UIState private var documents = false
+    @UIState private var pane = CustomerWorkbenchPane.tasks
+    @UIState private var expired: UUID?
     @UIState private var rendered: Request?
     @UIState private var listing: Listing?
     @UIState private var issue: (request: Request, message: String)?
@@ -149,10 +161,29 @@ struct OmniProjectsView: View {
 
     var body: some View {
         Group {
-            if let catalog = store.catalog {
+            if expired == store.generation || store.issue != nil {
+                VStack(spacing: UI.inset) {
+                    Text(store.issue ?? UI.changed).foregroundStyle(Ink.secondary)
+                    Button(UI.reload) {
+                        guard !model.inProgress else { return }
+                        store.reload()
+                        if store.issue == nil { expired = nil }
+                    }
+                }
+            } else if let catalog = store.catalog {
                 let input = request
                 workspace(input)
                 .task(id: input) { await load(input, catalog: catalog) }
+                .task(id: input.sourceFolderID == nil ? nil : input.version) {
+                    guard input.sourceFolderID != nil else { return }
+                    do { try await store.monitorRevision(input.version) }
+                    catch {
+                        guard !Task.isCancelled, store.generation == input.version else { return }
+                        expired = input.version
+                        showingProgress = false
+                        Desktop.log.warning("Stopped showing an outdated customer workspace")
+                    }
+                }
                 .onChange(of: reveal, initial: true) { _, target in
                     guard let target else { return }
                     guard let item = store.items.first(where: { $0.id == target && !$0.missing }) else {
@@ -164,7 +195,7 @@ struct OmniProjectsView: View {
                     select(item.project.map { .project($0.id) } ?? .inbox, fromDirectory: false)
                     query = ""
                     scope = item.status.countsAsWork ? .all : .cancelled
-                    documents = false
+                    pane = .tasks
                     folded.removeAll()
                     collapsed.removeAll()
                 }
@@ -196,9 +227,10 @@ struct OmniProjectsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
-        .onChange(of: request.sources, initial: true) { _, value in
+        .onChange(of: request.location, initial: true) { _, value in
             showingProgress = false
-            sourcesChanged?(value)
+            folderChanged?(value.folderID)
+            sourcesChanged?(value.sources)
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in clock = UUID() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in clock = UUID() }
@@ -244,7 +276,7 @@ struct OmniProjectsView: View {
                             VStack(spacing: UI.inset) {
                                 Text(store.preferences.workScope.active ? CustomerUI.outOfScope : UI.removed).font(.headline)
                                 Text(UI.chooseAgain).foregroundStyle(Ink.secondary)
-                                Button(UI.reset) { select(nil); scope = .all; documents = false; query = "" }
+                                Button(UI.reset) { select(nil); scope = .all; pane = .tasks; query = "" }
                             }
                         }
                     } else {
@@ -301,9 +333,10 @@ struct OmniProjectsView: View {
         var context: String?
         if !initialized, let initialFolderID, key == .folder(initialFolderID) {
             sources = initialSources
-        } else if fromDirectory, let folder = previous.sourceFolderID, rendered == previous,
-                  case .project(let id) = key, (sources == .all || projectFolderID != nil),
-                  listing?.index.contains(projectID: id, in: folder) == true {
+        } else if let folder = previous.sourceFolderID, case .project(let id) = key,
+                  previous.location.contains(id, catalog: store.catalog) {
+            // The current catalog is authoritative even while a search is
+            // pending or an edited parent has just changed the store revision.
             context = folder
         } else if !fromDirectory || key != previous.sourceFolderID.map(Index.Key.folder) {
             sources = .omni
@@ -312,9 +345,9 @@ struct OmniProjectsView: View {
         initialized = true
         showingProgress = false
         selection = key
-        if key == .inbox { documents = false }
+        pane = pane.selecting(key)
         if case .folder = key {
-            if scope == .today { scope = .pending }
+            scope = .all
         } else if scope == .pending || scope == .overdue { scope = .all }
     }
 
@@ -333,7 +366,7 @@ struct OmniProjectsView: View {
 
     private func creation(for input: Request) -> Creation? {
         guard let createdID, located != createdID, (issue?.request ?? rendered) == input else { return nil }
-        return Creation(id: createdID, request: input, documents: documents)
+        return Creation(id: createdID, request: input, pane: pane)
     }
 
     private func finishCreation(_ id: UUID, visible: Bool) {
@@ -364,7 +397,7 @@ struct OmniProjectsView: View {
                 // Wait for the newly expanded page before scrolling.
                 collapsed = next
             case .visible:
-                if documents { documents = false; return }
+                if pane != .tasks { pane = .tasks; return }
                 await Task.yield()
                 guard !Task.isCancelled, creation(for: request) == target else { return }
                 proxy.scrollTo(target.id, anchor: .center)
@@ -393,8 +426,10 @@ struct OmniProjectsView: View {
                 }
                 Spacer(minLength: .zero)
                 progress(total: page.total, finished: page.finished)
-                if !inbox {
-                    Button(documents ? UI.tasks : UI.documents) { documents.toggle() }.fixedSize()
+                if !inbox, page.progress == nil {
+                    Button(pane == .documents ? UI.tasks : UI.documents) {
+                        pane = pane == .documents ? .tasks : .documents
+                    }.fixedSize()
                 }
                 if store.catalog?.supportsWriting == true && !model.omniRefresh.requiresRefresh {
                     if case .folder(let id) = data.current?.id {
@@ -424,10 +459,33 @@ struct OmniProjectsView: View {
             }
             if case .folder(let id) = data.current?.id, let progress = page.progress {
                 folderActions(id, projects: progress)
-            } else if page.projectFolderID != nil {
-                sourcePicker.controlSize(.small)
+                Picker(UI.navigation, selection: $pane) {
+                    ForEach(CustomerWorkbenchPane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented)
+                .onChange(of: pane) { _, value in
+                    if value != .tasks { scope = .all }
+                }
+            } else if let folder = page.projectFolderID {
+                HStack(spacing: MistLayout.interval) {
+                    Button(UI.back) {
+                        guard rendered == request, request.sourceFolderID == folder else { return }
+                        select(.folder(folder))
+                    }
+                    sourcePicker
+                }.controlSize(.small)
             }
-            if documents && !inbox {
+            if pane.usesWorkbench, let board = data.workbench, let key = rendered?.customer {
+                CustomerWorkbenchView(model: model, store: store, key: key, board: board, projectIDs: page.projectIDs,
+                                      pane: $pane, selectProject: { id in
+                    guard request == rendered, request.customer == key,
+                          data.index.contains(projectID: id, in: key.folderID) else { return }
+                    select(.project(id))
+                    scope = .all
+                    query = ""
+                    folded.removeAll()
+                }, edit: edit)
+                .id(key.folderID)
+            } else if pane == .documents && !inbox {
                 Divider()
                 OmniProjectDocuments(model: model, store: store, projectIDs: page.projectIDs,
                                      editableProject: projectID, sources: page.sources, projectFolderID: page.projectFolderID)
@@ -495,7 +553,7 @@ struct OmniProjectsView: View {
                                     guard selection == .folder(id), request == rendered else { return }
                                     select(project.node.id)
                                     scope = .all
-                                    documents = false
+                                    pane = .tasks
                                     query = ""
                                     folded.removeAll()
                                 } label: {
@@ -704,6 +762,8 @@ struct OmniProjectsView: View {
         let cached = rendered?.version == request.version && rendered?.zone == request.zone &&
             rendered?.sources == request.sources ? listing?.index : nil
         let items = store.items, workScope = store.preferences.workScope
+        let previous = rendered?.customer
+        let summary = listing?.workbench
         let job = Task.detached(priority: .userInitiated) {
             if !request.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
             let index = try cached ?? Index(catalog: catalog, items: items, sources: request.sources, workScope: workScope)
@@ -717,10 +777,23 @@ struct OmniProjectsView: View {
                 guard case .project(let id) = request.selected else { return true }
                 return !index.contains(projectID: id, in: folder)
             } ?? false
-            let page = moved || (request.selected != nil && current == nil) ? nil :
-                try index.page(selection: request.selected, scope: request.scope, collapsed: request.collapsed, now: now,
-                               projectFolderID: request.projectFolderID)
-            return Listing(index: index, visible: visible, current: current, page: page,
+            let available = !moved && (request.selected == nil || current != nil)
+            var page: Index.Page?
+            var board: CustomerWorkbench?
+            if let key = request.customer, available {
+                if let summary, key.canReuse(previous, nextRefresh: summary.nextRefresh, now: now) {
+                    board = summary
+                } else {
+                    let full = try CustomerWorkbench.load(index: index, folderID: key.folderID, now: now)
+                    board = full.board
+                    if request.scope == .all && request.collapsed.isEmpty { page = full.page }
+                }
+            }
+            if available && page == nil {
+                page = try index.page(selection: request.selected, scope: request.scope, collapsed: request.collapsed,
+                                      now: now, projectFolderID: request.projectFolderID)
+            }
+            return Listing(index: index, visible: visible, current: current, page: page, workbench: board,
                            day: PlanPolicy.calendar.startOfDay(for: now))
         }
         do {
@@ -737,7 +810,8 @@ struct OmniProjectsView: View {
             if page.progress != nil {
                 Desktop.log.debug("Folder overview loaded, mixed=\(page.sources == .all), projects=\(page.projectIDs.count), rows=\(page.rows.count)")
             }
-            try await Task.sleep(for: .seconds(max(OmniTodayUI.minRefresh, page.nextRefresh.timeIntervalSinceNow)))
+            let refresh = result.workbench?.nextRefresh ?? page.nextRefresh
+            try await Task.sleep(for: .seconds(max(OmniTodayUI.minRefresh, refresh.timeIntervalSinceNow)))
             if !Task.isCancelled, self.request == request { clock = UUID() }
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, self.request == request else { return }

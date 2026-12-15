@@ -383,7 +383,7 @@ struct PlanReportSheet: View {
         .task(id: options) { await generate(options) }
         .task {
             guard workWeek != nil, !stale else { return }
-            do { try await store.monitorReportRevision(version) }
+            do { try await store.monitorRevision(version) }
             catch {
                 guard !Task.isCancelled else { return }
                 invalidated = true

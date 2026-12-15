@@ -378,7 +378,7 @@ final class PlanStore: ObservableObject {
 
     /// Observe before checking the baseline to cover changes between opening
     /// a preview and starting its task. This never reloads or writes the plan.
-    func monitorReportRevision(_ version: UUID) async throws {
+    func monitorRevision(_ version: UUID) async throws {
         while !Task.isCancelled {
             let (events, signal) = AsyncStream<Void>.makeStream()
             let monitor = try File(home: home).observeChanges { signal.finish() }

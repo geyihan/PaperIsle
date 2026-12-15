@@ -15,7 +15,8 @@ enum CustomerUI {
     static let outOfScope = "所选条件已失效或不在工作范围内，请重新选择。"
     static let orphan = "所选条件已失效", chooseAgain = "重新选择文件夹"
     static let reset = "清除文件夹筛选", apply = "应用筛选"
-    static let workspace = "客户工作视图", fullFolder = "查看整个文件夹的任务、进度和关联文档"
+    static let workspace = CustomerWorkbenchPane.overview.rawValue
+    static let fullFolder = "查看整个客户文件夹的项目、待办、交付成果和关联文档"
     static let todayHint = "含子文件夹 · 截止优先 · 按任务去重"
     static let pickProject = PlanCreationUI.chooseWithin
     static let localSaved = "已保存到本机。切换到「全部来源」可查看符合筛选的本机任务。"

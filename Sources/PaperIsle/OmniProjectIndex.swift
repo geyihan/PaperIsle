@@ -58,7 +58,7 @@ struct OmniProjectIndex: Sendable {
             return (lhs.schedule?.time ?? .distantFuture) < (rhs.schedule?.time ?? .distantFuture)
         }
 
-        fileprivate static func pendingOrder(_ lhs: Row, _ rhs: Row) -> Bool {
+        static func pendingOrder(_ lhs: Row, _ rhs: Row) -> Bool {
             // The deadline groups are disjoint and all overdue deadlines
             // precede those still due today. Planned-only rows follow both.
             if lhs.todayGroup == .planned || rhs.todayGroup == .planned {
@@ -86,8 +86,20 @@ struct OmniProjectIndex: Sendable {
         let counts: [Scope: Int]
         let progress: ArraySlice<ProjectProgress>?
         let nextRefresh: Date
+        fileprivate let folderDepth: Int?
 
         var hasCancelled: Bool { counts[.cancelled, default: .zero] > .zero }
+
+        /// Restrict only the displayed breadcrumb. Names can contain the
+        /// printed separator, so remove the customer's actual ancestor levels.
+        func relativePath(forProjectAt offset: Int) throws -> String {
+            guard let progress, progress.indices.contains(offset) else { throw PlanArchivePolicy.stale }
+            let node = progress[offset].node
+            guard let folderDepth, node.depth > folderDepth else { throw PlanArchivePolicy.invalidSync }
+            let start = folderDepth + 1
+            if node.depth == start { return node.name }
+            return (node.ancestors + [node.name]).dropFirst(start).joined(separator: PlanPolicy.separator)
+        }
 
         func scopes(selected: Scope) -> [Scope] {
             let options = progress == nil ? Scope.standard : Scope.folder
@@ -98,6 +110,7 @@ struct OmniProjectIndex: Sendable {
     private struct Span: Sendable {
         let projects: Range<Int>
         let tasks: Range<Int>
+        var folderDepth: Int? = nil
     }
 
     private enum Labels {
@@ -201,7 +214,8 @@ struct OmniProjectIndex: Sendable {
                 try visit(folder.id, path: path + [folder.name])
                 nodes[start].count = visibleCount - initial
                 nodes[start].localCount = visibleLocal - localStart
-                spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count)
+                spans[key] = Span(projects: firstProject..<projects.count, tasks: firstTask..<tasks.count,
+                                  folderDepth: nodes[start].depth)
             }
             for project in assignments[parent] ?? [] {
                 try Task.checkCancellation()
@@ -396,6 +410,6 @@ struct OmniProjectIndex: Sendable {
         let selected = projects[span.projects]
         return Page(sources: activeSources, projectFolderID: projectFolderID, rows: rows, projectIDs: selected.map(\.id),
                     total: total, finished: finished, counts: counts,
-                    progress: folder ? selected : nil, nextRefresh: nextRefresh)
+                    progress: folder ? selected : nil, nextRefresh: nextRefresh, folderDepth: span.folderDepth)
     }
 }

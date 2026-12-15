@@ -139,7 +139,7 @@ struct OmniProjectDocumentPage: Sendable {
 struct OmniProjectDocuments: View {
     private typealias Layout = ProjectDocumentLayout
     private typealias Row = OmniProjectDocumentPage.Row
-    let model: Workspace
+    @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
     let projectIDs: [String]
     let editableProject: String?
@@ -152,7 +152,7 @@ struct OmniProjectDocuments: View {
         let sources: CustomerSources
         let projectFolderID: String?
         let version: UUID
-        let revisions: [UUID]
+        let revisions: [CustomerWorkbenchDocuments.Revision]
         let query: String
     }
 
@@ -167,7 +167,7 @@ struct OmniProjectDocuments: View {
     private var request: Request {
         Request(projects: projectIDs, editable: editableProject, sources: sources, projectFolderID: projectFolderID,
                 version: store.generation,
-                revisions: model.shelves.map { $0.library.revision }, query: query)
+                revisions: model.shelves.map(CustomerWorkbenchDocuments.Revision.init), query: query)
     }
 
     var body: some View {
@@ -217,9 +217,10 @@ struct OmniProjectDocuments: View {
         let subtitle = [row.location, row.source.description].filter { !$0.isEmpty }.joined(separator: Layout.separator)
         return HStack(spacing: MistLayout.interval) {
             Button {
-                guard row.available, model.omniEnabled, input == request else { return }
-                do { try model.revealPlan(PlanItem(title: row.title, key: row.id)) }
-                catch { self.error = error.localizedDescription }
+                do {
+                    guard rendered == input, input == request else { throw PlanArchivePolicy.stale }
+                    try row.reveal(in: model, store: store, version: input.version, revisions: input.revisions)
+                } catch { self.error = error.localizedDescription }
             } label: {
                 HStack(spacing: MistLayout.interval) {
                     Image(systemName: row.available ? Layout.symbol : Layout.warning).foregroundStyle(Ink.secondary)

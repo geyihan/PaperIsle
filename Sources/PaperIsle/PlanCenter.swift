@@ -293,7 +293,7 @@ struct PlanCenter: View {
                              reveal: $revealTask, completion: completion, toggleTask: toggle,
                              initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
                              createdID: createdID, creationVisibility: creationVisibility,
-                             sourcesChanged: { projectSources = $0 })
+                             sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 })
                 .disabled(importing)
         } else if let result, canShowSnapshot {
             content(result).disabled(importing || rendered != request)
@@ -538,7 +538,7 @@ struct PlanCenter: View {
     private var sectionTitle: String {
         if viewingGantt { return GanttUI.title }
         if viewingToday { return todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
-        return projectSources == .all ? CustomerUI.workspace : Layout.projectTitle
+        return projectEntry == nil ? Layout.projectTitle : CustomerUI.workspace
     }
 
     private var projectHeader: some View {

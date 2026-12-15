@@ -191,12 +191,12 @@ struct WorkWeekInputTests {
         let store = PlanStore(home: root)
         try store.save(PlanItem(title: S.current), replacing: nil)
         let version = store.generation
-        let cancelled = Task { try await store.monitorReportRevision(version) }
+        let cancelled = Task { try await store.monitorRevision(version) }
         await Task.yield()
         cancelled.cancel()
         try await cancelled.value
         try store.checkRevision(version)
-        let running = Task { try await store.monitorReportRevision(version) }
+        let running = Task { try await store.monitorRevision(version) }
         let deadline = Task {
             try await Task.sleep(for: S.observationTimeout)
             running.cancel()
