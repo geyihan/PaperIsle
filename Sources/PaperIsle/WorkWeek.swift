@@ -20,14 +20,19 @@ struct WorkWeek: Sendable {
 
     private enum Rules {
         static let future = Problem("工作周报只能选择本周或之前的周次。")
+        static let empty = Problem("请至少选择一个客户文件夹。")
+        static let full = Problem("合并周报最多选择 \(PlanPolicy.maxPreferences) 个客户文件夹。")
+        static func customers(_ count: Int) -> String { "已选 \(count) 个客户" }
     }
 
     let start: Date
     let end: Date
     let opened: Date
     let filter: OmniTodayIndex.Filter
+    let reportFolders: Set<String>?
     let scope: String
     let completed: [PlanItem]
+    let completedIDs: Set<UUID>
     let groups: [Customer]
     let stats: PlanStats
     let carried: Int
@@ -37,6 +42,14 @@ struct WorkWeek: Sendable {
 
     typealias Owner = (id: String, name: String)
     private let owners: [String: Owner]
+    private let highlightPaths: [String: String]
+
+    /// Local selection only. Use the directory's ordinal for equal paths,
+    /// never expose these labels to the report or writing material.
+    func highlightPath(for item: PlanItem) -> String {
+        guard let project = item.project else { return OmniSyncUI.inbox }
+        return highlightPaths[project.id] ?? project.fullName
+    }
 
     /// A report can add pending sections after it opens. Give it only the
     /// leaf name and stable key, never a path or a picker label containing IDs.
@@ -44,27 +57,54 @@ struct WorkWeek: Sendable {
         item.project.flatMap { owners[$0.id] }
     }
 
+    /// Rebuild first-visible order after selection, keeping the immutable
+    /// weekly totals independent of which achievements the draft highlights.
+    func highlightedGroups(_ ids: Set<UUID>?) throws -> [Customer] {
+        try Task.checkCancellation()
+        guard let ids else { return groups }
+        guard ids.count <= PlanPolicy.maxItems, ids.isSubset(of: completedIDs) else { throw PlanReport.Format.stale }
+        if ids.isEmpty { return [] }
+        if ids.count == completed.count { return groups }
+        let visible = try completed.filter {
+            try Task.checkCancellation()
+            return ids.contains($0.id)
+        }
+        return try Self.group(visible, owners: owners)
+    }
+
+    static func validateFolders(_ reportFolders: Set<String>?, filter: OmniTodayIndex.Filter) throws {
+        guard let reportFolders else { return try filter.validateSources() }
+        guard !reportFolders.isEmpty else { throw Rules.empty }
+        guard reportFolders.count <= PlanPolicy.maxPreferences else { throw Rules.full }
+        guard filter.folderID == nil, filter.project != .inbox, reportFolders.allSatisfy(TaskLinkPolicy.validID)
+        else { throw OmniFolderIndex.unavailable }
+    }
+
     static func make(items: [PlanItem], catalog: OmniCatalog, filter: OmniTodayIndex.Filter,
-                     start: Date, now: Date, workScope: PlanWorkScope = .init()) throws -> Self {
+                     start: Date, now: Date, workScope: PlanWorkScope = .init(),
+                     reportFolders: Set<String>? = nil) throws -> Self {
         try Task.checkCancellation()
         try WeekPolicy.validate(start)
         try PlanPolicy.validateDate(now)
         guard start <= now else { throw Rules.future }
         guard let end = WeekPolicy.shift(start, by: WeekPolicy.next),
               let following = WeekPolicy.shift(end, by: WeekPolicy.next) else { throw WeekPolicy.invalidStart }
-        try filter.validateSources()
+        try validateFolders(reportFolders, filter: filter)
         let index = try OmniTodayIndex(catalog: catalog, items: items, workScope: workScope)
         let cutoff = min(now, end)
         var completed = [PlanItem](), scheduled = [PlanItem]()
         var overdue = [PlanItem](), upcoming = [PlanItem]()
         var carried = Int.zero, unscheduled = Int.zero
         var projectIDs = Set<String>()
-        let selected = try index.visitReportItems(filter: filter) { item in
+        var completedIDs = Set<UUID>(), paths = [String: String]()
+        let selected = try index.visitReportItems(filter: filter, reportFolders: reportFolders) { item in
             let plannedHere = item.planned.map { $0 >= start && $0 < end } ?? false
             if plannedHere { scheduled.append(item) }
             if item.status == .done {
                 guard let at = item.completed, at >= start, at < end, at <= now else { return }
                 completed.append(item)
+                completedIDs.insert(item.id)
+                if let id = item.project?.id, paths[id] == nil { paths[id] = index.folders.projectNames[id] }
                 if item.planned == nil { unscheduled += 1 }
                 else if !plannedHere { carried += 1 }
             } else {
@@ -78,8 +118,15 @@ struct WorkWeek: Sendable {
             }
             if let id = item.project?.id { projectIDs.insert(id) }
         }
+        guard completedIDs.count == completed.count else { throw PlanPolicy.invalid }
         let selection = try WorkDay.scope(for: filter, in: selected)
-        let scope = filter.folderID == nil ? filter.sources.label + PlanReport.Format.separator + selection : selection
+        let scope: String
+        if let reportFolders {
+            scope = [filter.sources.label, Rules.customers(reportFolders.count), selection]
+                .joined(separator: PlanReport.Format.separator)
+        } else {
+            scope = filter.folderID == nil ? filter.sources.label + PlanReport.Format.separator + selection : selection
+        }
         // Stable sorts retain catalog order for ties. Group order follows the
         // latest delivery, including historical instances of repeating tasks.
         try completed.sort {
@@ -94,18 +141,19 @@ struct WorkWeek: Sendable {
             try Task.checkCancellation()
             return ($0.planned ?? .distantFuture) < ($1.planned ?? .distantFuture)
         }
-        let owners = try owners(for: projectIDs, in: catalog, selected: filter.folderID)
+        let owners = try owners(for: projectIDs, in: catalog, selected: filter.folderID,
+                                reportOwners: selected.reportOwners)
         let groups = try group(completed, owners: owners)
         let stats = PlanStats(scheduled)
         try Task.checkCancellation()
-        Desktop.log.debug("Weekly report prepared, sources \(filter.sources.rawValue, privacy: .public), completed \(completed.count, privacy: .public), overdue \(overdue.count, privacy: .public), upcoming \(upcoming.count, privacy: .public)")
-        return Self(start: start, end: end, opened: now, filter: filter, scope: scope,
-                    completed: completed, groups: groups, stats: stats, carried: carried,
-                    unscheduled: unscheduled, overdue: overdue, upcoming: upcoming, owners: owners)
+        Desktop.log.debug("Weekly report prepared, sources \(filter.sources.rawValue, privacy: .public), selected folders \(reportFolders?.count ?? .zero), completed \(completed.count, privacy: .public), overdue \(overdue.count, privacy: .public), upcoming \(upcoming.count, privacy: .public)")
+        return Self(start: start, end: end, opened: now, filter: filter, reportFolders: reportFolders, scope: scope,
+                    completed: completed, completedIDs: completedIDs, groups: groups, stats: stats, carried: carried,
+                    unscheduled: unscheduled, overdue: overdue, upcoming: upcoming, owners: owners, highlightPaths: paths)
     }
 
     private static func owners(for ids: Set<String>, in catalog: OmniCatalog,
-                               selected: String?) throws -> [String: Owner] {
+                               selected: String?, reportOwners: [String: String]?) throws -> [String: Owner] {
         var names = [String: String](), result = [String: Owner]()
         for folder in catalog.folders {
             try Task.checkCancellation()
@@ -113,10 +161,13 @@ struct WorkWeek: Sendable {
         }
         for project in catalog.projects {
             try Task.checkCancellation()
-            guard ids.contains(project.id), let id = selected ?? project.folderID else { continue }
+            guard ids.contains(project.id) else { continue }
+            let owner = if let reportOwners { reportOwners[project.id] } else { selected ?? project.folderID }
+            guard let id = owner else { continue }
             guard let name = names[id] else { throw OmniFolderIndex.unavailable }
             result[project.id] = (id, name)
         }
+        guard reportOwners == nil || result.count == ids.count else { throw OmniFolderIndex.unavailable }
         return result
     }
 

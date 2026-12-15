@@ -41,8 +41,8 @@ struct WorkWeekInput: Sendable {
         return week.start
     }
 
-    static func validate(_ filter: OmniTodayIndex.Filter) throws {
-        try filter.validateSources()
+    static func validate(_ filter: OmniTodayIndex.Filter, reportFolders: Set<String>? = nil) throws {
+        try WorkWeek.validateFolders(reportFolders, filter: filter)
         try PlanPolicy.checkInput(filter.query, OmniTodayUI.search, limit: PlannerLayout.filterLimit)
         for id in [filter.folderID, filter.projectID, filter.tagID].compactMap({ $0 }) {
             guard TaskLinkPolicy.validID(id) else { throw OmniFolderIndex.unavailable }
@@ -50,13 +50,13 @@ struct WorkWeekInput: Sendable {
         if filter.folderID != nil, filter.project == .inbox { throw OmniFolderIndex.unavailable }
     }
 
-    func load(start: Date, filter: OmniTodayIndex.Filter) throws -> WorkWeek {
+    func load(start: Date, filter: OmniTodayIndex.Filter, reportFolders: Set<String>? = nil) throws -> WorkWeek {
         try Task.checkCancellation()
-        try Self.validate(filter)
+        try Self.validate(filter, reportFolders: reportFolders)
         try WeekPolicy.validate(start)
         guard zone == TimeZone.current, start <= self.start else { throw Self.invalidWeek }
         return try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: start, now: opened,
-                                 workScope: workScope)
+                                 workScope: workScope, reportFolders: reportFolders)
     }
 
     /// Keep the full directory out of the writing material and exported files.
@@ -69,8 +69,9 @@ struct WorkWeekInput: Sendable {
 
     @MainActor func verifyOutput(store: PlanStore, page: WorkWeekPage, draft: WorkWeekDraft,
                                  filter: OmniTodayIndex.Filter) throws {
-        guard version == page.version, zone == TimeZone.current, page.week.opened == opened,
-              page.matches(start: draft.start, filter: filter) else { throw PlanReport.Format.stale }
+        guard version == page.version, zone == TimeZone.current, page.week.opened == opened
+        else { throw PlanReport.Format.stale }
+        _ = try page.report(for: draft, filter: filter)
         try store.checkRevision(version)
     }
 }
@@ -83,8 +84,9 @@ struct WorkWeekPage: Sendable {
     let projects: Int
     let extras: Int
 
-    init(input: WorkWeekInput, start: Date, filter: OmniTodayIndex.Filter) throws {
-        week = try input.load(start: start, filter: filter)
+    init(input: WorkWeekInput, start: Date, filter: OmniTodayIndex.Filter,
+         reportFolders: Set<String>? = nil) throws {
+        week = try input.load(start: start, filter: filter, reportFolders: reportFolders)
         version = input.version
         let report = WorkWeekReport(week: week)
         customers = report.customerCount
@@ -92,12 +94,13 @@ struct WorkWeekPage: Sendable {
         extras = report.extraCount
     }
 
-    func matches(start: Date, filter: OmniTodayIndex.Filter) -> Bool {
-        week.start == start && week.filter == filter
+    func matches(start: Date, filter: OmniTodayIndex.Filter, reportFolders: Set<String>? = nil) -> Bool {
+        week.start == start && week.filter == filter && week.reportFolders == reportFolders
     }
 
     func report(for draft: WorkWeekDraft, filter: OmniTodayIndex.Filter) throws -> WorkWeekReport {
-        guard matches(start: draft.start, filter: filter) else { throw PlanReport.Format.stale }
+        guard matches(start: draft.start, filter: filter, reportFolders: draft.reportFolders),
+              draft.highlights?.isSubset(of: week.completedIDs) ?? true else { throw PlanReport.Format.stale }
         return WorkWeekReport(week: week)
     }
 }

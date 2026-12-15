@@ -376,6 +376,19 @@ final class PlanStore: ObservableObject {
         }
     }
 
+    /// Observe before checking the baseline to cover changes between opening
+    /// a preview and starting its task. This never reloads or writes the plan.
+    func monitorReportRevision(_ version: UUID) async throws {
+        while !Task.isCancelled {
+            let (events, signal) = AsyncStream<Void>.makeStream()
+            let monitor = try File(home: home).observeChanges { signal.finish() }
+            defer { monitor.cancel() }
+            try checkRevision(version)
+            var iterator = events.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+    }
+
     /// An undo belongs to exactly one successful write, never to a later edit
     /// of the same task. Retain the original completion timestamp as well.
     struct FollowUpUndo {

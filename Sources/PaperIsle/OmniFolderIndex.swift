@@ -139,6 +139,24 @@ struct OmniFolderIndex: Sendable {
         return ids
     }
 
+    /// A selected descendant owns its entire branch. Stop the ancestor's
+    /// walk at that boundary so each visible folder and project is visited
+    /// once, regardless of the selection's iteration order.
+    func reportOwners(in selected: Set<String>) throws -> [String: String] {
+        guard !selected.isEmpty, selected.count <= PlanPolicy.maxPreferences,
+              selected.allSatisfy({ folderNames[$0] != nil }) else { throw Self.unavailable }
+        var owners = [String: String]()
+        for root in selected {
+            var stack = [root]
+            while let folder = stack.popLast() {
+                try Task.checkCancellation()
+                for id in assignments[folder] ?? [] { owners[id] = root }
+                for child in children[folder] ?? [] where !selected.contains(child) { stack.append(child) }
+            }
+        }
+        return owners
+    }
+
     func resolve(_ scope: OmniCustomerScope) throws -> Resolution? {
         try scope.validate()
         guard let folder = label(for: scope.folderID),

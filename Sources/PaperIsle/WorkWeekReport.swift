@@ -7,6 +7,22 @@ struct WorkWeekDraft: Equatable, Sendable {
     var includeUpcoming = false
     var includeNames = false
     var summary = ""
+    // nil keeps the original filter. An explicit folder selection cannot be empty.
+    var reportFolders: Set<String>?
+    // nil shows all deliveries. An empty set deliberately hides every detail.
+    var highlights: Set<UUID>?
+
+    struct Edits {
+        let summary: String
+        let highlights: Set<UUID>?
+    }
+
+    var edits: Edits { Edits(summary: summary, highlights: highlights) }
+
+    func needsConfirmation(saved: Edits?) -> Bool {
+        let changedSummary = !summary.clean.isEmpty && !summary.utf8.elementsEqual((saved?.summary ?? "").utf8)
+        return changedSummary || (highlights != nil && highlights != saved?.highlights)
+    }
 }
 
 /// The completion list and the scheduled-work ratio use different dates.
@@ -32,7 +48,10 @@ struct WorkWeekReport: Sendable {
         static let noPlan = "本周暂无计划内任务"
         static let hardBreak = "  \n"
         static let empty = Problem("当前范围内没有可生成周报的内容。可填写工作总结或勾选有任务的附加项。")
-        static let large = Problem("工作周报超过 \(Policy.maxNote) 字，请缩小筛选范围或减少附加内容。")
+        static let large = Problem("工作周报超过 \(Policy.maxNote) 字，请精选成果、缩小筛选范围或减少附加内容。")
+        static func highlights(_ count: Int, of total: Int) -> String {
+            "成果精选 · 列出 \(count) / \(total) 项"
+        }
 
         static func totals(actual: Int, customers: Int, projects: Int, extra: Int) -> String {
             ["实际完成 \(actual) 项", "涉及 \(customers) 个客户", "涉及 \(projects) 个项目", "临时完成 \(extra) 项"]
@@ -119,7 +138,8 @@ struct WorkWeekReport: Sendable {
     }
 
     func hasContent(_ draft: WorkWeekDraft) -> Bool {
-        draft.start == week.start && (!week.completed.isEmpty || week.stats.total > .zero ||
+        draft.start == week.start && draft.reportFolders == week.reportFolders &&
+            (!week.completed.isEmpty || week.stats.total > .zero ||
             !draft.summary.clean.isEmpty || (draft.includeOverdue && !week.overdue.isEmpty) ||
             (draft.includeUpcoming && !week.upcoming.isEmpty))
     }
@@ -140,9 +160,11 @@ struct WorkWeekReport: Sendable {
         try Task.checkCancellation()
         try Self.validateSummary(draft.summary)
         try WeekPolicy.validate(draft.start)
-        guard draft.start == week.start, WeekPolicy.shift(week.start, by: WeekPolicy.next) == week.end,
+        guard draft.start == week.start, draft.reportFolders == week.reportFolders,
+              WeekPolicy.shift(week.start, by: WeekPolicy.next) == week.end,
               let last = WeekPolicy.calendar.date(byAdding: .day, value: WeekPolicy.prior, to: week.end)
         else { throw Format.stale }
+        let groups = try week.highlightedGroups(draft.highlights)
         guard hasContent(draft) else { throw Copy.empty }
         let title = Copy.title + Format.separator + Format.date(week.start) + Copy.range + Format.date(last)
         if output.writing {
@@ -161,7 +183,13 @@ struct WorkWeekReport: Sendable {
             try output.append(lines.map { output.literal(String($0)) }
                 .joined(separator: output.writing ? Format.newline : Copy.hardBreak))
         }
-        if !week.completed.isEmpty { try completed(to: &output) }
+        if !week.completed.isEmpty {
+            let total = week.completed.count
+            let count = draft.highlights?.count ?? total
+            let heading = count == total ? Copy.completed : Copy.highlights(count, of: total)
+            try output.append(heading, as: groups.isEmpty ? nil : .section)
+            try completed(groups, to: &output)
+        }
         // Keep both dates on the one visible row only when both sections
         // were requested. An overdue-only report never reveals next week's plan.
         let overlap = draft.includeOverdue && draft.includeUpcoming
@@ -182,9 +210,8 @@ struct WorkWeekReport: Sendable {
         return title
     }
 
-    private func completed(to output: inout Output) throws {
-        try output.append(Copy.completed, as: .section)
-        for customer in week.groups {
+    private func completed(_ groups: [WorkWeek.Customer], to output: inout Output) throws {
+        for customer in groups {
             let name = output.labels.customer(customer.owner)
             try output.append(Copy.count(output.literal(name), customer.count), as: .subsection)
             for project in customer.projects {

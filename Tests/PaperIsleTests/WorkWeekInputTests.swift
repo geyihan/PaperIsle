@@ -11,6 +11,13 @@ struct WorkWeekInputTests {
         static let cross = "上周安排本周交付", current = "如期交付", ahead = "提前交付", inbox = "无排期交付"
         static let note = "只保留在本机的任务备注"
         static let summary = "已交接校对工作"
+        static let client = OmniCatalog.Folder(id: "hub", name: "阅读中心", parentID: nil)
+        static let branch = OmniCatalog.Folder(id: "shop", name: "书店", parentID: client.id)
+        static let other = OmniCatalog.Folder(id: "hall", name: "活动室", parentID: client.id)
+        static let project = OmniCatalog.Project(id: "event", name: "演讲", folderID: branch.id)
+        static let path = PlanFacet(id: project.id, path: [client.name, branch.name, project.name])
+        static let record = "delivery"
+        static let observationTimeout = Duration.seconds(5)
     }
 
     private typealias S = Sample
@@ -113,5 +120,93 @@ struct WorkWeekInputTests {
                 try input.verifyOutput(store: store, page: page, draft: draft, filter: scoped)
             }
         }
+    }
+
+    @Test("相同数量的不同客户集合不能共用预览，已排除的客户、过期成果、外部改写均会阻止输出")
+    func mergedRevision() throws {
+        try fixture { store, root, monday in
+            let record = OmniPlanRecord(id: S.record, title: S.current, project: S.path, tags: [],
+                                        planned: monday, due: nil, completed: S.now, status: .completed)
+            let catalog = OmniCatalog(folders: [S.client, S.branch, S.other], projects: [S.project],
+                                      taskIDs: [record.id], parents: [:])
+            try store.mergeSnapshot(.init(items: [record], catalog: catalog), links: [], at: S.now)
+            let input = try WorkWeekInput(store: store, filter: .init(), now: S.now)
+            let filter = OmniTodayIndex.Filter(sources: .all)
+            let folders: Set<String> = [S.client.id, S.branch.id]
+            let page = try WorkWeekPage(input: input, start: monday, filter: filter, reportFolders: folders)
+            let selected = try #require(page.week.completed.first)
+            #expect(page.customers == 1 && page.week.customer(for: selected)?.id == S.branch.id)
+            let draft = WorkWeekDraft(start: monday, reportFolders: folders, highlights: [selected.id])
+            try input.verifyOutput(store: store, page: page, draft: draft, filter: filter)
+            var changed = draft
+            changed.reportFolders = [S.client.id, S.other.id]
+            #expect(!page.matches(start: monday, filter: filter, reportFolders: changed.reportFolders))
+            #expect(throws: Problem.self) { try page.report(for: changed, filter: filter) }
+            #expect(throws: Problem.self) {
+                try input.verifyOutput(store: store, page: page, draft: changed, filter: filter)
+            }
+            changed = draft
+            changed.highlights = [UUID()]
+            #expect(throws: Problem.self) {
+                try input.verifyOutput(store: store, page: page, draft: changed, filter: filter)
+            }
+            #expect(store.generation == input.version)
+            let external = PlanStore(home: root)
+            var preferences = external.preferences
+            preferences.workScope = .init(excludedFolders: [S.branch.id])
+            try external.configure(preferences)
+            #expect(throws: Problem.self) {
+                try input.verifyOutput(store: store, page: page, draft: draft, filter: filter)
+            }
+            let reloaded = try WorkWeekInput(store: external, filter: .init(), now: S.now)
+            #expect(throws: Problem.self) {
+                try reloaded.load(start: monday, filter: filter, reportFolders: folders)
+            }
+        }
+    }
+
+    @Test("精选全部取消仍是未保存的选择，另存后相同选择不再提示，恢复默认即可退出")
+    func confirmation() throws {
+        var draft = WorkWeekDraft(start: try WorkWeekInput.monday(containing: S.now, through: S.now))
+        #expect(!draft.needsConfirmation(saved: nil))
+        draft.highlights = []
+        #expect(draft.needsConfirmation(saved: nil))
+        let saved = draft.edits
+        #expect(!draft.needsConfirmation(saved: saved))
+        draft.highlights = [UUID()]
+        #expect(draft.needsConfirmation(saved: saved))
+        draft.highlights = nil
+        #expect(!draft.needsConfirmation(saved: saved))
+        draft.summary = S.summary
+        #expect(draft.needsConfirmation(saved: saved))
+        #expect(!draft.needsConfirmation(saved: draft.edits))
+    }
+
+    @Test("外部替换计划文件会通知周报，停止观察不重载计划或修改任务")
+    func externalChanges() async throws {
+        let fs = FileManager.default
+        let root = fs.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try fs.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fs.removeItem(at: root) }
+        let store = PlanStore(home: root)
+        try store.save(PlanItem(title: S.current), replacing: nil)
+        let version = store.generation
+        let cancelled = Task { try await store.monitorReportRevision(version) }
+        await Task.yield()
+        cancelled.cancel()
+        try await cancelled.value
+        try store.checkRevision(version)
+        let running = Task { try await store.monitorReportRevision(version) }
+        let deadline = Task {
+            try await Task.sleep(for: S.observationTimeout)
+            running.cancel()
+        }
+        defer { running.cancel(); deadline.cancel() }
+        await Task.yield()
+        let external = PlanStore(home: root)
+        try external.save(PlanItem(title: S.cross), replacing: nil)
+        await #expect(throws: Problem.self) { try await running.value }
+        #expect(store.generation == version && store.items.map(\.title) == [S.current])
+        #expect(PlanStore(home: root).items.count == external.items.count)
     }
 }

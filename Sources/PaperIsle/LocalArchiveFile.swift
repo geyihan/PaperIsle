@@ -42,6 +42,7 @@ extension TemplatePolicy: LocalArchivePolicy {}
 
 private enum ArchiveMode {
     static let readOnly = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
+    static let reportChanges: DispatchSource.FileSystemEvent = [.write, .extend, .rename, .delete, .revoke]
     static let staging = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
     static let lock = O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
     static let privateFile = mode_t(S_IRUSR | S_IWUSR)
@@ -84,16 +85,36 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Settings.unavailable }
         defer { close(fd) }
+        let count = try checkedSize(fd)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let bytes = try handle.read(upToCount: count + 1), bytes.count == count else {
+            throw Settings.unavailable
+        }
+        return bytes
+    }
+
+    private func checkedSize(_ fd: Int32) throws -> Int {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
               info.st_uid == geteuid(), info.st_size > 0, info.st_size <= Settings.maxBytes else {
             throw Settings.unavailable
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let bytes = try handle.read(upToCount: Int(info.st_size) + 1), bytes.count == info.st_size else {
-            throw Settings.unavailable
-        }
-        return bytes
+        return Int(info.st_size)
+    }
+
+    /// Pin the same private regular file as read(). A replacement unlinks
+    /// that inode, so the caller must reopen the monitor after notification.
+    func observeChanges(_ notify: @escaping @Sendable () -> Void) throws -> DispatchSourceFileSystemObject {
+        let fd = openat(directory, Settings.file, Mode.readOnly)
+        guard fd >= .zero else { throw Settings.unavailable }
+        do { _ = try checkedSize(fd) }
+        catch { close(fd); throw error }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: Mode.reportChanges,
+                                                               queue: .main)
+        source.setCancelHandler { close(fd) }
+        source.setEventHandler(handler: notify)
+        source.activate()
+        return source
     }
 
     private func owns(_ fd: Int32, in parent: Int32, name: String) -> Bool {

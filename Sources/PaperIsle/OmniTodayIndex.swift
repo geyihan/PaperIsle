@@ -84,6 +84,9 @@ struct OmniTodayIndex: Sendable {
         let tagUnavailable: Bool
         let workScoped: Bool
         let allowsInbox: Bool
+        // nil keeps the ordinary single-folder workflow. An empty dictionary
+        // is a valid explicit report selection with no matching projects.
+        let reportOwners: [String: String]?
         fileprivate let filter: Filter
         fileprivate let term: String
         fileprivate let foundProjects: Set<String>
@@ -96,7 +99,7 @@ struct OmniTodayIndex: Sendable {
 
         fileprivate func includesSource(_ item: PlanItem) -> Bool {
             guard filter.sources.includes(item.origin) else { return false }
-            if item.origin == .omniFocus { return true }
+            if item.origin == .omniFocus && reportOwners == nil { return true }
             guard let id = item.project?.id else { return false }
             return projectChoices.labels[id] != nil
         }
@@ -287,13 +290,17 @@ struct OmniTodayIndex: Sendable {
         entries = rows
     }
 
-    private func selection(for filter: Filter) throws -> Selection {
+    private func selection(for filter: Filter, reportFolders: Set<String>?) throws -> Selection {
         try Task.checkCancellation()
-        try filter.validateSources()
+        try WorkWeek.validateFolders(reportFolders, filter: filter)
         try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
         let scoped: Choices
         let folderLabel: String?
-        if let id = filter.folderID {
+        let owners = try reportFolders.map { try folders.reportOwners(in: $0) }
+        if let owners {
+            scoped = try Choices(restricting: projects, to: Set(owners.keys))
+            folderLabel = nil
+        } else if let id = filter.folderID {
             let ids = try folders.projectIDs(in: id)
             folderLabel = folders.label(for: id)
             scoped = try Choices(restricting: projects, to: ids ?? [])
@@ -314,15 +321,17 @@ struct OmniTodayIndex: Sendable {
         return try Selection(projectChoices: scoped, tagChoices: tags, folderLabel: folderLabel,
                              folderUnavailable: folderUnavailable, projectUnavailable: projectUnavailable,
                              tagUnavailable: tagUnavailable, workScoped: workScoped,
-                             allowsInbox: allowsInbox && filter.folderID == nil, filter: filter, term: term,
+                             allowsInbox: allowsInbox && filter.folderID == nil && owners == nil,
+                             reportOwners: owners, filter: filter, term: term,
                              foundProjects: scoped.matching(term), foundTags: tags.matching(term),
                              includeInbox: Policy.inbox.localizedCaseInsensitiveContains(term))
     }
 
     /// The weekly report needs completed, scheduled and overdue records from
     /// the same snapshot. No day grouping or inherited plan becomes an input.
-    func visitReportItems(filter: Filter, _ visit: (PlanItem) -> Void) throws -> Selection {
-        let selection = try selection(for: filter)
+    func visitReportItems(filter: Filter, reportFolders: Set<String>? = nil,
+                          _ visit: (PlanItem) -> Void) throws -> Selection {
+        let selection = try selection(for: filter, reportFolders: reportFolders)
         guard !selection.unavailable else { throw OmniFolderIndex.unavailable }
         for entry in entries {
             try Task.checkCancellation()
@@ -335,10 +344,10 @@ struct OmniTodayIndex: Sendable {
         return selection
     }
 
-    func page(now: Date, filter: Filter = .init()) throws -> Page {
+    func page(now: Date, filter: Filter = .init(), reportFolders: Set<String>? = nil) throws -> Page {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
-        let selection = try selection(for: filter)
+        let selection = try selection(for: filter, reportFolders: reportFolders)
         let day = PlanFilter(scope: .day, focus: now).interval
         guard day.end > now else { throw PlanPolicy.invalid }
         var groups = [Group: [Row]](), next = day.end

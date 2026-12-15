@@ -130,14 +130,16 @@ struct WorkDay: Sendable {
         case .inbox: parts.append(OmniSyncUI.inbox)
         case .project(let id):
             guard let project = page.projects.first(where: { $0.id == id }) else { throw Rules.unavailable }
-            parts.append(PlanGroup.project.label + PlanReport.Format.space + project.fullName)
+            let label = page.reportOwners == nil ? project.fullName : project.name
+            parts.append(PlanGroup.project.label + PlanReport.Format.space + label)
         }
         switch filter.tag {
         case .all: parts.append(OmniTodayUI.allTags)
         case .untagged: parts.append(PlanGroup.tag.unassigned)
         case .tag(let id):
             guard let tag = page.tags.first(where: { $0.id == id }) else { throw Rules.unavailable }
-            parts.append(PlanGroup.tag.label + PlanReport.Format.space + tag.fullName)
+            let label = page.reportOwners == nil ? tag.fullName : tag.name
+            parts.append(PlanGroup.tag.label + PlanReport.Format.space + label)
         }
         if !filter.query.clean.isEmpty { parts.append(Rules.keyword) }
         return parts.joined(separator: PlanReport.Format.separator)
