@@ -101,7 +101,9 @@ enum PlanWorkflow {
     static func facets(_ items: [PlanItem], group: PlanGroup, catalogTags: [PlanFacet] = [],
                        catalogProjects: [PlanFacet] = []) -> [PlanFacet] {
         var seen = [String: PlanFacet]()
-        for item in items {
+        // Choices come from live tasks and the current catalog. A retained
+        // recovery copy may still carry an older path for the same ID.
+        for item in items where !item.missing {
             if group == .project {
                 if let project = item.project { seen[project.id] = project }
             } else if group == .tag {

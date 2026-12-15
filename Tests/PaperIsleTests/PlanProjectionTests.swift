@@ -406,7 +406,8 @@ struct PlanProjectionTests {
         #expect(inbox.days.count == 1 && inbox.rows == [due])
         let remote = PlanFilter(scope: .day, focus: today, source: .omniFocus)
         let page = try PlanProjection.make(items: rows, preferences: .init(), filter: remote)
-        #expect(page.stats.total == 1 && page.stats.finished == 1 && page.stats.missing == 1)
+        #expect(page.rows == [unknown] && page.count == 1)
+        #expect(page.stats.total == 1 && page.stats.finished == 1 && page.stats.missing == .zero)
         #expect(page.stats.onTime == 0 && page.stats.late == 0 && page.stats.unknownTime == 1)
     }
 

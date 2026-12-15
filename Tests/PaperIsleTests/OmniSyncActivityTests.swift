@@ -8,13 +8,16 @@ import Testing
 struct OmniSyncActivityTests {
     private enum Fixture {
         static let id = "report"
+        static let replacementID = "replacement"
+        static let monday = "2026-12-28"
         static let original = "检查清单", revised = "交付检查清单", final = "交付验收"
         static let note = "本机备注"
         static let at = Date(timeIntervalSinceReferenceDate: 800_000_000)
 
-        static func snapshot(_ title: String?, status: TaskLinkStatus = .open) -> OmniSnapshot {
+        static func snapshot(_ title: String?, status: TaskLinkStatus = .open,
+                             remoteID: String = id, planned: Date? = nil) -> OmniSnapshot {
             let items: [OmniPlanRecord] = title.map {
-                [.init(id: id, title: $0, project: nil, tags: [], planned: nil, due: nil, completed: nil, status: status)]
+                [.init(id: remoteID, title: $0, project: nil, tags: [], planned: planned, due: nil, completed: nil, status: status)]
             } ?? []
             return .init(items: items, catalog: .init(folders: [], projects: [], taskIDs: items.map(\.id), parents: [:]))
         }
@@ -88,6 +91,55 @@ struct OmniSyncActivityTests {
             #expect(restored.kind == .restored && restored.itemID == original.id)
             #expect(restored.fields.contains(.status) && restored.fields.contains(.title))
             #expect(reopened.items.first?.status == .cancelled)
+        }
+    }
+
+    @Test("完整同步后从日历移出，重启仍隐藏，同一标识恢复原排期和备注")
+    func calendarUsesOnlyLiveRecordsAcrossSyncs() async throws {
+        try await isolated { store, home in
+            let monday = try WeekPolicy.decode(Fixture.monday)
+            let adjusted = try #require(WeekPolicy.calendar.date(byAdding: .day, value: WeekPolicy.next, to: monday))
+            let filter = PlanFilter(scope: .week, focus: monday)
+            @MainActor func calendar(_ source: PlanStore) throws -> PlanProjection {
+                try PlanProjection.make(items: source.items, preferences: source.preferences, filter: filter,
+                                        catalog: source.catalog)
+            }
+            let initial = Fixture.snapshot(Fixture.original, planned: monday)
+            try store.mergeSnapshot(initial, links: [], at: monday)
+            let first = try #require(store.items.first)
+            var edited = first
+            edited.note = Fixture.note
+            edited.planned = adjusted
+            try store.save(edited, replacing: first, reason: Fixture.revised)
+            try store.saveWeek(start: monday, notes: .init(summary: Fixture.final), version: store.generation)
+            let prior = try #require(try calendar(store).rows.first)
+            let history = try #require(store.weeks.first)
+            #expect(history.entries.map(\.title) == [Fixture.original])
+
+            // A rejected read must not act like an authoritative empty result.
+            let invalid = OmniSnapshot(items: [], catalog: initial.catalog)
+            let revision = store.generation
+            #expect(throws: Problem.self) { try store.mergeSnapshot(invalid, links: [], at: adjusted) }
+            #expect(store.generation == revision)
+            #expect(try calendar(store).rows == [prior])
+            try store.mergeSnapshot(Fixture.snapshot(nil), links: [], at: adjusted, source: .automatic)
+            #expect(try calendar(store).rows.isEmpty)
+            #expect(throws: Problem.self) { try store.checkRevision(revision) }
+            let reopened = PlanStore(home: home)
+            let empty = try calendar(reopened)
+            #expect(empty.count == .zero && !empty.stats.hasReportRows && empty.buckets.isEmpty)
+            #expect(try OmniSyncChanges.missing(in: reopened.items).map(\.itemID) == [prior.id])
+            #expect(reopened.weeks == [history])
+
+            let replacement = Fixture.snapshot(Fixture.original, remoteID: Fixture.replacementID, planned: monday)
+            try reopened.mergeSnapshot(replacement, links: [], at: adjusted)
+            let visible = try calendar(reopened).rows
+            #expect(visible.map(\.remoteID) == [Fixture.replacementID])
+            #expect(visible.first?.note.isEmpty == true && visible.first?.id != prior.id)
+            try reopened.mergeSnapshot(initial, links: [], at: adjusted)
+            #expect(try calendar(reopened).rows == [prior])
+            #expect(reopened.weeks == [history])
+            #expect(try OmniSyncChanges.missing(in: reopened.items).map(\.id) == [Fixture.replacementID])
         }
     }
 

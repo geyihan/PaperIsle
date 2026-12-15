@@ -58,6 +58,7 @@ struct ReportWritingTests {
             let page = try PlanProjection.make(items: rows, preferences: .init(group: .project), filter: filter)
             let result = try PlanReport.writingMaterial(page: page, filter: filter)
             let preview = try PlanReport.make(page: page, filter: filter, group: .project, includeReasons: true)
+            #expect(!result.contains("来源未找到") && !preview.markdown.contains("来源未找到"))
             #expect(preview.markdown.contains("隐藏原因"))
             #expect(result.hasPrefix(preview.title))
             #expect(result.contains(PlanReport.Format.summary(page.stats, scope: scope).clean))

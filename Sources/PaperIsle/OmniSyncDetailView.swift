@@ -27,7 +27,7 @@ enum OmniSyncUI {
     static let waitingHelp = "点击“立即读取”获取项目、标签和任务。读取不会改动 OmniFocus。"
     static let noChanges = "没有新的任务变更", unchanged = "上次成功读取没有新变化"
     static let session = "只保留本次运行中最近一批任务变更，退出纸屿后清空。"
-    static let noMissing = "没有失联任务", missingHelp = "完整读取时找不到来源的任务会保留在本机。重新出现后自动移出。"
+    static let noMissing = "没有失联任务", missingHelp = "失联任务保留在本机，已从日历和报告隐藏。同一任务恢复后会自动显示。"
     static let noMatch = "没有匹配的任务", noMatchHelp = "可按原名、现名或项目路径查找。"
     static let failed = "无法显示变更", diffFailed = "计划已保存，暂时无法比较本次变更。"
     static let last = "上次成功 ", next = "下次读取 ", nextRetry = "下次重试 "
@@ -40,7 +40,6 @@ enum OmniSyncUI {
     static func totals(_ tasks: Int, _ projects: Int) -> String { "\(projects) 个项目、\(tasks) 项任务" }
     static func count(_ title: String, _ number: Int) -> String { "\(title)  \(number)" }
     static func found(_ number: Int) -> String { "\(number) 项" }
-    static func lost(_ number: Int) -> String { "\(number) 项失联，未计入统计" }
 }
 
 private extension OmniSyncChanges.Kind {
@@ -97,13 +96,12 @@ struct OmniSyncDetailView: View {
     @UIState private var missing = [Row]()
     @UIState private var missingRevision: UUID?
 
-    init(model: Workspace, showMissing: Bool = false, reveal: ((UUID) -> Void)? = nil) {
+    init(model: Workspace, reveal: ((UUID) -> Void)? = nil) {
         self.model = model
         self.store = model.plans
         self.activity = model.plans.syncActivity
         self.sync = model.omniRefresh
         self.reveal = reveal
-        _tab = State(initialValue: showMissing ? .missing : .changes)
     }
 
     private var batch: OmniSyncActivity.Batch? { activity.state.lastChanges }

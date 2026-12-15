@@ -12,6 +12,10 @@ struct PlanWorkflowTests {
     private let first = PlanFacet(id: "tag_one", path: ["开发", "重点"])
     private let second = PlanFacet(id: "tag_two", path: ["运维", "重点"])
 
+    private enum Recovery {
+        static let task = "失联副本", remote = "retained", renamed = "renamed"
+    }
+
     private func entry(_ body: String, replacing previous: Entry? = nil) -> Entry {
         var doc = previous?.doc ?? Document(title: "校对", body: body, modified: now, tags: ["排版", "印刷"])
         doc.body = body
@@ -205,6 +209,41 @@ struct PlanWorkflowTests {
             #expect(throws: Problem.self) { try form.addTags() }
             #expect(form.item.tags == [first] && form.tags == raw)
         }
+    }
+
+    @Test("失联副本不提供项目或标签，不覆盖现用路径和同名匹配，原详情仍可查看")
+    func retainedCopiesDoNotSupplyEditorChoices() throws {
+        let retained = PlanItem(title: Recovery.task, origin: .omniFocus, project: personal, tags: [second],
+                                remoteID: Recovery.remote, missing: true)
+        let detail = PlanForm(retained, choices: [retained])
+        #expect(detail.projects.isEmpty && detail.labels.isEmpty)
+        #expect(try detail.checked(now: now) == retained)
+
+        let older = PlanItem(title: Recovery.task, origin: .omniFocus,
+                             project: PlanFacet(id: work.id, path: personal.path),
+                             tags: [PlanFacet(id: first.id, path: second.path)],
+                             remoteID: Recovery.renamed, missing: true)
+        let current = PlanItem(title: phrase, project: work, tags: [first])
+        var form = PlanForm(PlanItem(title: phrase), choices: [current, retained, older])
+        #expect(form.projects == [work] && form.labels == [first])
+        form.project = work.name
+        form.tags = first.name
+        let checked = try form.checked(now: now)
+        #expect(checked.project == work && checked.tags == [first])
+    }
+
+    @Test("当前目录明确列出的空项目和标签仍可用，恢复同步后自动重新出现")
+    func currentCatalogAndRecoveredTasksSupplyChoices() {
+        var retained = PlanItem(title: Recovery.task, origin: .omniFocus, project: personal, tags: [second],
+                                remoteID: Recovery.remote, missing: true)
+        let projects = PlanWorkflow.facets([retained], group: .project, catalogProjects: [personal])
+        let tags = PlanTagTree([retained], catalogTags: [second])
+        #expect(projects == [personal] && tags.tags == [second])
+        #expect(PlanTagTree([retained]).branches.isEmpty)
+
+        retained.missing = false
+        let form = PlanForm(PlanItem(title: phrase), choices: [retained])
+        #expect(form.projects == [personal] && form.labels == [second])
     }
 
     @Test func revealingSourceRequiresConfirmationForUnsavedChanges() {

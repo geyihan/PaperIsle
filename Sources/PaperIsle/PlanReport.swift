@@ -67,7 +67,6 @@ struct PlanReport: Sendable {
             let extras = stats.unplanned > .zero ? "临时完成 \(stats.extras)/\(stats.unplanned) 项" : "暂无临时工作"
             lines.append("- \(extras) · 改期 \(stats.postponed) 次")
             if stats.cancelled > .zero { lines.append("- 已取消 \(stats.cancelled) 项，不计入完成率、临时工作和改期次数") }
-            if stats.missing > .zero { lines.append("- 来源未找到 \(stats.missing) 项，已从统计和明细中排除") }
             return lines.joined(separator: newline) + newline
         }
 
@@ -191,13 +190,13 @@ struct PlanReport: Sendable {
                 try Task.checkCancellation()
                 try item.validate()
                 if let scope = filter.customer {
-                    guard !item.missing, scope.sources.includes(item.origin), let project = item.project,
+                    guard scope.sources.includes(item.origin), let project = item.project,
                           scope.projectID == nil || scope.projectID == project.id,
                           scope.tagID.map({ tag in item.tags.contains { $0.id == tag } }) ?? true else {
                         throw Format.stale
                     }
                 }
-                guard item.status.countsAsWork || filter.includesCancelled,
+                guard !item.missing, item.status.countsAsWork || filter.includesCancelled,
                       ids.insert(item.id).inserted, filter.source == nil || filter.source == item.origin else {
                     throw Format.stale
                 }

@@ -32,10 +32,10 @@ struct PlanReportTests {
         let result = try report(items, .init(focus: sunday))
         #expect(result.title.contains("周报"))
         let text = result.markdown
-        for token in ["2026-12-28", "2027-01-03", "计划内完成 1/1", "计划完成率 100%", "临时完成 1", "来源未找到 1 项"] {
+        for token in ["2026-12-28", "2027-01-03", "计划内完成 1/1", "计划完成率 100%", "临时完成 1"] {
             #expect(text.contains(token))
         }
-        #expect(!text.contains("私密失联任务") && !text.contains("下周事项"))
+        #expect(!text.contains("来源未找到") && !text.contains("私密失联任务") && !text.contains("下周事项"))
         let sections = text.components(separatedBy: "## 临时工作")
         try #require(sections.count == 2)
         #expect(sections[0].contains("整理交接") && !text.contains("撤销演练"))

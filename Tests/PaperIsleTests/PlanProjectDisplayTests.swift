@@ -101,7 +101,8 @@ struct PlanProjectDisplayTests {
             let page = try PlanProjection.make(items: items, preferences: Sample.preferences, filter: .init(focus: day))
             let bucket = try #require(page.buckets.first)
             #expect(bucket.path == Sample.north.fullName && bucket.label == "北园 › 交付阶段")
-            #expect(page.buckets.count == 1 && page.stats.missing == 1 && page.stats.total == 1)
+            #expect(page.rows == [active] && bucket.count == 1)
+            #expect(page.buckets.count == 1 && page.stats.missing == .zero && page.stats.total == 1)
         }
     }
 

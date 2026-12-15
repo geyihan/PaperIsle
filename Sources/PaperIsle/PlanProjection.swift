@@ -231,6 +231,7 @@ struct PlanProjection: Sendable {
     /// same collapsed tag branches and unassigned buckets.
     static func matchesGroup(_ item: PlanItem, preferences: PlanPreferences, selected: Set<String>,
                              tagParents: [String: String]) -> Bool {
+        guard !item.missing else { return false }
         if selected.isEmpty { return true }
         switch preferences.group {
         case .project:
@@ -277,7 +278,12 @@ struct PlanProjection: Sendable {
             customerLabel = scope.label
             PlanArchivePolicy.log.debug("Calendar customer scope resolved, tasks=\(items.count), projects=\(scope.projectIDs.count)")
         } else {
-            items = snapshot
+            // Keep the complete snapshot for hierarchy validation. Recovery
+            // copies must not supply calendar rows, labels or filter counts.
+            items = try snapshot.filter { item in
+                try Task.checkCancellation()
+                return !item.missing
+            }
             customerLabel = nil
             catalogTags = catalog?.tags ?? []
             // Reject inconsistent paths before an ID merge can conceal duplicates.
@@ -292,12 +298,9 @@ struct PlanProjection: Sendable {
         var projects = [String: PlanFacet]()
         if grouping == .project {
             // Use the same project set across dates, including unscheduled children.
-            // A stale copy of a moved project must not replace its current path.
             for item in items {
                 try Task.checkCancellation()
-                if let project = item.project, !item.missing || projects[project.id] == nil {
-                    projects[project.id] = project
-                }
+                if let project = item.project { projects[project.id] = project }
             }
             if filter.customer?.sources == .all, let catalog {
                 for facet in try catalog.projectFacets() where projects[facet.id] != nil {
@@ -385,7 +388,7 @@ struct PlanProjection: Sendable {
             let inRange = filter.scope == .unscheduled ? planned == nil && hierarchy?.schedules[item] == nil :
                 planned.map { $0 >= span.start && $0 < span.end } ?? false
             let inView = inRange && (item.status.countsAsWork || filter.includesCancelled)
-            let canNest = showContext && item.origin == .omniFocus && !item.missing && item.planned == nil &&
+            let canNest = showContext && item.origin == .omniFocus && item.planned == nil &&
                 (item.status.countsAsWork || filter.includesCancelled)
             if !inView && preferences.hideEmpty && selected.isEmpty {
                 if canNest { context.insert(item.id) }
@@ -439,7 +442,6 @@ struct PlanProjection: Sendable {
 
     private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {
         if a.extra != b.extra { return !a.extra }
-        if a.missing != b.missing { return !a.missing }
         if a.status != b.status { return priority(a.status) < priority(b.status) }
         if a.due != b.due { return (a.due ?? .distantFuture) < (b.due ?? .distantFuture) }
         return a.title.localizedStandardCompare(b.title) == .orderedAscending

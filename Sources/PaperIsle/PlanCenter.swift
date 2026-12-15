@@ -131,7 +131,7 @@ private enum PlanDialog: Identifiable {
     case workDay(WorkDayInput)
     case workWeek(WorkWeekInput)
     case week(Date)
-    case syncDetails(showMissing: Bool)
+    case syncDetails
 
     var id: String {
         switch self {
@@ -446,8 +446,8 @@ struct PlanCenter: View {
             }
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
-        case .syncDetails(let showMissing):
-            OmniSyncDetailView(model: model, showMissing: showMissing) { id in
+        case .syncDetails:
+            OmniSyncDetailView(model: model) { id in
                 dialog = nil
                 locate(id)
             }
@@ -829,20 +829,13 @@ struct PlanCenter: View {
                 Text(todayFilter.folderID == nil ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
-            } else if let result, result.stats.missing > .zero {
-                if model.omniEnabled {
-                    Button(OmniSyncUI.lost(result.stats.missing)) { dialog = .syncDetails(showMissing: true) }
-                        .buttonStyle(.plain).foregroundStyle(Ink.accent).help(OmniSyncUI.missingHelp)
-                } else {
-                    Text(OmniSyncUI.lost(result.stats.missing))
-                }
             } else if let action = cancellationAction {
                 Button(action) { cancellationVisibility.wrappedValue.toggle() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).help(Layout.cancellationHelp)
                 if !compact { Text(Layout.compactHint) }
             } else if filter.scope == .unscheduled {
                 Text("没有计划日的任务 · 点标题排期，截止日期单独保留")
-            } else if store.items.isEmpty {
+            } else if store.items.allSatisfy(\.missing) {
                 Text(Layout.empty)
             } else {
                 Text(compact && model.omniEnabled ? Layout.compactHint : Layout.calendarHint)
@@ -850,7 +843,7 @@ struct PlanCenter: View {
             Spacer(minLength: .zero)
             if viewingToday { workReportButtons }
             if model.omniEnabled {
-                Button { dialog = .syncDetails(showMissing: false) } label: {
+                Button { dialog = .syncDetails } label: {
                     if let date = store.lastSync, !compact, !importing {
                         Label(OmniSyncUI.shortTitle + OmniSyncUI.separator + date.formatted(TaskPanelLayout.date),
                               systemImage: OmniSyncUI.symbol)
@@ -891,7 +884,7 @@ struct PlanCenter: View {
                     Divider()
                 }
                 if model.omniEnabled {
-                    Button(OmniSyncUI.title) { dialog = .syncDetails(showMissing: false) }
+                    Button(OmniSyncUI.title) { dialog = .syncDetails }
                     if !viewingProjects && !viewingGantt {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
