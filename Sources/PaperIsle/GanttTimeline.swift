@@ -217,6 +217,7 @@ struct GanttLegend: View {
     private typealias UI = GanttUI
     @Binding var colorByProject: Bool
     let zoom: GanttZoom
+    var undoVisibility: (() -> Void)?
 
     var body: some View {
         HStack(spacing: PlannerLayout.gap) {
@@ -239,6 +240,12 @@ struct GanttLegend: View {
                 }
             }
             Spacer()
+            if let undoVisibility {
+                Button(action: undoVisibility) {
+                    Label(GanttVisibilityUI.undo, systemImage: GanttVisibilityUI.undoIcon)
+                }
+                .controlSize(.small).fixedSize().help(GanttVisibilityUI.undoHelp)
+            }
             Toggle(UI.colorChoice, isOn: $colorByProject).toggleStyle(.checkbox)
                 .controlSize(.small).help(UI.colorHelp)
         }

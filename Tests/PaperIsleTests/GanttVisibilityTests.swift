@@ -84,6 +84,71 @@ struct GanttVisibilityTests {
         #expect(throws: Problem.self) { try Settings.decode(oversized) }
     }
 
+    @Test("逐项和批量恢复只影响已列出的标识，重复恢复不关闭自动隐藏")
+    func manualRestore() throws {
+        let listed: Set = [S.project.id, S.namesake.id, S.absent]
+        var draft = Settings(hidden: listed, hideCompleted: true)
+        try draft.restore([S.absent], from: listed)
+        try draft.restore([S.absent, S.project.id], from: listed)
+        #expect(draft == Settings(hidden: [S.namesake.id], hideCompleted: true))
+        try draft.restore(listed, from: listed)
+        #expect(draft == Settings(hideCompleted: true))
+        #expect(try projects([done()]).allSatisfy(draft.hides))
+    }
+
+    @Test("拒绝空批次、外来标识、非法清单和过期快照，整批不改动")
+    func invalidRestore() throws {
+        let initial = Settings(hidden: [S.project.id], hideCompleted: true)
+        var draft = initial
+        let requests: [(Set<String>, Set<String>)] = [
+            ([], initial.hidden), ([S.project.id, S.absent], initial.hidden),
+            (initial.hidden, initial.hidden.union([S.invalid])), ([S.absent], [S.absent]),
+            (initial.hidden, Set((0..<PlanPolicy.maxPreferences).map(String.init)).union(initial.hidden))
+        ]
+        for (selection, snapshot) in requests {
+            #expect(throws: Problem.self) { try draft.restore(selection, from: snapshot) }
+            #expect(draft == initial)
+        }
+    }
+
+    @Test("撤销恢复原始显示设置，包含自动隐藏和旧版手动标识")
+    func undoVisibility() throws {
+        let previous = try Settings(hidden: [S.project.id, S.absent], hideCompleted: true).encoded()
+        let generation = UUID()
+        let change = try #require(try Settings.Change(previous: previous, next: .init(), version: generation))
+        #expect(change.applied.isEmpty)
+        #expect(try change.restore(change.applied, version: generation) == previous)
+        let next = Settings(hidden: [S.namesake.id])
+        let first = try #require(try Settings.Change(previous: "", next: next, version: generation))
+        #expect(try Settings.decode(first.applied) == next)
+        #expect(try first.restore(first.applied, version: generation).isEmpty)
+    }
+
+    @Test("外部修改或计划刷新后拒绝用旧设置覆盖")
+    func staleUndo() throws {
+        let generation = UUID()
+        let next = Settings(hidden: [S.project.id])
+        let change = try #require(try Settings.Change(previous: "", next: next, version: generation))
+        let other = try Settings(hidden: [S.namesake.id]).encoded()
+        for (value, version) in [(other, generation), (change.applied, UUID())] {
+            #expect(!change.isCurrent(value, version: version))
+            #expect(throws: Problem.self) { try change.restore(value, version: version) }
+        }
+    }
+
+    @Test("等价设置不产生撤销记录，拒绝损坏的旧设置和非法新值")
+    func validateChange() throws {
+        let version = UUID()
+        let old = try payload([S.project.id, S.namesake.id])
+        let same = Settings(hidden: [S.namesake.id, S.project.id])
+        let unchanged = try Settings.Change(previous: old, next: same, version: version)
+        #expect(unchanged == nil)
+        #expect(throws: Problem.self) { try Settings.Change(previous: S.invalid, next: same, version: version) }
+        #expect(throws: Problem.self) {
+            try Settings.Change(previous: old, next: .init(hidden: [S.invalid]), version: version)
+        }
+    }
+
     @Test("按标识隐藏，同名项目及替代项目不受影响，原项目改名后仍可恢复")
     func projectIdentity() throws {
         var settings = Settings(hidden: [S.project.id])

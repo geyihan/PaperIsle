@@ -19,13 +19,14 @@ enum PlanChoiceLayout {
 
 struct PlanChoiceSearch: View {
     @Binding var text: String
+    var prompt = PlanChoiceLayout.searchHint
 
     var body: some View {
         HStack(spacing: MistLayout.gap) {
             Image(systemName: "magnifyingglass").foregroundStyle(Ink.secondary)
-            TextField(PlanChoiceLayout.searchHint, text: $text)
+            TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
-                .accessibilityLabel(PlanChoiceLayout.searchHint)
+                .accessibilityLabel(prompt)
             if !text.isEmpty {
                 IconButton("xmark.circle.fill", "清除搜索") { text = "" }
             }

@@ -211,6 +211,7 @@ struct GanttView: View {
     @UIState private var highlight: Highlight?
     @UIState private var picking = false
     @UIState private var managing: Display?
+    @UIState private var lastChange: GanttVisibility.Change?
     @UIState private var changeIssue: String?
     @UIState private var clock = Date.now
     @UIState private var display: Display?
@@ -279,7 +280,7 @@ struct GanttView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            GanttLegend(colorByProject: $colorByProject, zoom: zoom)
+            GanttLegend(colorByProject: $colorByProject, zoom: zoom, undoVisibility: undoAction)
         }
         .task(id: input) { await load(input) }
         .task(id: Reveal(task: createdID, listing: page?.id)) {
@@ -303,8 +304,15 @@ struct GanttView: View {
         .onChange(of: filter.source) { _, _ in
             if filter.customer == nil { selection = GanttSelection() }
         }
-        .onChange(of: store.generation) { _, _ in picking = false }
-        .onChange(of: visibility) { _, _ in picking = false; anchor?.clear() }
+        .onChange(of: store.generation) { _, _ in
+            picking = false
+            lastChange = nil
+        }
+        .onChange(of: visibility) { _, value in
+            picking = false
+            anchor?.clear()
+            if lastChange?.isCurrent(value, version: store.generation) != true { lastChange = nil }
+        }
         .alert(GanttVisibilityUI.failed, isPresented: Binding(get: { changeIssue != nil },
                                                               set: { if !$0 { changeIssue = nil } })) {
             Button(GanttVisibilityUI.title) { managing = display }
@@ -312,11 +320,12 @@ struct GanttView: View {
         } message: { Text(changeIssue ?? "") }
         .sheet(item: $managing) { opened in
             GanttVisibilitySheet(projects: opened.snapshot.projection.projects,
+                                 items: store.items, catalog: opened.request.omni ? store.catalog : nil,
                                  initial: opened.listing.visibility, current: opened.request == request) {
                 try saveVisibility($0, for: opened.request)
             }.paperTint()
         }
-        .onDisappear { anchor?.clear() }
+        .onDisappear { lastChange = nil; anchor?.clear() }
         .sheet(isPresented: $picking) {
             if let display, Self.sameScope(display.request, request) {
                 PlanGroupChooser(group: .project, buckets: display.listing.buckets, selected: $selection.projects)
@@ -337,10 +346,27 @@ struct GanttView: View {
     }
 
     private func saveVisibility(_ value: GanttVisibility, for expected: Request) throws {
-        guard request == expected, display?.request == expected else { throw GanttVisibilityUI.stale }
-        let encoded = try value.encoded()
-        visibility = encoded
+        guard request == expected, display?.request == expected else { throw GanttVisibility.stale }
+        guard let change = try GanttVisibility.Change(previous: visibility, next: value, version: expected.version)
+        else { return }
+        lastChange = change
+        visibility = change.applied
         PlanArchivePolicy.log.info("Gantt visibility changed, manual count \(value.hidden.count, privacy: .public)")
+    }
+
+    private var undoAction: (() -> Void)? {
+        guard let change = lastChange, change.isCurrent(visibility, version: store.generation) else { return nil }
+        return {
+            do {
+                let previous = try change.restore(visibility, version: store.generation)
+                lastChange = nil
+                visibility = previous
+                PlanArchivePolicy.log.info("Restored previous Gantt visibility")
+            } catch {
+                changeIssue = error.localizedDescription
+                PlanArchivePolicy.log.warning("Rejected expired Gantt visibility undo")
+            }
+        }
     }
 
     private func hide(_ id: String, in listing: GanttListing) {
