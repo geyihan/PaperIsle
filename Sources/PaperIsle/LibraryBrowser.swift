@@ -62,6 +62,9 @@ struct BrowserPath: View {
         if let shelf = model.scopedShelf {
             let path = model.scopedIndex?.path(to: model.currentFolderID) ?? []
             HStack(spacing: Layout.pathGap) {
+                if !path.isEmpty {
+                    IconButton(FolderPageLayout.backIcon, FolderBrowsePolicy.up) { model.openParentFolder() }
+                }
                 Button { model.showHome() } label: {
                     if paperStyle == .plain {
                         Text(verbatim: shelf.displayName).lineLimit(1).truncationMode(.middle)
@@ -69,7 +72,11 @@ struct BrowserPath: View {
                         Label(shelf.displayName, systemImage: "books.vertical").lineLimit(1)
                     }
                 }.help(shelf.library.root.path)
-                if path.isEmpty {
+                if model.showingOverview {
+                    Image(systemName: FolderPageLayout.nextIcon).font(.caption2)
+                    Text(FolderBrowsePolicy.overview).foregroundStyle(Ink.secondary)
+                    pageLink(home: true)
+                } else if path.isEmpty {
                     if paperStyle == .plain {
                         Divider().frame(height: Layout.commandDivider)
                         pageLink(home: true)
@@ -87,7 +94,9 @@ struct BrowserPath: View {
                 }
                 ForEach(path.suffix(BrowserLayout.shownAncestors)) { folder in
                     Image(systemName: "chevron.right").font(.caption2)
-                    Button(folder.name) { model.setScope(.folder(shelf.id, folder.id)) }.lineLimit(1)
+                    Button(folder.name) { model.openFolder(.folder(shelf.id, folder.id)) }
+                        .lineLimit(FolderPageLayout.single).truncationMode(.middle)
+                        .help(FolderBrowsePolicy.browse + FolderBrowsePolicy.separator + folder.name)
                 }
             }.buttonStyle(.plain)
         } else {
@@ -157,7 +166,9 @@ struct BrowserCommands: View {
 
     private var hasEmptyHomeActions: Bool {
         guard model.showingHome, let shelf = model.scopedShelf else { return false }
-        return shelf.mode.writable && shelf.library.documents.isEmpty
+        return shelf.mode.writable && !model.busySearching && model.folderArticles.isEmpty &&
+            model.local.shortcutEntries(in: shelf, folderID: model.currentFolderID).isEmpty &&
+            model.scopedIndex?.branches[model.currentFolderID]?.isEmpty != false
     }
 
     @ViewBuilder private var libraryActions: some View {
@@ -201,14 +212,18 @@ struct LibraryBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header.padding(.horizontal, plain && model.showingHome ? Layout.plainHomeInset : BrowserLayout.inset)
-                .padding(.top, plain ? Layout.plainTop : Layout.top)
-                .padding(.bottom, plain && model.showingHome ? Layout.plainBottom : Layout.bottom)
-            if model.showingHome, let shelf = model.scopedShelf {
-                Divider().padding(.horizontal, plain ? Layout.plainHomeInset : .zero)
-                LibraryHome(model: model, shelf: shelf).id(shelf.id)
+            if model.showingHome, let shelf = model.scopedShelf, let index = model.scopedIndex {
+                FolderPage(model: model, shelf: shelf, index: index).id(model.scope)
             } else {
-                directory
+                header.padding(.horizontal, plain && model.showingOverview ? Layout.plainHomeInset : BrowserLayout.inset)
+                    .padding(.top, plain ? Layout.plainTop : Layout.top)
+                    .padding(.bottom, plain && model.showingOverview ? Layout.plainBottom : Layout.bottom)
+                if model.showingOverview, let shelf = model.scopedShelf {
+                    Divider().padding(.horizontal, plain ? Layout.plainHomeInset : .zero)
+                    LibraryHome(model: model, shelf: shelf).id(shelf.id)
+                } else {
+                    directory
+                }
             }
         }.background(Ink.sheet)
         .onChange(of: model.scope) { _, _ in anchor = nil }

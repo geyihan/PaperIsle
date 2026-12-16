@@ -40,7 +40,7 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
 
         @MainActor
         init?(_ tab: EditorSession, library: Library) {
-            guard tab.key.library == library.id, tab.existing || tab.restorationDraft != nil,
+            guard !tab.isReadOnly, tab.key.library == library.id, tab.existing || tab.restorationDraft != nil,
                   !tab.existing || tab.openedRoot == library.root,
                   let path = DraftRecord.pathDigest(library.root) else { return nil }
             key = tab.key
@@ -124,7 +124,7 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
 
     @MainActor
     static func capture(_ state: EditorTabState, shelves: [Shelf]) -> Self? {
-        let candidates = state.tabs.filter { $0.existing || $0.restorationDraft != nil }
+        let candidates = state.tabs.filter { !$0.isReadOnly && ($0.existing || $0.restorationDraft != nil) }
         // Preserve the relative order, including when the active tab is past the limit.
         let priority = candidates.filter { $0.id == state.selection } +
             candidates.filter { $0.restorationDraft != nil && $0.id != state.selection } +
@@ -165,7 +165,7 @@ extension Workspace {
 
     /// Called before any tab is detached, after all pending drafts have settled.
     func rememberEditorTabs() {
-        guard local.restoresEditors, !editorTabs.isEmpty else { return }
+        guard local.restoresEditors, editorTabs.contains(where: { !$0.isReadOnly }) else { return }
         let snapshot = EditorWorkspace.capture(tabState, shelves: shelves)
         if snapshot != local.writingTabs { update { $0.writingTabs = snapshot } }
         guard local.writingTabs == snapshot else {

@@ -57,20 +57,20 @@ struct PaperIsleApp: App {
                 Button("导入普通文件夹…") { model.browseDirectory() }
                     .keyboardShortcut("o", modifiers: [.command, .option])
                 Button("同步访达文件夹…") {
-                    if let shelf = model.scopedShelf { model.panel = .folderSync(shelf.library, model.currentFolderID) }
-                }.disabled(model.panel != nil || model.inProgress || model.scopedShelf?.mode.writable != true)
+                    if let shelf = model.commandShelf { model.panel = .folderSync(shelf.library, model.commandFolderID) }
+                }.disabled(model.panel != nil || model.inProgress || model.commandShelf?.mode.writable != true)
                 Button("新建文件夹…") { model.startFolder() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(model.panel != nil || model.scopedShelf?.mode.writable == false)
+                    .disabled(model.panel != nil || model.commandShelf?.mode.writable == false)
                 Divider()
                 Button("新建知识库…") { model.panel = .create }
                 Button("挂载知识库…") { model.mountExisting() }.keyboardShortcut("o", modifiers: [.command, .shift])
                 Button("知识库用量…") {
-                    if let shelf = model.scopedShelf { model.panel = .usage(shelf.library) }
-                }.disabled(model.panel != nil || model.scopedShelf == nil)
+                    if let shelf = model.commandShelf { model.panel = .usage(shelf.library) }
+                }.disabled(model.panel != nil || model.commandShelf == nil)
                 Button("导出知识库副本…") {
-                    if let library = model.active?.library { model.panel = .export(library) }
-                }.disabled(model.active == nil)
+                    if let library = model.commandLibrary?.library { model.panel = .export(library) }
+                }.disabled(model.commandLibrary == nil)
                 Button("回收站…") { model.panel = .recovery }
                 Button("新建智能文件夹…") { model.panel = .smart(SmartRule()) }
                 Button("跳转文件夹…") { model.panel = .jump }.keyboardShortcut("p")
@@ -111,12 +111,12 @@ struct PaperIsleApp: App {
                 Button(TopicUI.entry) { model.showTopic() }
                     .disabled(!model.canOpenTopic)
                 Button("文档看板…") {
-                    if let shelf = model.scopedShelf { model.panel = .board(shelf, model.currentFolderID) }
+                    if let shelf = model.commandShelf { model.panel = .board(shelf, model.commandFolderID) }
                 }.keyboardShortcut(Workbench.boardKey, modifiers: Workbench.modifiers)
-                    .disabled(model.panel != nil || model.inProgress || model.scopedShelf == nil)
+                    .disabled(model.panel != nil || model.inProgress || model.commandShelf == nil)
                 Divider()
-                if let shelf = model.scopedShelf, shelf.mode.writable {
-                    PublicationButton(model: model, shelf: shelf, folderID: model.currentFolderID)
+                if let shelf = model.commandShelf, shelf.mode.writable {
+                    PublicationButton(model: model, shelf: shelf, folderID: model.commandFolderID)
                 }
                 Button("管理发布…") { model.panel = .publications }
                     .disabled(model.panel != nil || model.inProgress)
@@ -130,19 +130,21 @@ struct PaperIsleApp: App {
                         Button(shelf.displayName) { model.panel = .tags(shelf) }
                     }
                 }.disabled(model.panel != nil || model.inProgress || model.shelves.isEmpty)
-                Button("健康检查…") { if let shelf = model.active { model.panel = .health(shelf) } }
-                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
-                Button("重复资料…") { if let shelf = model.active { model.panel = .duplicates(shelf) } }
-                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
+                Button("健康检查…") { if let shelf = model.commandLibrary { model.panel = .health(shelf) } }
+                    .disabled(model.panel != nil || model.commandLibrary == nil || model.inProgress)
+                Button("重复资料…") { if let shelf = model.commandLibrary { model.panel = .duplicates(shelf) } }
+                    .disabled(model.panel != nil || model.commandLibrary == nil || model.inProgress)
                 Divider()
                 Button(OCRLayout.menu) { model.panel = .recognition(model.recognitionScope) }
                     .keyboardShortcut(OCRLayout.shortcut, modifiers: [.option, .command])
                     .disabled(model.panel != nil || model.inProgress)
-                Button(BackupLayout.menu) { model.panel = .backup(model.scopedShelf ?? model.writable.first) }
+                Button(BackupLayout.menu) {
+                    model.panel = .backup(model.commandShelf ?? model.writable.first)
+                }
                     .keyboardShortcut(BackupLayout.key, modifiers: [.option, .command])
                     .disabled(model.panel != nil || model.inProgress)
-                Button("校验当前库文件…") { if let shelf = model.active { model.panel = .audit(shelf) } }
-                    .disabled(model.panel != nil || model.active == nil || model.inProgress)
+                Button("校验当前库文件…") { if let shelf = model.commandLibrary { model.panel = .audit(shelf) } }
+                    .disabled(model.panel != nil || model.commandLibrary == nil || model.inProgress)
                 Button("选择知识库文件夹校验…") {
                     if let url = FilePanels.directory("选择纸屿知识库，校验不会写入或挂载。", action: "校验") {
                         model.panel = .auditFolder(url, nil)
@@ -150,16 +152,17 @@ struct PaperIsleApp: App {
                 }.disabled(model.panel != nil || model.inProgress)
             }
             CommandMenu("阅读") {
+                let readerUnavailable = model.panel != nil || model.activeReader == nil
                 Button("知识库目录") { model.showDirectory() }.keyboardShortcut("1").disabled(model.panel != nil)
                 Button("打开阅读") { if let key = model.readingDestination { model.choose(key) } }
                     .keyboardShortcut("2").disabled(model.activeEditorID != nil || model.readingDestination == nil || model.busySearching || model.panel != nil)
                 Divider()
                 Button("摘录所选文字…") { model.captureSelection.send() }
-                    .keyboardShortcut("h", modifiers: [.shift, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("h", modifiers: [.shift, .command]).disabled(readerUnavailable)
                 if model.omniEnabled {
                     Button(TaskLinkPolicy.menu) {
-                        if let entry = model.selected { model.showTaskLinks(entry) }
-                    }.disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil || model.inProgress)
+                        if let entry = model.activeReader { model.showTaskLinks(entry) }
+                    }.disabled(readerUnavailable || model.inProgress)
                 }
                 Button("我的摘录…") { model.panel = .clippings(nil) }
                     .keyboardShortcut("l", modifiers: [.shift, .command]).disabled(model.panel != nil)
@@ -174,15 +177,15 @@ struct PaperIsleApp: App {
                 Button("最近访问") { model.showRecent() }.keyboardShortcut("3").disabled(model.panel != nil)
                 Button("刷新知识库") { model.refresh() }.keyboardShortcut("r")
                 Button("文内查找") { model.readingActions.send(.find) }.keyboardShortcut("f")
-                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(readerUnavailable)
                 Button("查找下一处") { model.readingActions.send(.next) }.keyboardShortcut("g")
-                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(readerUnavailable)
                 Button("查找上一处") { model.readingActions.send(.previous) }
-                    .keyboardShortcut("g", modifiers: [.shift, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("g", modifiers: [.shift, .command]).disabled(readerUnavailable)
                 Button("目录与原文") { model.readingActions.send(.outline) }
-                    .keyboardShortcut("t", modifiers: [.option, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("t", modifiers: [.option, .command]).disabled(readerUnavailable)
                 Button("回到开头") { model.readingActions.send(.start) }
-                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(readerUnavailable)
                 Divider()
                 Button("上一篇") { model.chooseOffset(-1) }.keyboardShortcut(.upArrow, modifiers: .command)
                     .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
@@ -277,7 +280,14 @@ struct RootView: View {
         VStack(spacing: .zero) {
             if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
             ZStack {
-                if model.activeEditorID == nil { library }
+                // Keep the folder scroll view alive behind writing and reading
+                // tabs. Inactive library controls must not receive keystrokes.
+                if model.activeEditorID == nil || (model.browsing && model.showingHome) {
+                    library.opacity(model.activeEditorID == nil ? 1 : 0)
+                        .disabled(model.activeEditorID != nil)
+                        .allowsHitTesting(model.activeEditorID == nil)
+                        .accessibilityHidden(model.activeEditorID != nil)
+                }
                 EditorStack(model: model)
                     .allowsHitTesting(model.activeEditorID != nil)
                     .accessibilityHidden(model.activeEditorID == nil)

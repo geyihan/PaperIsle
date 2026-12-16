@@ -217,7 +217,7 @@ struct DocumentPinButton: View {
     var body: some View {
         let pinned = model.pinnedDocuments.contains(key)
         Button { model.toggleDocumentPin(key) } label: {
-            Label(pinned ? "取消文档置顶" : "置顶到知识库首页", systemImage: pinned ? "pin.slash" : "pin")
+            Label(pinned ? "取消文档置顶" : FolderBrowsePolicy.pinArticle, systemImage: pinned ? "pin.slash" : "pin")
         }
     }
 }

@@ -31,14 +31,16 @@ extension Workspace {
         }
     }
 
-    func folderDrop(_ items: [DocumentTransfer], on shelf: Shelf, target: LibraryFolder, y: CGFloat) -> Bool {
-        guard items.count == 1, let transfer = items.first else { return false }
+    func folderDrop(_ items: [DocumentTransfer], on shelf: Shelf, target: LibraryFolder,
+                    y: CGFloat, height: CGFloat = BrowserLayout.folderHeight) -> Bool {
+        guard panel == nil, !inProgress, y.isFinite, height.isFinite, height > .zero,
+              items.count == 1, let transfer = items.first else { return false }
         if let moved = transfer.folderID, transfer.ids.isEmpty, shelf.id == transfer.libraryID,
            shelf.library.revision == transfer.revision, shelf.mode.writable, moved != target.id,
            let index = indexes[shelf.id], let source = index.byID[moved], source.parentID == target.parentID {
             let siblings = index.branches[target.parentID] ?? []
             do {
-                let ids = try SiblingOrder.placing([moved], by: target.id, after: y >= BrowserLayout.folderHeight / 2, in: siblings.map(\.id))
+                let ids = try SiblingOrder.placing([moved], by: target.id, after: y >= height * FolderPageLayout.midpoint, in: siblings.map(\.id))
                 applyOrder(.orderFolders(target.parentID, ids), in: shelf.library)
                 return true
             } catch { report(error); return false }
@@ -52,9 +54,10 @@ extension Workspace {
               target.mode.writable, !transfer.ids.contains(target.doc.id) else { return false }
         do {
             let folder = target.doc.folderID
+            let order = showingHome ? folderOrder(in: .place(target.library.id, folder)) : (local.order ?? .latest)
             let siblings = target.library.documents.filter { $0.folderID == folder }
                 .map { Entry(library: target.library, mode: target.mode, doc: $0) }
-                .sorted { (local.order ?? .latest).precedes($0, $1) }
+                .sorted(by: order.precedes)
             let ids = try SiblingOrder.placing(transfer.ids, by: target.doc.id, after: after, in: siblings.map(\.doc.id))
             applyOrder(.orderDocuments(folder, ids), in: target.library)
             return true
@@ -62,8 +65,11 @@ extension Workspace {
     }
 
     func openFolder(_ key: Scope) {
-        if local.presentation != nil && local.presentation != .list { update { $0.presentation = .list } }
-        if case .library = key { setScope(key, surface: .home) }
-        else { setScope(key) }
+        guard let id = key.libraryID, let index = indexes[id],
+              key.folderID.map({ index.byID[$0] != nil }) != false else {
+            notify(FolderBrowsePolicy.unavailable)
+            return
+        }
+        setScope(key, surface: .home)
     }
 }

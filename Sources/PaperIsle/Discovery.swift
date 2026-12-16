@@ -10,12 +10,13 @@ enum DiscoveryPolicy {
 }
 
 enum BrowserSurface: String, Codable, Sendable {
-    case directory, home, recent
+    case directory, home, recent, overview
 
     func accepts(_ scope: Scope?) -> Bool {
         switch self {
         case .directory: return true
-        case .home:
+        case .home: return scope?.libraryID != nil
+        case .overview:
             if case .library = scope { return true }
             return false
         case .recent: return scope == .all

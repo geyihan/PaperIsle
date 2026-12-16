@@ -81,6 +81,7 @@ struct LibraryIndex {
     let branches: [UUID?: [LibraryFolder]]
     let byID: [UUID: LibraryFolder]
     let counts: [UUID: Int]
+    let directCounts: [UUID: Int]
     let tags: [LibraryTagCount]
     let sourceCount: Int
     let totals: Int
@@ -106,6 +107,7 @@ struct LibraryIndex {
                 tagCounts[key, default: LibraryTagCount(name: tag, id: key, count: 0)].count += 1
             }
         }
+        directCounts = tally
         // Aggregate children only once. A chain with hundreds of documents stays linear.
         var pending = map.mapValues { _ in 0 }
         for child in map.values {

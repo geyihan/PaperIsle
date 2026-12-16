@@ -5,7 +5,7 @@ private enum TabLayout {
     static let height: CGFloat = 48, bodyHeight: CGFloat = 32, tabWidth: CGFloat = 174
     static let gap: CGFloat = 6, icon: CGFloat = 12, inset: CGFloat = 10, radius: CGFloat = 8
     static let dot: CGFloat = 7, close: CGFloat = 21, rule: CGFloat = 1
-    static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的笔记"
+    static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的标签"
     static let closeHelp = "关闭标签 ⌘W", edited = "尚未正式保存", error = "保存有误"
     static let search = "快速打开笔记 ⇧⌘P"
     static let left = "向左移动", right = "向右移动"
@@ -17,6 +17,7 @@ private enum TabLayout {
 }
 
 struct EditorTabBar: View {
+    static let height = TabLayout.height
     @ObservedObject var model: Workspace
     @UIState private var reveal: UUID?
     private typealias Style = TabLayout
@@ -26,7 +27,7 @@ struct EditorTabBar: View {
             Button { model.activateEditor(nil) } label: {
                 Label(Style.library, systemImage: Style.libraryIcon)
                     .font(.body.weight(.medium)).fixedSize().padding(.horizontal, Style.inset)
-                    .frame(height: Style.bodyHeight)
+                    .frame(height: Style.bodyHeight).contentShape(Rectangle())
                     .background(model.activeEditorID == nil ? Ink.selected : .clear,
                                 in: RoundedRectangle(cornerRadius: Style.radius))
             }.buttonStyle(.plain).foregroundStyle(model.activeEditorID == nil ? Ink.accent : Ink.primary)
@@ -78,7 +79,8 @@ private struct EditorMenuRow: View {
     let model: Workspace
     var body: some View {
         Button { model.activateEditor(session.id) } label: {
-            Label(session.tabName, systemImage: session.id == model.activeEditorID ? TabLayout.check : TabLayout.fileIcon)
+            Label(session.tabName, systemImage: session.id == model.activeEditorID ? TabLayout.check :
+                    (session.isReadOnly ? ReadOnlyTabPolicy.symbol : TabLayout.fileIcon))
         }
     }
 }
@@ -92,12 +94,18 @@ private struct EditorTab: View {
     @UIState private var targeted = false
     private typealias Style = TabLayout
     private var failed: Bool { !session.draftIssue.isEmpty || !session.error.isEmpty }
+    private var icon: String {
+        if session.isReadOnly { return ReadOnlyTabPolicy.symbol }
+        return failed ? Style.failure : (session.needsDecision ? Style.dirtyIcon : Style.fileIcon)
+    }
     private var subtitle: String {
-        let name = model.writable.first { $0.id == session.input.libraryID }?.displayName ?? ""
-        let path = model.writable.first { $0.id == session.input.libraryID }?.library.folderPath(session.input.folderID) ?? ""
+        let shelf = model.shelves.first { $0.id == session.key.library && $0.mode.writable != session.isReadOnly }
+        let name = shelf?.displayName ?? ""
+        let path = shelf?.library.folderPath(session.input.folderID) ?? ""
+        let status = session.isReadOnly ? (shelf?.mode.label ?? ReadOnlyTabPolicy.unavailable) :
+            (failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus))
         let help = model.editorTabs.count > EditorTabTransfer.single ? Style.orderHelp : ""
-        return [name, path, session.tabName, failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus), help]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return [name, path, session.tabName, status, help].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var transfer: EditorTabTransfer {
@@ -123,7 +131,7 @@ private struct EditorTab: View {
         HStack(spacing: Style.gap) {
             Button { model.activateEditor(session.id) } label: {
                 HStack(spacing: Style.gap) {
-                    Image(systemName: failed ? Style.failure : (session.needsDecision ? Style.dirtyIcon : Style.fileIcon))
+                    Image(systemName: icon)
                         .font(.system(size: session.needsDecision && !failed ? Style.dot : Style.icon))
                         .frame(width: Style.icon)
                         .foregroundStyle(failed ? Color.red : (selected || session.needsDecision ? Ink.accent : Ink.secondary))
@@ -136,7 +144,7 @@ private struct EditorTab: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityActions { orderActions }
                 .draggable(transfer) {
-                    Label(session.tabName, systemImage: Style.fileIcon)
+                    Label(session.tabName, systemImage: icon)
                         .lineLimit(1).truncationMode(.middle).padding(.horizontal, Style.inset)
                         .frame(width: Style.tabWidth, height: Style.bodyHeight)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Style.radius))
@@ -191,8 +199,14 @@ struct EditorStack: View {
         ZStack {
             ForEach(model.editorTabs) { session in
                 let active = model.activeEditorID == session.id
-                MountedEditor(session: session, active: active)
-                    .opacity(active ? 1 : 0).allowsHitTesting(active).accessibilityHidden(!active)
+                if let reading = session.reading {
+                    if active, let entry = reading.resolve(in: model.shelves) {
+                        ReadOnlyTabPane(model: model, entry: entry, tabID: session.id)
+                    }
+                } else {
+                    MountedEditor(session: session, active: active)
+                        .opacity(active ? 1 : 0).allowsHitTesting(active).accessibilityHidden(!active)
+                }
             }
         }
         .environmentObject(model)

@@ -108,6 +108,8 @@ struct LocalState: Codable {
     var prefersFocus: Bool { lastFocus ?? ReadingPolicy.defaultFocus }
     var lastBrowse: Scope?
     var lastSurface: BrowserSurface?
+    @FolderHomeFlag var lastFolderHome: Bool? = nil
+    var folderViews: FolderViewPreferences?
     var visits: [RecentVisit]?
     var pinnedDocuments: [EntryKey]?
     var searches: [SavedSearch]?

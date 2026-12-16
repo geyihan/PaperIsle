@@ -72,7 +72,7 @@ struct AlternateLibraryView: View {
                         Text(entry.doc.title).lineLimit(1).truncationMode(.middle)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                    .help(entry.libraryName + " / " + entry.doc.title)
+                    .help(model.searchPath(for: entry) + FolderBrowsePolicy.pathSeparator + entry.doc.title)
                     .contextMenu { EntryActions(model: model, entry: entry) }
             }.width(min: ViewLayout.titleWidth, ideal: ViewLayout.cardWidth)
             TableColumn(DocumentField.type.rawValue) { entry in
@@ -109,7 +109,7 @@ struct AlternateLibraryView: View {
                       spacing: ViewLayout.gap) {
                 ForEach(model.results) { entry in
                     Button { model.choose(entry.id) } label: {
-                        DocumentCard(entry: entry, hit: model.searchHit(for: entry.id),
+                        DocumentCard(entry: entry, hit: model.searchHit(for: entry.id), path: model.searchPath(for: entry),
                                      saved: model.local.favorites.contains(entry.id))
                     }.buttonStyle(.plain)
                         .contextMenu { EntryActions(model: model, entry: entry) }
@@ -122,10 +122,12 @@ struct AlternateLibraryView: View {
 private struct DocumentCard: View {
     let entry: Entry
     let hit: SearchHit?
+    let path: String
     let saved: Bool
     @UIState private var hover = false
 
     private var footnote: String {
+        if hit != nil { return path }
         if !entry.doc.tags.isEmpty { return entry.doc.tags.map { "#" + $0 }.joined(separator: "  ") }
         return entry.doc.attributes[DocumentField.project.rawValue] ?? entry.libraryName
     }
@@ -150,7 +152,7 @@ private struct DocumentCard: View {
         .background(hover ? Ink.chrome : Ink.sheet, in: RoundedRectangle(cornerRadius: ViewLayout.corner))
         .overlay { RoundedRectangle(cornerRadius: ViewLayout.corner).stroke(hover ? Ink.secondary : Ink.edge) }
         .contentShape(Rectangle()).onHover { hover = $0 }
-        .help(entry.libraryName + " / " + entry.doc.title)
+        .help(path + FolderBrowsePolicy.pathSeparator + entry.doc.title)
     }
 }
 
@@ -258,7 +260,7 @@ private struct LibraryGraph: View {
                             ForEach(data.isolated) { entry in
                                 Button { model.choose(entry.id) } label: {
                                     Label(entry.doc.title, systemImage: "doc.text").lineLimit(1)
-                                }.buttonStyle(.plain).help(entry.libraryName + " / " + entry.doc.title)
+                                }.buttonStyle(.plain).help(model.searchPath(for: entry) + FolderBrowsePolicy.pathSeparator + entry.doc.title)
                                     .contextMenu { EntryActions(model: model, entry: entry) }
                             }
                         }
@@ -393,7 +395,7 @@ private struct GraphCluster: View {
                 .background(active ? Ink.selected : Ink.chrome, in: shape)
                 .overlay { shape.stroke(active ? Ink.accent : Ink.wash) }
                 .contentShape(shape)
-        }.buttonStyle(.plain).help(entry.libraryName + " / " + entry.doc.title)
+        }.buttonStyle(.plain).help(entry.libraryName + FolderBrowsePolicy.pathSeparator + entry.doc.title)
             .onHover { inside in
                 if inside { hover = entry.id } else if active { hover = nil }
             }.contextMenu { EntryActions(model: model, entry: entry) }

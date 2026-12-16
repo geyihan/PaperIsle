@@ -8,6 +8,11 @@ struct Reader: View {
     }
     @ObservedObject var model: Workspace
     let entry: Entry
+    private let tabID: UUID?
+    private var isCurrentReader: Bool {
+        model.tabState.permitsReading(entry, from: tabID, selected: model.selected,
+                                      browsing: model.browsing, in: model.shelves)
+    }
     @StateObject private var session: ReadingSession
     @ObservedObject private var clippings: ClippingStore
     @UIState private var previewSource: Source?
@@ -15,7 +20,7 @@ struct Reader: View {
     @UIState private var recognized: OCRFocus?
     @UIState private var recognitionJump = UUID()
     private var recognitionTarget: OCRFocus? {
-        OCRFocus(model.searchHit(for: entry.id), entry: entry, index: model.recognition.index)
+        OCRFocus(tabID == nil ? model.searchHit(for: entry.id) : nil, entry: entry, index: model.recognition.index)
     }
     private var result: (OCRFocus, OCRItem, OCRRecord)? {
         guard let recognized, let source = entry.doc.sources.first(where: { $0.id == recognized.sourceID }),
@@ -25,15 +30,16 @@ struct Reader: View {
     }
     @Environment(\.colorScheme) private var colorScheme
     private var searchTarget: ReadingSearchTarget? {
-        ReadingSearchTarget(model.searchHit(for: entry.id), in: entry)
+        ReadingSearchTarget(tabID == nil ? model.searchHit(for: entry.id) : nil, in: entry)
     }
 
-    init(model: Workspace, entry: Entry) {
+    init(model: Workspace, entry: Entry, tabID: UUID? = nil) {
         self.model = model
+        self.tabID = tabID
         self.clippings = model.clippings
         self.entry = entry
         _session = StateObject(wrappedValue: ReadingSession(entry: entry, history: model.readingHistory,
-            target: ReadingSearchTarget(model.searchHit(for: entry.id), in: entry)))
+            target: ReadingSearchTarget(tabID == nil ? model.searchHit(for: entry.id) : nil, in: entry)))
     }
 
     var body: some View {
@@ -60,7 +66,7 @@ struct Reader: View {
             else if prior != nil { recognized = nil }
         }
         .onReceive(model.readingActions) { action in
-            guard model.panel == nil, previewSource == nil, session.writing == nil else { return }
+            guard model.panel == nil, previewSource == nil, session.writing == nil, isCurrentReader else { return }
             if action == .searchResult, let target = recognitionTarget {
                 recognitionJump = UUID()
                 recognized = target
@@ -73,7 +79,7 @@ struct Reader: View {
             session.perform(action, target: searchTarget)
         }
         .onReceive(model.captureSelection) { _ in
-            guard session.writing == nil else { return }
+            guard session.writing == nil, previewSource == nil, model.panel == nil, isCurrentReader else { return }
             guard result == nil else { model.notify("识别结果可复制，摘录需在原文中选取。"); return }
             guard let range = session.selectedText else { model.notify("先在正文或原文中选取文字"); return }
             capture(range)
@@ -83,7 +89,7 @@ struct Reader: View {
             session.fromList(target)
         }
         .onChange(of: model.clippingTarget, initial: true) { _, target in
-            guard let target, target.revision.key == entry.id else { return }
+            guard tabID == nil, let target, target.revision.key == entry.id else { return }
             recognized = nil
             session.reveal(target)
             model.clippingTarget = nil
@@ -150,7 +156,7 @@ struct Reader: View {
     }
 
     private var readingSurface: some View {
-        let actions = model.focus && model.appearance.style == .plain && session.page.sourceID == nil
+        let actions = tabID == nil && model.focus && model.appearance.style == .plain && session.page.sourceID == nil
         let page = session.page.id
         return ReadingText(session: session, format: .init(size: model.local.size, serif: model.serif,
                         focus: model.focus, dark: colorScheme == .dark, style: model.appearance.style,
@@ -185,9 +191,7 @@ struct Reader: View {
     }
 
     private func writingSelection(page: UUID, range: NSRange) -> WritingTextSelection? {
-        guard appleWritingEnabled, result == nil, previewSource == nil, model.panel == nil,
-              !model.browsing, let current = model.selected,
-              ReadingRevision(current) == ReadingRevision(entry) else { return nil }
+        guard appleWritingEnabled, result == nil, previewSource == nil, model.panel == nil, isCurrentReader else { return nil }
         return session.selectionSource?.writingSelection(page: page, range: range)
     }
 
@@ -201,7 +205,7 @@ struct Reader: View {
     }
 
     private func addToPlan(_ selection: NSRange) {
-        guard result == nil, model.current == entry.id, model.panel == nil else { return }
+        guard result == nil, model.panel == nil, isCurrentReader else { return }
         do {
             let clip = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
             model.planDocument(entry, anchor: clip)
@@ -209,7 +213,7 @@ struct Reader: View {
     }
 
     private func createTask(_ selection: NSRange) {
-        guard result == nil, model.current == entry.id, model.panel == nil else { return }
+        guard result == nil, model.panel == nil, isCurrentReader else { return }
         do {
             let anchor = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
             model.showTaskLinks(entry, anchor: anchor)
@@ -217,7 +221,7 @@ struct Reader: View {
     }
 
     private func capture(_ selection: NSRange) {
-        guard model.panel == nil, model.current == entry.id else { return }
+        guard model.panel == nil, isCurrentReader else { return }
         do {
             let item = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
             let duplicate = clippings.items.first {
@@ -256,6 +260,7 @@ struct Reader: View {
     }
 
     private func follow(_ link: ReadingLink) {
+        guard isCurrentReader else { return }
         switch link {
         case let .document(key): model.navigate(key)
         case let .original(id): session.open(id)
@@ -263,7 +268,8 @@ struct Reader: View {
         case let .excerpt(id, locator):
             guard let source = entry.doc.sources.first(where: { $0.id == id }) else { return }
             model.panel = .source(entry, source, locator)
-        case .edit: model.edit(entry)
+        case .edit:
+            if entry.mode.writable { model.edit(entry) }
         case .summary:
             if entry.mode.writable { model.panel = .summary(entry) }
         }

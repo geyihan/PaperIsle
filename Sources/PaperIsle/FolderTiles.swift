@@ -1,0 +1,204 @@
+import SwiftUI
+import IsleCore
+
+private typealias Style = FolderPageLayout
+private typealias Labels = FolderBrowsePolicy
+
+private struct FolderSurface: ViewModifier {
+    let mode: FolderViewMode
+    let height: CGFloat
+    let targeted: Bool
+    @UIState private var hover = false
+
+    func body(content: Content) -> some View {
+        let cards = mode == .cards
+        let shape = RoundedRectangle(cornerRadius: cards ? Style.corner : .zero, style: .continuous)
+        content
+            .padding(.horizontal, cards ? Style.inset : Style.inline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: height)
+            .background {
+                shape.fill(targeted ? Ink.selected : (hover ? Ink.wash : Ink.sheet))
+                    .shadow(color: .black.opacity(cards ? Style.shadow : .zero), radius: Style.blur, y: Style.drop)
+            }
+            .overlay {
+                if cards || targeted {
+                    shape.strokeBorder(targeted || hover ? Ink.accent : Ink.edge,
+                                       lineWidth: targeted ? Style.selectedRule : Style.rule)
+                }
+            }
+            .overlay(alignment: .bottom) { if !cards { Divider() } }
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+    }
+}
+
+private enum FolderGlyphLayout {
+    static let width: CGFloat = 48
+    static let height: CGFloat = 40
+    static let paperWidth: CGFloat = 42
+    static let paperHeight: CGFloat = 31
+    static let frontHeight: CGFloat = 28
+    static let radius: CGFloat = 5
+    static let markSize: CGFloat = 14
+    static let highlight = 0.28
+    static let compact: CGFloat = 22
+}
+
+private struct FolderGlyph: View {
+    private typealias Size = FolderGlyphLayout
+    let profile: FolderProfile?
+    let mode: FolderViewMode
+
+    var body: some View {
+        let tint = (profile?.color ?? .standard).ink
+        if mode == .list {
+            Image(systemName: Style.folderIcon).font(.title2).foregroundStyle(tint).frame(width: Size.compact)
+        } else {
+            ZStack(alignment: .bottom) {
+                Image(systemName: Style.folderIcon).resizable().foregroundStyle(tint)
+                    .frame(width: Size.width, height: Size.height)
+                RoundedRectangle(cornerRadius: Size.radius).fill(.white)
+                    .frame(width: Size.paperWidth, height: Size.paperHeight)
+                RoundedRectangle(cornerRadius: Size.radius)
+                    .fill(tint)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Size.radius)
+                            .fill(LinearGradient(colors: [.white.opacity(Size.highlight), .clear],
+                                                 startPoint: .top, endPoint: .bottom))
+                    }
+                    .overlay {
+                        if let symbol = profile?.icon, symbol != .folder {
+                            Image(systemName: symbol.rawValue).foregroundStyle(.white)
+                                .font(.system(size: Size.markSize, weight: .medium))
+                        }
+                    }
+                    .frame(width: Size.width, height: Size.frontHeight)
+            }
+        }
+    }
+}
+
+struct FolderTile: View {
+    @ObservedObject var model: Workspace
+    let shelf: Shelf
+    let folder: LibraryFolder
+    let mode: FolderViewMode
+    let children: Int
+    let count: Int
+    @UIState private var targeted = false
+
+    var body: some View {
+        let height = mode == .cards ? Style.tileHeight : Style.listHeight
+        let detail = Labels.folderDetail(children: children, direct: count)
+        Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
+            HStack(spacing: Style.gap) {
+                FolderGlyph(profile: folder.profile, mode: mode).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: Style.small) {
+                    Text(verbatim: folder.name).font(.system(size: Style.name, weight: .semibold))
+                        .lineLimit(Style.single).truncationMode(.middle).foregroundStyle(Ink.primary)
+                    if targeted && shelf.mode.writable {
+                        MCPDestinationNotice(library: shelf.library, folderID: folder.id, dropTarget: true)
+                    } else {
+                        Text(detail).font(.system(size: Style.secondary)).lineLimit(Style.single).foregroundStyle(Ink.secondary)
+                    }
+                }
+                Spacer(minLength: .zero)
+                Image(systemName: Style.nextIcon).font(.caption).foregroundStyle(Ink.secondary)
+            }
+            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted))
+        }
+        .buttonStyle(.plain).help([Labels.openFolder, folder.name, detail].joined(separator: Labels.separator))
+        .contextMenu { FolderActions(model: model, shelf: shelf, folderID: folder.id) }
+        .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: folder.id)) {
+            Label(folder.name, systemImage: Style.folderIcon)
+        }
+        .dropDestination(for: DocumentTransfer.self) { items, point in
+            model.folderDrop(items, on: shelf, target: folder, y: point.y, height: height)
+        } isTargeted: { targeted = $0 && shelf.mode.writable }
+    }
+}
+
+struct FolderArticle: View {
+    @ObservedObject var model: Workspace
+    let entry: Entry
+    let mode: FolderViewMode
+    @UIState private var targeted = false
+
+    var body: some View {
+        let height = mode == .cards ? Style.articleHeight : Style.listHeight
+        Button { model.openFolderArticle(entry) } label: {
+            Group {
+                if mode == .cards {
+                    VStack(alignment: .leading, spacing: Style.gap) {
+                        title
+                        let summary = entry.excerpt(for: "")
+                        Text(verbatim: summary.isEmpty ? Labels.missingSummary : summary)
+                            .font(.system(size: Style.summary)).foregroundStyle(Ink.secondary)
+                            .lineSpacing(Style.summarySpacing).lineLimit(Style.summaryLines)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: .zero)
+                        HStack(spacing: Style.inline) {
+                            tags
+                            Spacer(minLength: .zero)
+                            date
+                        }
+                    }.padding(.vertical, Style.inset)
+                } else {
+                    HStack(spacing: Style.gap) {
+                        title
+                        HStack(spacing: Style.inline) { tags }
+                            .frame(maxWidth: Style.listTagWidth, alignment: .trailing)
+                        date
+                    }
+                }
+            }
+            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted))
+        }
+        .buttonStyle(.plain)
+        .help(Labels.open + Labels.separator + entry.doc.title)
+        .contextMenu { EntryActions(model: model, entry: entry, fromHome: true) }
+        .draggable(DocumentTransfer(libraryID: entry.library.id, revision: entry.library.revision, ids: [entry.doc.id])) {
+            Label(entry.doc.title, systemImage: Style.articleIcon)
+        }
+        .dropDestination(for: DocumentTransfer.self) { items, point in
+            model.documentDrop(items, by: entry, after: point.y >= height * Style.midpoint)
+        } isTargeted: { targeted = $0 && entry.mode.writable }
+    }
+
+    private var title: some View {
+        HStack(spacing: Style.inline) {
+            Image(systemName: Style.articleIcon).foregroundStyle(Ink.accent).font(.title3)
+            Text(verbatim: entry.doc.title).font(.system(size: Style.name, weight: .semibold))
+                .foregroundStyle(Ink.primary).lineLimit(Style.single)
+            if model.pinnedDocuments.contains(entry.id) {
+                Image(systemName: Style.pin).font(.caption).foregroundStyle(Ink.accent)
+            }
+            if model.local.favorites.contains(entry.id) {
+                Image(systemName: Style.bookmark).font(.caption).foregroundStyle(Ink.accent)
+            }
+            Spacer(minLength: .zero)
+            if mode == .cards {
+                Image(systemName: Style.openIcon).font(.callout).foregroundStyle(Ink.secondary)
+            }
+        }
+    }
+
+    private var date: some View {
+        Text(entry.doc.modified.formatted(Desktop.dateFormat)).font(.caption.monospacedDigit())
+            .fixedSize().foregroundStyle(Ink.secondary)
+    }
+
+    @ViewBuilder private var tags: some View {
+        if entry.doc.tags.isEmpty {
+            Text(entry.doc.sources.isEmpty ? Labels.noteTag : Labels.fileTag).font(.caption).foregroundStyle(Ink.secondary)
+        } else {
+            ForEach(entry.doc.tags.prefix(Style.maxLabels), id: \.self) { tag in
+                Text(verbatim: Labels.hash + tag).font(.caption).foregroundStyle(Ink.accent).lineLimit(Style.single)
+                    .layoutPriority(Style.tagPriority)
+                    .padding(.vertical, Style.tagPadding).padding(.horizontal, Style.small)
+                    .background(Ink.selected, in: RoundedRectangle(cornerRadius: Style.tagCorner))
+            }
+        }
+    }
+}

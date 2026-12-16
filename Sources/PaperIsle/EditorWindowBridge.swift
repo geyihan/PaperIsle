@@ -63,7 +63,26 @@ struct EditorWindowBridge: NSViewRepresentable {
                 return true
             }
             let key = event.charactersIgnoringModifiers?.lowercased()
-            if let session = model.activeEditor {
+            if model.activeEditor?.isReadOnly == true {
+                if flags == [.command, .shift], key == ReadOnlyTabPolicy.captureKey {
+                    if !event.isARepeat && model.canSwitchEditor { model.captureSelection.send(()) }
+                    return true
+                }
+                let action: ReadingAction?
+                if flags == .command, key == String(MarkdownLayout.find.character) {
+                    action = .find
+                } else if flags == [.command, .option], key == String(TabPolicy.outlineKey.character) {
+                    action = .outline
+                } else if key == ReadOnlyTabPolicy.matchKey, flags == .command || flags == [.command, .shift] {
+                    action = flags.contains(.shift) ? .previous : .next
+                } else {
+                    action = nil
+                }
+                if let action {
+                    if !event.isARepeat && model.canSwitchEditor { model.readingActions.send(action) }
+                    return true
+                }
+            } else if let session = model.activeEditor {
                 // Find and focus share the same letter. Route by the exact
                 // modifier set before SwiftUI resolves key equivalents.
                 if flags == .command, key == String(MarkdownLayout.find.character),

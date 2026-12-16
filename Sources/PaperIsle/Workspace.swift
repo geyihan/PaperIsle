@@ -155,12 +155,13 @@ private struct Boot {
 final class Workspace: ObservableObject {
     @Published private(set) var shelves: [Shelf] = [] {
         didSet {
+            pruneReadOnlyTabs()
             let previous = Dictionary(oldValue.map { ($0.id, $0.library.revision) }, uniquingKeysWith: { a, _ in a })
             indexes = indexes.filter { id, _ in shelves.contains { $0.id == id } }
             for shelf in shelves where previous[shelf.id] != shelf.library.revision || indexes[shelf.id] == nil || reloading {
                 indexes[shelf.id] = LibraryIndex(shelf.library)
             }
-            for tab in editorTabs where tab.existing && !tab.closing {
+            for tab in editorTabs where tab.existing && !tab.isReadOnly && !tab.closing {
                 tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
             }
             refreshIndex()
@@ -181,7 +182,13 @@ final class Workspace: ObservableObject {
         self.search(prefer: self.current)
         self.openFirstWhenReady = submit
     })
+    var activeReader: Entry? {
+        if let editor = activeEditor { return editor.reading?.resolve(in: shelves) }
+        return browsing ? nil : selected
+    }
+
     var recognitionScope: OCRScope {
+        if let tab = activeEditor, tab.isReadOnly { return .document(tab.key) }
         if !browsing, let selected, selected.doc.sources.contains(where: \.supportsRecognition) {
             return .document(selected.id)
         }
@@ -207,6 +214,13 @@ final class Workspace: ObservableObject {
         didSet { if oldValue != filters { checked.removeAll(); search() } }
     }
     @Published private(set) var results: [Entry] = []
+    private var folderResultScope: Scope?
+    var folderArticles: [Entry] {
+        guard showingHome, folderResultScope == scope, let first = results.first, let shelf = scopedShelf,
+              first.library.id == shelf.id, first.library.root == shelf.library.root,
+              first.library.revision == shelf.library.revision, first.mode == shelf.mode else { return [] }
+        return results
+    }
     @Published private(set) var local = LocalState()
     @Published private(set) var current: EntryKey?
     @Published private(set) var scope: Scope = .all
@@ -326,7 +340,7 @@ final class Workspace: ObservableObject {
                     focus = local.prefersFocus
                     if let restored = local.lastBrowse {
                         scope = restored
-                        surface = local.lastSurface ?? .directory
+                        surface = local.restoredSurface
                         browsing = true
                         focus = false
                     } else if local.last == nil {
@@ -403,7 +417,7 @@ final class Workspace: ObservableObject {
 
     var readingDestination: EntryKey? {
         guard browsing else { return current }
-        if showingRecent || showingHome {
+        if showingRecent || showingOverview {
             let id = showingRecent ? recentLibraryID : scope.libraryID
             if let visit = recentVisits.first(where: { (id == nil || $0.key.library == id) && containsDocument($0.key) }) {
                 return visit.key
@@ -437,7 +451,10 @@ final class Workspace: ObservableObject {
 
     func openRecent(_ key: EntryKey) {
         guard containsDocument(key) else { notify("文档暂不可用"); return }
-        guard (showingHome && scope.libraryID == key.library) || showingRecent else { navigate(key); return }
+        let contained = showingHome && scopedShelf?.library.documents.contains(where: {
+            $0.id == key.document && $0.folderID == currentFolderID
+        }) == true
+        guard ((contained || showingOverview) && scope.libraryID == key.library) || showingRecent else { navigate(key); return }
         let loading = busySearching || !results.contains { $0.id == key }
         selectForReading(key)
         if loading { search(prefer: key) }
@@ -447,8 +464,7 @@ final class Workspace: ObservableObject {
         readingHistory.flush()
         guard !invalidSettings else { return }
         update {
-            $0.lastBrowse = browsing ? scope : nil
-            $0.lastSurface = browsing ? surface : nil
+            $0.rememberBrowse(browsing ? scope : nil, surface: surface)
             $0.openFolders = expanded
             if !browsing, let current { $0.last = current }
         }
@@ -496,10 +512,16 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func reloadFolderOrder(in scope: Scope) {
+        if showingHome && self.scope == scope { search() }
+    }
+
     private func search(prefer: EntryKey? = nil, delay: Bool = false, afterInlineEdit: Bool = false) {
         finder?.cancel()
         openFirstWhenReady = false
-        let data = shelves, state = local, scope = scope, raw = query, key = prefer ?? current, filter = filters
+        let data = shelves, scope = scope, raw = query, key = prefer ?? current
+        let request = FolderBrowseRequest(surface: surface, scope: scope, query: raw, filter: filters, state: local)
+        let state = request.state, filter = request.filter
         let ranked = relevance
         queryIssue = nil
         busySearching = true
@@ -512,6 +534,7 @@ final class Workspace: ObservableObject {
                 parsed = try AdvancedQuery(raw)
             } catch {
                 matches = [:]
+                folderResultScope = nil
                 results = []
                 current = nil
                 checked.removeAll()
@@ -552,6 +575,10 @@ final class Workspace: ObservableObject {
             matches = result.matches
             let hits = result.entries
             if !parsed.isEmpty { Desktop.log.info("Completed search, results: \(hits.count, privacy: .public)") }
+            if request.layered {
+                Desktop.log.info("Loaded immediate folder level, articles: \(hits.count, privacy: .public)")
+            }
+            folderResultScope = request.layered ? scope : nil
             results = hits
             checked.formIntersection(hits.map(\.id))
             let retained = hits.contains(where: { $0.id == key })
@@ -626,7 +653,7 @@ final class Workspace: ObservableObject {
         if let draft, draft.documentID != document.id { throw DraftPolicy.stale }
         let key = EntryKey(library: library.id, document: document.id)
         if let editor {
-            guard activeEditor === editor, editor.key == key else { throw WritingPolicy.stale }
+            guard !editor.isReadOnly, activeEditor === editor, editor.key == key else { throw WritingPolicy.stale }
         } else if self.editor(for: key) != nil { throw TabPolicy.inUse }
         let destination: CommitDestination = editor == nil ? .reader("文档已保存") : .stay
         try await commitDocument(document.id, in: library, destination: destination, finishing: draft) {
@@ -715,7 +742,7 @@ final class Workspace: ObservableObject {
     /// Library refresh, removal and termination already honor inProgress.
     /// Hold the same gate through the last complete per-original cache commit.
     func performRecognition(_ action: (OCRService) -> Void) {
-        guard !inProgress, !recognition.busy, !changingDrafts, activeEditor == nil else { return }
+        guard !inProgress, !recognition.busy, !changingDrafts, !writingActive else { return }
         action(recognition)
         guard let worker = recognition.worker else { return }
         inProgress = true
@@ -726,7 +753,7 @@ final class Workspace: ObservableObject {
     }
 
     func performBackup(_ plan: BackupPlan) async throws -> BackupResult {
-        guard !inProgress, !changingDrafts, activeEditor == nil else { throw InlineEdit.busy }
+        guard !inProgress, !changingDrafts, !writingActive else { throw InlineEdit.busy }
         let snapshot = shelves
         try plan.preview.source.check(snapshot)
         inProgress = true
@@ -770,13 +797,14 @@ final class Workspace: ObservableObject {
     }
 
     func remove(_ id: UUID) throws {
-        guard !editorTabs.contains(where: { $0.input.libraryID == id }) else { throw TabPolicy.inUse }
+        guard !editorTabs.contains(where: { !$0.isReadOnly && $0.input.libraryID == id }) else { throw TabPolicy.inUse }
         guard !inProgress else { throw Problem("正在处理其他操作。") }
         guard local.mounts.contains(where: { $0.id == id }) else { throw MCPPermission.stale }
         var next = local
         next.mounts.removeAll { $0.id == id }
         next.removeDiscoveryItems { $0.library == id }
         next.baselines?.removeAll { $0.libraryID == id }
+        next.forgetFolderViews(library: id)
         // Removing a mount cannot silently leave the detached library visible to AI clients.
         // If persisting settings fails, access stays revoked.
         try MCPAccess.revoke(id: id)
@@ -831,7 +859,7 @@ final class Workspace: ObservableObject {
             return indexes[library.id]?.byID[id] != nil
         }
         panel = nil
-        setScope(.place(library.id, folder.parentID))
+        setScope(.place(library.id, folder.parentID), surface: showingHome ? .home : .directory)
         notify("文件夹和其中的内容已移入本机回收站")
     }
 
@@ -849,7 +877,7 @@ final class Workspace: ObservableObject {
         }.value
         shelves[index].library = value
         if record.info.isFolder {
-            setScope(.folder(original.id, record.info.itemID))
+            openFolder(.folder(original.id, record.info.itemID))
             notify("已恢复 \(record.info.folderCount) 个文件夹和 \(record.info.documentCount) 篇文档")
         } else {
             update { $0.last = record.key }
@@ -1033,7 +1061,7 @@ extension Workspace {
               shelf.library.revision == library.revision else { throw WritingPolicy.organizationUnavailable }
         inProgress = true
         defer { inProgress = false }
-        let tabs = editorTabs.filter { $0.key.library == library.id }
+        let tabs = editorTabs.filter { !$0.isReadOnly && $0.key.library == library.id }
         for tab in tabs { await tab.pauseOrganization() }
         defer { for tab in tabs { tab.resumeOrganization() } }
         await draftWrites.acquire()
@@ -1060,8 +1088,9 @@ extension Workspace {
             message = "文件夹首页已更新"
         case .orderFolders:
             message = "同级文件夹顺序已保存"
-        case .orderDocuments:
-            update { $0.order = .manual }
+        case .orderDocuments(let folder, _):
+            if showingHome { setFolderOrder(.manual, in: .place(library.id, folder)) }
+            else { update { $0.order = .manual } }
             message = "同级文档顺序已保存"
         case .create(let folder):
             destination = .folder(library.id, folder.id)
@@ -1076,7 +1105,7 @@ extension Workspace {
             destination = .library(library.id)
             message = "知识库名称已更新，磁盘路径未改变"
         case .moveDocuments(let ids, let folder):
-            destination = .place(library.id, folder)
+            if !showingHome { destination = .place(library.id, folder) }
             message = "已移动 \(ids.count) 篇文档"
         case .renameTag(_, let label):
             destination = .library(library.id)
@@ -1088,7 +1117,7 @@ extension Workspace {
             message = "已更新 \(ids.count) 篇文档的标签"
         }
         panel = nil
-        setScope(destination)
+        setScope(destination, surface: showingHome ? .home : .directory)
         if case .renameTag(_, let label) = change {
             let actual = indexes[library.id]?.tags.first { Organization.key($0.name) == Organization.key(label.clean) }
             if let actual { chooseTag(actual.name) }
@@ -1156,7 +1185,7 @@ extension Workspace {
         var destination = folderID
         if let first = added.first, added.allSatisfy({ $0.folderID == first.folderID }) { destination = first.folderID }
         panel = nil
-        setScope(.place(libraryID, destination))
+        setScope(.place(libraryID, destination), surface: showingHome ? .home : .directory)
         notify("已导入 \(count) 篇文档" + (skipped > 0 ? "，跳过 \(skipped) 份重复资料" : ""))
     }
 }

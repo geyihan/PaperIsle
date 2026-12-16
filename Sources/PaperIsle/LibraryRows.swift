@@ -11,7 +11,7 @@ struct DirectoryLine: View {
 
     var body: some View {
         HStack(spacing: BrowserLayout.gap) {
-            Button { model.setScope(.folder(shelf.id, folder.id)) } label: {
+            Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
                 HStack(spacing: BrowserLayout.gap) {
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Ink.secondary)
                         .frame(width: BrowserLayout.checkWidth)
@@ -128,7 +128,7 @@ struct CatalogueRow: View {
                     }
                     if favorite { Image(systemName: "bookmark.fill").font(.caption2).foregroundStyle(Ink.accent) }
                 }
-                SearchPreview(hit: model.searchHit(for: entry.id), library: model.scope.libraryID == nil ? entry.libraryName : nil,
+                SearchPreview(hit: model.searchHit(for: entry.id), library: model.searchPath(for: entry),
                               fallback: detail).font(.system(size: 12)).foregroundStyle(Ink.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -154,7 +154,7 @@ struct EntryActions: View {
             if fromHome { model.openRecent(entry.id) }
             else { model.choose(entry.id) }
         }
-        Button("打开所在目录") { model.setScope(.place(entry.library.id, entry.doc.folderID)) }
+        Button("打开所在目录") { model.openFolder(.place(entry.library.id, entry.doc.folderID)) }
         if entry.mode.writable { Button(model.editor(for: entry.id) == nil ? "在标签中编辑" : "切换到编辑标签") { model.edit(entry) } }
         Divider()
         if entry.doc.sources.contains(where: \.supportsRecognition) {

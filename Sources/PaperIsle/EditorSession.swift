@@ -94,6 +94,8 @@ struct EditorInput: Equatable, Sendable {
 
 @MainActor
 final class EditorSession: ObservableObject, Identifiable {
+    let reading: ReadOnlyTab?
+    var isReadOnly: Bool { reading != nil }
     private(set) var original: Document
     private(set) var existing: Bool
     private(set) var asCopy: Bool
@@ -114,10 +116,17 @@ final class EditorSession: ObservableObject, Identifiable {
     private var organizing = false
     private var resumeCheckpoint = false
 
-    @Published var input: EditorInput {
-        didSet {
+    @Published private var editableInput: EditorInput
+    var input: EditorInput {
+        get { editableInput }
+        set {
+            // Reject changes before publishing. Mutating @Published again from
+            // its own observer can recursively invoke the synthesized setter.
+            guard !isReadOnly else { return }
+            let oldValue = editableInput
+            editableInput = newValue
             guard workspace != nil, !closing,
-                  input != oldValue || !input.body.utf8.elementsEqual(oldValue.body.utf8) else { return }
+                  newValue != oldValue || !newValue.body.utf8.elementsEqual(oldValue.body.utf8) else { return }
             error = ""
             if organizing { resumeCheckpoint = true }
             else { schedule() }
@@ -129,14 +138,26 @@ final class EditorSession: ObservableObject, Identifiable {
     @Published private(set) var draftIssue = ""
     @Published var error = ""
 
-    init(library: Library, document: Document, files: [URL], recovered: DraftRecord? = nil, asCopy: Bool = false) {
+    convenience init(library: Library, document: Document, files: [URL], recovered: DraftRecord? = nil, asCopy: Bool = false) {
+        self.init(library: library, document: document, files: files, recovered: recovered, asCopy: asCopy, reading: nil)
+    }
+
+    convenience init?(reading entry: Entry, in shelves: [Shelf]) {
+        let reference = ReadOnlyTab(entry)
+        guard let live = reference.resolve(in: shelves) else { return nil }
+        self.init(library: live.library, document: live.doc, files: [], recovered: nil, asCopy: false, reading: reference)
+    }
+
+    private init(library: Library, document: Document, files: [URL], recovered: DraftRecord?, asCopy: Bool,
+                 reading: ReadOnlyTab?) {
+        self.reading = reading
         openedRoot = library.root
         original = document
         existing = library.documents.contains { $0.id == document.id }
         self.asCopy = asCopy
         let values = EditorInput(library: library, original: document, files: files, recovered: recovered, asCopy: asCopy)
         initial = values
-        input = values
+        editableInput = values
         let prior = asCopy ? nil : recovered
         id = prior?.id ?? UUID()
         lastRecord = prior
@@ -148,6 +169,7 @@ final class EditorSession: ObservableObject, Identifiable {
     var attachmentCount: Int { input.files.count + original.sources.count - input.removedIDs.count }
     var available: Int { Policy.maxFiles - attachmentCount }
     private var hasEdits: Bool {
+        guard !isReadOnly else { return false }
         if resumed || asCopy { return true }
         if !existing {
             return !input.files.isEmpty || !input.body.isEmpty || !input.title.isEmpty ||
@@ -166,13 +188,13 @@ final class EditorSession: ObservableObject, Identifiable {
     }
     var canKeep: Bool { hasEdits && (!sourceChanged || checkpointIsCurrent) }
     var ready: Bool {
-        !sourceChanged && !input.title.clean.isEmpty && input.title.clean.count <= Policy.maxName &&
+        !isReadOnly && !sourceChanged && !input.title.clean.isEmpty && input.title.clean.count <= Policy.maxName &&
         input.body.count <= Policy.maxNote && (!input.body.clean.isEmpty || attachmentCount > 0) &&
         available >= 0 && AttributeDraft.issue(input.attributes) == nil && !input.needsAttachmentReview
     }
 
     func attach(to model: Workspace) {
-        guard !closing else { return }
+        guard !isReadOnly, !closing else { return }
         workspace = model
         if model.drafts == nil { draftIssue = DraftPolicy.unavailable.message }
         if !resumed && hasEdits { schedule() }
@@ -185,7 +207,7 @@ final class EditorSession: ObservableObject, Identifiable {
     /// Recheck on shelf changes instead of scanning the library on each
     /// keystroke. Writes still revalidate the destination independently.
     func checkSource(in library: Library?) {
-        guard existing else { return }
+        guard !isReadOnly, existing else { return }
         let current = library?.documents.first(where: { $0.id == original.id })
         let changed = library?.id != initial.libraryID || library?.root != openedRoot ||
             current != original || current?.body.utf8.elementsEqual(original.body.utf8) != true
@@ -286,7 +308,7 @@ final class EditorSession: ObservableObject, Identifiable {
     }
 
     func adopt(_ saved: Document, in current: Library, retainedDraft: Bool) throws {
-        guard current.id == key.library, saved.id == key.document,
+        guard !isReadOnly, current.id == key.library, saved.id == key.document,
               let stored = current.documents.first(where: { $0.id == saved.id }),
               stored == saved, stored.body.utf8.elementsEqual(saved.body.utf8),
               saved.body.utf8.elementsEqual(input.body.utf8) else { throw WritingPolicy.stale }
@@ -340,6 +362,7 @@ final class EditorSession: ObservableObject, Identifiable {
 
     func adoptOrganization(_ update: OrganizationCommit.Update, snapshot: OrganizationCommit.Editor,
                            archive: DraftStore?, failed: Bool) {
+        guard !isReadOnly else { return }
         original = update.document
         initial.folderID = original.folderID
         initial.tags = original.tags.joined(separator: LibraryTags.separator)
@@ -415,7 +438,7 @@ final class EditorSession: ObservableObject, Identifiable {
     /// Saving is a checkpoint. Only an explicit close releases this session.
     @discardableResult
     func finish(_ action: Action, dismiss: Bool? = nil) async -> Bool {
-        guard let workspace, !closing, !workspace.inProgress, !workspace.leavingEditors,
+        guard !isReadOnly, let workspace, !closing, !workspace.inProgress, !workspace.leavingEditors,
               workspace.editorTabs.contains(where: { $0 === self }) else { return false }
         guard !pendingInput else {
             error = MarkdownPolicy.composition.localizedDescription
@@ -459,6 +482,7 @@ final class EditorSession: ObservableObject, Identifiable {
     /// An interrupted group close leaves every tab intact, including those
     /// whose drafts had already reached disk before a later write failed.
     func stageForExit() async throws {
+        guard !isReadOnly else { return }
         guard !closing, !pendingInput else { throw MarkdownPolicy.composition }
         await stopPendingWrite()
         do { try await checkpoint() }

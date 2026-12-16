@@ -101,25 +101,40 @@ struct TrashFolderSheet: View {
     }
 }
 
+struct FolderShortcutRows: View {
+    private typealias Labels = FolderBrowsePolicy
+    @ObservedObject var model: Workspace
+    let folderID: UUID
+    let links: [Entry]
+
+    var body: some View {
+        ForEach(links) { entry in
+            HStack {
+                Button { model.navigate(entry.id) } label: {
+                    Label(entry.doc.title, systemImage: FolderPageLayout.shortcutIcon)
+                        .lineLimit(FolderPageLayout.single)
+                }.help(Labels.openShortcut + Labels.separator + model.searchPath(for: entry))
+                Spacer()
+                Button {
+                    model.update { $0.shortcuts?.remove(.init(entry: entry.id, folder: folderID)) }
+                } label: { Image(systemName: FolderPageLayout.removeIcon).font(.caption) }
+                    .help(Labels.removeShortcut).accessibilityLabel(Labels.removeShortcut)
+            }
+        }
+    }
+}
+
 struct FolderHome: View {
     @ObservedObject var model: Workspace
     let shelf: Shelf
     let folder: LibraryFolder
     @AppStorage("PaperIsle.folderHomeExpanded") private var open = true
-    private var shortcuts: [Entry] {
-        let marked = model.local.shortcuts ?? []
-        return shelf.library.documents.compactMap { doc in
-            let key = EntryKey(library: shelf.id, document: doc.id)
-            guard doc.folderID != folder.id, marked.contains(.init(entry: key, folder: folder.id)) else { return nil }
-            return Entry(library: shelf.library, mode: shelf.mode, doc: doc)
-        }
-    }
 
     var body: some View {
         let profile = folder.profile ?? FolderProfile()
         let important = model.results.filter { model.local.favorites.contains($0.id) }
         let latest = model.results.sorted { $0.doc.modified > $1.doc.modified }
-        let links = shortcuts
+        let links = model.local.shortcutEntries(in: shelf, folderID: folder.id)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button { open.toggle() } label: {
@@ -141,17 +156,7 @@ struct FolderHome: View {
                     Text(profile.summary).lineLimit(3).help(profile.summary).textSelection(.enabled)
                 }
                 if !links.isEmpty {
-                    ForEach(links) { entry in
-                        HStack {
-                            Button { model.navigate(entry.id) } label: {
-                                Label(entry.doc.title, systemImage: "arrow.turn.up.right").lineLimit(1)
-                            }.help("打开原文 · 仅本机快捷方式")
-                            Spacer()
-                            Button {
-                                model.update { $0.shortcuts?.remove(.init(entry: entry.id, folder: folder.id)) }
-                            } label: { Image(systemName: "xmark").font(.caption) }.help("移除本机快捷方式，保留原文")
-                        }
-                    }
+                    FolderShortcutRows(model: model, folderID: folder.id, links: links)
                 }
                 if !important.isEmpty { row("本机收藏", items: important) }
                 if !latest.isEmpty { row("最近更新", items: latest) }
@@ -215,7 +220,7 @@ struct FolderJump: View {
                                 .padding(.top, 8)
                             ForEach(item.rows) { row in
                                 Button {
-                                    model.setScope(.place(item.id, row.id))
+                                    model.openFolder(.place(item.id, row.id))
                                     dismiss()
                                 } label: {
                                     HStack {

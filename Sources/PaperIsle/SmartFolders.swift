@@ -155,7 +155,7 @@ struct ShortcutSheet: View {
                     guard let selection, selection != entry.doc.folderID,
                           let index = model.indexes[entry.library.id], index.byID[selection] != nil else { return }
                     model.update { $0.shortcuts = ($0.shortcuts ?? []).union([.init(entry: entry.id, folder: selection)]) }
-                    model.setScope(.folder(entry.library.id, selection))
+                    model.openFolder(.folder(entry.library.id, selection))
                     dismiss()
                 }.keyboardShortcut(.defaultAction).disabled(selection == nil || selection == entry.doc.folderID)
             }

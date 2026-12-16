@@ -176,7 +176,7 @@ struct QuickOpenSheet: View {
         case let .folder(library, folder):
             guard model.indexes[library]?.byID[folder] != nil else { missing(); return }
             close()
-            model.setScope(.folder(library, folder))
+            model.openFolder(.folder(library, folder))
         case .library:
             close()
             model.setScope(.library(shelf.id), surface: .home)

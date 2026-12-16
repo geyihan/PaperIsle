@@ -1,4 +1,4 @@
-# 纸屿 0.50.1 · 文档主题与全局界面风格
+# 纸屿 0.51.0 · 文档主题与全局界面风格
 
 「设置 → 知识库与阅读」中的[启动时恢复笔记标签](MarkdownEditor.md#重新打开上次的笔记)控制正常退出后的标签与写作位置。专注阅读选项继续单独控制阅读页。
 
@@ -30,7 +30,7 @@
 
 ![简白专注阅读与本文目录](Images/Plain-focus.png)
 
-[知识库首页](Images/Plain-home.png) · [空库](Images/Plain-empty-home.png) · [三栏浏览](Images/Plain-columns.png) · [计划中心](Images/Plain-week.png) · [编辑器](Images/Live-edit.png) · [深色](Images/Plain-dark.png) · [窄窗口](Images/Plain-narrow.png) · [只读长标题](Images/Plain-long-title.png)
+[逐层浏览](Images/Folder-cards.png) · [深色卡片](Images/Folder-dark.png) · [紧凑列表](Images/Folder-list.png) · [原阅读概览](Images/Plain-home.png) · [旧版空库](Images/Plain-empty-home.png) · [三栏浏览](Images/Plain-columns.png) · [计划中心](Images/Plain-week.png) · [编辑器](Images/Live-edit.png) · [深色](Images/Plain-dark.png) · [窄窗口](Images/Plain-narrow.png) · [只读长标题](Images/Plain-long-title.png)
 
 ## 简白
 
