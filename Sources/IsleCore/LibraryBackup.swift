@@ -20,17 +20,22 @@ package struct LibraryBackup: Sendable {
 
     package static func destination(for usage: LibraryUsage, documents: Int, at url: URL,
                                     outside roots: [URL]) throws -> BackupDestination {
-        guard (Policy.schema...Policy.scanSchema).contains(usage.schema),
+        guard (Policy.schema...Policy.hierarchicalSchema).contains(usage.schema),
               (0...Policy.maxTopics).contains(documents),
               (1...Policy.maxManifest).contains(usage.manifestBytes),
               (0...Policy.maxLibrary).contains(usage.markdownBytes),
               (0...Policy.maxLibrary).contains(usage.originalBytes),
               usage.contentBytes <= Policy.maxLibrary,
+              (0...WikiLayout.maxBytes).contains(usage.wikiBytes),
+              (0...WikiLayout.maxFiles).contains(usage.wikiFileCount),
               usage.originals.count <= documents * Policy.maxFiles else { throw LibraryFormat.invalid }
         // A valid compact manifest may grow when exported with the standard encoder.
-        let bytes = usage.contentBytes + Policy.maxManifest + BackupRecord.byteLimit
+        // The old flat staging names survive until the manifest is committed.
+        let staged = usage.schema == Policy.hierarchicalSchema ? usage.markdownBytes : 0
+        let bytes = usage.contentBytes + usage.wikiBytes + staged + Policy.maxManifest + BackupRecord.byteLimit
         return try BackupDestination(at: url, outside: roots, payloadBytes: bytes,
-                                     fileCount: documents + usage.originals.count + Limits.indexFiles)
+                                     fileCount: documents + usage.originals.count + Limits.indexFiles
+                                     + usage.wikiFileCount + (staged > 0 ? documents : 0))
     }
 
     package static func create(_ library: Library, at url: URL, outside roots: [URL] = [],
@@ -104,7 +109,7 @@ package struct LibraryBackup: Sendable {
 
     private static func relocated(_ library: Library, to url: URL) -> Library {
         Library(id: library.id, name: library.name, revision: library.revision, root: url,
-                documents: library.documents, folders: library.folders)
+                documents: library.documents, folders: library.folders, hierarchical: library.hierarchical)
     }
 
     private static func logged<T>(_ phase: Phase, _ action: () throws -> T) throws -> T {

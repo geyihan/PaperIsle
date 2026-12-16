@@ -120,7 +120,7 @@ private struct Boot {
         do {
             let library = fs.fileExists(atPath: Desktop.myLibrary.path)
                 ? try LibraryStore.load(at: Desktop.myLibrary)
-                : try LibraryStore.create(at: Desktop.myLibrary, name: Desktop.myName)
+                : try LibraryStore.create(at: Desktop.myLibrary, name: Desktop.myName, hierarchical: true)
             result.shelves.append(.init(library: library, mode: .local))
         } catch { result.issues.append("\(Desktop.myName) · \(error.localizedDescription)") }
         for mount in result.state.mounts {
@@ -703,15 +703,17 @@ final class Workspace: ObservableObject {
             guard !editor.isReadOnly, activeEditor === editor, editor.key == key else { throw WritingPolicy.stale }
         } else if self.editor(for: key) != nil { throw TabPolicy.inUse }
         let destination: CommitDestination = editor == nil ? .reader("文档已保存") : .stay
-        try await commitDocument(document.id, in: library, destination: destination, finishing: draft) {
-            try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs, images: images)
+        try await commitDocument(document.id, in: library, destination: destination, finishing: draft,
+                                 imageChange: .save(document, removing: removedIDs)) { policy in
+            try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs,
+                                     images: images, imagePolicy: policy)
         }
     }
 
     func restoreHistory(_ record: DocumentHistory.Record, for entry: Entry) async throws {
         guard editor(for: entry.id) == nil else { throw TabPolicy.inUse }
         guard entry.mode.writable, record.key == entry.id else { throw Problem("文档只读或版本不匹配。") }
-        try await commitDocument(entry.doc.id, in: entry.library, destination: .reader("历史版本已恢复，恢复前的内容已保留")) {
+        try await commitDocument(entry.doc.id, in: entry.library, destination: .reader("历史版本已恢复，恢复前的内容已保留")) { _ in
             try DocumentHistory.restore(record, in: entry.library)
         }
     }
@@ -738,7 +740,7 @@ final class Workspace: ObservableObject {
         let trace = operation.rawValue + "/" + UUID().uuidString
         Desktop.log.info("Inline edit started \(trace, privacy: .public)")
         do {
-            try await commitDocument(entry.doc.id, in: shelf.library, destination: .stay) {
+            try await commitDocument(entry.doc.id, in: shelf.library, destination: .stay) { _ in
                 try write(shelf, drafts)
             }
             Desktop.log.info("Inline edit committed \(trace, privacy: .public)")
@@ -754,15 +756,17 @@ final class Workspace: ObservableObject {
     }
 
     private func commitDocument(_ documentID: UUID, in library: Library, destination: CommitDestination,
-                                finishing draft: DraftRecord? = nil,
-                                _ write: @escaping @Sendable () throws -> Library) async throws {
+                                finishing draft: DraftRecord? = nil, imageChange: LibraryLayoutPrompt.Change? = nil,
+                                _ write: @escaping @Sendable (ImageMovePolicy) throws -> Library) async throws {
         guard !inProgress, writable.contains(where: { $0.id == library.id && $0.library.root == library.root &&
                 $0.library.revision == library.revision }) else {
             throw Problem("知识库已变化或为只读，无法保存。")
         }
         inProgress = true
         defer { inProgress = false }
-        let value = try await Task.detached(priority: .userInitiated, operation: write).value
+        // Ask before creating a history snapshot or touching the recovery draft.
+        let policy = try await imageChange?.decision(in: library) ?? .move
+        let value = try await Task.detached(priority: .userInitiated) { try write(policy) }.value
         // Publishing a revision starts authorization previews that briefly
         // share the same directory lock as the draft archive.
         if let draft {
@@ -820,7 +824,7 @@ final class Workspace: ObservableObject {
         inProgress = true
         defer { inProgress = false }
         let library = try await Task.detached(priority: .userInitiated) {
-            if let name { return try LibraryStore.create(at: url, name: name) }
+            if let name { return try LibraryStore.create(at: url, name: name, hierarchical: true) }
             if restored != nil { try BackupDestination.validateDirectory(url) }
             let value = try LibraryStore.load(at: url)
             if let restored {
@@ -1130,12 +1134,41 @@ extension Workspace {
         panel = .selection(shelf.library, Set(results.map(\.doc.id)), scopeTitle)
     }
 
+    func upgradeLayout(in library: Library) async throws {
+        guard panel == nil, canSwitchEditor, let index = shelves.firstIndex(where: { $0.id == library.id }),
+              shelves[index].mode.writable else { throw WritingPolicy.organizationUnavailable }
+        let live = shelves[index].library
+        guard !live.hierarchical, live.root == library.root, live.revision == library.revision else {
+            throw WritingPolicy.organizationUnavailable
+        }
+        inProgress = true
+        defer { inProgress = false }
+        guard LibraryLayoutPrompt.confirmUpgrade(live) else { return }
+        try Task.checkCancellation()
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try LibraryStore.upgradeLayout(in: live)
+        }.value
+        guard let target = shelves.firstIndex(where: { $0.id == live.id && $0.library.root == live.root }) else {
+            throw WritingPolicy.organizationUnavailable
+        }
+        shelves[target].library = updated
+        search(prefer: current, afterInlineEdit: true)
+        notify(LibraryLayoutPrompt.upgraded)
+        Desktop.log.info("Upgraded library layout, documents: \(updated.documents.count, privacy: .public)")
+    }
+
     func organize(_ change: LibraryChange, in library: Library) async throws {
         guard canSwitchEditor, let shelf = writable.first(where: { $0.id == library.id }),
               shelf.library.root == library.root,
               shelf.library.revision == library.revision else { throw WritingPolicy.organizationUnavailable }
         inProgress = true
         defer { inProgress = false }
+        let policy: ImageMovePolicy
+        do { policy = try await LibraryLayoutPrompt.Change.organize(change).decision(in: shelf.library) }
+        catch is LibraryLayoutPrompt.Cancelled {
+            notify(LibraryLayoutPrompt.cancelledMove)
+            return
+        }
         let tabs = editorTabs.filter { !$0.isReadOnly && $0.key.library == library.id }
         for tab in tabs { await tab.pauseOrganization() }
         defer { for tab in tabs { tab.resumeOrganization() } }
@@ -1144,7 +1177,8 @@ extension Workspace {
         let snapshots = tabs.map(OrganizationCommit.Editor.init)
         let archive = drafts
         let result = try await Task.detached(priority: .userInitiated) {
-            try OrganizationCommit.apply(change, in: shelf.library, editors: snapshots, drafts: archive)
+            try OrganizationCommit.apply(change, in: shelf.library, editors: snapshots, drafts: archive,
+                                         imagePolicy: policy)
         }.value
         guard let index = shelves.firstIndex(where: { $0.id == library.id }) else { throw Problem("知识库已移除。") }
         drafts = result.drafts

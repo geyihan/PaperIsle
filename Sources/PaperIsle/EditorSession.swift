@@ -507,6 +507,11 @@ final class EditorSession: ObservableObject, Identifiable {
                 closing = false
             }
             return true
+        } catch is LibraryLayoutPrompt.Cancelled {
+            closing = false
+            schedule()
+            workspace.notify(LibraryLayoutPrompt.cancelledSave)
+            return false
         } catch {
             closing = false
             self.error = error.localizedDescription

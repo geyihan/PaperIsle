@@ -480,10 +480,11 @@ struct OrganizationSheet: View {
         case .create:
             TextField("文件夹名称", text: $text).focused($editing)
             FolderPicker(library: library, selection: $destination)
-            hint(Desktop.organizationNotice)
+            hint(library.hierarchical ? LibraryLayoutPrompt.saveHint : LibraryLayoutPrompt.legacyHint)
         case .renameFolder:
             TextField("文件夹名称", text: $text).focused($editing)
             hint("文件夹内的文档、子文件夹和已有回链会保留。")
+            hint(library.hierarchical ? LibraryLayoutPrompt.moveHint : LibraryLayoutPrompt.legacyHint)
         case .renameLibrary:
             TextField("知识库名称", text: $text).focused($editing)
             hint("修改知识库名称，磁盘上的文件夹名称保持不变。")
@@ -491,10 +492,11 @@ struct OrganizationSheet: View {
             FolderPicker(library: library, selection: $destination, excluding: id)
             MCPDestinationNotice(library: library, folderID: destination, placement: .movingFolder(id))
             hint("文档和子文件夹会一起移动。")
+            hint(library.hierarchical ? LibraryLayoutPrompt.moveHint : LibraryLayoutPrompt.legacyHint)
         case .moveDocuments:
             FolderPicker(library: library, selection: $destination)
             MCPDestinationNotice(library: library, folderID: destination)
-            hint("只改变所选文档在当前知识库中的归属，保留原文和回链。")
+            hint(library.hierarchical ? LibraryLayoutPrompt.moveHint : LibraryLayoutPrompt.legacyHint)
         case .removeFolder:
             if blocked {
                 hint("此文件夹仍有文档或子文件夹，只能删除空文件夹。")
@@ -504,7 +506,7 @@ struct OrganizationSheet: View {
         case .addTags:
             TagField(text: $text).focused($editing)
             if !options.isEmpty { TagChoices(options: options, text: $text) }
-            hint(Desktop.organizationNotice)
+            if !library.hierarchical { hint(Desktop.organizationNotice) }
             hint("每篇最多 \(Policy.maxTags) 个标签。已有标签会保留，重复项自动合并。")
         case .removeTags:
             if options.isEmpty { hint("所选文档没有可移除的标签。") }

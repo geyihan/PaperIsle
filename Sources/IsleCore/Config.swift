@@ -23,6 +23,7 @@ package enum Policy {
     package static let maxText = 450_000, maxSegments = 8_000, maxRecord = 2 * 1024 * 1024
     package static let attachmentSchema = 4
     package static let scanSchema = 5
+    package static let hierarchicalSchema = 6
     package static let mebibyte = 1024 * 1024
     package static let maxManifest = 16 * mebibyte
     package static let maxLibrary = 512 * mebibyte, maxTopics = 5_000

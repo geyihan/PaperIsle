@@ -14,6 +14,7 @@ final class LibraryFiles {
         static let directoryPermissions = mode_t(S_IRWXU)
         static let finderMetadata = ".DS_Store"
         static let currentEntry = ".", parentEntry = ".."
+        static let recover = Problem("检测到上次保存中断。已保留两份内容，请将知识库备份并恢复到独立目录后再编辑。")
         static let directoryUnreadable = Problem("无法检查目标目录，请确认读取权限。")
         static let systemAliases = ["/tmp/", "/var/", "/etc/"]
         static let privateRoot = "/private"
@@ -55,6 +56,13 @@ final class LibraryFiles {
 
     private let rootFD: Int32
     private let rootPath: String
+    private(set) var layout: WikiLayout?
+    private var pages = [String: LibraryFormat.Page]()
+    private var visible = [String: String]()
+    private var imageDirectories = Set<String>()
+    private(set) var interrupted = false
+    var recoveryReason: String? { interrupted ? Mode.recover.message : nil }
+    private var visibleBytes = 0
     private var ownsLock = false
     private var pending: [Pending] = []
     private var directories: [String: Int32] = [:]
@@ -216,12 +224,71 @@ final class LibraryFiles {
         return try data(fd: open(directPath(url), Mode.read | O_NOFOLLOW_ANY), limit: Policy.maxBytes, internalFile: false)
     }
 
+    /// The immutable record keeps history, search offsets and checksums stable.
+    /// Always check its user-facing Markdown and pictures before accepting it.
+    func configure(_ manifest: LibraryFormat.Manifest) throws {
+        guard manifest.hierarchical else { return }
+        let plan = try WikiLayout(manifest)
+        guard plan.slots == (manifest.wikiSlots ?? [:]) else { throw LibraryFormat.invalid }
+        layout = plan
+        for page in manifest.documents { pages[page.path] = page }
+    }
+
+    private func storage(_ path: String) -> String {
+        pages[path].map(WikiLayout.record(for:)) ?? path
+    }
+
+    /// Derive exactly the same paths for cloud readiness and backup sizing.
+    /// Never enumerate or follow arbitrary links from Markdown.
+    func companions(_ page: LibraryFormat.Page) throws -> [String] {
+        guard let entry = layout?.entries[page.id] else { return [] }
+        let bytes = try rawRead(storage(page.path), limit: Policy.maxRecord)
+        return try [entry.markdownPath] + entry.render(page, bytes: bytes, original: originalMarkdown).pictures.keys
+    }
+
+    private func originalMarkdown(_ path: String) throws -> Data {
+        try rawRead(path, limit: Policy.maxRecord)
+    }
+
+    private func checkVisible(_ path: String, limit: Int, digest: String) throws {
+        let bytes = try rawRead(path, limit: limit)
+        let current = LibraryFormat.sha(bytes)
+        if current != digest {
+            // Only the exact pre-swap bytes can qualify for read-only recovery.
+            // Never decide which version to overwrite on behalf of the user.
+            let name = WikiFileTransaction.recoveryName(path, previous: digest, installed: current)
+            let backup = ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name)
+            guard let prior = try? rawRead(backup, limit: limit), LibraryFormat.sha(prior) == digest else {
+                throw LibraryFormat.changed
+            }
+            interrupted = true
+            Policy.logger.warning("Interrupted Wiki update, verified prior version for recovery only")
+        }
+        if visible.updateValue(digest, forKey: path) == nil {
+            visibleBytes += bytes.count
+            guard visibleBytes <= WikiLayout.maxBytes else { throw WikiLayout.tooLarge }
+        }
+    }
+
     func read(_ path: String, limit: Int) throws -> Data {
+        let data = try rawRead(storage(path), limit: limit)
+        if let page = pages[path], let entry = layout?.entries[page.id] {
+            let rendered = try entry.render(page, bytes: data, original: originalMarkdown)
+            try checkVisible(entry.markdownPath, limit: Policy.maxRecord, digest: LibraryFormat.sha(rendered.markdown))
+            for (location, item) in rendered.pictures {
+                try checkVisible(location, limit: Policy.maxBytes, digest: item.digest)
+                imageDirectories.insert(entry.images)
+            }
+        }
+        return data
+    }
+
+    private func rawRead(_ path: String, limit: Int) throws -> Data {
         try Self.data(fd: openat(rootFD, path, Mode.read | O_NOFOLLOW_ANY), limit: limit, internalFile: true)
     }
 
     func byteCount(_ path: String, limit: Int) throws -> Int {
-        let fd = openat(rootFD, path, Mode.read | O_NOFOLLOW_ANY)
+        let fd = openat(rootFD, storage(path), Mode.read | O_NOFOLLOW_ANY)
         guard fd >= 0 else { throw LibraryFormat.changed }
         defer { close(fd) }
         var info = stat()
@@ -280,8 +347,58 @@ final class LibraryFiles {
         return fd
     }
 
+    /// New records arrive through the same staging interface used by flat
+    /// backups. Remove their old names only after publishing the new manifest.
+    private func stageWiki(_ manifest: LibraryFormat.Manifest, in transaction: WikiFileTransaction) throws {
+        guard manifest.hierarchical else { return }
+        let plan = try WikiLayout(manifest)
+        guard plan.slots == (manifest.wikiSlots ?? [:]) else { throw LibraryFormat.invalid }
+        for path in plan.folders { try transaction.ensureDirectory(path) }
+        var total = 0
+        func install(_ path: String, digest: String, data: @autoclosure () throws -> Data) throws {
+            if visible[path] == digest {
+                try transaction.preserve(path, digest: digest)
+            } else {
+                let bytes = try data()
+                guard LibraryFormat.sha(bytes) == digest else { throw LibraryFormat.changed }
+                try transaction.write(bytes, to: path, replacing: visible[path])
+            }
+        }
+        for page in manifest.documents {
+            try Task.checkCancellation()
+            guard let entry = plan.entries[page.id] else { throw LibraryFormat.invalid }
+            let bytes = try rawRead(storage(page.path), limit: Policy.maxRecord)
+            let rendered = try entry.render(page, bytes: bytes, original: originalMarkdown)
+            total += rendered.markdown.count
+            for image in rendered.pictures.values { total += try byteCount(image.path, limit: Policy.maxBytes) }
+            guard total <= WikiLayout.maxBytes else { throw WikiLayout.tooLarge }
+            if pages[page.path] == nil {
+                let record = WikiLayout.record(for: page)
+                try add(bytes, to: record)
+                guard try rawRead(record, limit: Policy.maxRecord) == bytes else { throw LibraryFormat.changed }
+                visible[page.path] = page.digest
+            }
+            try install(entry.markdownPath, digest: LibraryFormat.sha(rendered.markdown), data: rendered.markdown)
+            for (location, image) in rendered.pictures {
+                try install(location, digest: image.digest, data: rawRead(image.path, limit: Policy.maxBytes))
+            }
+        }
+    }
+
     /// The manifest is the commit point. Readers see only entries from the published revision.
     func publish(_ data: Data, replacing prior: Data?) throws {
+        guard !interrupted else { throw Mode.recover }
+        let next = try LibraryFormat.Manifest.validated(data)
+        guard next.hierarchical || layout == nil else {
+            throw Problem("目标知识库已经按目录存储，不能用旧版格式覆盖。")
+        }
+        let transaction = try next.hierarchical ? WikiFileTransaction(rootFD: rootFD) : nil
+        if let transaction {
+            try stageWiki(next, in: transaction)
+            try transaction.verify()
+            try verifyDirectories()
+            Policy.logger.info("Verified Wiki layout, documents: \(next.documents.count, privacy: .public), folders: \(next.hierarchy.count, privacy: .public)")
+        }
         let staging = "." + UUID().uuidString
         try add(data, to: staging)
         if let prior {
@@ -295,6 +412,7 @@ final class LibraryFiles {
             throw Problem("无法提交新版知识库清单。")
         }
         pending.removeAll()
+        transaction?.finish(removing: visible, directories: (layout?.folders ?? []).union(imageDirectories))
     }
 
     /// Keep the backup locked and its staged files eligible for rollback until
@@ -309,8 +427,10 @@ final class LibraryFiles {
     }
 
     func retire(_ path: String, ifMatching previous: StoredFile) {
+        let path = storage(path)
         guard let parent = try? directory(for: path),
-              (try? previous.checkedRead(path, from: self)) != nil,
+              let bytes = try? rawRead(path, limit: previous.count), bytes.count == previous.count,
+              LibraryFormat.sha(bytes) == previous.digest,
               unlinkat(parent, (path as NSString).lastPathComponent, 0) == 0 else {
             Policy.logger.warning("Old resource retained after manifest publication")
             return

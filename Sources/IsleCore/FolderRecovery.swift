@@ -60,6 +60,11 @@ extension LibraryFormat.Manifest {
         }
         var copy = self
         copy.revision = UUID()
+        // Private recovery copies carry only their own subtree, never outside asset paths.
+        if copy.hierarchical {
+            copy.schema = Policy.enrichedSchema
+            copy.wikiSlots = nil
+        }
         copy.folderRecovery = FolderRecovery(rootID: rootID, parentID: parent, nextSiblingID: sibling)
         copy.folders = rows.compactMap { row in
             guard selected.contains(row.id) else { return nil }

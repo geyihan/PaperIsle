@@ -12,6 +12,9 @@ struct ImagePasteTests {
         static let file = "路线.png", title = "路线", library = "散步手记", text = "散步记录"
         static let content = "沿河🍃向东", token = "🍃"
         static let size = 12, depth = 8, count = 1
+        static let area = "旧城", branch = "河岸", renamed = "新城", revised = "步道"
+        static let assets = ".assets", wiki = "Wiki", markdown = ".md"
+        static let parent = "../", imagePrefix = "/image-"
     }
     private func pixels(_ type: UTType = .png) throws -> Data {
         let bytes = NSMutableData()
@@ -155,6 +158,126 @@ struct ImagePasteTests {
             #expect(throws: Problem.self) { try LibraryStore.save(copy, in: updated) }
             let result = try LibraryStore.save(copy, in: updated, images: ready.pasted ?? [])
             #expect(result.documents.first?.sources.first?.digest == image.digest)
+        }
+    }
+
+    private func withArticle(hierarchical: Bool = true,
+                             body: (URL, Library, LibraryFolder, LibraryFolder, NoteImage) async throws -> Void) async throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let area = LibraryFolder(name: Sample.area)
+        let branch = LibraryFolder(name: Sample.branch, parentID: area.id)
+        let image = try NoteImage(bytes: pixels(), name: Sample.file)
+        var library = try LibraryStore.create(at: home.appending(path: Sample.library), name: Sample.library,
+                                              hierarchical: hierarchical)
+        for folder in [area, branch] { library = try LibraryStore.organize(.create(folder), in: library) }
+        let doc = IsleCore.Document(title: Sample.title, body: image.markdown, folderID: area.id)
+        library = try LibraryStore.save(doc, in: library, images: [image])
+        try await body(home, library, area, branch, image)
+    }
+
+    @Test("编辑保存选择留在原处，改上级目录时预览真实旧路径，再选择随文档移动")
+    func retainThenRelocate() async throws {
+        try await withArticle { home, library, area, branch, image in
+            let saved = try #require(library.documents.first)
+            let key = EntryKey(library: library.id, document: saved.id)
+            let source = [Sample.wiki, area.name, saved.title + Sample.assets].joined(separator: "/")
+            let nested = [Sample.wiki, area.name, branch.name].joined(separator: "/")
+            var revised = saved
+            revised.folderID = branch.id
+            revised.title = Sample.revised + Sample.markdown
+            let plan = LibraryLayoutPrompt.Change.save(revised, removing: [])
+            let keep = try await plan.decision(in: library) { moves in
+                #expect(moves.count == Sample.count)
+                #expect(moves.first?.original == source)
+                #expect(moves.first?.destination == nested + "/" + Sample.revised + Sample.assets)
+                return .alertSecondButtonReturn
+            }
+            #expect(keep == .keep)
+            let updated = try DocumentHistory.save(revised, in: library, imagePolicy: keep, at: home)
+            let version = try #require(try DocumentHistory.list(key, at: home).records.first)
+            #expect(try DocumentHistory.preview(version, for: key, at: home) == saved)
+            let path = updated.root.appending(path: nested + "/" + revised.title)
+            let markdown = try String(contentsOf: path, encoding: .utf8)
+            #expect(markdown.removingPercentEncoding?.contains(Sample.parent + saved.title + Sample.assets + Sample.imagePrefix) == true)
+            let rename = LibraryChange.rename(area.id, Sample.renamed)
+            let target = [Sample.wiki, Sample.renamed, branch.name, Sample.revised + Sample.assets].joined(separator: "/")
+            let move = try await LibraryLayoutPrompt.Change.organize(rename).decision(in: updated) { moves in
+                #expect(moves.first?.original == source)
+                #expect(moves.first?.destination == target)
+                return .alertFirstButtonReturn
+            }
+            #expect(move == .move)
+            let result = try OrganizationCommit.apply(rename, in: updated, editors: [], drafts: nil, imagePolicy: move)
+            let folder = result.library.root.appending(path: target)
+            let file = try #require(try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
+            #expect(try Data(contentsOf: file) == image.bytes)
+            let live = try LibraryStore.load(at: library.root)
+            #expect(live.documents.first?.body == saved.body)
+            let restored = try DocumentHistory.restore(version, in: live, at: home)
+            #expect(restored.documents.first?.folderID == branch.id)
+            #expect(restored.documents.first?.title == saved.title)
+            #expect(restored.documents.first?.body == saved.body)
+        }
+    }
+
+    @Test("批量移动仅询问有正文配图的文章，取消和关闭弹窗均不提交")
+    func cancelBatch() async throws {
+        try await withArticle { home, library, _, branch, _ in
+            let saved = try #require(library.documents.first)
+            let plain = IsleCore.Document(title: Sample.text, body: Sample.content)
+            let live = try LibraryStore.save(plain, in: library)
+            let all = LibraryChange.moveDocuments([saved.id, plain.id], branch.id)
+            let plan = LibraryLayoutPrompt.Change.organize(all)
+            for response in [NSApplication.ModalResponse.alertThirdButtonReturn, .abort] {
+                do {
+                    _ = try await plan.decision(in: live) { moves in
+                        #expect(moves.count == Sample.count)
+                        return response
+                    }
+                    Issue.record("取消时不应返回写入策略")
+                } catch is LibraryLayoutPrompt.Cancelled {}
+            }
+            #expect(try LibraryStore.load(at: live.root).revision == live.revision)
+            let key = EntryKey(library: live.id, document: saved.id)
+            #expect(try DocumentHistory.list(key, at: home).records.isEmpty)
+            let source = try #require(saved.sources.first)
+            var removed = saved
+            removed.folderID = branch.id
+            removed.body = Sample.text
+            let actions: [LibraryLayoutPrompt.Change] = [
+                .organize(.moveDocuments([plain.id], branch.id)), .organize(.addTags([saved.id], [Sample.title])),
+                .save(saved, removing: []), .save(removed, removing: [source.id])
+            ]
+            for action in actions {
+                _ = try await action.decision(in: live) { _ in
+                    Issue.record("没有需要迁移的正文图片时不应弹窗")
+                    return .abort
+                }
+            }
+        }
+    }
+
+    @Test("旧库保留扁平目录，明确升级后才询问图片去向")
+    func upgradeBeforePrompting() async throws {
+        try await withArticle(hierarchical: false) { home, library, _, branch, _ in
+            let saved = try #require(library.documents.first)
+            let plan = LibraryLayoutPrompt.Change.organize(.moveDocuments([saved.id], branch.id))
+            _ = try await plan.decision(in: library) { _ in
+                Issue.record("旧版知识库不应弹窗")
+                return .abort
+            }
+            let updated = try LibraryStore.upgradeLayout(in: library)
+            #expect(updated.hierarchical && updated.documents == library.documents)
+            let policy = try await plan.decision(in: updated) { _ in .alertSecondButtonReturn }
+            #expect(policy == .keep)
+            var moved = saved
+            moved.folderID = branch.id
+            let final = try DocumentHistory.save(moved, in: updated, imagePolicy: policy, at: home)
+            let path = [Sample.wiki, Sample.area, branch.name, moved.title + Sample.markdown].joined(separator: "/")
+            let text = try String(contentsOf: final.root.appending(path: path), encoding: .utf8)
+            #expect(text.contains(Sample.parent))
         }
     }
 }

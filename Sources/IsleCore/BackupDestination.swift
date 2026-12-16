@@ -17,7 +17,8 @@ package struct BackupDestination: Sendable {
         static let stagingPrefix = ".paperisle-backup-"
         static let metadataBytes = Policy.mebibyte
         static let maxPayload = Policy.maxLibrary + Policy.maxManifest + metadataBytes
-        static let maxFiles = Policy.maxTopics * (Policy.maxFiles + 1) + 2
+            + WikiLayout.maxBytes + Policy.maxLibrary
+        static let maxFiles = Policy.maxTopics * (Policy.maxFiles + 1) + 2 + WikiLayout.maxFiles + Policy.maxTopics
         static let reserveBytes = Int64(8 * Policy.mebibyte)
         static let allocationFloor: UInt32 = 4 * 1024
         static let rollbackFlags = UInt32(REMOVEFILE_RECURSIVE | REMOVEFILE_KEEP_PARENT)

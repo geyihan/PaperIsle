@@ -1,0 +1,288 @@
+import Darwin
+import Foundation
+
+/// Borrow the locked library descriptor until the manifest has committed. Keep
+/// inode identities, not one open descriptor per article or folder.
+final class WikiFileTransaction {
+    private typealias Identity = LibraryFiles.Identity
+    private enum Mode {
+        static let directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+        static let read = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
+        static let create = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
+        static let folderPermissions = mode_t(S_IRWXU)
+        static let filePermissions = mode_t(S_IRUSR | S_IWUSR)
+        static let separator = "/"
+        static let slash = UInt8(ascii: "/")
+        static let dot = UInt8(ascii: ".")
+        static let recoveryPrefix = ".paperisle-swap-"
+        static var stagingName: String { "." + UUID().uuidString }
+        static let forbidden = CharacterSet.controlCharacters.union(.init(charactersIn: "\\:"))
+        static let occupied = Problem("目标已存在或无法写入，未覆盖已有内容。")
+    }
+
+    // A process exit after a swap but before manifest publication cannot run
+    // deinit. Derive a bounded recovery name from both versions and the target.
+    static func recoveryName(_ path: String, previous: String, installed: String) -> String {
+        let key = path.precomposedStringWithCanonicalMapping + previous + installed
+        return Mode.recoveryPrefix + LibraryFormat.sha(Data(key.utf8))
+    }
+
+    private struct Path {
+        let parent: String
+        let name: String
+        let limit: Int
+        let markdown: Bool
+
+        init(_ raw: String, folder: Bool = false) throws {
+            var parts = try components(raw)
+            guard parts.count > 1 else { throw LibraryFormat.invalid }
+            name = parts.removeLast()
+            parent = parts.joined(separator: Mode.separator)
+            let suffix = (name as NSString).pathExtension.lowercased()
+            markdown = suffix == LibraryFormat.markdownExtension
+            guard folder || markdown || AttachmentFormat.imageTypes[suffix] != nil
+            else { throw LibraryFormat.invalid }
+            limit = AttachmentFormat.byteLimit(ext: suffix)
+        }
+    }
+
+    private struct File {
+        let id: Identity
+        let digest: String
+    }
+    private struct Write {
+        let path: Path
+        let installed: File
+        let temporary: String
+        let previous: File?
+    }
+
+    private let rootFD: Int32
+    private let root: Identity
+    private var folders: [String: Identity] = [:]
+    private var folderKeys = Set<String>()
+    private var created: [String] = []
+    private var preserved: [(path: Path, file: File)] = []
+    private var writes: [Write] = []
+    private var destinations = Set<String>()
+    private var committed = false
+
+    init(rootFD: Int32) throws {
+        self.rootFD = rootFD
+        root = try .file(rootFD)
+        try withFolder(LibraryFormat.wiki) { _ in }
+    }
+
+    deinit {
+        guard !committed else { return }
+        for write in writes.reversed() { cleanUp(write) }
+        for path in created.reversed() { removeEmptyFolder(path) }
+    }
+
+    private static func components(_ path: String) throws -> [String] {
+        guard path.utf8.count < Int(PATH_MAX) else { throw LibraryFormat.invalid }
+        // Split on POSIX bytes even if a combining mark follows a slash.
+        let parts = path.utf8.split(separator: Mode.slash, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        guard parts.first == LibraryFormat.wiki, parts.allSatisfy({
+            !$0.isEmpty && $0.utf8.count <= Int(NAME_MAX) && $0 == $0.clean &&
+            $0.utf8.first != Mode.dot && $0.rangeOfCharacter(from: Mode.forbidden) == nil
+        }) else { throw LibraryFormat.invalid }
+        return parts
+    }
+
+    /// Reopen each ancestor without traversing links. Once seen, a component
+    /// may neither disappear and be recreated nor change volume or inode.
+    private func withFolder<T>(_ path: String, create: Bool = false, _ body: (Int32) throws -> T) throws -> T {
+        var fd = rootFD
+        defer { if fd != rootFD { close(fd) } }
+        var prefix = ""
+        for name in try Self.components(path) {
+            prefix = prefix.isEmpty ? name : prefix + Mode.separator + name
+            let known = folders[prefix]
+            if known == nil, folderKeys.contains(Organization.key(prefix)) { throw LibraryFormat.invalid }
+            var child = openat(fd, name, Mode.directory)
+            var made = false
+            if child < 0, errno == ENOENT, create, known == nil, fd != rootFD {
+                guard mkdirat(fd, name, Mode.folderPermissions) == 0 else { throw Mode.occupied }
+                made = true
+                child = openat(fd, name, Mode.directory)
+            }
+            guard child >= 0 else { throw LibraryFormat.changed }
+            let parent = fd
+            fd = child
+            defer { if parent != rootFD { close(parent) } }
+            let identity = try Identity.file(fd)
+            guard identity.volume == root.volume, identity.matches(parent, name: name),
+                  known == nil || known == identity else { throw LibraryFormat.changed }
+            if known == nil {
+                folders[prefix] = identity
+                folderKeys.insert(Organization.key(prefix))
+            }
+            if made { created.append(prefix) }
+        }
+        return try body(fd)
+    }
+
+    func ensureDirectory(_ path: String) throws {
+        guard !committed else { throw LibraryFormat.invalid }
+        try Task.checkCancellation()
+        try withFolder(path, create: true) { _ in }
+    }
+
+    /// Return only a regular, single-link file that still names the bytes read.
+    private func checked(_ parent: Int32, _ name: String, target: Path, digest: String) throws -> File {
+        guard LibraryFormat.validDigest(digest) else { throw LibraryFormat.invalid }
+        let fd = openat(parent, name, Mode.read)
+        guard fd >= 0 else { throw LibraryFormat.changed }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_dev == root.volume, info.st_size >= 0, info.st_size <= target.limit,
+              info.st_size > 0 || target.markdown else { throw LibraryFormat.changed }
+        let size = Int(info.st_size), identity = Identity(info)
+        let modified = info.st_mtimespec
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let bytes = try file.read(upToCount: size + 1) ?? Data()
+        guard bytes.count == size, LibraryFormat.sha(bytes) == digest,
+              fstat(fd, &info) == 0, info.st_nlink == 1, info.st_size == size,
+              modified.tv_sec == info.st_mtimespec.tv_sec, modified.tv_nsec == info.st_mtimespec.tv_nsec,
+              identity.matches(parent, name: name) else { throw LibraryFormat.changed }
+        return File(id: identity, digest: digest)
+    }
+
+    func preserve(_ path: String, digest: String) throws {
+        try Task.checkCancellation()
+        let target = try Path(path)
+        let key = Organization.key(path)
+        guard !committed, !destinations.contains(key), LibraryFormat.validDigest(digest) else { throw LibraryFormat.invalid }
+        let file = try withFolder(target.parent) { parent in
+            try checked(parent, target.name, target: target, digest: digest)
+        }
+        preserved.append((target, file))
+        destinations.insert(key)
+    }
+
+    func write(_ data: Data, to path: String, replacing expectedDigest: String? = nil) throws {
+        try Task.checkCancellation()
+        let target = try Path(path)
+        let key = Organization.key(path)
+        guard !committed, !destinations.contains(key), data.count <= target.limit,
+              !data.isEmpty || target.markdown,
+              expectedDigest.map(LibraryFormat.validDigest) ?? true else { throw LibraryFormat.invalid }
+        try withFolder(target.parent, create: expectedDigest == nil) { parent in
+            let prior = try expectedDigest.map { try checked(parent, target.name, target: target, digest: $0) }
+            let digest = LibraryFormat.sha(data)
+            let temporary = expectedDigest.map { Self.recoveryName(path, previous: $0, installed: digest) }
+                ?? Mode.stagingName
+            let fd = openat(parent, temporary, Mode.create, Mode.filePermissions)
+            guard fd >= 0 else { throw Mode.occupied }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let staged = File(id: try .file(fd), digest: digest)
+            var pending = true
+            defer {
+                if pending, staged.id.matches(parent, name: temporary), unlinkat(parent, temporary, 0) != 0 {
+                    Policy.logger.warning("Wiki staging file retained")
+                }
+            }
+            try file.write(contentsOf: data)
+            try file.synchronize()
+            try file.close()
+
+            // Swapping, instead of overwriting, keeps the old inode available
+            // for rollback until the caller has published the new manifest.
+            let flags = UInt32(prior == nil ? RENAME_EXCL : RENAME_SWAP)
+            guard staged.id.matches(parent, name: temporary), prior?.id.matches(parent, name: target.name) != false,
+                  renameatx_np(parent, temporary, parent, target.name, flags) == 0 else { throw Mode.occupied }
+            pending = false
+            let change = Write(path: target, installed: staged, temporary: temporary, previous: prior)
+            writes.append(change)
+            destinations.insert(key)
+            guard staged.id.matches(parent, name: target.name), prior?.id.matches(parent, name: temporary) != false
+            else { throw LibraryFormat.changed }
+        }
+    }
+
+    private func check(_ file: File, in parent: Int32, name: String, target: Path) throws {
+        guard try checked(parent, name, target: target, digest: file.digest).id == file.id else {
+            throw LibraryFormat.changed
+        }
+    }
+
+    func verify() throws {
+        guard !committed else { throw LibraryFormat.invalid }
+        for path in folders.keys {
+            try Task.checkCancellation()
+            try withFolder(path) { _ in }
+        }
+        for (path, file) in preserved {
+            try Task.checkCancellation()
+            try withFolder(path.parent) { parent in
+                try check(file, in: parent, name: path.name, target: path)
+            }
+        }
+        for write in writes {
+            try Task.checkCancellation()
+            try withFolder(write.path.parent) { parent in
+                try check(write.installed, in: parent, name: write.path.name, target: write.path)
+                if let prior = write.previous {
+                    try check(prior, in: parent, name: write.temporary, target: write.path)
+                }
+            }
+        }
+    }
+
+    /// Never roll back a published manifest. Cleanup is best effort and must
+    /// leave changed files, untracked siblings and nonempty folders intact.
+    func finish(removing files: [String: String], directories: Set<String>) {
+        guard !committed else { return }
+        committed = true
+        let retained = folderKeys
+        for write in writes where write.previous != nil { cleanUp(write) }
+        for (path, digest) in files {
+            do {
+                let file = try Path(path)
+                guard !destinations.contains(Organization.key(path)) else { continue }
+                try withFolder(file.parent) { parent in
+                    _ = try checked(parent, file.name, target: file, digest: digest)
+                    guard unlinkat(parent, file.name, 0) == 0 else { throw LibraryFormat.changed }
+                }
+            } catch { Policy.logger.warning("Obsolete Wiki file retained") }
+        }
+        for path in directories.sorted(by: { $0.utf8.count > $1.utf8.count })
+            where !retained.contains(Organization.key(path)) { removeEmptyFolder(path) }
+    }
+
+    private func cleanUp(_ write: Write) {
+        do {
+            try withFolder(write.path.parent) { parent in
+                let path = write.path
+                if let prior = write.previous {
+                    try check(prior, in: parent, name: write.temporary, target: path)
+                }
+                if !committed {
+                    try check(write.installed, in: parent, name: path.name, target: path)
+                    if write.previous != nil {
+                        guard renameatx_np(parent, write.temporary, parent, path.name, UInt32(RENAME_SWAP)) == 0
+                        else { throw LibraryFormat.changed }
+                    }
+                }
+                let name = write.previous == nil ? path.name : write.temporary
+                let discard = committed ? write.previous : write.installed
+                guard discard?.id.matches(parent, name: name) == true, unlinkat(parent, name, 0) == 0
+                else { throw LibraryFormat.changed }
+            }
+        } catch { Policy.logger.warning("Wiki transaction retained files after external change or I/O failure") }
+    }
+
+    private func removeEmptyFolder(_ path: String) {
+        do {
+            let directory = try Path(path, folder: true)
+            try withFolder(directory.parent) { parent in
+                if let known = folders[path], !known.matches(parent, name: directory.name) { throw LibraryFormat.changed }
+                guard unlinkat(parent, directory.name, AT_REMOVEDIR) == 0 || errno == ENOTEMPTY || errno == ENOENT
+                else { throw LibraryFormat.changed }
+            }
+        } catch { Policy.logger.warning("Obsolete Wiki directory retained") }
+    }
+}

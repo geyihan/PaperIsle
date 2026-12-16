@@ -61,9 +61,11 @@ enum DocumentHistory {
 
     static func save(_ document: Document, in library: Library, importing files: [URL] = [],
                      removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic,
-                     images: [NoteImage] = [], at home: URL = Desktop.home) throws -> Library {
+                     images: [NoteImage] = [], imagePolicy: ImageMovePolicy = .move,
+                     at home: URL = Desktop.home) throws -> Library {
         func write() throws -> Library {
-            try LibraryStore.save(document, in: library, importing: files, removing: removedIDs, links: links, images: images)
+            try LibraryStore.save(document, in: library, importing: files, removing: removedIDs,
+                                  links: links, images: images, imagePolicy: imagePolicy)
         }
         guard let original = library.documents.first(where: { $0.id == document.id }) else { return try write() }
         return try change(original, in: library, at: home) { _ in try write() }

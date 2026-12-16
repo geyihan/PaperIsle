@@ -12,6 +12,8 @@ package struct LibraryUsage: Sendable {
     package let manifestBytes: Int
     package internal(set) var markdownBytes = 0
     package internal(set) var originalBytes = 0
+    package internal(set) var wikiBytes = 0
+    var wikiFileCount = 0
     package internal(set) var originals: [Original] = []
     package var contentBytes: Int { markdownBytes + originalBytes }
 }
@@ -23,8 +25,11 @@ package struct Library: Identifiable, Sendable {
     package let root: URL
     package let documents: [Document]
     package let folders: [LibraryFolder]
+    package let hierarchical: Bool
 
-    package init(id: UUID, name: String, revision: UUID, root: URL, documents: [Document], folders: [LibraryFolder] = []) {
+    package init(id: UUID, name: String, revision: UUID, root: URL, documents: [Document], folders: [LibraryFolder] = [],
+                 hierarchical: Bool = false) {
+        self.hierarchical = hierarchical
         self.id = id
         self.name = name
         self.revision = revision

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Folder IDs and tag labels are metadata. They never become filesystem path components.
+/// IDs and tags remain metadata. WikiLayout validates folder names separately before materializing them.
 package enum Organization {
     private static let reserved: Set<String> = [".", ".."]
     private static let folderSeparators = CharacterSet(charactersIn: "/\\:")
@@ -61,7 +61,7 @@ package enum Organization {
             let name: String
         }
         private(set) var folders: [LibraryFolder]
-        private var byID: [UUID: LibraryFolder] = [:]
+        private(set) var byID: [UUID: LibraryFolder] = [:]
         private var children: [Child: UUID] = [:]
         private static let identifierBytes = UUID().uuidString.utf8.count
         private var minimumBytes = 0
@@ -154,7 +154,14 @@ extension LibraryFormat.Manifest {
 
     /// Once a library has carried organization data, never silently downgrade its format.
     mutating func prepareForWrite() {
-        if schema == Policy.scanSchema || hasImageOnlyPDF {
+        if hierarchical {
+            if folders == nil { folders = [] }
+            if let wikiSlots {
+                let keys = Set(documents.map { $0.id.uuidString })
+                let kept = wikiSlots.filter { keys.contains($0.key) }
+                self.wikiSlots = kept.isEmpty ? nil : kept
+            }
+        } else if schema == Policy.scanSchema || hasImageOnlyPDF {
             schema = Policy.scanSchema
             if folders == nil { folders = [] }
         } else if schema == Policy.attachmentSchema || hasModernAttachments {

@@ -178,6 +178,10 @@ struct BackupSheet: View {
             let usage = value.usage
             Text("\(value.library.documents.count) 篇文档  ·  \(value.library.folders.count) 个文件夹  ·  \(usage.originals.count) 份原件  ·  正文和原件 \(Layout.bytes(Int64(usage.contentBytes)))")
                 .font(.callout).foregroundStyle(Ink.secondary)
+            if value.library.hierarchical {
+                Text("分层 Markdown 与配图另占 " + Layout.bytes(Int64(usage.wikiBytes)))
+                    .font(.callout).foregroundStyle(Ink.secondary)
+            }
             if creating { path(value.library.root) }
         }
     }

@@ -65,6 +65,34 @@ package struct NoteImage: Equatable, Codable, Sendable {
         return paths
     }
 
+    static func rewriting(_ text: String, replacement: (String) throws -> String?) throws -> String {
+        guard text.contains(prefix) else { return text }
+        let raw = text as NSString
+        var fence: WikiLinks.Fence?
+        var output = ""
+        var offset = 0
+        while offset < raw.length {
+            try Task.checkCancellation()
+            var end = offset, content = offset
+            raw.getLineStart(nil, end: &end, contentsEnd: &content, for: NSRange(location: offset, length: .zero))
+            let line = raw.substring(with: NSRange(location: offset, length: content - offset))
+            let trimmed = line.drop(while: WikiLinks.indentation.contains)
+            var rendered = line
+            if let reading = fence {
+                if reading.ends(at: trimmed) { fence = nil }
+            } else if let start = WikiLinks.Fence(trimmed) {
+                fence = start
+            } else if let path = destination(line), let value = try replacement(path),
+                      let range = line.range(of: path, options: [.backwards, .literal]) {
+                rendered.replaceSubrange(range, with: value)
+            }
+            output += rendered
+            output += raw.substring(with: NSRange(location: content, length: end - content))
+            offset = end
+        }
+        return output
+    }
+
     static func requireSources(in doc: Document) throws {
         guard referenced(in: doc.body).isSubset(of: Set(doc.sources.compactMap(path(for:)))) else { throw missing }
     }

@@ -237,11 +237,19 @@ struct EditorPane: View {
     }
 
     private var notice: String? {
+        if target?.hierarchical == true {
+            if session.existing && (session.input.folderID != session.original.folderID ||
+                                     session.input.title.clean != session.original.title) {
+                return LibraryLayoutPrompt.moveHint
+            }
+            return session.input.folderID != nil || !session.input.pasted.isEmpty ? LibraryLayoutPrompt.saveHint : nil
+        }
         if let note = AttachmentFormat.compatibilityNotice(for: session.input.files) { return note }
         if !session.input.attributes.isEmpty || session.input.body.contains(DocumentAddition.opening) {
             return Desktop.enrichedNotice
         }
-        if !session.input.tags.clean.isEmpty || session.input.folderID != nil { return Desktop.organizationNotice }
+        if session.input.folderID != nil || !session.input.pasted.isEmpty { return LibraryLayoutPrompt.legacyHint }
+        if !session.input.tags.clean.isEmpty { return Desktop.organizationNotice }
         return nil
     }
 

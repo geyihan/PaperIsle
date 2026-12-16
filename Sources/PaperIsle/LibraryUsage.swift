@@ -32,6 +32,9 @@ struct LibraryUsageSheet: View {
                     .foregroundStyle(.secondary)
                 gauge("文档", library.documents.count, Policy.maxTopics, format: { "\($0) 篇" })
                 gauge("正文与原件", stats.contentBytes, Policy.maxLibrary, format: Layout.bytes)
+                if library.hierarchical {
+                    gauge("分层 Markdown 与配图", stats.wikiBytes, Policy.maxLibrary, format: Layout.bytes)
+                }
                 gauge("目录与文档清单", stats.manifestBytes, Policy.maxManifest, format: Layout.bytes)
                 Divider()
                 HStack {

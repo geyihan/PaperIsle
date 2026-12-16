@@ -33,6 +33,15 @@ struct FolderActions: View {
                 Button("移动文件夹…") { model.panel = .organize(library, .moveFolder(folderID)) }
             } else {
                 Button("重命名知识库…") { model.panel = .organize(library, .renameLibrary) }
+                if !library.hierarchical {
+                    Button(LibraryLayoutPrompt.upgradeMenu) {
+                        Task {
+                            do { try await model.upgradeLayout(in: library) }
+                            catch { model.report(error) }
+                        }
+                    }
+                    .disabled(!model.canSwitchEditor)
+                }
             }
             Divider()
         }

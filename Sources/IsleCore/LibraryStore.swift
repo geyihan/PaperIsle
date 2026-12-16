@@ -5,14 +5,18 @@ import OSLog
 package enum LibraryStore {
     private typealias Format = LibraryFormat
 
-    package static func create(at root: URL, name: String) throws -> Library {
+    package static func create(at root: URL, name: String, hierarchical: Bool = false) throws -> Library {
         try logged(.create) {
             let name = name.clean
             try Format.validateName(name)
-            let manifest = Format.Manifest(id: UUID(), name: name, revision: UUID(), documents: [])
+            var manifest = Format.Manifest(id: UUID(), name: name, revision: UUID(), documents: [])
+            if hierarchical {
+                manifest.schema = Policy.hierarchicalSchema
+                manifest.folders = []
+            }
             let folder = try LibraryFiles(root, writing: true, fresh: true)
             try folder.publish(manifest.encoded(), replacing: nil)
-            return Library(id: manifest.id, name: name, revision: manifest.revision, root: root, documents: [])
+            return Library(id: manifest.id, name: name, revision: manifest.revision, root: root, documents: [], hierarchical: hierarchical)
         }
     }
 
@@ -83,13 +87,64 @@ package enum LibraryStore {
         return bytes
     }
 
+    package static func upgradeLayout(in library: Library) throws -> Library {
+        try logged(.upgradeLayout) {
+            let folder = try LibraryFiles(library.root, writing: true)
+            var snapshot = try Snapshot(folder, expecting: library)
+            guard !snapshot.manifest.hierarchical else { return library }
+            snapshot.manifest.schema = Policy.hierarchicalSchema
+            return try snapshot.commitOrganization(in: library, to: folder)
+        }
+    }
+
+    package static func imageMoves(_ change: LibraryChange, in library: Library) throws -> [ImageMovePreview] {
+        try previewMoves(in: library, editing: nil) { try $0.apply(change) }
+    }
+
+    package static func imageMoves(_ document: Document, in library: Library,
+                                   removing ids: Set<UUID> = []) throws -> [ImageMovePreview] {
+        guard let existing = library.documents.first(where: { $0.id == document.id }) else { return [] }
+        guard ids.isSubset(of: Set(existing.sources.map(\.id))) else { throw Format.changed }
+        var proposed = document
+        proposed.title = document.title.clean
+        try Format.validateName(proposed.title)
+        proposed.sources = existing.sources.filter { !ids.contains($0.id) }
+        return try previewMoves(in: library, editing: proposed) { next in
+            guard let index = next.documents.firstIndex(where: { $0.id == proposed.id }) else { throw Format.changed }
+            next.documents[index] = Format.Page(proposed, markdown: Data())
+        }
+    }
+
+    private static func previewMoves(in library: Library, editing: Document?,
+                                     change: (inout Format.Manifest) throws -> Void) throws -> [ImageMovePreview] {
+        guard library.hierarchical else { return [] }
+        let folder = try LibraryFiles(library.root)
+        var (_, next) = try Snapshot.openManifest(folder, expecting: library)
+        guard let previous = folder.layout else { throw Format.changed }
+        try change(&next)
+        let plan = try WikiLayout(next, previous: previous)
+        return try library.documents.compactMap { doc in
+            try Task.checkCancellation()
+            guard let old = previous.entries[doc.id], let new = plan.entries[doc.id], old.images != new.images,
+                  !doc.sources.isEmpty else { return nil }
+            let before = NoteImage.referenced(in: doc.body)
+            guard !before.isEmpty else { return nil }
+            if let editing, editing.id == doc.id {
+                let kept = NoteImage.referenced(in: editing.body).intersection(editing.sources.compactMap(NoteImage.path(for:)))
+                guard !kept.isDisjoint(with: before) else { return nil }
+            }
+            return ImageMovePreview(original: old.images, destination: new.images)
+        }
+    }
+
     package static func organize(_ change: LibraryChange, in library: Library,
+                                 imagePolicy: ImageMovePolicy = .move,
                                  beforeCommit: (Library) throws -> Void = { _ in }) throws -> Library {
         try logged(.organize) {
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
             try snapshot.manifest.apply(change)
-            return try snapshot.commitOrganization(in: library, to: folder, beforeCommit: beforeCommit)
+            return try snapshot.commitOrganization(in: library, to: folder, imagePolicy: imagePolicy, beforeCommit: beforeCommit)
         }
     }
 
@@ -166,6 +221,7 @@ package enum LibraryStore {
             snapshot.manifest.revision = UUID()
             snapshot.manifest.prepareForWrite()
             try snapshot.manifest.validate()
+            try snapshot.manifest.arrangeWiki(in: folder)
             let manifest = try snapshot.manifest.encoded()
             try snapshot.addBlobs(added, to: folder)
             for page in newPages {
@@ -183,7 +239,7 @@ package enum LibraryStore {
 
     package static func save(_ document: Document, in library: Library, importing files: [URL] = [],
                              removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic,
-                             images: [NoteImage] = []) throws -> Library {
+                             images: [NoteImage] = [], imagePolicy: ImageMovePolicy = .move) throws -> Library {
         try logged(.save) {
             var updated = document
             updated.title = updated.title.clean
@@ -242,7 +298,7 @@ package enum LibraryStore {
                 snapshot.manifest.documents[i].attributes = updated.attributes.isEmpty ? nil : updated.attributes
                 snapshot.manifest.documents[i].references = updated.references.isEmpty ? nil : updated.references
                 snapshot.manifest.documents[i].position = updated.position
-                return try snapshot.commitOrganization(in: library, to: folder)
+                return try snapshot.commitOrganization(in: library, to: folder, imagePolicy: imagePolicy)
             }
             guard previous != nil || snapshot.documents.count < Policy.maxTopics else {
                 throw tooManyTopics
@@ -277,7 +333,7 @@ package enum LibraryStore {
             try NoteImage.requireSources(in: updated)
             try Format.checkBody(updated.body, hasSources: !updated.sources.isEmpty)
             updated.modified = Date()
-            try snapshot.commit(updated, replacing: previous, adding: added, to: folder)
+            try snapshot.commit(updated, replacing: previous, adding: added, to: folder, imagePolicy: imagePolicy)
             return snapshot.library(at: library.root)
         }
     }
@@ -305,6 +361,7 @@ package enum LibraryStore {
             try destination.publish(manifestBytes, replacing: nil)
 
             snapshot.manifest.documents.removeAll { $0.id == document.id }
+            snapshot.manifest.prepareForWrite()
             snapshot.documents.removeAll { $0.id == document.id }
             snapshot.manifest.revision = UUID()
             let retained = Set(snapshot.manifest.documents.flatMap { $0.sources.map(\.path) })
@@ -488,7 +545,8 @@ package enum LibraryStore {
             case .restored:
                 let original = snapshot.manifest
                 manifest = Format.Manifest(schema: original.schema, id: UUID(), name: original.name,
-                                           revision: UUID(), documents: original.documents, folders: original.folders)
+                                           revision: UUID(), documents: original.documents, folders: original.folders,
+                                           wikiSlots: original.wikiSlots)
                 try manifest.validate()
                 documents = snapshot.documents
                 contents = snapshot.contents
@@ -513,7 +571,7 @@ package enum LibraryStore {
             }
             try destination.publish(encoded, replacing: nil)
             return Library(id: manifest.id, name: manifest.name, revision: manifest.revision,
-                           root: root, documents: documents, folders: manifest.hierarchy)
+                           root: root, documents: documents, folders: manifest.hierarchy, hierarchical: manifest.hierarchical)
         }
     }
 
@@ -544,7 +602,7 @@ package enum LibraryStore {
     static let batchTooLarge = Problem("单次导入文件合计超过 \(Policy.maxBatchBytes / Policy.mebibyte) MiB，请分批导入。")
 
     private enum Operation: String {
-        case create, load, save, remove, restore, export, sourceURL, organize, importFiles
+        case create, upgradeLayout, load, save, remove, restore, export, sourceURL, organize, importFiles
         case recoveryInfo, removeFolder, restoreFolder, replaceDocument, usage
         case planPublication, publish, inspectBackupSource
     }
@@ -612,6 +670,7 @@ package enum LibraryStore {
         static func openManifest(_ folder: LibraryFiles, expecting existing: Library?) throws -> (Data, Format.Manifest) {
             let bytes = try folder.read(Policy.manifest, limit: Policy.maxManifest)
             let manifest = try Format.Manifest.validated(bytes)
+            try folder.configure(manifest)
             if let existing {
                 guard manifest.id == existing.id, manifest.revision == existing.revision,
                       manifest.name == existing.name, manifest.hierarchy == existing.folders else { throw Format.changed }
@@ -652,9 +711,11 @@ package enum LibraryStore {
         }
 
         mutating func commitOrganization(in previous: Library, to folder: LibraryFiles,
+                                         imagePolicy: ImageMovePolicy = .move,
                                          beforeCommit: (Library) throws -> Void = { _ in }) throws -> Library {
             manifest.prepareForWrite()
             try manifest.validate()
+            try manifest.arrangeWiki(in: folder, policy: imagePolicy)
             for (i, page) in manifest.documents.enumerated() {
                 documents[i].folderID = page.folderID
                 documents[i].tags = page.tags ?? []
@@ -662,7 +723,8 @@ package enum LibraryStore {
                 documents[i].references = page.references ?? [:]
                 documents[i].position = page.position
             }
-            guard manifest.name != previous.name || manifest.hierarchy != previous.folders ||
+            guard manifest.hierarchical != previous.hierarchical || manifest.name != previous.name ||
+                    manifest.hierarchy != previous.folders ||
                     documents != previous.documents else { return previous }
             manifest.revision = UUID()
             let encoded = try manifest.encoded()
@@ -675,7 +737,8 @@ package enum LibraryStore {
             return proposed
         }
 
-        mutating func commit(_ updated: Document, replacing previous: Format.Page?, adding added: Set<String>, to folder: LibraryFiles) throws {
+        mutating func commit(_ updated: Document, replacing previous: Format.Page?, adding added: Set<String>, to folder: LibraryFiles,
+                             imagePolicy: ImageMovePolicy = .move) throws {
             let markdown = try Format.Page.markdown(updated)
             let page = Format.Page(updated, markdown: markdown)
             manifest.revision = UUID()
@@ -687,6 +750,7 @@ package enum LibraryStore {
             try put(.init(staging: markdown), at: page.path)
             manifest.prepareForWrite()
             try manifest.validate()
+            try manifest.arrangeWiki(in: folder, policy: imagePolicy)
             let encoded = try manifest.encoded()
             try addBlobs(added, to: folder)
             try folder.add(markdown, to: page.path)
@@ -767,7 +831,7 @@ package enum LibraryStore {
 
         func library(at root: URL) -> Library {
             Library(id: manifest.id, name: manifest.name, revision: manifest.revision,
-                    root: root, documents: documents, folders: manifest.hierarchy)
+                    root: root, documents: documents, folders: manifest.hierarchy, hierarchical: manifest.hierarchical)
         }
     }
 }
@@ -814,6 +878,11 @@ extension LibraryStore {
         for page in manifest.documents {
             try Task.checkCancellation()
             usage.markdownBytes += try count(page.path, limit: Policy.maxRecord)
+            for path in try folder.companions(page) {
+                usage.wikiBytes += try folder.byteCount(path, limit: Policy.maxBytes)
+                usage.wikiFileCount += 1
+                guard usage.wikiBytes <= WikiLayout.maxBytes else { throw WikiLayout.tooLarge }
+            }
             for source in page.sources {
                 let path = source.path
                 if files[path] == nil {
@@ -917,6 +986,7 @@ extension LibraryStore {
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
             try snapshot.manifest.restoreFolder(recovered.manifest)
+            try snapshot.manifest.arrangeWiki(in: folder)
             let encoded = try snapshot.manifest.encoded()
             var added = Set<String>()
             for page in recovered.manifest.documents {
@@ -1054,7 +1124,7 @@ extension LibraryStore {
                                    id: UUID, revision: UUID) throws -> Projection {
         let scope = try folderID.map { try source.folderShare($0, including: nil) } ?? source.manifest
         var result = Format.Manifest(schema: scope.schema, id: id, name: scope.name, revision: revision,
-                                     documents: scope.documents, folders: scope.folders)
+                                     documents: scope.documents, folders: scope.folders, wikiSlots: scope.wikiSlots)
         var (documents, contents) = try source.records(for: scope)
         if folderID != nil {
             // Keep the author's Markdown intact, but do not publish IDs of private documents.
@@ -1068,7 +1138,7 @@ extension LibraryStore {
         }
         try result.validate()
         let library = Library(id: id, name: result.name, revision: revision, root: destination,
-                              documents: documents, folders: result.hierarchy)
+                              documents: documents, folders: result.hierarchy, hierarchical: result.hierarchical)
         return try Projection(library: library, manifest: result.encoded(), contents: contents)
     }
 }

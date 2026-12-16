@@ -86,13 +86,12 @@ package struct LibraryOpening: Sendable {
         }
     }
 
-    private static func checkCloudFiles(_ manifest: LibraryFormat.Manifest, root: URL,
+    private static func checkCloudFiles(_ manifest: LibraryFormat.Manifest, folder: LibraryFiles, root: URL,
                                         fd: Int32, download: Bool) throws {
         var requested = 0
         var seen = Set<String>()
-        for page in manifest.documents {
-            try Task.checkCancellation()
-            for path in [page.path] + page.sources.map(\.path) where seen.insert(path).inserted {
+        func check(_ paths: [String]) throws {
+            for path in paths where seen.insert(path).inserted {
                 guard let info = try item(path, in: fd) else { throw Rule.incomplete }
                 guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == Rule.oneLink else { throw Rule.invalid }
                 let url = root.appending(path: path, directoryHint: .notDirectory)
@@ -101,6 +100,13 @@ package struct LibraryOpening: Sendable {
                     if requested >= Rule.downloadsPerPass { throw Rule.downloading }
                 }
             }
+        }
+        for page in manifest.documents {
+            try Task.checkCancellation()
+            let record = manifest.hierarchical ? WikiLayout.record(for: page) : page.path
+            let before = requested
+            try check([record] + page.sources.map(\.path))
+            if manifest.hierarchical, requested == before { try check(folder.companions(page)) }
         }
         guard requested == .zero else { throw Rule.downloading }
     }
@@ -144,14 +150,14 @@ package struct LibraryOpening: Sendable {
                 guard model.folderRecovery == nil else { throw Rule.backup }
                 let fingerprint = LibraryFormat.sha(bytes)
                 if let prior, prior.digest != fingerprint { throw Rule.stale }
-                if cloud { try checkCloudFiles(model, root: root, fd: fd, download: download) }
+                if cloud { try checkCloudFiles(model, folder: folder, root: root, fd: fd, download: download) }
                 digest = fingerprint
             }
             guard let digest else { throw Rule.stale }
-            let writable = Rule.directories.allSatisfy { faccessat(fd, $0, Rule.writable, AT_EACCESS) == 0 } &&
+            let writable = !folder.interrupted && Rule.directories.allSatisfy { faccessat(fd, $0, Rule.writable, AT_EACCESS) == 0 } &&
                 faccessat(fd, Rule.current, Rule.writable, AT_EACCESS) == 0
             Policy.logger.info("Verified library folder, cloud: \(cloud, privacy: .public), documents: \(library.documents.count, privacy: .public)")
-            return Self(library: library, cloud: cloud, readOnlyReason: writable ? nil : Rule.readOnly,
+            return Self(library: library, cloud: cloud, readOnlyReason: writable ? nil : folder.recoveryReason ?? Rule.readOnly,
                         directory: identity, digest: digest)
         }
     }

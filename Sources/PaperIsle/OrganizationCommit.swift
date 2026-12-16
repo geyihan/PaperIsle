@@ -35,10 +35,10 @@ struct OrganizationCommit: Sendable {
     let draftFailure: Bool
 
     static func apply(_ change: LibraryChange, in library: Library, editors: [Editor],
-                      drafts: DraftStore?) throws -> Self {
+                      drafts: DraftStore?, imagePolicy: ImageMovePolicy = .move) throws -> Self {
         var updates = [UUID: Update]()
         var publication: DraftStore.Publication?
-        let updated = try LibraryStore.organize(change, in: library) { proposed in
+        let updated = try LibraryStore.organize(change, in: library, imagePolicy: imagePolicy) { proposed in
             // Folder renaming and reordering never invalidate a document or
             // a target folder. They need no access to the local draft file.
             guard proposed.folders.count < library.folders.count || proposed.documents != library.documents else { return }

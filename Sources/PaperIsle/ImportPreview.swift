@@ -55,7 +55,9 @@ struct ImportPreview: View {
                 if !failure.isEmpty { warning(failure) }
                 else if let issue, !files.isEmpty { warning(issue) }
                 else { hint }
-                if let note = AttachmentFormat.compatibilityNotice(for: files.map(\.id)) {
+                if library?.hierarchical == true {
+                    Text(LibraryLayoutPrompt.saveHint).font(.caption).foregroundStyle(Ink.secondary)
+                } else if let note = AttachmentFormat.compatibilityNotice(for: files.map(\.id)) {
                     Text(note).font(.caption).foregroundStyle(Ink.secondary)
                 } else if !combined && ((preservesFolders && scan.hasHierarchy) || !tagText.clean.isEmpty || folderID != nil) {
                     Text(Desktop.organizationNotice).font(.caption).foregroundStyle(Ink.secondary)

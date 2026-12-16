@@ -98,6 +98,7 @@ package struct LibraryAudit: Sendable {
             let folder = try LibraryFiles(root)
             let bytes = try folder.read(Policy.manifest, limit: Policy.maxManifest)
             let manifest = try LibraryFormat.Manifest.validated(bytes)
+            try folder.configure(manifest)
             guard expectedID == nil || expectedID == manifest.id else { throw Problem("文件夹对应另一个知识库，已停止校验。") }
             guard revision == nil || revision == manifest.revision else { throw LibraryFormat.changed }
             var sources = [String: Reference]()
@@ -128,6 +129,10 @@ package struct LibraryAudit: Sendable {
             try Task.checkCancellation()
             try folder.verifyDirectories()
             guard try folder.read(Policy.manifest, limit: Policy.maxManifest) == bytes else { throw LibraryFormat.changed }
+            if let reason = folder.recoveryReason {
+                checks.findings.append(.init(id: Policy.manifest, name: manifest.name, documents: [],
+                                             reason: .mismatch, detail: reason))
+            }
             Policy.logger.info("Audit finished \(trace, privacy: .public) checked \(total) issues \(checks.findings.count)")
             return Self(name: manifest.name, schema: manifest.schema, documents: manifest.documents.count,
                         originals: sources.count, bytesRead: checks.bytes, findings: checks.findings)

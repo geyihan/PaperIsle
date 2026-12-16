@@ -37,7 +37,7 @@ package struct PortableMarkdown: Sendable {
         // Use the same portable alphabet as the on-disk wiki. In particular,
         // a title can never add a path component, hidden name or package suffix.
         var stem = ""
-        for scalar in document.title.precomposedStringWithCanonicalMapping.unicodeScalars {
+        for scalar in WikiLayout.withoutExtension(document.title).precomposedStringWithCanonicalMapping.unicodeScalars {
             let part = LibraryFormat.safeTitle.contains(scalar) ? String(scalar) : Rule.substitute
             guard stem.utf8.count + part.utf8.count <= Rule.stemBytes else { break }
             stem += part
@@ -69,39 +69,19 @@ package struct PortableMarkdown: Sendable {
         for source in document.sources {
             if let path = NoteImage.path(for: source) { owned[path] = source }
         }
-        let raw = document.body as NSString
         var pictures = [Picture]()
         var destinations = [String: String]()
-        var fence: WikiLinks.Fence?
-        var output = ""
-        var offset = 0
         let folder = assets.replacingOccurrences(of: Rule.space, with: Rule.escapedSpace)
-        while offset < raw.length {
-            try Task.checkCancellation()
-            var end = offset, content = offset
-            raw.getLineStart(nil, end: &end, contentsEnd: &content, for: NSRange(location: offset, length: .zero))
-            let line = raw.substring(with: NSRange(location: offset, length: content - offset))
-            let trimmed = line.drop(while: WikiLinks.indentation.contains)
-            var rendered = line
-            if let reading = fence {
-                if reading.ends(at: trimmed) { fence = nil }
-            } else if let start = WikiLinks.Fence(trimmed) {
-                fence = start
-            } else if let path = NoteImage.destination(line), let source = owned[path],
-                      let range = line.range(of: path, options: [.backwards, .literal]) {
-                if destinations[path] == nil {
-                    let ext = (source.name as NSString).pathExtension.lowercased()
-                    let name = Rule.picture + String(pictures.count + Rule.first) + Rule.dot + ext
-                    try LibraryFormat.validateName(name, file: true)
-                    pictures.append(Picture(name: name, source: source))
-                    destinations[path] = folder + Rule.separator + name
-                }
-                guard let replacement = destinations[path] else { throw Rule.failed }
-                rendered.replaceSubrange(range, with: replacement)
-            }
-            output += rendered
-            output += raw.substring(with: NSRange(location: content, length: end - content))
-            offset = end
+        let output = try NoteImage.rewriting(document.body) { path in
+            guard let source = owned[path] else { return nil }
+            if let value = destinations[path] { return value }
+            let ext = (source.name as NSString).pathExtension.lowercased()
+            let name = Rule.picture + String(pictures.count + Rule.first) + Rule.dot + ext
+            try LibraryFormat.validateName(name, file: true)
+            pictures.append(Picture(name: name, source: source))
+            let value = folder + Rule.separator + name
+            destinations[path] = value
+            return value
         }
         guard output.count <= Policy.maxNote, output.utf8.count <= Policy.maxRecord else { throw Rule.tooLarge }
         return (Data(output.utf8), pictures)

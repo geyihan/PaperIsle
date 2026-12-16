@@ -12,7 +12,8 @@ package struct MarkdownImageBatch {
     private enum Rule {
         static let markdown = Set([LibraryFormat.markdownExtension, "markdown"])
         static let token = #"^!\[([^\[\]\r\n]*)\]\((.+)\)$"#
-        static let excluded = CharacterSet(charactersIn: ":\\?#").union(.controlCharacters)
+        static let delimiters = CharacterSet(charactersIn: "?#")
+        static let excluded = CharacterSet(charactersIn: ":\\").union(.controlCharacters)
         static let root = "/"
         static let open = "<", close = ">"
         static let newline = "\n"
@@ -81,7 +82,8 @@ package struct MarkdownImageBatch {
 
     private static func target(_ raw: String, from url: URL) -> String? {
         let value = raw.hasPrefix(Rule.open) && raw.hasSuffix(Rule.close) ? String(raw.dropFirst().dropLast()) : raw
-        guard let decoded = value.removingPercentEncoding, !decoded.isEmpty, !decoded.hasPrefix(Rule.root),
+        guard value.rangeOfCharacter(from: Rule.delimiters) == nil,
+              let decoded = value.removingPercentEncoding, !decoded.isEmpty, !decoded.hasPrefix(Rule.root),
               decoded.rangeOfCharacter(from: Rule.excluded) == nil, NoteImage.isImage(decoded) else { return nil }
         return url.deletingLastPathComponent().appending(path: decoded).standardizedFileURL.path
     }

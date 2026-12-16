@@ -152,6 +152,9 @@ enum LibraryFormat {
         var documents: [Page]
         var folders: [LibraryFolder]?
         var folderRecovery: FolderRecovery?
+        var wikiSlots: [String: WikiSlot]?
+
+        var hierarchical: Bool { schema == Policy.hierarchicalSchema }
 
         var hasDetails: Bool {
             folderRecovery != nil || hierarchy.contains { $0.profile != nil } ||
@@ -173,7 +176,7 @@ enum LibraryFormat {
             switch schema {
             case Policy.schema:
                 guard folders == nil, documents.allSatisfy({ $0.folderID == nil && $0.tags == nil }) else { throw invalid }
-            case Policy.organizationSchema, Policy.enrichedSchema, Policy.attachmentSchema, Policy.scanSchema:
+            case Policy.organizationSchema, Policy.enrichedSchema, Policy.attachmentSchema, Policy.scanSchema, Policy.hierarchicalSchema:
                 guard folders != nil else { throw invalid }
             default: throw invalid
             }
@@ -209,6 +212,14 @@ enum LibraryFormat {
                 }
             }
             try validateFolderRecovery()
+            if let wikiSlots {
+                guard hierarchical, wikiSlots.count <= documents.count else { throw invalid }
+                let keys = Set(documents.map { $0.id.uuidString })
+                for (id, slot) in wikiSlots {
+                    guard keys.contains(id) else { throw invalid }
+                    try slot.validate()
+                }
+            }
         }
     }
 
