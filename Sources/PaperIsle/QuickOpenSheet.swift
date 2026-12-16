@@ -12,6 +12,8 @@ private enum QuickOpenLayout {
     static let searchHeight: CGFloat = 28
     static let badgeWidth: CGFloat = 120
     static let loadingOpacity = 0.5
+    static let openEditorHint = "↑↓ 选择    ↩ 在标签中编辑可写笔记"
+    static let openHint = "↑↓ 选择    ↩ 打开"
     static let placeholder = "标题、文件夹、知识库或 \(QuickOpenPolicy.tagPrefix)标签"
 }
 
@@ -88,7 +90,7 @@ struct QuickOpenSheet: View {
             .background(Ink.sheet)
             Divider()
             HStack(spacing: BrowserLayout.gap) {
-                Text("↑↓ 选择    ↩ 打开")
+                Text(model.activeEditorID == nil ? QuickOpenLayout.openHint : QuickOpenLayout.openEditorHint)
                 Spacer()
                 if query.utf8.count <= ReadingPolicy.maxQueryBytes, query.clean.isEmpty, issue == nil {
                     Text("最近访问、置顶与最近更新")
@@ -161,9 +163,16 @@ struct QuickOpenSheet: View {
               let shelf = model.shelves.first(where: { $0.id == row.id.libraryID }) else { return }
         switch row.id {
         case let .document(key):
-            guard model.containsDocument(key) else { missing(); return }
+            guard shelf.id == key.library,
+                  let document = shelf.library.documents.first(where: { $0.id == key.document })
+            else { missing(); return }
+            let editing = model.activeEditorID != nil && shelf.mode.writable
             close()
-            model.navigate(key)
+            if editing {
+                model.edit(Entry(library: shelf.library, mode: shelf.mode, doc: document))
+            } else {
+                model.navigate(key)
+            }
         case let .folder(library, folder):
             guard model.indexes[library]?.byID[folder] != nil else { missing(); return }
             close()

@@ -110,6 +110,13 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
                              originalDigest == prior.originalDigest)
     }
 
+    /// Only the editor that adopted a successful save may advance this base.
+    /// A newly committed note may have moved before its first save.
+    func canFollowSave(of prior: Self) -> Bool {
+        existing && id == prior.id && documentID == prior.documentID && updated > prior.updated &&
+            (!prior.existing || (libraryID == prior.libraryID && location == prior.location))
+    }
+
     private enum CodingKeys: CodingKey {
         case id, libraryID, libraryName, documentID, existing, folderID, title, body, tags
         case attributes, fileNames, removedNames, updated, location, originalDigest

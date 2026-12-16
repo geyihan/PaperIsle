@@ -51,6 +51,46 @@ struct MarkdownEditingTests {
         }
     }
 
+    @Test("批量行级格式只作用于正文，多张表格及分隔行不变，切换时忽略表格")
+    func formatAroundTables() throws {
+        let first = "类别 | 进度\r\n:--- | ---:\r\n𠮷e\u{301}\\|字 | 已完成"
+        let second = "| 单列表头 |\n| --- |"
+        let middle = "\r\n" + first + "\n\n" + second + "\r\n"
+        let input = "前文" + middle + "后文"
+        for style in [MarkdownFormat.title, .section, .subsection, .quote, .list, .task] {
+            let edit = try style.edit(in: input, selection: full(input))
+            let result = try edit.applying(to: input)
+            let selected = "前文" + middle + style.rawValue + "后文"
+            #expect(result.utf8.elementsEqual((style.rawValue + selected).utf8))
+            #expect((result as NSString).substring(with: edit.selection).utf8.elementsEqual(selected.utf8))
+            #expect(try MarkdownTable.parse(result).count == 2)
+            let again = try style.edit(in: result, selection: edit.selection)
+            let expected = style == .task ? result : input
+            #expect(try again.applying(to: result).utf8.elementsEqual(expected.utf8))
+        }
+    }
+
+    @Test("局部选中和光标位于表格时仍按完整表格保护，普通竖线文字可以设格式")
+    func partialTableSelection() throws {
+        let source = "| 书名 | 价格 |\r\n| --- | ---: |\n| 春天 | 12 |\r\n\r\n普通 | 文字"
+        let table = try #require(MarkdownTable.parse(source).first)
+        let part = (source as NSString).range(of: "春天")
+        let rest = NSRange(part.location..<source.utf16.count)
+        for style in [MarkdownFormat.title, .section, .subsection, .quote, .list, .task] {
+            let carets = table.lineRanges.map { NSRange(location: NSMaxRange($0), length: .zero) }
+            for selection in [table.range, part] + carets {
+                let edit = try style.edit(in: source, selection: selection)
+                #expect(try edit.applying(to: source) == source)
+                #expect(edit.selection == selection)
+            }
+            let edit = try style.edit(in: source, selection: rest)
+            let expected = source.replacingOccurrences(of: "普通", with: style.rawValue + "普通")
+            #expect(try edit.applying(to: source) == expected)
+            #expect(edit.selection.location == rest.location)
+            #expect(NSMaxRange(edit.selection) == expected.utf16.count)
+        }
+    }
+
     @Test func blockTogglesPrefixesWithoutDuplicatingOrSkippingLastLine() throws {
         let text = "# 一级\n## 二级\n> 引用\n- 列表\n正文"
         let edit = try MarkdownFormat.section.edit(in: text, selection: full(text))

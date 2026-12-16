@@ -154,12 +154,22 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
             (opened.st_mode & S_IFMT != S_IFREG || opened.st_nlink == 1)
     }
 
-    func publish(_ data: Data, replacing baseline: Data?) throws {
-        try exclusively { try replaceLocked(data, replacing: baseline) }
+    func publish(_ data: Data, replacing baseline: Data?, retryDelays: [useconds_t] = []) throws {
+        try exclusively(retryDelays: retryDelays) { try replaceLocked(data, replacing: baseline) }
     }
 
-    func exclusively<T>(_ work: () throws -> T) throws -> T {
-        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw Problem("本机资料目录正忙，请稍后重试。") }
+    // Only background draft writes opt into waiting. Never retry a failed
+    // comparison or a publication that may have already changed the file.
+    func exclusively<T>(retryDelays: [useconds_t] = [], _ work: () throws -> T) throws -> T {
+        var delays = retryDelays.makeIterator()
+        while flock(directory, LOCK_EX | LOCK_NB) != .zero {
+            let code = errno
+            guard code == EWOULDBLOCK, let delay = delays.next() else {
+                Desktop.log.warning("Archive lock unavailable, errno \(code, privacy: .public)")
+                throw Problem("本机资料目录正忙，请稍后重试。")
+            }
+            usleep(delay)
+        }
         defer { flock(directory, LOCK_UN) }
         return try work()
     }

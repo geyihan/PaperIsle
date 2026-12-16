@@ -5,6 +5,7 @@ extension MarkdownFormat {
     /// Only insert missing markers. A mixed selection never unchecks completed tasks.
     func taskEdit(_ text: String, _ selected: NSRange) throws -> MarkdownEdit {
         try MarkdownPolicy.check(selected, in: text)
+        let tableLines = try Self.tableLineStarts(in: text)
         let body = text as NSString
         let coverage = body.lineRange(for: selected)
         var lower = selected.location, upper = NSMaxRange(selected)
@@ -27,7 +28,7 @@ extension MarkdownFormat {
             }
             if start >= coverage.location {
                 let ending = body.substring(with: NSRange(location: contents, length: end - contents))
-                if !protected, selected.length == 0 || !row.clean.isEmpty,
+                if !protected, !tableLines.contains(start), selected.length == 0 || !row.clean.isEmpty,
                    let (position, marker) = insertion(in: line) {
                     let head = row[..<position]
                     let at = start + head.utf16.count

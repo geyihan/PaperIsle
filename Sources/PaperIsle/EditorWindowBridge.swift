@@ -1,0 +1,116 @@
+import SwiftUI
+import AppKit
+
+/// Limit tab commands to this window. An attached panel keeps its own shortcuts.
+/// Delegate messages other than the close decision still go to SwiftUI.
+struct EditorWindowBridge: NSViewRepresentable {
+    let model: Workspace
+
+    func makeNSView(context: Context) -> Host { Host(model: model) }
+    func updateNSView(_ view: Host, context: Context) {}
+    static func dismantleNSView(_ view: Host, coordinator: ()) { view.uninstall() }
+
+    @MainActor final class Host: NSView, NSWindowDelegate {
+        private weak var model: Workspace?
+        private weak var owner: NSWindow?
+        private weak var original: NSWindowDelegate?
+        private var monitor: Any?
+
+        init(model: Workspace) {
+            self.model = model
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard owner !== window else { return }
+            uninstall()
+            guard let window else { return }
+            owner = window
+            original = window.delegate
+            window.delegate = self
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                self?.handle(event) == true ? nil : event
+            }
+        }
+
+        func uninstall() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            if let owner, owner.delegate === self { owner.delegate = original }
+            owner = nil
+            original = nil
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || original?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            if original?.responds(to: selector) == true { return original }
+            return super.forwardingTarget(for: selector)
+        }
+
+        private func handle(_ event: NSEvent) -> Bool {
+            guard let model, let owner, event.window === owner, owner.attachedSheet == nil,
+                  model.panel == nil, model.closingEditor == nil else { return false }
+            let flags = event.modifierFlags.intersection(TabPolicy.keys)
+            if event.keyCode == TabPolicy.tabCode && (flags == .control || flags == TabPolicy.cycleKeys) {
+                model.cycleEditor(flags.contains(.shift) ? TabPolicy.previous : TabPolicy.next)
+                return true
+            }
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if let session = model.activeEditor {
+                // Find and focus share the same letter. Route by the exact
+                // modifier set before SwiftUI resolves key equivalents.
+                if flags == .command, key == String(MarkdownLayout.find.character),
+                   let markdown = session.markdown, markdown.view?.isEditable == true, !markdown.finding {
+                    if !event.isARepeat && model.canSwitchEditor { markdown.startSearch() }
+                    return true
+                }
+                if flags == [.command, .shift], key == String(TabPolicy.focusKey.character) {
+                    if !event.isARepeat && model.canSwitchEditor { session.commands.send(.focus) }
+                    return true
+                }
+                if flags == [.command, .option], key == String(TabPolicy.outlineKey.character) {
+                    if !event.isARepeat && model.canSwitchEditor { session.commands.send(.outline) }
+                    return true
+                }
+            }
+            guard flags == .command else { return false }
+            switch key {
+            case TabPolicy.newKey:
+                if !event.isARepeat { model.newDocument() }
+            case TabPolicy.closeKey where model.activeEditorID != nil:
+                if !event.isARepeat { model.closeEditor() }
+            case TabPolicy.saveKey:
+                guard let session = model.activeEditor else { return false }
+                if !event.isARepeat && session.ready && model.canSwitchEditor {
+                    Task { await session.finish(.save) }
+                } else { NSSound.beep() }
+            default: return false
+            }
+            return true
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            guard let model, !model.editorTabs.isEmpty else { return original?.windowShouldClose?(sender) ?? true }
+            guard model.panel == nil, sender.attachedSheet == nil, model.canSwitchEditor,
+                  original?.windowShouldClose?(sender) != false else { return false }
+            guard model.editorTabs.contains(where: \.needsDecision) else {
+                for tab in model.editorTabs { model.releaseEditor(tab) }
+                return true
+            }
+            guard model.confirmEditorExit() else { return false }
+            Task { [weak sender] in
+                guard await model.stageEditorTabs(), let sender else { return }
+                for tab in model.editorTabs { model.releaseEditor(tab) }
+                sender.close()
+            }
+            return false
+        }
+    }
+}

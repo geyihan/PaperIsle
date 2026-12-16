@@ -1,0 +1,207 @@
+import SwiftUI
+import IsleCore
+import OSLog
+
+enum TabPolicy {
+    static let untitled = "未命名笔记"
+    static let inUse = Problem("相关笔记正在标签页中编辑，请先关闭对应标签。")
+    static let cleanup = "文档已保存，旧草稿暂未清理。"
+    static let leaveTitle = "保留未保存的笔记？"
+    static let keep = "全部保留为草稿"
+    static let resume = "继续编辑"
+    static let saveClose = "保存并关闭"
+    static let draftClose = "保留草稿并关闭"
+    static let discard = "放弃修改并删除本次草稿"
+    static let previous = -1, next = 1
+    static let closeKey = "w", saveKey = "s", newKey = "n"
+    static let tabCode: UInt16 = 48
+    static let keys: NSEvent.ModifierFlags = [.command, .control, .shift, .option]
+    static let outlineKey: KeyEquivalent = "t", focusKey: KeyEquivalent = "f"
+    static let cycleKeys: NSEvent.ModifierFlags = [.control, .shift]
+}
+
+/// Publish the order and selection together, including when closing the last
+/// tab. The library is the nil selection and does not consume an editor slot.
+@MainActor
+struct EditorTabState {
+    private(set) var tabs = [EditorSession]()
+    private(set) var selection: UUID?
+    var active: EditorSession? { tabs.first { $0.id == selection } }
+    func editor(for key: EntryKey) -> EditorSession? { tabs.first { $0.key == key } }
+
+    mutating func open(_ tab: EditorSession) {
+        if let existing = editor(for: tab.key) ?? tabs.first(where: { $0.id == tab.id }) {
+            selection = existing.id
+        } else {
+            tabs.append(tab)
+            selection = tab.id
+        }
+    }
+
+    mutating func select(_ id: UUID?) {
+        guard id == nil || tabs.contains(where: { $0.id == id }) else { return }
+        selection = id
+    }
+
+    func neighbor(_ step: Int) -> UUID? {
+        guard !tabs.isEmpty, step == TabPolicy.previous || step == TabPolicy.next else { return nil }
+        let index = tabs.firstIndex { $0.id == selection }
+        let start = index ?? (step == TabPolicy.next ? TabPolicy.previous : .zero)
+        return tabs[(start + step + tabs.count) % tabs.count].id
+    }
+
+    mutating func remove(_ tab: EditorSession) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        tabs.remove(at: index)
+        guard selection == tab.id else { return }
+        selection = tabs.isEmpty ? nil : tabs[min(index, tabs.count - TabPolicy.next)].id
+    }
+}
+
+@MainActor
+final class DraftWriteQueue {
+    private(set) var busy = false
+    private var writers = [CheckedContinuation<Void, Never>]()
+
+    func reserve() -> Bool {
+        guard !busy else { return false }
+        busy = true
+        return true
+    }
+
+    func acquire() async {
+        if !reserve() { await withCheckedContinuation { writers.append($0) } }
+    }
+
+    func release() {
+        if writers.isEmpty { busy = false }
+        else { writers.removeFirst().resume() }
+    }
+}
+
+extension Workspace {
+    var editorTabs: [EditorSession] { tabState.tabs }
+    var activeEditorID: UUID? { tabState.selection }
+    var activeEditor: EditorSession? { tabState.active }
+    func editor(for key: EntryKey) -> EditorSession? { tabState.editor(for: key) }
+
+    var canSwitchEditor: Bool {
+        !inProgress && !leavingEditors && closingEditor == nil &&
+            !editorTabs.contains(where: { $0.closing }) && activeEditor?.pendingInput != true &&
+            (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
+    /// All document-producing routes converge here, including routes coming
+    /// from another sheet. Keep one writer per library/document, never per title.
+    func openEditor(_ library: Library, _ document: Document, _ files: [URL],
+                    recovered: DraftRecord? = nil, asCopy: Bool = false) {
+        guard canSwitchEditor else { NSSound.beep(); return }
+        let key = EntryKey(library: library.id, document: document.id)
+        if let existing = editor(for: key) {
+            if !asCopy, let recovered, existing.id != recovered.id {
+                errorMessage = TabPolicy.inUse.message
+                panel = nil
+                return
+            }
+            openEditorTab(existing)
+            return
+        }
+        if !asCopy, let recovered, let tab = editorTabs.first(where: { $0.id == recovered.id }) {
+            openEditorTab(tab)
+            return
+        }
+        guard let live = writable.first(where: { $0.id == library.id && $0.library.root == library.root })?.library,
+              live.revision == library.revision,
+              document.folderID.map({ id in live.folders.contains { $0.id == id } }) != false,
+              files.count <= Policy.maxFiles,
+              files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
+        else {
+            errorMessage = WritingPolicy.stale.message
+            return
+        }
+        if let original = live.documents.first(where: { $0.id == document.id }),
+           original != document || !original.body.utf8.elementsEqual(document.body.utf8) {
+            errorMessage = WritingPolicy.stale.message
+            return
+        }
+        let session = EditorSession(library: live, document: document, files: files, recovered: recovered, asCopy: asCopy)
+        panel = nil
+        tabState.open(session)
+        session.attach(to: self)
+        Desktop.log.info("Opened editor tab, count \(self.editorTabs.count, privacy: .public)")
+    }
+
+    func openEditorTab(_ session: EditorSession) {
+        guard canSwitchEditor, editorTabs.contains(where: { $0 === session }) else { return }
+        panel = nil
+        tabState.select(session.id)
+    }
+
+    func activateEditor(_ id: UUID?) {
+        guard id != activeEditorID else { return }
+        guard panel == nil, canSwitchEditor,
+              id == nil || editorTabs.contains(where: { $0.id == id }) else { NSSound.beep(); return }
+        tabState.select(id)
+    }
+
+    func cycleEditor(_ step: Int) {
+        if let target = tabState.neighbor(step) { activateEditor(target) }
+    }
+
+    func closeEditor(_ target: EditorSession? = nil) {
+        guard let tab = target ?? activeEditor, editorTabs.contains(where: { $0 === tab }),
+              panel == nil, canSwitchEditor else { NSSound.beep(); return }
+        if tab.needsDecision {
+            activateEditor(tab.id)
+            closingEditor = tab
+        } else {
+            releaseEditor(tab)
+        }
+    }
+
+    func releaseEditor(_ session: EditorSession) {
+        guard editorTabs.contains(where: { $0 === session }) else { return }
+        session.detach()
+        tabState.remove(session)
+        if closingEditor === session { closingEditor = nil }
+        Desktop.log.info("Closed editor tab, count \(self.editorTabs.count, privacy: .public)")
+    }
+
+    /// Capture the exact list before starting the async write. Even if a later
+    /// tab fails, no tab has been detached and all unsaved text is still there.
+    func stageEditorTabs() async -> Bool {
+        guard canSwitchEditor else { return false }
+        leavingEditors = true
+        defer { leavingEditors = false }
+        for tab in editorTabs {
+            do { try await tab.stageForExit() }
+            catch {
+                tabState.select(tab.id)
+                Desktop.log.error("Failed to checkpoint editor tabs")
+                return false
+            }
+        }
+        return true
+    }
+
+    func confirmEditorExit() -> Bool {
+        let count = editorTabs.filter(\.needsDecision).count
+        guard count > .zero else { return true }
+        let alert = NSAlert()
+        alert.messageText = TabPolicy.leaveTitle
+        alert.informativeText = "有 \(count) 篇笔记尚未完成保存。文字、目录、标签与属性会保留在本机草稿箱。\(WritingPolicy.newAttachment)"
+        alert.addButton(withTitle: TabPolicy.keep)
+        let cancel = alert.addButton(withTitle: TabPolicy.resume)
+        cancel.keyEquivalent = "\u{1B}"
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func editorTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !editorTabs.isEmpty else { return .terminateNow }
+        guard canSwitchEditor else { return .terminateCancel }
+        guard editorTabs.contains(where: \.needsDecision) else { return .terminateNow }
+        guard confirmEditorExit() else { return .terminateCancel }
+        Task { sender.reply(toApplicationShouldTerminate: await stageEditorTabs()) }
+        return .terminateLater
+    }
+}

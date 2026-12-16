@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 import OSLog
 
 enum Panel: Identifiable {
-    case edit(Library, Document, [URL])
-    case continueDraft(Library, Document, DraftRecord, Bool)
     case drafts(EntryKey?)
     case tags(Shelf)
     case quickOpen
@@ -49,8 +47,6 @@ enum Panel: Identifiable {
     case auditFolder(URL, UUID?)
     var id: String {
         switch self {
-        case .edit: return "edit"
-        case .continueDraft: return "continueDraft"
         case .drafts: return "drafts"
         case .tags: return "tags"
         case .quickOpen: return "quickOpen"
@@ -194,8 +190,11 @@ final class Workspace: ObservableObject {
     @Published private(set) var publications: PublicationStore?
     private var publicationPreview: UUID?
     @Published private(set) var drafts: DraftStore?
-    weak var editorSession: EditorSession?
-    private var changingDrafts = false
+    @Published var tabState = EditorTabState()
+    @Published var closingEditor: EditorSession?
+    @Published var leavingEditors = false
+    private let draftWrites = DraftWriteQueue()
+    private var changingDrafts: Bool { draftWrites.busy }
     @Published private(set) var subscriptionCounts = [UUID: Int]()
     @Published private(set) var browsing = false
     @Published var expanded = Set<Scope>()
@@ -292,10 +291,10 @@ final class Workspace: ObservableObject {
     }
 
     func refresh() {
-        guard !inProgress, !changingDrafts, editorSession == nil else { return }
+        guard !inProgress, draftWrites.reserve() else { return }
         inProgress = true
         Task {
-            defer { inProgress = false }
+            defer { inProgress = false; draftWrites.release() }
             do {
                 let boot = try await Task.detached(priority: .userInitiated) { try Boot.load() }.value
                 let firstLoad = shelves.isEmpty
@@ -367,6 +366,7 @@ final class Workspace: ObservableObject {
     }
 
     func setScope(_ newValue: Scope, surface next: BrowserSurface = .directory) {
+        if activeEditorID != nil { tabState.select(nil) }
         surface = next.accepts(newValue) ? next : .directory
         checked.removeAll()
         focus = false
@@ -566,6 +566,7 @@ final class Workspace: ObservableObject {
     }
 
     func navigate(_ key: EntryKey, recordVisit: Bool = true) {
+        if activeEditorID != nil { tabState.select(nil) }
         guard let doc = shelves.first(where: { $0.id == key.library })?.library.documents.first(where: { $0.id == key.document })
         else { errorMessage = "回链文档暂不可用，请检查相关知识库是否已挂载。"; search(); return }
         if recordVisit { selectForReading(key) }
@@ -581,36 +582,47 @@ final class Workspace: ObservableObject {
 
     func newDocument(files: [URL] = []) {
         guard !inProgress, panel == nil else { return }
-        guard let target = active.flatMap({ $0.mode.writable ? $0 : nil }) ?? writable.first else {
+        let parent = activeEditor?.input
+        let inherited = writable.first { $0.id == parent?.libraryID }
+        guard let target = inherited ?? active.flatMap({ $0.mode.writable ? $0 : nil }) ?? writable.first else {
             errorMessage = "没有可写入的知识库。请先创建知识库。"; return
         }
         guard files.count <= Policy.maxFiles else { errorMessage = "一次最多导入 \(Policy.maxFiles) 个文件。"; return }
         guard files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
         else { errorMessage = AttachmentFormat.supported; return }
         let title = files.first?.deletingPathExtension().lastPathComponent ?? ""
-        panel = .edit(target.library, Document(title: String(title.prefix(Policy.maxName)), body: "",
-                            folderID: target.id == scope.libraryID ? currentFolderID : nil,
-                            tags: filters.tag.map { [$0] } ?? []), files)
+        let folder = inherited == nil ? (target.id == scope.libraryID ? currentFolderID : nil) : parent?.folderID
+        let tags = inherited == nil ? filters.tag.map { [$0] } ?? [] : []
+        openEditor(target.library, Document(title: String(title.prefix(Policy.maxName)), body: "",
+                                            folderID: folder, tags: tags), files)
     }
 
     func edit(_ entry: Entry) {
         guard entry.mode.writable else { errorMessage = "该知识库以只读方式打开。"; return }
-        if drafts?.items.contains(where: { $0.existing && $0.documentID == entry.doc.id && $0.libraryID == entry.library.id }) == true {
+        if let tab = editor(for: entry.id) {
+            openEditorTab(tab)
+        } else if drafts?.items.contains(where: { $0.existing && $0.documentID == entry.doc.id && $0.libraryID == entry.library.id }) == true {
             panel = .drafts(entry.id)
         } else {
-            panel = .edit(entry.library, entry.doc, [])
+            openEditor(entry.library, entry.doc, [])
         }
     }
 
     func save(_ document: Document, in library: Library, files: [URL], removing removedIDs: Set<UUID> = [],
-              finishing draft: DraftRecord? = nil) async throws {
+              finishing draft: DraftRecord? = nil, editor: EditorSession? = nil) async throws {
         if let draft, draft.documentID != document.id { throw DraftPolicy.stale }
-        try await commitDocument(document.id, in: library, destination: .reader("文档已保存"), finishing: draft) {
+        let key = EntryKey(library: library.id, document: document.id)
+        if let editor {
+            guard activeEditor === editor, editor.key == key else { throw WritingPolicy.stale }
+        } else if self.editor(for: key) != nil { throw TabPolicy.inUse }
+        let destination: CommitDestination = editor == nil ? .reader("文档已保存") : .stay
+        try await commitDocument(document.id, in: library, destination: destination, finishing: draft) {
             try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs)
         }
     }
 
     func restoreHistory(_ record: DocumentHistory.Record, for entry: Entry) async throws {
+        guard editor(for: entry.id) == nil else { throw TabPolicy.inUse }
         guard entry.mode.writable, record.key == entry.id else { throw Problem("文档只读或版本不匹配。") }
         try await commitDocument(entry.doc.id, in: entry.library, destination: .reader("历史版本已恢复，恢复前的内容已保留")) {
             try DocumentHistory.restore(record, in: entry.library)
@@ -633,7 +645,7 @@ final class Workspace: ObservableObject {
 
     private func updateEntry(_ entry: Entry, operation: EntryOperation,
                              write: @escaping @Sendable (Shelf, DraftStore) throws -> Library) async throws {
-        guard !inProgress, !changingDrafts, editorSession == nil else { throw InlineEdit.busy }
+        guard !inProgress, !changingDrafts, editor(for: entry.id) == nil else { throw InlineEdit.busy }
         guard let drafts else { throw DraftPolicy.unavailable }
         guard let shelf = shelves.first(where: { $0.id == entry.id.library }) else { throw InlineEdit.stale }
         let trace = operation.rawValue + "/" + UUID().uuidString
@@ -664,12 +676,17 @@ final class Workspace: ObservableObject {
         inProgress = true
         defer { inProgress = false }
         let value = try await Task.detached(priority: .userInitiated, operation: write).value
-        guard let index = shelves.firstIndex(where: { $0.id == value.id }) else { throw Problem("知识库已移除。") }
-        shelves[index].library = value
+        // Publishing a revision starts authorization previews that briefly
+        // share the same directory lock as the draft archive.
         if let draft {
             do { try await replaceDraft(draft, with: nil) }
-            catch { errorMessage = "文档已保存。草稿清理失败，已保留原草稿。请刷新后核对。" }
+            catch {
+                DraftPolicy.log.error("Saved document retained its previous draft")
+                errorMessage = "文档已保存。草稿清理失败，已保留原草稿。请刷新后核对。"
+            }
         }
+        guard let index = shelves.firstIndex(where: { $0.id == value.id }) else { throw Problem("知识库已移除。") }
+        shelves[index].library = value
         // Inline edits leave the sheet, current filters and reading history intact.
         guard case let .reader(message) = destination else {
             search(prefer: current, afterInlineEdit: true)
@@ -685,7 +702,7 @@ final class Workspace: ObservableObject {
     /// Library refresh, removal and termination already honor inProgress.
     /// Hold the same gate through the last complete per-original cache commit.
     func performRecognition(_ action: (OCRService) -> Void) {
-        guard !inProgress, !recognition.busy, !changingDrafts, editorSession == nil else { return }
+        guard !inProgress, !recognition.busy, !changingDrafts, activeEditor == nil else { return }
         action(recognition)
         guard let worker = recognition.worker else { return }
         inProgress = true
@@ -696,7 +713,7 @@ final class Workspace: ObservableObject {
     }
 
     func performBackup(_ plan: BackupPlan) async throws -> BackupResult {
-        guard !inProgress, !changingDrafts, editorSession == nil else { throw InlineEdit.busy }
+        guard !inProgress, !changingDrafts, activeEditor == nil else { throw InlineEdit.busy }
         let snapshot = shelves
         try plan.preview.source.check(snapshot)
         inProgress = true
@@ -740,6 +757,7 @@ final class Workspace: ObservableObject {
     }
 
     func remove(_ id: UUID) throws {
+        guard !editorTabs.contains(where: { $0.input.libraryID == id }) else { throw TabPolicy.inUse }
         guard !inProgress else { throw Problem("正在处理其他操作。") }
         guard local.mounts.contains(where: { $0.id == id }) else { throw MCPPermission.stale }
         var next = local
@@ -756,6 +774,7 @@ final class Workspace: ObservableObject {
     }
 
     func removeDocument(_ entry: Entry) async throws {
+        guard editor(for: entry.id) == nil else { throw TabPolicy.inUse }
         guard !inProgress, entry.mode.writable,
               let index = shelves.firstIndex(where: { $0.id == entry.library.id && $0.mode.writable &&
                   $0.library.revision == entry.library.revision &&
@@ -778,6 +797,11 @@ final class Workspace: ObservableObject {
     }
 
     func removeFolder(_ folder: LibraryFolder, from library: Library) async throws {
+        let affected = library.descendantIDs(of: folder.id)
+        guard !editorTabs.contains(where: { tab in
+            tab.input.libraryID == library.id && (tab.input.folderID.map(affected.contains) == true ||
+                (tab.existing && tab.original.folderID.map(affected.contains) == true))
+        }) else { throw TabPolicy.inUse }
         guard !inProgress, let index = shelves.firstIndex(where: {
             $0.id == library.id && $0.mode.writable && $0.library.revision == library.revision
         }) else { throw Problem("知识库已变化或为只读。") }
@@ -937,6 +961,7 @@ extension Workspace {
     }
 
     func showDirectory() {
+        if activeEditorID != nil { tabState.select(nil) }
         focus = false
         browsing = true
         expandPath()
@@ -1086,7 +1111,7 @@ extension Workspace {
               files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
         else { throw Problem("所选文件格式无效或数量超过 \(Policy.maxFiles) 份。") }
         let name = String(first.deletingPathExtension().lastPathComponent.prefix(Policy.maxName)).clean
-        panel = .edit(library, Document(title: name, body: "", folderID: folderID, tags: try Organization.tags(tags)), files)
+        openEditor(library, Document(title: name, body: "", folderID: folderID, tags: try Organization.tags(tags)), files)
     }
 
     func importBatch(_ files: [ImportFile], libraryID: UUID, folderID: UUID?, tags: [String]) async throws {
@@ -1194,15 +1219,16 @@ extension Workspace {
 }
 
 extension Workspace {
-    /// The editor and inbox share a single ordered writer. A disk failure never advances the UI snapshot.
-    func replaceDraft(_ prior: DraftRecord?, with next: DraftRecord?) async throws {
-        guard !changingDrafts, let store = drafts else { throw DraftPolicy.unavailable }
+    // A writer owns the whole read-check-write cycle. Hand the lock directly
+    // to the next tab so two completed saves cannot reinstall an older store.
+    func replaceDraft(_ prior: DraftRecord?, with next: DraftRecord?, afterCommit: Bool = false) async throws {
+        await draftWrites.acquire()
+        defer { draftWrites.release() }
+        guard let store = drafts else { throw DraftPolicy.unavailable }
         guard let id = prior?.id ?? next?.id, next == nil || id == next?.id,
               store.items.first(where: { $0.id == id }) == prior else { throw DraftPolicy.stale }
-        changingDrafts = true
-        defer { changingDrafts = false }
         drafts = try await Task.detached(priority: .utility) {
-            if let next { return try store.saving(next) }
+            if let next { return try store.saving(next, replacingCommitted: afterCommit ? prior : nil) }
             return try store.removing(id)
         }.value
     }
@@ -1214,7 +1240,7 @@ extension Workspace {
         let library = shelf.library
         if copyID != nil {
             let blank = Document(title: "", body: "")
-            panel = .continueDraft(library, blank, record, true)
+            openEditor(library, blank, [], recovered: record, asCopy: true)
         } else {
             guard record.matches(library) else { throw DraftPolicy.changed }
             let original: Document
@@ -1224,7 +1250,7 @@ extension Workspace {
             } else {
                 original = Document(id: record.documentID, title: "", body: "", folderID: record.folderID)
             }
-            panel = .continueDraft(library, original, record, false)
+            openEditor(library, original, [], recovered: record)
         }
     }
 }

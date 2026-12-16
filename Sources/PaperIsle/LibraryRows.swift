@@ -155,7 +155,7 @@ struct EntryActions: View {
             else { model.choose(entry.id) }
         }
         Button("打开所在目录") { model.setScope(.place(entry.library.id, entry.doc.folderID)) }
-        if entry.mode.writable { Button("编辑文档…") { model.edit(entry) } }
+        if entry.mode.writable { Button(model.editor(for: entry.id) == nil ? "在标签中编辑" : "切换到编辑标签") { model.edit(entry) } }
         Divider()
         if entry.doc.sources.contains(where: \.supportsRecognition) {
             Button(OCRLayout.menu) { model.panel = .recognition(.document(entry.id)) }

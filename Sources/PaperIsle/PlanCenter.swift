@@ -537,7 +537,7 @@ struct PlanCenter: View {
             problem = Layout.noteUnavailable
             return
         }
-        model.panel = .edit(personal.library, draft, [])
+        model.openEditor(personal.library, draft, [])
     }
 
     private var sectionTitle: String {

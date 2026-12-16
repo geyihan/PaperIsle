@@ -273,7 +273,7 @@ struct TopicSheet: View {
             guard !model.inProgress, let personal = model.writable.first(where: { $0.mode == .local }) else {
                 throw UI.noteError
             }
-            model.panel = .edit(personal.library, try report.draft(), [])
+            model.openEditor(personal.library, try report.draft(), [])
             return nil
         }
     }

@@ -14,6 +14,10 @@ struct MarkdownTableRequest: Identifiable {
     let selection: NSRange
     let table: MarkdownTable?
     let cell: MarkdownCell
+
+    func needsDiscardConfirmation(_ draft: MarkdownTableDraft, hasInvalidInput: Bool) -> Bool {
+        hasInvalidInput || draft != MarkdownTableDraft(table: table)
+    }
 }
 
 enum TableEditorPolicy {
@@ -21,6 +25,9 @@ enum TableEditorPolicy {
     static let title = "插入或编辑表格"
     static let insert = "插入表格", update = "编辑表格"
     static let paste = "粘贴表格"
+    static let discardTitle = "放弃表格修改？"
+    static let discardMessage = "本次表格修改尚未写入正文，放弃后无法恢复。"
+    static let discard = "放弃修改", resume = "继续编辑"
     static let stale = Problem("正文或选区已变化，无法写入表格。请关闭表格并重新打开。")
     static let selection = Problem("请将光标放在插入位置，或点击已有表格中的单元格。")
     static let clipboard = Problem("剪贴板中没有可用的制表符文本。")
@@ -70,6 +77,7 @@ struct MarkdownTableEditor: View {
     @UIState private var selected: MarkdownCell
     @UIState private var issue: String?
     @UIState private var removal: Removal?
+    @UIState private var confirmingDiscard = false
     // Keep incomplete input visible for correction without admitting it into
     // the draft. Row and column indices stay fixed until correction or cancel.
     @UIState private var invalidInput = [MarkdownCell: String]()
@@ -118,7 +126,18 @@ struct MarkdownTableEditor: View {
             HStack {
                 Text("Tab 切换单元格，回车向下移动").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") {
+                    if request.needsDiscardConfirmation(draft, hasInvalidInput: !invalidInput.isEmpty) {
+                        confirmingDiscard = true
+                    } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+                .confirmationDialog(Layout.discardTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                    Button(Layout.discard, role: .destructive) { dismiss() }
+                    Button(Layout.resume, role: .cancel) {}
+                } message: {
+                    Text(Layout.discardMessage)
+                }
                 Button(request.table == nil ? "插入" : "应用") { apply() }
                     .themedPrimary().keyboardShortcut(.return, modifiers: .command).disabled(!invalidInput.isEmpty)
             }

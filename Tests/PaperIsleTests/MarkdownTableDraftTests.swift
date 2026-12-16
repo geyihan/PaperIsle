@@ -25,6 +25,36 @@ struct MarkdownTableDraftTests {
     }
     private typealias S = Sample
 
+    @Test("新建和已有表格仅在有未应用修改或输入无效时确认取消，改回原状可直接关闭")
+    func discardConfirmation() throws {
+        for text in ["", S.source] {
+            let table = try Table.parse(text).first
+            let request = MarkdownTableRequest(revision: UUID(), source: text,
+                                               selection: table?.range ?? .init(), table: table, cell: .first)
+            let initial = Draft(table: table)
+            var draft = initial
+            #expect(!request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            #expect(request.needsDiscardConfirmation(draft, hasInvalidInput: true))
+            draft.alignments[0] = .center
+            #expect(request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            draft.alignments = initial.alignments
+            try draft.insertRow(after: 0)
+            #expect(request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            try draft.removeRow(at: 1)
+            #expect(!request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            try draft.pasteTSV("新标题\t新值", row: 0, column: 0)
+            #expect(request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            draft.rows = initial.rows
+            #expect(!request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+            if let table {
+                draft.rows[1][0] = initial.rows[1][0].precomposedStringWithCanonicalMapping
+                #expect(request.needsDiscardConfirmation(draft, hasInvalidInput: false))
+                let updated = try applying(draft, in: text, at: table.range, replacing: table)
+                #expect(!updated.utf8.elementsEqual(text.utf8))
+            }
+        }
+    }
+
     private func only(_ text: String) throws -> Table {
         let tables = try Table.parse(text)
         #expect(tables.count == 1)

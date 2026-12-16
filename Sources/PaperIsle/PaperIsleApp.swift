@@ -24,6 +24,7 @@ struct PaperIsleApp: App {
             RootView(model: model)
                 .preferredColorScheme(model.appearance.tone.scheme)
                 .frame(minWidth: Desktop.minSize.width, minHeight: Desktop.minSize.height)
+                .ignoresSafeArea(.container, edges: .top)
                 .task {
                     delegate.workspace = model
                     delegate.reopen = { [openWindow] in openWindow(id: Policy.app) }
@@ -36,6 +37,15 @@ struct PaperIsleApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("新建笔记") { model.newDocument() }.keyboardShortcut("n")
+                    .disabled(model.panel != nil || model.inProgress)
+                if !model.editorTabs.isEmpty {
+                    Button("返回知识库") { model.activateEditor(nil) }
+                        .keyboardShortcut("0").disabled(model.panel != nil || model.activeEditorID == nil)
+                    Button("上一个笔记标签") { model.cycleEditor(TabPolicy.previous) }
+                        .keyboardShortcut("[", modifiers: [.command, .shift]).disabled(model.panel != nil)
+                    Button("下一个笔记标签") { model.cycleEditor(TabPolicy.next) }
+                        .keyboardShortcut("]", modifiers: [.command, .shift]).disabled(model.panel != nil)
+                }
                 Button("草稿箱…") { model.panel = .drafts(nil) }
                     .keyboardShortcut("d", modifiers: [.command, .shift]).disabled(model.panel != nil || model.inProgress)
                 Button("模板中心…") { model.panel = .templates(nil) }
@@ -139,14 +149,14 @@ struct PaperIsleApp: App {
             CommandMenu("阅读") {
                 Button("知识库目录") { model.showDirectory() }.keyboardShortcut("1").disabled(model.panel != nil)
                 Button("打开阅读") { if let key = model.readingDestination { model.choose(key) } }
-                    .keyboardShortcut("2").disabled(model.readingDestination == nil || model.busySearching || model.panel != nil)
+                    .keyboardShortcut("2").disabled(model.activeEditorID != nil || model.readingDestination == nil || model.busySearching || model.panel != nil)
                 Divider()
                 Button("摘录所选文字…") { model.captureSelection.send() }
-                    .keyboardShortcut("h", modifiers: [.shift, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("h", modifiers: [.shift, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 if model.omniEnabled {
                     Button(TaskLinkPolicy.menu) {
                         if let entry = model.selected { model.showTaskLinks(entry) }
-                    }.disabled(model.browsing || model.selected == nil || model.panel != nil || model.inProgress)
+                    }.disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil || model.inProgress)
                 }
                 Button("我的摘录…") { model.panel = .clippings(nil) }
                     .keyboardShortcut("l", modifiers: [.shift, .command]).disabled(model.panel != nil)
@@ -161,26 +171,26 @@ struct PaperIsleApp: App {
                 Button("最近访问") { model.showRecent() }.keyboardShortcut("3").disabled(model.panel != nil)
                 Button("刷新知识库") { model.refresh() }.keyboardShortcut("r")
                 Button("文内查找") { model.readingActions.send(.find) }.keyboardShortcut("f")
-                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Button("查找下一处") { model.readingActions.send(.next) }.keyboardShortcut("g")
-                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Button("查找上一处") { model.readingActions.send(.previous) }
-                    .keyboardShortcut("g", modifiers: [.shift, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("g", modifiers: [.shift, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Button("目录与原文") { model.readingActions.send(.outline) }
-                    .keyboardShortcut("t", modifiers: [.option, .command]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("t", modifiers: [.option, .command]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Button("回到开头") { model.readingActions.send(.start) }
-                    .disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Divider()
                 Button("上一篇") { model.chooseOffset(-1) }.keyboardShortcut(.upArrow, modifiers: .command)
-                    .disabled(model.browsing || model.panel != nil || model.busySearching)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
                 Button("下一篇") { model.chooseOffset(1) }.keyboardShortcut(.downArrow, modifiers: .command)
-                    .disabled(model.browsing || model.panel != nil || model.busySearching)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
                 Button(model.focus ? "退出专注阅读" : "专注阅读") { model.preferFocus(!model.focus) }
-                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
                 Button("编辑当前文档") { if let entry = model.selected { model.edit(entry) } }
-                    .keyboardShortcut("e").disabled(model.browsing || model.selected?.mode.writable != true || model.panel != nil)
+                    .keyboardShortcut("e").disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode.writable != true || model.panel != nil)
                 Button("版本历史…") { if let entry = model.selected { model.panel = .history(entry) } }
-                    .disabled(model.browsing || model.selected?.mode == .example || model.selected == nil || model.panel != nil)
+                    .disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode == .example || model.selected == nil || model.panel != nil)
             }
         }
     }
@@ -219,22 +229,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.inProgress || model.omniWrites.busy { NSSound.beep(); return .terminateCancel }
         switch model.panel {
         case .taskLinks where model.taskTransfer.busy: NSSound.beep(); return .terminateCancel
-        case .clippings where !model.writingClipping: return .terminateNow
-        case .templates where !model.editingTemplate: return .terminateNow
-        case .edit, .continueDraft:
-            guard let session = model.editorSession else { return .terminateCancel }
-            return session.requestTermination(sender)
-        case .taskLinks where !model.taskTransfer.editing: return .terminateNow
-        case .planner where !model.editingPlan: return .terminateNow
+        case .clippings where !model.writingClipping: break
+        case .templates where !model.editingTemplate: break
+        case .taskLinks where !model.taskTransfer.editing: break
+        case .planner where !model.editingPlan: break
         case .summary, .topic, .capture, .clippings, .templates, .taskLinks, .planner:
             let prompt = NSAlert()
             prompt.messageText = "文档仍在编辑中"
             prompt.informativeText = "退出会丢失尚未保存的内容。"
             prompt.addButton(withTitle: "继续编辑")
             prompt.addButton(withTitle: "放弃并退出")
-            return prompt.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
-        default: return .terminateNow
+            guard prompt.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        default: break
         }
+        return model.editorTermination(sender)
     }
 }
 
@@ -263,6 +271,54 @@ struct RootView: View {
     }
 
     var body: some View {
+        VStack(spacing: .zero) {
+            if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
+            ZStack {
+                if model.activeEditorID == nil { library }
+                EditorStack(model: model)
+                    .allowsHitTesting(model.activeEditorID != nil)
+                    .accessibilityHidden(model.activeEditorID == nil)
+            }
+        }
+        .background { if !model.editorTabs.isEmpty { EditorWindowBridge(model: model) } }
+        .background(plain ? Ink.sheet : Ink.chrome)
+        .ignoresSafeArea(.container, edges: .top)
+        .foregroundStyle(Ink.primary).paperTint()
+        .overlay(alignment: .bottom) {
+            if let status = model.status {
+                Text(status).font(.callout).padding(.horizontal, 14).padding(.vertical, 7)
+                    .mistCapsule().padding(.bottom)
+            }
+        }
+        .environment(\.mistMaterial, material)
+        .overlay { if targeted { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.accent, lineWidth: 2) } }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard model.panel == nil, model.activeEditor == nil, !urls.isEmpty, urls.allSatisfy({ $0.isFileURL }) else { return false }
+            model.receive(urls)
+            return true
+        } isTargeted: { targeted = $0 }
+        .sheet(item: $model.panel) { panel in
+            sheet(panel).paperPanel(model.appearance.style).environmentObject(model)
+                .preferredColorScheme(model.appearance.tone.scheme)
+        }
+        .confirmationDialog("从知识库移除文档？", isPresented: Binding(get: { model.removal != nil },
+                            set: { if !$0 { model.removal = nil } }), titleVisibility: .visible, presenting: model.removal) { item in
+            Button("移除文档", role: .destructive) {
+                Task { do { try await model.removeDocument(item) } catch { model.report(error) } }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("「\(item.doc.title)」及其独占的原件副本将移出当前库。本机会在回收站保留副本，导入前的原文件保持不变。")
+        }
+        .alert("纸屿", isPresented: Binding(get: { model.errorMessage != nil && model.panel == nil },
+                                          set: { if !$0 { model.errorMessage = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(model.errorMessage ?? "") }
+        .environment(\.paperStyle, model.appearance.style)
+        .environment(\.appleWritingEnabled, model.appleWritingEnabled)
+    }
+
+    private var library: some View {
         VStack(spacing: 0) {
             TopBar(model: model)
             if !model.focus && !plain {
@@ -293,48 +349,10 @@ struct RootView: View {
                 .background(model.focus ? Ink.paper : Ink.sheet)
             }
         }
-        .background(plain ? Ink.sheet : Ink.chrome)
-        .ignoresSafeArea(.container, edges: .top)
-        .foregroundStyle(Ink.primary).paperTint()
-        .overlay(alignment: .bottom) {
-            if let status = model.status {
-                Text(status).font(.callout).padding(.horizontal, 14).padding(.vertical, 7)
-                    .mistCapsule().padding(.bottom)
-            }
-        }
-        .environment(\.mistMaterial, material)
-        .overlay { if targeted { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.accent, lineWidth: 2) } }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard model.panel == nil, !urls.isEmpty, urls.allSatisfy({ $0.isFileURL }) else { return false }
-            model.receive(urls)
-            return true
-        } isTargeted: { targeted = $0 }
-        .sheet(item: $model.panel) { panel in
-            sheet(panel).paperPanel(model.appearance.style).environmentObject(model)
-                .preferredColorScheme(model.appearance.tone.scheme)
-        }
-        .confirmationDialog("从知识库移除文档？", isPresented: Binding(get: { model.removal != nil },
-                            set: { if !$0 { model.removal = nil } }), titleVisibility: .visible, presenting: model.removal) { item in
-            Button("移除文档", role: .destructive) {
-                Task { do { try await model.removeDocument(item) } catch { model.report(error) } }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { item in
-            Text("「\(item.doc.title)」及其独占的原件副本将移出当前库。本机会在回收站保留副本，导入前的原文件保持不变。")
-        }
-        .alert("纸屿", isPresented: Binding(get: { model.errorMessage != nil && model.panel == nil },
-                                          set: { if !$0 { model.errorMessage = nil } })) {
-            Button("知道了", role: .cancel) {}
-        } message: { Text(model.errorMessage ?? "") }
-        .environment(\.paperStyle, model.appearance.style)
-        .environment(\.appleWritingEnabled, model.appleWritingEnabled)
     }
 
     @ViewBuilder private func sheet(_ panel: Panel) -> some View {
         switch panel {
-        case let .edit(library, document, files): EditorSheet(library: library, document: document, files: files)
-        case let .continueDraft(library, original, record, copy):
-            EditorSheet(library: library, document: original, files: [], recovered: record, asCopy: copy)
         case .drafts(let preferred): DraftCenter(model: model, preferred: preferred)
         case .tags(let shelf): TagCenter(model: model, shelf: shelf)
         case .quickOpen: QuickOpenSheet(model: model)
@@ -448,7 +466,7 @@ private struct TopBar: View {
                 ReaderTools(model: model, entry: entry)
             }
         }
-        .padding(.leading, MistLayout.lightsClearance).padding(.trailing, MistLayout.toolbarInset)
+        .padding(.leading, model.editorTabs.isEmpty ? MistLayout.lightsClearance : MistLayout.toolbarInset).padding(.trailing, MistLayout.toolbarInset)
         .font(.system(size: MistLayout.toolbarFont)).foregroundStyle(Ink.primary)
         .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.controlHeight : Desktop.toolbarHeight))
         .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.barHeight : Desktop.toolbarHeight), alignment: .top)

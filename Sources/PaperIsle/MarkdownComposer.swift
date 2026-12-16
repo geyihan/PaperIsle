@@ -18,8 +18,6 @@ enum MarkdownLayout {
     static let undoName = "正文修改"
     static let formatName = "Markdown 格式"
     static let replaceName = "替换正文"
-    static let strikeSymbol = "strikethrough"
-    static let strikeLabel = "删除线"
     static let continuationName = "列表与引用换行"
     static let toggleName = "切换任务完成状态"
     static let writingName = "替换所选文字"
@@ -53,6 +51,9 @@ struct MarkdownControls<Details: View>: View {
         }
         .onChange(of: active) { _, visible in
             if !visible { findFocus = nil; confirm = false }
+        }
+        .onChange(of: session.finding) { _, finding in
+            if active && finding { findFocus = .query }
         }
         .onChange(of: appleWritingEnabled) { _, enabled in
             if !enabled { session.cancelWriting() }
@@ -94,10 +95,10 @@ struct MarkdownControls<Details: View>: View {
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("设置当前行或所选行的标题层级，再选同一项可取消")
             Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
-            IconButton("bold", "加粗 ⌘B") { session.format(.bold) }.keyboardShortcut(Layout.bold)
-            IconButton("italic", "斜体 ⌘I") { session.format(.italic) }.keyboardShortcut(Layout.italic)
-            IconButton(Layout.strikeSymbol, Layout.strikeLabel) { session.format(.strike) }
-            IconButton("chevron.left.forwardslash.chevron.right", "行内代码") { session.format(.code) }
+            inline(.bold).keyboardShortcut(Layout.bold)
+            inline(.italic).keyboardShortcut(Layout.italic)
+            inline(.strike)
+            inline(.code)
             Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
             IconButton("text.quote", "引用") { session.format(.quote) }
             IconButton("list.bullet", "无序列表") { session.format(.list) }
@@ -119,6 +120,10 @@ struct MarkdownControls<Details: View>: View {
                 openSearch()
             }.keyboardShortcut(Layout.find)
         }
+    }
+
+    private func inline(_ command: WritingInlineCommand) -> some View {
+        IconButton(command.symbol, command.label) { session.format(command.format) }
     }
 
     private func openSearch() {
@@ -166,6 +171,7 @@ struct MarkdownControls<Details: View>: View {
 
 @MainActor final class MarkdownTextView: NSTextView {
     let typography = MarkdownTypesetter()
+    let selectionTools = WritingSelectionTools()
     private let history = UndoManager()
     private lazy var canvas = DocumentCanvas(self)
     private lazy var originalCursor = insertionPointColor
@@ -174,6 +180,12 @@ struct MarkdownControls<Details: View>: View {
     override var acceptsFirstResponder: Bool { isEditable && super.acceptsFirstResponder }
     var didUnmark: (() -> Void)?
     var updatingMark = false
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        selectionTools.dismiss()
+        return true
+    }
 
     /// Keep the same editor, plain-text storage, typing metrics and undo stack.
     /// A pending change is retried when the input method commits its marked text.
@@ -226,6 +238,7 @@ struct MarkdownControls<Details: View>: View {
     }
 
     override func mouseDown(with event: NSEvent) {
+        selectionTools.dismiss()
         if isEditable, typography.live, event.clickCount == 1,
            let session = delegate as? MarkdownSession,
            let hit = MarkdownGrid.draw(typography.grids, in: self, dirty: visibleRect, theme: theme,
@@ -249,6 +262,7 @@ struct MarkdownControls<Details: View>: View {
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        selectionTools.dismiss()
         typography.suspend()
         updatingMark = true
         defer { updatingMark = false }
@@ -314,6 +328,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
+        coordinator.view?.selectionTools.dismiss()
         coordinator.view?.typography.stop()
         coordinator.view?.delegate = nil
         coordinator.view?.didUnmark = nil
@@ -332,8 +347,12 @@ struct MarkdownCanvas: NSViewRepresentable {
     private var updating = false
     private var lookup: MarkdownLookup?
     @Published private(set) var composing = false
-    @Published var writing: WritingTextSelection?
-    @Published var table: MarkdownTableRequest?
+    @Published var writing: WritingTextSelection? {
+        didSet { if writing != nil { view?.selectionTools.dismiss() } }
+    }
+    @Published var table: MarkdownTableRequest? {
+        didSet { if table != nil { view?.selectionTools.dismiss() } }
+    }
     @Published private(set) var finding = false
     @Published private(set) var issue: String?
     @Published private var index = 0
@@ -358,12 +377,16 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        guard !updating, let view else { return }
+        guard let view, notification.object as? MarkdownTextView === view else { return }
+        view.selectionTools.dismiss()
+        guard !updating else { return }
         view.typography.reveal(in: view)
+        if requestedLive { view.selectionTools.schedule(in: view, revision: writingRevision) }
     }
 
     func update(binding: Binding<String>, active: Bool, theme: DocumentTheme, live: Bool = false) {
         guard let view else { return }
+        if !active || !live || requestedTheme != theme { view.selectionTools.dismiss() }
         self.binding = binding
         if live != requestedLive {
             MarkdownLayout.log.debug("Instant Markdown layout enabled: \(live, privacy: .public)")
@@ -412,6 +435,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func textDidChange(_ notification: Notification) {
+        view?.selectionTools.dismiss()
         writingRevision = UUID()
         commit()
     }
@@ -516,7 +540,26 @@ struct MarkdownCanvas: NSViewRepresentable {
         let replacing = request.table
         if let change = try draft.edit(in: request.source, selection: replacing?.range ?? request.selection,
                                        replacing: replacing) {
-            try apply(change, label: replacing == nil ? TableEditorPolicy.insert : TableEditorPolicy.update, focus: false)
+            // The post-edit caret sits beyond the grid. Revealing it after
+            // editing a header would scroll a tall table out of view.
+            let scroll = replacing == nil ? nil : view.enclosingScrollView
+            let origin = scroll?.contentView.bounds.origin
+            try apply(change, label: replacing == nil ? TableEditorPolicy.insert : TableEditorPolicy.update,
+                      focus: false, revealSelection: replacing == nil)
+            if let scroll, let origin {
+                // After the text mutation TextKit still has the replacement's
+                // temporary height. Settle the grid before restoring the clip.
+                if let container = view.textContainer, view.typography.plan != nil {
+                    view.layoutManager?.ensureLayout(for: container)
+                }
+                let clip = scroll.contentView
+                let y = max(.zero, min(origin.y, view.bounds.height - clip.bounds.height))
+                let target = NSPoint(x: origin.x, y: y)
+                if clip.bounds.origin != target {
+                    clip.scroll(to: target)
+                    scroll.reflectScrolledClipView(clip)
+                }
+            }
             MarkdownLayout.log.info("Applied Markdown table rows: \(draft.rows.count, privacy: .public), columns: \(draft.alignments.count, privacy: .public)")
         }
         table = nil
@@ -584,6 +627,7 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func startSearch() {
         guard let view else { return }
+        view.selectionTools.dismiss()
         finding = true
         render()
         let selection = view.selectedRange()

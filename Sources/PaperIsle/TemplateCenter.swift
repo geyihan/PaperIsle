@@ -38,7 +38,7 @@ extension Workspace {
         if let folder, indexes[target.id]?.byID[folder] == nil { throw Problem("当前文件夹暂不可用。") }
         let original = Document(title: "", body: "", folderID: folder, tags: filters.tag.map { [$0] } ?? [])
         let doc = try template.applying(to: original)
-        panel = .edit(target.library, doc, [])
+        openEditor(target.library, doc, [])
     }
 }
 

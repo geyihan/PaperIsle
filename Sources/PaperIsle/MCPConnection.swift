@@ -178,7 +178,7 @@ struct MCPInventory {
 
 extension Workspace {
     func changePermission(_ action: MCPPermission) async throws {
-        guard !inProgress, editorSession == nil else { throw MCPPermission.busy }
+        guard !inProgress, activeEditor == nil else { throw MCPPermission.busy }
         try action.validate(shelves: shelves)
         inProgress = true
         defer { inProgress = false }

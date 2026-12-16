@@ -31,6 +31,21 @@ struct MarkdownTableDraft: Equatable, Sendable {
         }
     }
 
+    // Saving preserves the original spelling of Unicode text. Cancelling must
+    // also notice an edit between canonically equivalent character sequences.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.alignments == rhs.alignments && sameCells(lhs.rows, rhs.rows)
+    }
+
+    private static func sameCells(_ lhs: [[String]], _ rhs: [[String]]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (left, right) in zip(lhs, rhs) {
+            guard left.count == right.count,
+                  zip(left, right).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) else { return false }
+        }
+        return true
+    }
+
     private func checkShape() throws {
         guard !rows.isEmpty, rows.count <= Limits.maxRows, !alignments.isEmpty, alignments.count <= Limits.maxColumns,
               rows.allSatisfy({ $0.count == alignments.count }) else { throw Format.dimensions }
@@ -191,10 +206,7 @@ struct MarkdownTableDraft: Equatable, Sendable {
         let range = NSRange(location: selection.location + prefix.utf16.count, length: encoded.utf16.count)
         guard tables.count == originals.count + (table == nil ? 1 : 0),
               let saved = tables.first(where: { $0.range == range }),
-              saved.alignments == alignments, saved.rows.count == cells.count,
-              zip(saved.rows, cells).allSatisfy({ pair in
-                  zip(pair.0, pair.1).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
-              }) else { throw Format.placement }
+              saved.alignments == alignments, Self.sameCells(saved.rows, cells) else { throw Format.placement }
         return change
     }
 }

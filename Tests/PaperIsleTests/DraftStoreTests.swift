@@ -146,6 +146,62 @@ struct DraftStoreTests {
         #expect(try DraftStore.load(home: f.home).items == fresh.items)
     }
 
+    @Test("共享读锁持续占用时保留两篇草稿，解除后只清理已保存的一篇")
+    func blockedCleanup() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let a = try f.draft(), b = try f.draft()
+        let archive = try DraftStore.load(home: f.home).saving(a).saving(b)
+        let before = try Data(contentsOf: f.file)
+        let reader = open(f.home.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try #require(reader >= .zero)
+        defer { close(reader) }
+        try #require(flock(reader, LOCK_SH | LOCK_NB) == .zero)
+        #expect(throws: Problem.self) { try archive.removing(a.id) }
+        #expect(try Data(contentsOf: f.file) == before)
+        try #require(flock(reader, LOCK_UN) == .zero)
+        #expect(try archive.removing(a.id).items == [b])
+        #expect(try DraftStore.load(home: f.home).items == [b])
+    }
+
+    @Test("保存成功后残留草稿可以原子替换，过期凭据和普通覆盖均被拒绝")
+    func retainedDraftAfterCommit() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let a = try f.draft(), b = try f.draft()
+        let archive = try DraftStore.load(home: f.home).saving(a).saving(b)
+        var saved = f.document
+        saved.body = a.body
+        let newer = try f.draft(id: a.id, original: saved, time: a.updated.addingTimeInterval(1), body: "继续写")
+        #expect(throws: Problem.self) { try archive.saving(newer) }
+        #expect(throws: Problem.self) { try archive.saving(newer, replacingCommitted: b) }
+        let fresh = try archive.saving(newer, replacingCommitted: a)
+        #expect(fresh.items == [newer, b])
+        #expect(throws: Problem.self) { try fresh.saving(newer, replacingCommitted: a) }
+        #expect(throws: Problem.self) { try archive.saving(newer, replacingCommitted: a) }
+        #expect(try DraftStore.load(home: f.home).items == [newer, b])
+    }
+
+    @Test("首次保存确认后才允许从新笔记草稿过渡到同一文档的新基准")
+    func retainedNewNote() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let blank = Document(title: "", body: "")
+        let draft = try DraftRecord(id: UUID(), library: f.library(), original: blank, existing: false,
+                                    folderID: nil, title: f.document.title, body: f.document.body,
+                                    tags: "", attributes: [], fileNames: [], removedNames: [])
+        var saved = blank
+        saved.title = draft.title
+        saved.body = draft.body
+        let archive = try DraftStore.load(home: f.home).saving(draft)
+        let later = draft.updated.addingTimeInterval(1)
+        let other = try f.draft(id: draft.id, time: later)
+        let next = try f.draft(id: draft.id, original: saved, time: later)
+        #expect(throws: Problem.self) { try archive.saving(next) }
+        #expect(throws: Problem.self) { try archive.saving(other, replacingCommitted: draft) }
+        #expect(try archive.saving(next, replacingCommitted: draft).items == [next])
+    }
+
     @Test func invalidInputAndCorruptFilesFailClosed() throws {
         let f = try Fixture()
         defer { f.remove() }

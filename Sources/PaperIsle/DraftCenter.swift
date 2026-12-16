@@ -181,7 +181,7 @@ struct DraftCenter: View {
             Spacer()
             if let preferred, let shelf = model.writable.first(where: { $0.id == preferred.library }),
                let document = shelf.library.documents.first(where: { $0.id == preferred.document }) {
-                Button("编辑已保存版本") { model.panel = .edit(shelf.library, document, []) }
+                Button("编辑已保存版本") { model.openEditor(shelf.library, document, []) }
                     .help("保留现有草稿，从知识库中的版本重新编辑")
             }
             Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -214,6 +214,7 @@ struct DraftCenter: View {
         Task {
             defer { working = false }
             do {
+                guard !model.editorTabs.contains(where: { $0.id == item.id }) else { throw TabPolicy.inUse }
                 try await model.replaceDraft(item, with: nil)
                 issue = ""
                 filtered = nil

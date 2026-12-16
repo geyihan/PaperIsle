@@ -20,7 +20,7 @@ enum LiveWritingMetrics {
     private var source: String?
     private var theme: DocumentTheme?
     private(set) var live = false
-    private var plan: LiveMarkdown?
+    private(set) var plan: LiveMarkdown?
     private(set) var grids = [MarkdownGrid]()
     private var hidden = IndexSet()
     private var blocks = [LiveMarkdown.Line]()

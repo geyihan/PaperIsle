@@ -115,6 +115,57 @@ struct MarkdownGridTests {
         #expect(editor.body.utf8.elementsEqual(S.note.utf8))
     }
 
+    @Test("长表修改表头时保持视口，光标落在表格外以保留网格")
+    func headerViewport() throws {
+        let sample = try #require(MarkdownTable.parse(S.table).first)
+        let extra = String(repeating: "\r\n| 资料 | 0 |", count: MarkdownTablePolicy.maxRows - sample.rows.count)
+        let editor = Editor(S.before + S.table + extra + S.after)
+        let view = editor.view
+        let scroll = NSScrollView(frame: S.canvas)
+        view.isVerticallyResizable = true
+        view.textContainer?.widthTracksTextView = true
+        view.maxSize = NSSize(width: S.canvas.width, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = view
+        let manager = try #require(view.layoutManager)
+        let container = try #require(view.textContainer)
+        let grid = try #require(view.typography.grids.first)
+        manager.ensureLayout(for: container)
+        let glyph = manager.glyphIndexForCharacter(at: grid.range.location)
+        let header = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let clip = scroll.contentView
+        clip.scroll(to: NSPoint(x: .zero, y: floor(header.minY + view.textContainerOrigin.y)))
+        scroll.reflectScrolledClipView(clip)
+        let origin = clip.bounds.origin
+        try #require(origin.y > .zero)
+        let last = manager.glyphIndexForCharacter(at: NSMaxRange(grid.range) - 1)
+        let lastRow = manager.lineFragmentRect(forGlyphAt: last, effectiveRange: nil)
+        try #require(lastRow.minY > clip.bounds.maxY)
+        let request = try editor.open(.first)
+        var draft = MarkdownTableDraft(table: request.table)
+        draft.rows[0][0] = "资料名称"
+        try editor.session.applyTable(draft, to: request)
+        manager.ensureLayout(for: container)
+        #expect(clip.bounds.origin == origin)
+        let updated = try #require(view.typography.grids.first)
+        #expect(!updated.intersects(view.selectedRange()))
+        #expect(updated.table.rows[0][0] == draft.rows[0][0])
+    }
+
+    @Test("表格内行级操作不制造撤销记录，源码手动编辑和撤销不受影响")
+    func editableSource() throws {
+        let editor = Editor()
+        editor.update(live: false)
+        let range = (S.note as NSString).range(of: "12")
+        editor.view.setSelectedRange(range)
+        for format in [MarkdownFormat.task, .list, .quote, .title] { editor.session.format(format) }
+        #expect(editor.view.undoManager?.canUndo == false)
+        #expect(editor.view.selectedRange() == range)
+        editor.view.insertText(S.updated, replacementRange: range)
+        #expect(editor.body == S.note.replacingOccurrences(of: "12", with: S.updated))
+        editor.view.performHistory(redo: false)
+        #expect(editor.body.utf8.elementsEqual(S.note.utf8))
+    }
+
     @Test("过时稿件、切换到只读和选区移动时拒绝覆盖")
     func staleAndSelection() throws {
         let editor = Editor()

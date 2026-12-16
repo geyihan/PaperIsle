@@ -64,8 +64,18 @@
 | 0.46.0 | [工作负荷与延期风险](Planner.md#工作负荷与延期风险) | 以当前范围的未完成任务计算七日排期和截止分布，按任务去重显示风险，支持按日期、原因和关键词核对原任务。失效存档禁止沿用，不自动改期 | 167 组 1195 项通过。78 次隔离原生验收通过，含一次容量下界复测 |
 | 0.47.0 | [知识库即时编辑](MarkdownEditor.md) | 新建时从标题直接进入正文，输入 Markdown 就地排版，支持列表续写与勾选。切换视图保留选区、撤销与原文，输入法组合时暂停排版 | 170 组 1221 项通过。112 次隔离原生验收和 6 组满载正文通过 |
 | 0.48.0 | [知识库 Markdown 表格](MarkdownEditor.md#编辑表格) | 能创建、按格编辑和调整行列，确认前不改原文，单次撤销。复核即时、源码、预览、草稿和保存重开。异常表格保留字面内容 | 173 组 1250 项通过。128 项隔离原生验收通过，含 20 次保存重开 |
+| 0.49.0 | [主窗口多笔记编辑](MarkdownEditor.md#多篇笔记一起写) | 知识库与多篇笔记并存。新建不弹窗，切换保持撤销与位置，保存后继续编辑。离开时逐篇保护草稿 | 176 组 1275 项通过。三轮原生离屏验收按场景去重后共 173 项通过，最终构建复核其中 49 项 |
 
 已完成本机计划中心与首个内置任务适配器，新增跨设备共享仍暂缓。已有发布、订阅和挂载保持兼容。`Deferred/` 只保留早期草稿，正式服务在 `Sources/IsleMCP/`。各版本保留独立应用与镜像。
+
+## 0.49.0 主窗口多笔记编辑
+
+- [标签状态](../Sources/PaperIsle/EditorTabs.swift)用知识库标识和文档标识查重，用会话标识切换。未选中编辑标签时显示知识库。新建、模板、恢复和快速打开共用同一入口。写作中快速打开可写文档会进入编辑，遇到只读文档则返回阅读页。
+- [编辑区](../Sources/PaperIsle/EditorTabBar.swift)保留每个标签对应的原生文本视图，只让当前页接收输入。这样切换时可以直接恢复选区、滚动位置和撤销记录，代价是每个打开的标签都要占用内存。关闭标签后释放视图。重启后通过本机草稿恢复文字，标签顺序和撤销记录不写入磁盘。
+- [窗口快捷键](../Sources/PaperIsle/EditorWindowBridge.swift)按当前窗口、活动标签和完整修饰键组合区分查找与专注。输入法组词、表格编辑或写作工具尚未完成时拦截切换。[标题大纲](../Sources/PaperIsle/WritingOutline.swift)和[选区工具](../Sources/PaperIsle/WritingSelectionTools.swift)依据当前正文定位，更新后重新核对文字及 UTF-16 范围。
+- [编辑会话](../Sources/PaperIsle/EditorSession.swift)保存前等待在途暂存完成。[工作区](../Sources/PaperIsle/Workspace.swift)核对可写库、目录和文档版本，写入正式文档后先清理对应草稿，再通知界面刷新授权提示与索引。首次保存后会话沿用原标识，以实际保存的文档为基准，清空已处理的附件操作。
+- 多篇笔记同时暂存时，按请求顺序读取当前记录、核对旧值和发布结果。只有[草稿文件](../Sources/PaperIsle/DraftStore.swift)获取目录锁遇到短暂占用时才按[配置](../Sources/PaperIsle/DraftPolicy.swift)等待重试，等待间隔合计 62 毫秒。持续占用时保留旧稿并提示。正式保存成功后继续输入，可以用新基准一次替换精确匹配的残留稿。其他进程已改写存档时拒绝覆盖。整窗关闭前逐篇暂存，任一失败时保留所有标签。
+- 本版新增 25 项自动化测试，覆盖[标签与重复保存](../Tests/PaperIsleTests/EditorTabsTests.swift)、[草稿锁与写入冲突](../Tests/PaperIsleTests/DraftStoreTests.swift)、[标题定位](../Tests/PaperIsleTests/WritingOutlineTests.swift)、[划词操作](../Tests/PaperIsleTests/WritingSelectionToolsTests.swift)和[长表排版](../Tests/PaperIsleTests/MarkdownGridTests.swift)。原生离屏验收使用独立的模拟知识库，核对快速切换后的正文、最新草稿与磁盘内容。用短时锁、持续锁及外部改写分别验证重试、恢复和冲突保护。输入法用组合文字模拟。
 
 ## 0.48.0 知识库 Markdown 表格
 

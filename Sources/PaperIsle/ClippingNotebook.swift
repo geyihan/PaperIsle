@@ -302,7 +302,7 @@ struct ClippingNotebook: View {
                         throw Problem("个人知识库暂不可用。")
                     }
                     let draft = try ClippingOutput.draft(contents, items: requested)
-                    workspace.panel = .edit(library, draft, [])
+                    workspace.openEditor(library, draft, [])
                 }
             } catch { problem = error.localizedDescription }
         }

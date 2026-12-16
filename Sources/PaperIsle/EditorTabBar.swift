@@ -1,0 +1,146 @@
+import SwiftUI
+import IsleCore
+
+private enum TabLayout {
+    static let height: CGFloat = 48, bodyHeight: CGFloat = 32, tabWidth: CGFloat = 174
+    static let gap: CGFloat = 6, icon: CGFloat = 12, inset: CGFloat = 10, radius: CGFloat = 8
+    static let dot: CGFloat = 7, close: CGFloat = 21, rule: CGFloat = 1
+    static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的笔记"
+    static let closeHelp = "关闭标签 ⌘W", edited = "尚未正式保存", error = "保存有误"
+    static let search = "快速打开笔记 ⇧⌘P"
+    static let libraryIcon = "books.vertical", fileIcon = "doc.text", dirtyIcon = "circle.fill"
+    static let closeIcon = "xmark", addIcon = "plus", listIcon = "chevron.down"
+    static let check = "checkmark", failure = "exclamationmark.circle"
+}
+
+struct EditorTabBar: View {
+    @ObservedObject var model: Workspace
+    private typealias Style = TabLayout
+
+    var body: some View {
+        HStack(spacing: Style.gap) {
+            Button { model.activateEditor(nil) } label: {
+                Label(Style.library, systemImage: Style.libraryIcon)
+                    .font(.body.weight(.medium)).fixedSize().padding(.horizontal, Style.inset)
+                    .frame(height: Style.bodyHeight)
+                    .background(model.activeEditorID == nil ? Ink.selected : .clear,
+                                in: RoundedRectangle(cornerRadius: Style.radius))
+            }.buttonStyle(.plain).foregroundStyle(model.activeEditorID == nil ? Ink.accent : Ink.primary)
+            Divider().frame(height: Style.close)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Style.gap) {
+                        ForEach(model.editorTabs) { tab in
+                            EditorTab(session: tab, selected: tab.id == model.activeEditorID, model: model)
+                                .id(tab.id)
+                        }
+                    }.padding(.horizontal, Style.rule)
+                }
+                .onChange(of: model.activeEditorID, initial: true) { _, current in
+                    if let current { proxy.scrollTo(current) }
+                }
+            }
+            IconButton(Workbench.quickSymbol, Style.search) { model.panel = .quickOpen }
+            IconButton(Style.addIcon, Style.add) { model.newDocument() }
+            Menu {
+                ForEach(model.editorTabs) { tab in
+                    EditorMenuRow(session: tab, model: model)
+                }
+            } label: { Image(systemName: Style.listIcon) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(Style.list).accessibilityLabel(Style.list)
+        }
+        .padding(.leading, MistLayout.lightsClearance).padding(.trailing, MistLayout.toolbarInset)
+        .frame(height: Style.height)
+        .background(Ink.chrome)
+        .overlay(alignment: .bottom) { Rectangle().fill(Ink.edge).frame(height: Style.rule) }
+        .disabled(model.inProgress || model.leavingEditors)
+    }
+}
+
+private struct EditorMenuRow: View {
+    @ObservedObject var session: EditorSession
+    let model: Workspace
+    var body: some View {
+        Button { model.activateEditor(session.id) } label: {
+            Label(session.tabName, systemImage: session.id == model.activeEditorID ? TabLayout.check : TabLayout.fileIcon)
+        }
+    }
+}
+
+private struct EditorTab: View {
+    @ObservedObject var session: EditorSession
+    let selected: Bool
+    let model: Workspace
+    @UIState private var hovering = false
+    private typealias Style = TabLayout
+    private var failed: Bool { !session.draftIssue.isEmpty || !session.error.isEmpty }
+    private var subtitle: String {
+        let name = model.writable.first { $0.id == session.input.libraryID }?.displayName ?? ""
+        let path = model.writable.first { $0.id == session.input.libraryID }?.library.folderPath(session.input.folderID) ?? ""
+        return [name, path, session.tabName, failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: Style.gap) {
+            Button { model.activateEditor(session.id) } label: {
+                HStack(spacing: Style.gap) {
+                    Image(systemName: failed ? Style.failure : (session.needsDecision ? Style.dirtyIcon : Style.fileIcon))
+                        .font(.system(size: session.needsDecision && !failed ? Style.dot : Style.icon))
+                        .frame(width: Style.icon)
+                        .foregroundStyle(failed ? Color.red : (selected || session.needsDecision ? Ink.accent : Ink.secondary))
+                    Text(session.tabName).lineLimit(1).truncationMode(.middle)
+                        .font(.body.weight(selected ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: Style.bodyHeight).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(subtitle)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            Button { model.closeEditor(session) } label: {
+                Image(systemName: Style.closeIcon).font(.caption)
+                    .frame(width: Style.close, height: Style.close).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundStyle(Ink.secondary)
+                .help(Style.closeHelp).accessibilityLabel("关闭「\(session.tabName)」")
+        }
+        .padding(.leading, Style.inset).padding(.trailing, Style.gap)
+        .frame(width: Style.tabWidth, height: Style.bodyHeight)
+        .background(selected ? Ink.sheet : (hovering ? Ink.wash : .clear),
+                    in: RoundedRectangle(cornerRadius: Style.radius))
+        .overlay {
+            RoundedRectangle(cornerRadius: Style.radius)
+                .strokeBorder(selected ? Ink.edge : .clear, lineWidth: Style.rule)
+                .allowsHitTesting(false)
+        }
+        .onHover { hovering = $0 }
+    }
+}
+
+struct EditorStack: View {
+    @ObservedObject var model: Workspace
+
+    var body: some View {
+        ZStack {
+            ForEach(model.editorTabs) { session in
+                let active = model.activeEditorID == session.id
+                EditorPane(session: session, active: active)
+                    .opacity(active ? 1 : 0).allowsHitTesting(active).accessibilityHidden(!active)
+            }
+        }
+        .environmentObject(model)
+        .confirmationDialog("关闭「\(model.closingEditor?.tabName ?? TabPolicy.untitled)」？",
+            isPresented: Binding(get: { model.closingEditor != nil }, set: { if !$0 { model.closingEditor = nil } }),
+            titleVisibility: .visible, presenting: model.closingEditor) { session in
+            if session.ready {
+                Button(TabPolicy.saveClose) { Task { await session.finish(.save, dismiss: true) } }
+            }
+            if session.canKeep {
+                Button(TabPolicy.draftClose) { Task { await session.finish(.keep) } }
+            }
+            Button(TabPolicy.discard, role: .destructive) { Task { await session.finish(.discard) } }
+            Button(TabPolicy.resume, role: .cancel) {}
+        } message: { _ in
+            Text("仅关闭这篇笔记。\(WritingPolicy.newAttachment)")
+        }
+    }
+}

@@ -49,8 +49,13 @@ struct DraftStore: Sendable {
         }
     }
 
-    func saving(_ record: DraftRecord) throws -> Self {
-        if let prior = items.first(where: { $0.id == record.id }), !record.canReplace(prior) {
+    func saving(_ record: DraftRecord, replacingCommitted committed: DraftRecord? = nil) throws -> Self {
+        let prior = items.first(where: { $0.id == record.id })
+        if let committed {
+            // A completed document save changed the base. Replace its exact
+            // leftover snapshot in one publication, without a delete/write gap.
+            guard prior == committed, record.canFollowSave(of: committed) else { throw DraftPolicy.stale }
+        } else if let prior, !record.canReplace(prior) {
             DraftPolicy.log.error("Rejected stale draft replacement")
             throw DraftPolicy.stale
         }
@@ -68,7 +73,7 @@ struct DraftStore: Sendable {
         do {
             let bytes = try JSONEncoder().encode(Archive(items))
             guard bytes.count <= DraftPolicy.maxBytes else { throw DraftPolicy.full }
-            try File(home: home).publish(bytes, replacing: baseline)
+            try File(home: home).publish(bytes, replacing: baseline, retryDelays: DraftPolicy.lockRetryMicroseconds)
             DraftPolicy.log.info("Draft commit finished \(trace, privacy: .public), count \(items.count, privacy: .public)")
             return Self(home: home, baseline: bytes, items: items)
         } catch {

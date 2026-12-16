@@ -92,7 +92,7 @@ enum MarkdownFormat: String, CaseIterable {
         switch self {
         case .bold, .italic, .strike, .code: result = try inline(text, selection)
         case .task: result = try taskEdit(text, selection)
-        case .title, .section, .subsection, .quote, .list: result = block(text, selection)
+        case .title, .section, .subsection, .quote, .list: result = try block(text, selection)
         }
         _ = try result.applying(to: text)
         return result
@@ -136,7 +136,14 @@ enum MarkdownFormat: String, CaseIterable {
         return String(signs) + " "
     }
 
-    private func block(_ text: String, _ selected: NSRange) -> MarkdownEdit {
+    // A selection can start halfway through a table. Use the complete document
+    // once per command, including the delimiter line, and leave typing alone.
+    static func tableLineStarts(in text: String) throws -> Set<Int> {
+        Set(try MarkdownTable.parse(text).flatMap { $0.lineRanges.map(\.location) })
+    }
+
+    private func block(_ text: String, _ selected: NSRange) throws -> MarkdownEdit {
+        let tableLines = try Self.tableLineStarts(in: text)
         let body = text as NSString
         let coverage = body.lineRange(for: selected)
         var start = coverage.location
@@ -147,7 +154,7 @@ enum MarkdownFormat: String, CaseIterable {
             let row = body.substring(with: NSRange(location: start, length: content - start))
             let ending = body.substring(with: NSRange(location: content, length: end - content))
             rows.append(Line(text: row, ending: ending, start: start, prefix: Self.prefix(row),
-                             ignored: selected.length > 0 && row.clean.isEmpty))
+                             ignored: tableLines.contains(start) || (selected.length > 0 && row.clean.isEmpty)))
             start = end
         } while start < NSMaxRange(coverage)
 
