@@ -135,6 +135,8 @@ struct OmniProjectIndex: Sendable {
         self.sources = sources
         var offsets = [String: Int](), ids = Set<UUID>()
         var local = [String: [Int]]()
+        var descendants = [UUID: [Int]]()
+        if sources == .all { try LocalTaskTree.check(items) }
         for (index, item) in items.enumerated() where sources.includes(item.origin) {
             try Task.checkCancellation()
             if item.origin == .omniFocus && item.missing { continue }
@@ -145,7 +147,8 @@ struct OmniProjectIndex: Sendable {
             } else if let project = item.project {
                 // Only keys encountered when walking the current directory
                 // can contribute. Never use a saved title, path or inbox.
-                local[project.id, default: []].append(index)
+                if let parent = item.localParentID { descendants[parent, default: []].append(index) }
+                else { local[project.id, default: []].append(index) }
             }
         }
         let schedules = try OmniPlanSchedules(validated: catalog, items: items)
@@ -200,9 +203,26 @@ struct OmniProjectIndex: Sendable {
             }
         }
 
-        // Preserve the remote task hierarchy and the directory's default
-        // counts. Local tasks are flat siblings after the last remote subtree.
+        // Each project contains its external forest first, then the local
+        // forest. Keep cancellation and rollups consistent across both.
         var localCount = Int.zero, visibleLocal = Int.zero
+        func appendLocal(_ indices: [Int], path: String, depth: Int = .zero, visibleDepth: Int = .zero) throws {
+            for index in indices {
+                try Task.checkCancellation()
+                let item = items[index], position = tasks.count
+                let schedule = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
+                let visible = item.status.countsAsWork
+                tasks.append(Row(item: item, schedule: schedule, currentProject: path, depth: visibleDepth,
+                                 hasChildren: false, editable: false, canAddChild: false))
+                localCount += 1
+                if visible { visibleLocal += 1 }
+                let before = visibleLocal
+                if let next = descendants[item.id] {
+                    try appendLocal(next, path: path, depth: depth + 1, visibleDepth: visible ? visibleDepth + 1 : visibleDepth)
+                }
+                tasks[position].hasChildren = visibleLocal > before
+            }
+        }
         func visit(_ parent: String?, path: [String]) throws {
             for folder in folders[parent] ?? [] {
                 try Task.checkCancellation()
@@ -225,19 +245,11 @@ struct OmniProjectIndex: Sendable {
                 var node = Node(id: key, name: project.name, ancestors: path,
                                 hasChildren: false, count: visibleCount - initial)
                 if let indices = local[project.id] {
-                    let display = node.path
-                    for index in indices {
-                        try Task.checkCancellation()
-                        let item = items[index]
-                        let schedule = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
-                        tasks.append(Row(item: item, schedule: schedule, currentProject: display, depth: .zero,
-                                         hasChildren: false, editable: false, canAddChild: false))
-                        localCount += 1
-                        if item.status.countsAsWork { node.localCount += 1 }
-                    }
+                    let localStart = visibleLocal
+                    try appendLocal(indices, path: node.path)
+                    node.localCount = visibleLocal - localStart
                 }
                 nodes.append(node)
-                visibleLocal += node.localCount
                 node.count += node.localCount
                 // Disjoint spans keep this linear in the snapshot size, even
                 // when a folder contains thousands of empty projects.

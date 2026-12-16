@@ -197,6 +197,20 @@ final class LibraryFiles {
         Mode.systemAliases.contains(where: { url.path.hasPrefix($0) }) ? Mode.privateRoot + url.path : url.path
     }
 
+    /// Inspect a selected folder before deciding whether it is a library or
+    /// an import source. Never follow a link to make the decision.
+    static func inspectRoot<T>(_ url: URL, _ inspect: (Int32) throws -> T) throws -> T {
+        try checkURL(url)
+        let path = directPath(url)
+        let decoded = url.path(percentEncoded: false)
+        guard url.baseURL == nil, path.utf8.count < Int(PATH_MAX),
+              decoded == url.path || decoded == url.path + "/" else { throw Mode.directoryUnreadable }
+        let fd = open(path, Mode.directDirectory)
+        guard fd >= 0 else { throw Mode.directoryUnreadable }
+        defer { close(fd) }
+        return try inspect(fd)
+    }
+
     static func readImport(_ url: URL) throws -> Data {
         try checkURL(url)
         return try data(fd: open(directPath(url), Mode.read | O_NOFOLLOW_ANY), limit: Policy.maxBytes, internalFile: false)
@@ -271,6 +285,7 @@ final class LibraryFiles {
         let staging = "." + UUID().uuidString
         try add(data, to: staging)
         if let prior {
+            try LibraryOpening.requireCurrentManifest(root: URL(fileURLWithPath: rootPath, isDirectory: true), fd: rootFD)
             guard try read(Policy.manifest, limit: Policy.maxManifest) == prior else {
                 throw Problem("清单已被修改，请重新加载知识库。")
             }

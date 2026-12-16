@@ -94,7 +94,7 @@ package enum LibraryStore {
     }
 
     package static func importFiles(_ files: [ImportFile], into library: Library, folderID: UUID? = nil,
-                                    tags: [String] = []) throws -> Library {
+                                    tags: [String] = [], collectPictures: Bool = false) throws -> Library {
         try logged(.importFiles) {
             guard !files.isEmpty, files.count <= Policy.maxBatchFiles else { throw Organization.importLimit }
             for file in files {
@@ -103,31 +103,56 @@ package enum LibraryStore {
             let labels = try Organization.tags(tags)
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
-            let (targets, folders) = try Organization.importDestinations(files.map(\.folders), below: folderID,
+            let batch = try MarkdownImageBatch(files: files, enabled: collectPictures, read: readInput)
+            let primary = files.filter { !batch.consumed.contains($0.url) }
+            let (targets, folders) = try Organization.importDestinations(primary.map(\.folders), below: folderID,
                                                                          in: snapshot.manifest.hierarchy)
             var seen = [UUID?: Set<String>]()
             for doc in snapshot.documents { seen[doc.folderID, default: []].formUnion(doc.sources.map(\.digest)) }
             var added = Set<String>()
             var newPages = [Format.Page]()
             var newDocs = [Document]()
-            var batchBytes = 0
-            for (file, target) in zip(files, targets) {
+            var batchBytes = batch.bytes
+            for (file, target) in zip(primary, targets) {
                 try Task.checkCancellation()
                 let url = file.url
-                let data = try readInput(url)
-                batchBytes += data.count
+                let data = try batch.inputs[url] ?? readInput(url)
+                if batch.inputs[url] == nil { batchBytes += data.count }
                 guard batchBytes <= Policy.maxBatchBytes else { throw batchTooLarge }
                 let digest = Format.sha(data)
                 if let expected = file.expectedDigest, expected != digest {
                     throw Problem("预览后资料已发生变化，未提交本批内容。请重新检查。")
                 }
-                guard seen[target, default: []].insert(digest).inserted else { continue }
+                guard seen[target, default: []].insert(digest).inserted else {
+                    if batch.articles[url] != nil {
+                        try batch.checkDuplicate(url, against: snapshot.documents + newDocs, target: target, digest: digest)
+                    }
+                    continue
+                }
                 guard snapshot.documents.count + newDocs.count < Policy.maxTopics else { throw tooManyTopics }
-                let source = try snapshot.importSource(name: url.lastPathComponent, data: data, digest: digest, added: &added)
                 let stem = url.deletingPathExtension().lastPathComponent.clean
                 let title = String((stem.isEmpty ? url.lastPathComponent : stem).prefix(Policy.maxName)).clean
                 try Format.validateName(title)
-                let doc = Document(title: title, body: "", sources: [source], folderID: target, tags: labels)
+                let article = batch.articles[url]
+                var originals = [Source]()
+                if let article, article.pictures.count == Policy.maxFiles {
+                    // At the source limit use every slot for the actual pictures.
+                    // The validated Markdown is already stored as editable body.
+                    let imageSet = Set(article.pictures.compactMap { batch.inputs[$0].map(Format.sha) })
+                    let duplicate: (Document) -> Bool = {
+                        $0.folderID == target && $0.title == title && $0.body == article.text &&
+                        imageSet == Set($0.sources.map(\.digest))
+                    }
+                    if snapshot.documents.contains(where: duplicate) || newDocs.contains(where: duplicate) { continue }
+                } else {
+                    originals.append(try snapshot.importSource(name: url.lastPathComponent, data: data, digest: digest, added: &added))
+                }
+                for picture in article?.pictures ?? [] {
+                    guard let bytes = batch.inputs[picture] else { throw NoteImage.invalid }
+                    originals.append(try snapshot.importSource(name: picture.lastPathComponent, data: bytes,
+                                                                digest: Format.sha(bytes), added: &added))
+                }
+                let doc = Document(title: title, body: article?.text ?? "", sources: originals, folderID: target, tags: labels)
                 let markdown = try Format.Page.markdown(doc)
                 let page = Format.Page(doc, markdown: markdown)
                 try snapshot.put(.init(staging: markdown), at: page.path)
@@ -151,20 +176,21 @@ package enum LibraryStore {
             try folder.verify(snapshot.contents)
             try Task.checkCancellation()
             try folder.publish(manifest, replacing: snapshot.originalManifest)
-            Policy.logger.info("Imported \(newDocs.count) topics, skipped \(files.count - newDocs.count) duplicates")
+            Policy.logger.info("Imported \(newDocs.count) topics, \(batch.consumed.count) pictures, skipped \(primary.count - newDocs.count) duplicates")
             return snapshot.library(at: library.root)
         }
     }
 
     package static func save(_ document: Document, in library: Library, importing files: [URL] = [],
-                             removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic) throws -> Library {
+                             removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic,
+                             images: [NoteImage] = []) throws -> Library {
         try logged(.save) {
             var updated = document
             updated.title = updated.title.clean
             try Format.validateName(updated.title)
             updated.tags = try Organization.tags(updated.tags)
             try Details.validateAttributes(updated.attributes)
-            guard files.count <= Policy.maxFiles, updated.sources.count <= Policy.maxFiles,
+            guard images.count <= Policy.maxFiles, files.count <= Policy.maxFiles, updated.sources.count <= Policy.maxFiles,
                   removedIDs.count <= Policy.maxFiles else { throw tooManyFiles }
             try Format.checkBody(updated.body, hasSources: !updated.sources.isEmpty || !files.isEmpty)
             let folder = try LibraryFiles(library.root, writing: true)
@@ -172,6 +198,9 @@ package enum LibraryStore {
             try Organization.Tree(snapshot.manifest.hierarchy).require(updated.folderID)
             let existingIndex = snapshot.documents.firstIndex { $0.id == updated.id }
             let original = existingIndex.map { snapshot.documents[$0] }
+            if !images.isEmpty {
+                guard case .automatic = links, Set(images.map(\.digest)).count == images.count else { throw Format.invalid }
+            }
             switch links {
             case .automatic:
                 updated.references = try WikiLinks.bindings(for: updated, prior: original, in: snapshot.documents)
@@ -199,11 +228,14 @@ package enum LibraryStore {
                 throw Format.changed
             }
             if !removedIDs.isEmpty {
+                for source in updated.sources where removedIDs.contains(source.id) {
+                    if let path = NoteImage.path(for: source), NoteImage.used(path, in: updated.body) { throw NoteImage.inUse }
+                }
                 snapshot.detachSources(from: updated, removing: removedIDs)
                 updated.sources.removeAll { removedIDs.contains($0.id) }
             }
             // Moving or tagging from the editor must not invalidate unchanged reading anchors either.
-            if let i = existingIndex, let original, files.isEmpty, removedIDs.isEmpty, original.title == updated.title,
+            if let i = existingIndex, let original, files.isEmpty, images.isEmpty, removedIDs.isEmpty, original.title == updated.title,
                original.body.utf8.elementsEqual(updated.body.utf8) {
                 snapshot.manifest.documents[i].folderID = updated.folderID
                 snapshot.manifest.documents[i].tags = updated.tags.isEmpty ? nil : updated.tags
@@ -218,6 +250,19 @@ package enum LibraryStore {
             var added = Set<String>()
             var digests = Set(updated.sources.map(\.digest))
             var batchBytes = 0
+            for image in images {
+                try image.validate()
+                guard NoteImage.used(image.path, in: updated.body) else { throw NoteImage.invalid }
+                batchBytes += image.bytes.count
+                guard batchBytes <= Policy.maxBatchBytes else { throw batchTooLarge }
+                if !digests.insert(image.digest).inserted {
+                    guard updated.sources.contains(where: { NoteImage.path(for: $0) == image.path }) else { throw NoteImage.invalid }
+                    continue
+                }
+                guard digests.count <= Policy.maxFiles else { throw tooManyFiles }
+                let source = try snapshot.importSource(name: image.name, data: image.bytes, digest: image.digest, added: &added)
+                updated.sources.append(source)
+            }
             for file in files {
                 let name = file.lastPathComponent
                 let data = try readInput(file)
@@ -229,6 +274,7 @@ package enum LibraryStore {
                 let source = try snapshot.importSource(name: name, data: data, digest: digest, added: &added)
                 updated.sources.append(source)
             }
+            try NoteImage.requireSources(in: updated)
             try Format.checkBody(updated.body, hasSources: !updated.sources.isEmpty)
             updated.modified = Date()
             try snapshot.commit(updated, replacing: previous, adding: added, to: folder)
@@ -472,23 +518,30 @@ package enum LibraryStore {
     }
 
     package static func sourceURL(_ source: Source, in library: Library) throws -> URL {
+        _ = try verifiedBytes(source, in: library, document: nil)
+        return library.root.appending(path: Format.Original(source).path)
+    }
+
+    static func verifiedBytes(_ source: Source, in library: Library, document: UUID?) throws -> Data {
         try logged(.sourceURL) {
             guard library.documents.contains(where: { $0.sources.contains(source) }) else { throw Format.invalid }
             let folder = try LibraryFiles(library.root)
             let (_, manifest) = try Snapshot.openManifest(folder, expecting: library)
-            guard manifest.documents.contains(where: { page in page.sources.contains {
+            guard manifest.documents.contains(where: { page in
+                guard document == nil || page.id == document else { return false }
+                return page.sources.contains {
                 $0.id == source.id && $0.name == source.name && $0.digest == source.digest
             } }) else { throw Format.invalid }
             let path = Format.Original(source).path
             let data = try folder.read(path, limit: Policy.maxBytes)
             guard Format.sha(data) == source.digest else { throw Format.changed }
-            return library.root.appending(path: path)
+            return data
         }
     }
 
     private static let tooManyFiles = Problem("每篇专题最多关联 \(Policy.maxFiles) 份资料。")
     private static let tooManyTopics = Problem("知识库最多存放 \(Policy.maxTopics) 个专题。")
-    private static let batchTooLarge = Problem("单次导入文件合计超过 \(Policy.maxBatchBytes / Policy.mebibyte) MiB，请分批导入。")
+    static let batchTooLarge = Problem("单次导入文件合计超过 \(Policy.maxBatchBytes / Policy.mebibyte) MiB，请分批导入。")
 
     private enum Operation: String {
         case create, load, save, remove, restore, export, sourceURL, organize, importFiles
@@ -1017,5 +1070,21 @@ extension LibraryStore {
         let library = Library(id: id, name: result.name, revision: revision, root: destination,
                               documents: documents, folders: result.hierarchy)
         return try Projection(library: library, manifest: result.encoded(), contents: contents)
+    }
+}
+
+extension LibraryStore {
+    /// Reuse the full reader, including source digests and all schema checks,
+    /// with an already locked directory. No descriptor survives the preview.
+    static func inspectOpening(_ folder: LibraryFiles, at root: URL,
+                               check: @escaping (LibraryFormat.Manifest, Data) throws -> Void) throws -> Library {
+        try logged(.load) {
+            let snapshot = try Snapshot(folder, check: check)
+            try folder.verifyDirectories()
+            guard try folder.read(Policy.manifest, limit: Policy.maxManifest) == snapshot.originalManifest else {
+                throw LibraryFormat.changed
+            }
+            return snapshot.library(at: root)
+        }
     }
 }

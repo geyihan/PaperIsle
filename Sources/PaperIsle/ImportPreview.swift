@@ -137,7 +137,10 @@ struct ImportPreview: View {
     private var hint: some View {
         let message: String
         if combined { message = "最多合并 \(Policy.maxFiles) 份资料。将在保存后生成一篇专题。" }
-        else if preservesFolders && scan?.hasHierarchy == true {
+        else if scan?.files.contains(where: { NoteImage.isImage($0.id.lastPathComponent) }) == true &&
+                scan?.files.contains(where: { MarkdownImageBatch.isMarkdown($0.id) }) == true {
+            message = ImagePaste.importHint
+        } else if preservesFolders && scan?.hasHierarchy == true {
             message = "将在保存位置下保留所选文件夹及子目录，同一目录内的重复内容会跳过。"
         } else { message = "每份资料生成一篇文档，同一目录内的重复内容会跳过。" }
         return Text(message).font(.callout).foregroundStyle(Ink.secondary)
@@ -190,7 +193,7 @@ struct ImportPreview: View {
                 running = true
                 Task {
                     defer { running = false }
-                    do { try await workspace.importBatch(planned, libraryID: libraryID, folderID: folderID, tags: tags) }
+                    do { try await workspace.importBatch(planned, libraryID: libraryID, folderID: folderID, tags: tags, collectPictures: true) }
                     catch { failure = error.localizedDescription }
                 }
             }

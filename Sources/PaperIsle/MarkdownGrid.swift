@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import IsleCore
 
 enum GridMetrics {
     static let line: CGFloat = 1, rowHeight: CGFloat = 33, headingHeight: CGFloat = 36
@@ -243,7 +244,28 @@ struct MarkdownPreviewBlock: Identifiable {
             guard end > cursor else { return }
             let text = body.substring(with: NSRange(location: cursor, length: end - cursor))
             for paragraph in Paragraph.parse(text) {
-                result.append(Self(id: result.count, table: nil, paragraph: paragraph))
+                // Imported notes can have adjacent image lines with no blank
+                // separator. Split only this preview, never the reader's text
+                // (which carries search and clipping anchors) or a code block.
+                guard paragraph.role == .body, paragraph.text.contains(NoteImage.prefix),
+                      paragraph.text.contains(ReadingPolicy.separator) else {
+                    result.append(Self(id: result.count, table: nil, paragraph: paragraph))
+                    continue
+                }
+                let lines = WikiLinks.lines(in: paragraph.text)
+                var start = lines.startIndex
+                func append(_ range: Range<Int>) {
+                    guard !range.isEmpty else { return }
+                    let part = lines[range].joined(separator: ReadingPolicy.separator)
+                    result.append(Self(id: result.count, table: nil,
+                                       paragraph: Paragraph(id: result.count, text: part, role: .body)))
+                }
+                for index in lines.indices where NoteImage.destination(lines[index]) != nil {
+                    append(start..<index)
+                    start = lines.index(after: index)
+                    append(index..<start)
+                }
+                append(start..<lines.endIndex)
             }
         }
         for table in (try? MarkdownTable.parse(source)) ?? [] {

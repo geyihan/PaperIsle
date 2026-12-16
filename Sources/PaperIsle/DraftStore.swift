@@ -14,13 +14,14 @@ struct DraftStore: Sendable {
         init(_ items: [DraftRecord]) throws {
             guard items.count <= DraftPolicy.maxItems else { throw DraftPolicy.full }
             guard Set(items.map(\.id)).count == items.count else { throw DraftPolicy.unavailable }
-            schema = DraftPolicy.schema
+            schema = items.contains { $0.pasted != nil } ? DraftPolicy.pictureSchema : DraftPolicy.schema
             self.items = items
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            guard try container.decode(Int.self, forKey: .schema) == DraftPolicy.schema else {
+            let storedSchema = try container.decode(Int.self, forKey: .schema)
+            guard storedSchema == DraftPolicy.schema || storedSchema == DraftPolicy.pictureSchema else {
                 throw DraftPolicy.unavailable
             }
             var rows = try container.nestedUnkeyedContainer(forKey: .items)
@@ -30,6 +31,7 @@ struct DraftStore: Sendable {
                 loaded.append(try rows.decode(DraftRecord.self))
             }
             try self.init(loaded)
+            guard schema == storedSchema else { throw DraftPolicy.unavailable }
         }
     }
 
@@ -122,7 +124,7 @@ struct DraftStore: Sendable {
             return try DraftRecord(id: record.id, library: after, original: current, existing: true,
                                    folderID: next.folderID, title: record.title, body: record.body, tags: next.tags,
                                    attributes: record.attributes, fileNames: record.fileNames,
-                                   removedNames: record.removedNames, updated: record.updated)
+                                   removedNames: record.removedNames, pasted: record.pasted ?? [], updated: record.updated)
         }
         guard try File(home: home).read() == baseline else { throw DraftPolicy.stale }
         guard changed else { return nil }

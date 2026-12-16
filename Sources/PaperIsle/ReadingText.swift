@@ -83,9 +83,12 @@ struct ReadingFormat: Equatable {
             font = type(points, strong: false)
         case .code:
             font = code
-            paragraph.lineSpacing = 4
-            paragraph.headIndent = 10
-            paragraph.firstLineHeadIndent = 10
+            paragraph.lineSpacing = CodeSurface.spacing
+            paragraph.headIndent = CodeSurface.horizontal
+            paragraph.firstLineHeadIndent = paragraph.headIndent
+            paragraph.tailIndent = -CodeSurface.horizontal
+            paragraph.paragraphSpacingBefore = DocumentMetrics.blockGap
+            paragraph.paragraphSpacing = .zero
         case .reference, .action, .locator, .citation:
             font = style == .reference ? .systemFont(ofSize: 13, weight: .medium) : small
             paragraph.paragraphSpacingBefore = style == .locator ? 8 : 16
@@ -96,7 +99,6 @@ struct ReadingFormat: Equatable {
             .paragraphStyle: paragraph, .font: font, .foregroundColor: Ink.native(color, style: self.style)
         ]
         if focus, style == .title { attrs[.kern] = plain ? PaperReading.titleTracking : Layout.titleTracking }
-        if style == .code { attrs[.backgroundColor] = Ink.native(Ink.sidebar, style: self.style) }
         if style == .quote { attrs[.backgroundColor] = Ink.native(Ink.selected, style: self.style).withAlphaComponent(0.48) }
         if let palette {
             let level = depth ?? DocumentMetrics.firstHeading
@@ -123,7 +125,7 @@ struct ReadingFormat: Equatable {
                     font = palette.font(size: points, strong: false, serif: serif)
                     paragraph.lineSpacing = points * palette.lineFactor
                 }
-                if style == .quote || style == .code {
+                if style == .quote {
                     // ReadingBodyView paints the entire block, including wrapped lines.
                     attrs[.backgroundColor] = nil
                     paragraph.headIndent = DocumentMetrics.inset
@@ -154,18 +156,27 @@ struct ReadingFormat: Equatable {
             cache[key] = base
             let range = NSRange(location: run.range.location, length: run.range.length + ReadingPolicy.separator.utf16.count)
             text.setAttributes(base, range: range)
+            if run.style == .code, let language = run.language,
+               let head = (base[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
+                if !run.continuesCode {
+                    head.paragraphSpacingBefore += CodeSurface.header - DocumentMetrics.gap
+                    text.addAttribute(.paragraphStyle, value: head, range: range)
+                }
+                CodeSyntax.apply(CodeSyntax.tokens(in: characters, range: run.range, language: language),
+                                 to: text, palette: palette)
+            }
             // A fenced block or quote can contain multiple TextKit paragraphs.
             // Its outer margin belongs only to the first line.
-            if palette != nil, run.style == .code || run.style == .quote {
+            if run.style == .code || (palette != nil && run.style == .quote) {
                 let firstBreak = characters.range(of: ReadingPolicy.separator, options: .literal, range: run.range)
-                if firstBreak.location != NSNotFound {
+                if run.continuesCode || firstBreak.location != NSNotFound {
                     if continuations[run.style] == nil,
                        let paragraph = (base[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
                         paragraph.paragraphSpacingBefore = .zero
                         continuations[run.style] = paragraph
                     }
                     if let continuation = continuations[run.style] {
-                        let start = NSMaxRange(firstBreak)
+                        let start = run.continuesCode ? run.range.location : NSMaxRange(firstBreak)
                         text.addAttribute(.paragraphStyle, value: continuation,
                                           range: NSRange(location: start, length: NSMaxRange(range) - start))
                     }
@@ -261,12 +272,14 @@ final class PageScrollView: NSScrollView {
 @MainActor
 final class ReadingBodyView: NSTextView {
     var grids = [MarkdownGrid]()
+    var pictures = [MarkdownPicture]()
     var gridTheme = DocumentTheme.standard
     var gridSize = GridMetrics.pointSize
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         _ = MarkdownGrid.draw(grids, in: self, dirty: dirtyRect, theme: gridTheme, size: gridSize)
+        _ = MarkdownPicture.draw(pictures, in: self, dirty: dirtyRect)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -287,7 +300,7 @@ final class ReadingBodyView: NSTextView {
         dividers.removeAll(keepingCapacity: true)
         defer { needsDisplay = true }
         decorations = ReadingDecorations(page: page, palette: format.theme.palette, view: self)
-        guard decorations == nil, format.style == .plain, format.focus, let manager = layoutManager,
+        guard format.theme.palette == nil, format.style == .plain, format.focus, let manager = layoutManager,
               let storage = manager.textStorage, let title = page.runs.first(where: { $0.style == .title }) else { return }
         let firstBody = NSMaxRange(title.range) + ReadingPolicy.separator.utf16.count
         for run in page.runs where run.style == .heading && run.range.location > firstBody &&
@@ -519,7 +532,12 @@ struct ReadingText: NSViewRepresentable {
                 return pageChanged || !view.selectedRanges.contains { grid.intersects($0.rangeValue) }
             }
             let tablesChanged = surface?.grids.map(\.range) != grids.map(\.range)
-            if pageChanged || tablesChanged || !format.sharesTypesetting(with: self.format) {
+            let pictures = MarkdownPicture.reading(session.page, pictures: session.pictures).filter { picture in
+                !session.matches.ranges.contains(where: picture.intersects) &&
+                !session.markedText.contains(where: picture.intersects)
+            }
+            let picturesChanged = surface?.pictures.map(\.range) != pictures.map(\.range)
+            if pageChanged || tablesChanged || picturesChanged || !format.sharesTypesetting(with: self.format) {
                 positioning = true
                 if self.format?.theme != format.theme {
                     let colors = format.theme.palette
@@ -537,14 +555,16 @@ struct ReadingText: NSViewRepresentable {
                 let ranges = pageChanged ? [] : view.selectedRanges
                 let rendered = format.render(session.page)
                 surface?.grids = grids
+                surface?.pictures = pictures
                 surface?.gridTheme = format.theme
                 let size = CGFloat(format.size.rawValue)
                 surface?.gridSize = size
-                if grids.isEmpty {
+                if grids.isEmpty && pictures.isEmpty {
                     view.textStorage?.setAttributedString(rendered)
                 } else {
                     let styled = NSMutableAttributedString(attributedString: rendered)
                     for grid in grids { grid.arrange(in: styled, size: size) }
+                    for picture in pictures { picture.arrange(in: styled) }
                     view.textStorage?.setAttributedString(styled)
                 }
                 if !ranges.isEmpty { view.selectedRanges = ranges }

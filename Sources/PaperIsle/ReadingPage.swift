@@ -46,6 +46,8 @@ struct ReadingPage {
         let formatted: AttributedString?
         let link: ReadingLink?
         let segmentIndex: Int?
+        let language: String?
+        let continuesCode: Bool
     }
     struct DocumentLink {
         let headingDepth: Int?
@@ -127,7 +129,7 @@ struct ReadingPage {
                     } else {
                         appendProse(item, .body, targets: targets)
                     }
-                case .code: append(item.text, .code)
+                case .code: append(item.text, .code, language: item.language)
                 }
             }
             bodyRange = NSRange(location: bodyStart, length: length - bodyStart)
@@ -218,13 +220,15 @@ struct ReadingPage {
         let markdown = ReadingPolicy.markdown.contains(ext)
         let pdf = ext == Policy.pdfExtension
         var fence: WikiLinks.Fence?
+        var language: String?
         for (index, part) in source.segments.enumerated() {
             if markdown {
                 let content = part.text.drop(while: WikiLinks.indentation.contains)
                 if let current = fence {
-                    if current.ends(at: content) { fence = nil; continue }
+                    if current.ends(at: content) { fence = nil; language = nil; continue }
                 } else if let opening = WikiLinks.Fence(content) {
                     fence = opening
+                    language = CodeSyntax.language(content)
                     continue
                 }
             }
@@ -234,7 +238,7 @@ struct ReadingPage {
                 append(part.locator, .locator, depth: 1)
                 append(part.text, .body, segmentIndex: index)
             } else if fence != nil {
-                append(part.text, .code, segmentIndex: index)
+                append(part.text, .code, segmentIndex: index, language: language)
             } else if markdown, let section = Paragraph.heading(part.text) {
                 let title = Paragraph(id: index, text: section.text, role: .heading)
                 append(title.text, .heading, formatted: title.styled, depth: section.depth, segmentIndex: index)
@@ -262,11 +266,17 @@ struct ReadingPage {
     }
 
     private mutating func append(_ raw: String, _ style: Style, formatted: AttributedString? = nil,
-                                 depth: Int? = nil, link: ReadingLink? = nil, segmentIndex: Int? = nil) {
+                                 depth: Int? = nil, link: ReadingLink? = nil, segmentIndex: Int? = nil, language: String? = nil) {
         let display = formatted.map { String($0.characters) } ?? raw
         if let depth { outline.append(Section(id: length, label: display, depth: depth)) }
         let range = NSRange(location: length, length: display.utf16.count)
-        runs.append(.init(style: style, depth: depth, range: range, formatted: formatted, link: link, segmentIndex: segmentIndex))
+        // Keep every source segment independently addressable. A skipped
+        // fence separates adjacent panels even when both use the same language.
+        let continues = segmentIndex.map { index in
+            style == .code && runs.last?.style == .code && index > .zero && runs.last?.segmentIndex == index - 1
+        } ?? false
+        runs.append(.init(style: style, depth: depth, range: range, formatted: formatted,
+                          link: link, segmentIndex: segmentIndex, language: language, continuesCode: continues))
         text.append(display)
         text.append(ReadingPolicy.separator)
         length = NSMaxRange(range) + ReadingPolicy.separator.utf16.count

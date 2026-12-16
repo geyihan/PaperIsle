@@ -13,6 +13,7 @@ struct PlanCreationRequest: Identifiable, Sendable {
     var tagID: String?
     var preferOmni = false
     var seed: PlanItem?
+    var insertion: LocalInsertion?
 
     private static let inbox = GanttProjection.unassignedKey(for: .omniFocus)
     private static let unassigned = GanttProjection.unassignedKey(for: .local)
@@ -66,6 +67,18 @@ struct PlanCreationRequest: Identifiable, Sendable {
         let projects = try directory?.projectFacets() ?? []
         let tags = directory?.tags ?? []
         _ = try OmniCatalog.tagPaths(tags)
+        if let insertion {
+            guard seed == nil, !preferOmni, day == insertion.anchor.planned,
+                  work.includes(insertion.anchor), customer?.includes(insertion.anchor) ?? true,
+                  filter.source == nil || filter.source == .local else { throw PlanArchivePolicy.stale }
+            let tree = try LocalTaskTree(items)
+            let item = try tree.draft(nextTo: insertion.anchor, insertion: insertion.kind)
+            let project = item.project.map { [$0] } ?? []
+            let local = PlanForm(item, choices: items, catalogTags: tags, projectChoices: project,
+                                 requiresProject: !project.isEmpty)
+            PlanWorkflow.log.debug("Prepared local task next to a verified row, child=\(insertion.kind == .child)")
+            return PlanCreationDraft(local: local, useOmni: false, clock: now)
+        }
         let choices = PlanWorkflow.facets(items, group: .project, catalogProjects: projects)
             .filter { work.allowsProject($0.id) }
         let available = Set(choices.map(\.id))

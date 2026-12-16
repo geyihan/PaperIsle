@@ -25,6 +25,7 @@ enum Panel: Identifiable {
     case branch(Library, LibraryFolder)
     case organize(Library, OrganizationAction)
     case importPreview([URL])
+    case openFolder(URL)
     case summary(Entry)
     case topic(TopicSelection)
     case create
@@ -69,6 +70,7 @@ enum Panel: Identifiable {
         case .branch: return "branch"
         case .organize: return "organize"
         case .importPreview: return "importPreview"
+        case .openFolder: return FolderOpeningUI.panel
         case .summary: return "summary"
         case .topic: return TopicUI.panelID
         case .create: return "create"
@@ -694,7 +696,7 @@ final class Workspace: ObservableObject {
     }
 
     func save(_ document: Document, in library: Library, files: [URL], removing removedIDs: Set<UUID> = [],
-              finishing draft: DraftRecord? = nil, editor: EditorSession? = nil) async throws {
+              images: [NoteImage] = [], finishing draft: DraftRecord? = nil, editor: EditorSession? = nil) async throws {
         if let draft, draft.documentID != document.id { throw DraftPolicy.stale }
         let key = EntryKey(library: library.id, document: document.id)
         if let editor {
@@ -702,7 +704,7 @@ final class Workspace: ObservableObject {
         } else if self.editor(for: key) != nil { throw TabPolicy.inUse }
         let destination: CommitDestination = editor == nil ? .reader("文档已保存") : .stay
         try await commitDocument(document.id, in: library, destination: destination, finishing: draft) {
-            try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs)
+            try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs, images: images)
         }
     }
 
@@ -999,6 +1001,33 @@ final class Workspace: ObservableObject {
         setScope(.smart(rule.id))
     }
 
+    func openLibraryFolder(_ preview: LibraryOpening, action: FolderOpeningChoice.Action) async throws {
+        guard canSwitchEditor, case .openFolder(let root) = panel, root == preview.library.root else {
+            throw FolderOpeningUI.stale
+        }
+        let choice = try folderOpeningChoice(preview)
+        let mode = try choice.access(for: action)
+        inProgress = true
+        defer { inProgress = false }
+        let current = try await Task.detached(priority: .userInitiated) {
+            try preview.confirmed(writable: action == .edit)
+        }.value
+        try Task.checkCancellation()
+        guard case .openFolder(let active) = panel, active == root,
+              try folderOpeningChoice(current) == choice else { throw FolderOpeningUI.stale }
+        if action != .show {
+            let shelf = Shelf(library: current.library, mode: mode)
+            var next = local
+            try next.register(shelf)
+            try persist(next)
+            shelves.append(shelf)
+        }
+        panel = nil
+        setScope(.library(current.library.id), surface: .home)
+        notify(FolderOpeningUI.success(mode))
+        Desktop.log.info("Opened library folder, writable: \(mode.writable, privacy: .public)")
+    }
+
     func mountExisting() {
         guard let url = FilePanels.directory("选择包含 paperisle.json 的纸屿知识库", action: "只读挂载") else { return }
         Task {
@@ -1194,9 +1223,8 @@ extension Workspace {
             errorMessage = "仅支持本地文件和文件夹，每批最多 \(Policy.maxBatchFiles) 份。"
             return
         }
-        if urls.count == 1, first.hasDirectoryPath,
-           FileManager.default.fileExists(atPath: first.appending(path: Policy.manifest).path) {
-            Task { do { try await addLibrary(url: first) } catch { report(error) } }
+        if urls.count == FolderOpeningUI.single, first.hasDirectoryPath {
+            panel = .openFolder(first)
         } else if urls.count == 1 && !first.hasDirectoryPath {
             newDocument(files: urls)
         } else {
@@ -1221,12 +1249,13 @@ extension Workspace {
         openEditor(library, Document(title: name, body: "", folderID: folderID, tags: try Organization.tags(tags)), files)
     }
 
-    func importBatch(_ files: [ImportFile], libraryID: UUID, folderID: UUID?, tags: [String]) async throws {
+    func importBatch(_ files: [ImportFile], libraryID: UUID, folderID: UUID?, tags: [String],
+                     collectPictures: Bool = false) async throws {
         let library = try targetLibrary(libraryID, folderID)
         inProgress = true
         defer { inProgress = false }
         let updated = try await Task.detached(priority: .userInitiated) {
-            try LibraryStore.importFiles(files, into: library, folderID: folderID, tags: tags)
+            try LibraryStore.importFiles(files, into: library, folderID: folderID, tags: tags, collectPictures: collectPictures)
         }.value
         guard let index = shelves.firstIndex(where: { $0.id == libraryID }) else { throw Problem("目标知识库已移除。") }
         shelves[index].library = updated
@@ -1238,7 +1267,9 @@ extension Workspace {
         panel = nil
         if activeEditorID != nil { search(prefer: current) }
         else { setScope(.place(libraryID, destination), surface: showingHome ? .home : .directory) }
-        notify("已导入 \(count) 篇文档" + (skipped > 0 ? "，跳过 \(skipped) 份重复资料" : ""))
+        if collectPictures, skipped > .zero {
+            notify(ImagePaste.importResult(count, remaining: skipped))
+        } else { notify("已导入 \(count) 篇文档" + (skipped > 0 ? "，跳过 \(skipped) 份重复资料" : "")) }
     }
 }
 
@@ -1341,14 +1372,20 @@ extension Workspace {
         }.value
     }
 
-    func continueDraft(_ record: DraftRecord, asCopyIn copyID: UUID? = nil) throws {
+    func continueDraft(_ record: DraftRecord, asCopyIn copyID: UUID? = nil) async throws {
         guard case .drafts = panel, !inProgress, !changingDrafts,
               drafts?.items.contains(record) == true else { throw DraftPolicy.stale }
         guard let shelf = writable.first(where: { $0.id == (copyID ?? record.libraryID) }) else { throw DraftPolicy.changed }
         let library = shelf.library
         if copyID != nil {
+            let source = writable.first(where: { $0.id == record.libraryID })?.library
+            let detached = try await Task.detached(priority: .userInitiated) {
+                try record.preparingCopy(from: source)
+            }.value
+            guard case .drafts = panel, !inProgress, !changingDrafts, drafts?.items.contains(record) == true,
+                  !Task.isCancelled else { throw DraftPolicy.stale }
             let blank = Document(title: "", body: "")
-            openEditor(library, blank, [], recovered: record, asCopy: true)
+            openEditor(library, blank, [], recovered: detached, asCopy: true)
         } else {
             guard let original = record.original(in: library) else { throw DraftPolicy.changed }
             openEditor(library, original, [], recovered: record)

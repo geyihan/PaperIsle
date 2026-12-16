@@ -18,8 +18,10 @@ struct GanttMove: Identifiable {
     /// alone cannot identify a hidden group, historical copy or recurring parent.
     struct Access: Sendable {
         private let external: OmniCompletionAccess
+        private let localParents: Set<UUID>
 
         init(catalog: OmniCatalog?, items: [PlanItem]) {
+            localParents = Set(items.compactMap(\.localParentID))
             if let catalog, catalog.completionStates != nil {
                 external = OmniCompletionAccess(enabled: true, catalog: catalog, items: items)
             } else {
@@ -30,7 +32,7 @@ struct GanttMove: Identifiable {
         func canMove(_ item: PlanItem) -> Bool {
             guard item.status == .todo || item.status == .doing, !item.missing,
                   item.planned != nil, item.moves.count < PlanPolicy.maxMoves else { return false }
-            guard item.origin == .omniFocus else { return true }
+            guard item.origin == .omniFocus else { return !localParents.contains(item.id) }
             guard let id = item.remoteID else { return false }
             return external.allows(item) && external.marker(item) == nil && !external.belongsToSeries(id)
         }

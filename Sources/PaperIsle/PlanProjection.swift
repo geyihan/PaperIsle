@@ -288,9 +288,10 @@ struct PlanProjection: Sendable {
         let selected = try filter.validatedSelection(preferences: preferences)
         guard snapshot.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         let showsPlanTime = filter.scope == .day || filter.scope == .week
-        let useHierarchy = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
-            filter.scope != .month &&
+        let externalTree = (catalog?.parents.isEmpty == false || (showsPlanTime && catalog?.plannedDates?.isEmpty == false)) &&
             (filter.source == nil || filter.source == .omniFocus)
+        let localTree = (filter.source == nil || filter.source == .local) && snapshot.contains { $0.localParentID != nil }
+        let useHierarchy = filter.scope != .month && (externalTree || localTree)
         let work = try preferences.workScope.resolve(catalog: catalog)
         let customer = try filter.customerResolution(in: catalog, work: work)
         // Validate the entire directory before reducing it. The hierarchy

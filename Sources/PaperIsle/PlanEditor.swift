@@ -69,6 +69,7 @@ struct PlanForm {
 
 struct PlanEditor: View {
     private typealias Layout = PlannerLayout
+    private typealias TreeUI = PlanOutlineUI
     private enum UI {
         static let noteHeight: CGFloat = 64
         static let panelWidth: CGFloat = 350
@@ -96,6 +97,10 @@ struct PlanEditor: View {
     private let creation: PlanLocalCreation?
     private let commit: (PlanItem?) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.planInsertion) private var insertion
+    @UIState private var hierarchy: LocalTaskTree?
+    @UIState private var choosingParent = false
+    @FocusState private var focusName: Bool
     @UIState private var form: PlanForm
     @UIState private var parentPlan: OmniPlanSchedule?
     @UIState private var error: String?
@@ -172,8 +177,9 @@ struct PlanEditor: View {
                     }
                     field("任务名称") {
                         if remote { Text(verbatim: item.title).textSelection(.enabled) }
-                        else { TextField("任务名称", text: $form.item.title) }
+                        else { TextField("任务名称", text: $form.item.title).focused($focusName) }
                     }
+                    if item.origin == .local, insertion != nil { hierarchyControls }
                     field("状态") {
                         if remote {
                             Text(item.missing ? "来源未找到" : item.status.label)
@@ -191,7 +197,8 @@ struct PlanEditor: View {
                         Spacer(minLength: MistLayout.gap)
                         Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")
                     }
-                    if remote, model.omniEnabled, !item.missing, let original {
+                    if let original, !item.missing, (remote && model.omniEnabled) ||
+                        (item.origin == .local && insertion != nil) {
                         OmniTaskFamilyView(store: model.plans, item: original, unsaved: unsaved, navigate: navigate,
                                            parentPlan: $parentPlan)
                     }
@@ -260,19 +267,23 @@ struct PlanEditor: View {
                     .lineLimit(UI.titleLines).help(error ?? hint)
                 Spacer(minLength: .zero)
                 Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                if item.origin == .local, insertion != nil {
+                    Menu(TreeUI.menu) {
+                        Button(PlanInsertion.child.saveTitle) { save(then: .child) }
+                            .disabled(!LocalTaskTree.open(item.status))
+                        Button(PlanInsertion.sibling.saveTitle) { save(then: .sibling) }
+                    }.menuStyle(.borderlessButton).fixedSize().disabled(cannotSave)
+                }
                 Button(remote || creation != nil ? PlanCreationUI.localSave : "保存") {
-                    perform {
-                        let checked = try form.checked()
-                        let next = try creation?.prepare(checked) ?? checked
-                        try model.plans.save(next, replacing: original, reason: form.reason)
-                        commit(next)
-                    }
-                }.mistPrimaryAction().disabled(item.title.clean.isEmpty || (form.requiresProject && item.project == nil) || (changedDay && form.reason.clean.isEmpty))
+                    save(then: nil)
+                }.mistPrimaryAction().disabled(cannotSave)
             }.padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
         }
         .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
         .mistSheet().foregroundStyle(Ink.primary)
         .interactiveDismissDisabled()
+        .onAppear { focusName = original == nil }
+        .task(id: model.plans.generation) { await loadHierarchy() }
         .alert("放弃未保存的计划更改并打开原文？", isPresented: $confirmReveal) {
             Button(Layout.cancel, role: .cancel) {}
             Button("放弃更改并打开", role: .destructive) { perform { try model.revealPlan(item) } }
@@ -286,7 +297,7 @@ struct PlanEditor: View {
                 }
             }
             Button(Layout.cancel, role: .cancel) {}
-        } message: { Text("将一并移除本机改期记录和备注，来源文档保持原样。") }
+        } message: { Text(TreeUI.remove) }
         .confirmationDialog(UI.confirmDetach, isPresented: Binding(get: { detachVersion != nil },
                             set: { if !$0 { detachVersion = nil } }), titleVisibility: .visible,
                             presenting: detachVersion) { version in
@@ -298,6 +309,76 @@ struct PlanEditor: View {
             }
             Button(Layout.cancel, role: .cancel) {}
         } message: { _ in Text(UI.detachNotice) }
+    }
+
+    private var cannotSave: Bool {
+        item.title.clean.isEmpty || (form.requiresProject && item.project == nil) ||
+            (changedDay && form.reason.clean.isEmpty)
+    }
+
+    private func save(then kind: PlanInsertion?) {
+        perform {
+            let checked = try form.checked()
+            let next = try creation?.prepare(checked) ?? checked
+            try model.plans.save(next, replacing: original, reason: form.reason)
+            // Use the normalized archive row, including its original date and
+            // move log. A form draft is not a valid snapshot after commit.
+            let saved = model.plans.items.first { $0.id == next.id }
+            commit(saved ?? next)
+            if let saved, let kind { insertion?.submit(saved, kind) }
+        }
+    }
+
+    @MainActor private func loadHierarchy() async {
+        guard item.origin == .local, insertion != nil else { return }
+        let version = model.plans.generation, items = model.plans.items
+        let worker = Task.detached(priority: .userInitiated) { try LocalTaskTree(items) }
+        do {
+            let result = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                               onCancel: { worker.cancel() })
+            guard version == model.plans.generation, !Task.isCancelled else { return }
+            hierarchy = result
+        } catch is CancellationError {} catch {
+            guard version == model.plans.generation, !Task.isCancelled else { return }
+            hierarchy = nil
+            self.error = TreeUI.unavailable
+        }
+    }
+
+    private var hasLocalFamily: Bool {
+        item.origin == .local && (item.localParentID != nil || hierarchy?.children[item.id] != nil)
+    }
+
+    @ViewBuilder private var hierarchyControls: some View {
+        field(TreeUI.parent) {
+            if let tree = hierarchy {
+                let path = item.localParentID.map { tree.path(to: $0) } ?? TreeUI.root
+                let parent = item.localParentID.flatMap { tree.records[$0] }
+                Button { choosingParent = true } label: {
+                    Label(path, systemImage: parent == nil ? TreeUI.rootSymbol : TreeUI.childSymbol)
+                        .lineLimit(TreeUI.lines).truncationMode(.middle)
+                }
+                .help(path).accessibilityLabel(TreeUI.reparent).accessibilityValue(path)
+                .disabled(form.project != (item.project?.fullName ?? ""))
+                .popover(isPresented: $choosingParent) {
+                    LocalParentPicker(tree: tree, item: item) { id in
+                        choosingParent = false
+                        form.item.localParentID = id
+                    }
+                }
+                if let parent {
+                    if let grandparent = parent.localParentID {
+                        Button(TreeUI.moveUp) { form.item.localParentID = grandparent }
+                    }
+                    Button(TreeUI.clear) { form.item.localParentID = nil }
+                }
+                Spacer(minLength: .zero)
+                if let original, let insertion, LocalTaskTree.open(original.status) {
+                    Button(PlanInsertion.child.title) { insertion.submit(original, .child) }
+                        .disabled(unsaved)
+                }
+            } else { ProgressView().controlSize(.mini) }
+        }
     }
 
     private var hint: String {
@@ -312,8 +393,10 @@ struct PlanEditor: View {
 
     @ViewBuilder private var classifications: some View {
         field("项目") {
-            if remote { Text(verbatim: item.project?.fullName ?? "无项目") }
-            else {
+            if remote || hasLocalFamily {
+                Text(verbatim: item.project?.fullName ?? "无项目").lineLimit(TreeUI.lines).truncationMode(.middle)
+                    .help(hasLocalFamily ? TreeUI.locked : (item.project?.fullName ?? ""))
+            } else {
                 if form.requiresProject {
                     let label = item.project.map { form.projectLabels?.fullLabel(for: $0) ?? $0.fullName }
                     Text(verbatim: label ?? PlanCreationUI.selectProject)

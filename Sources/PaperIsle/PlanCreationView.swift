@@ -94,8 +94,18 @@ struct PlanCreationView: View {
 
     private func header(_ state: PlanCreationDraft, local: PlanForm? = nil, remote: OmniEditDraft? = nil) -> some View {
         HStack {
-            Label(UI.title, systemImage: PlanPolicy.symbol).font(.title3.weight(.semibold))
+            Label(request.insertion?.kind.title ?? UI.title, systemImage: PlanPolicy.symbol)
+                .font(.title3.weight(.semibold))
             Spacer()
+            if request.insertion != nil {
+                Text(PlanOrigin.local.label).font(.callout).foregroundStyle(Ink.secondary)
+            } else {
+                destination(state, local: local, remote: remote)
+            }
+        }.padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
+    }
+
+    @ViewBuilder private func destination(_ state: PlanCreationDraft, local: PlanForm?, remote: OmniEditDraft?) -> some View {
             Text(UI.destination).font(.callout).foregroundStyle(Ink.secondary)
             Picker(UI.destination, selection: Binding(get: { state.useOmni }, set: { external in
                 guard external != state.useOmni else { return }
@@ -115,7 +125,6 @@ struct PlanCreationView: View {
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: Layout.pickerWidth)
             .help(state.unavailable ?? UI.shared)
-        }.padding(.horizontal, Layout.margin).frame(height: Layout.topHeight)
     }
 
     private var source: some View {

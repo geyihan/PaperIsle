@@ -58,7 +58,7 @@ struct OmniTaskFamilyView: View {
                                                                onCancel: { work.cancel() })
             guard !Task.isCancelled, store.generation == version else { return }
             snapshot = result
-            if current.remotePlan == nil, current.status.countsAsWork,
+            if current.origin == .omniFocus, current.remotePlan == nil, current.status.countsAsWork,
                let parent = result.parent, parent.status.countsAsWork {
                 parentPlan = result.tree.schedules[parent]?.following
             } else { parentPlan = nil }
@@ -75,7 +75,7 @@ struct OmniTaskFamilyView: View {
     @ViewBuilder private func relatives(_ data: Snapshot, version: UUID) -> some View {
         if data.parent != nil || !data.children.isEmpty {
             VStack(alignment: .leading, spacing: MistLayout.interval) {
-                if let parent = data.parent {
+                if item.origin == .omniFocus, let parent = data.parent {
                     HStack(alignment: .firstTextBaseline, spacing: MistLayout.interval) {
                         label(UI.parent)
                         row(parent, tree: data.tree, version: version)
@@ -127,7 +127,7 @@ struct OmniTaskFamilyView: View {
             if count > .zero { Text(UI.nested(count)).font(.caption).foregroundStyle(Ink.secondary).fixedSize() }
             Text(relative.status.label).font(.callout)
                 .foregroundStyle(relative.status == .done ? Ink.completion : Ink.secondary).fixedSize()
-            Text(tree.schedules[relative]?.fullLabel ?? UI.unscheduled)
+            Text(tree.schedules[relative]?.fullLabel ?? relative.planned?.formatted(Desktop.dateFormat) ?? UI.unscheduled)
                 .font(.callout).foregroundStyle(Ink.secondary).fixedSize()
             if navigate != nil { Image(systemName: UI.open).font(.caption).foregroundStyle(Ink.secondary) }
         }.contentShape(Rectangle()).help(relative.title)

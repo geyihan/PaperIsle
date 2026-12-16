@@ -16,6 +16,8 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
     let body: String
     let tags: String
     let attributes: [AttributeDraft]
+    // Only pasted bytes, never the contents or absolute paths of external file selections.
+    private(set) var pasted: [NoteImage]?
     let fileNames: [String]
     let removedNames: [String]
     let updated: Date
@@ -25,7 +27,7 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
 
     init(id: UUID, library: Library, original: Document, existing: Bool, folderID: UUID?,
          title: String, body: String, tags: String, attributes: [AttributeDraft],
-         fileNames: [String], removedNames: [String], updated: Date = Date()) throws {
+         fileNames: [String], removedNames: [String], pasted: [NoteImage] = [], updated: Date = Date()) throws {
         self.id = id
         libraryID = library.id
         libraryName = library.name
@@ -36,6 +38,7 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
         self.body = body
         self.tags = tags
         self.attributes = attributes
+        self.pasted = pasted.isEmpty ? nil : pasted
         self.fileNames = fileNames
         self.removedNames = removedNames
         self.updated = updated
@@ -65,6 +68,14 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
               attributes.allSatisfy({ field($0.name, limit: Policy.maxAttributeName) &&
                                       field($0.value, limit: Policy.maxAttributeValue) })
         else { throw DraftPolicy.invalid }
+        if let pasted {
+            guard pasted.count <= Policy.maxFiles, Set(pasted.map(\.digest)).count == pasted.count,
+                  pasted.reduce(0, { $0 + $1.bytes.count }) <= DraftPolicy.maxBytes else { throw DraftPolicy.full }
+            for image in pasted {
+                guard NoteImage.used(image.path, in: body) else { throw DraftPolicy.badAttachment }
+                try image.validate()
+            }
+        }
         guard fileNames.count <= Policy.maxFiles, removedNames.count <= Policy.maxFiles,
               existing || removedNames.isEmpty else { throw DraftPolicy.badAttachment }
         for name in fileNames + removedNames {
@@ -75,6 +86,17 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
                 throw DraftPolicy.badAttachment
             }
         }
+    }
+
+    func preparingCopy(from library: Library?) throws -> Self {
+        let source = library.flatMap { candidate in
+            candidate.id == libraryID && Self.pathDigest(candidate.root) == location ? candidate : nil
+        }
+        let images = try ImagePaste.forCopy(body: body, pasted: pasted ?? [], document: documentID, in: source)
+        var result = self
+        result.pasted = images.isEmpty ? nil : images
+        try result.validate()
+        return result
     }
 
     static func pathDigest(_ url: URL) -> Data? {
@@ -127,7 +149,7 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
 
     private enum CodingKeys: CodingKey {
         case id, libraryID, libraryName, documentID, existing, folderID, title, body, tags
-        case attributes, fileNames, removedNames, updated, location, originalDigest
+        case attributes, fileNames, removedNames, updated, location, originalDigest, pasted
     }
 
     init(from decoder: Decoder) throws {
@@ -151,6 +173,7 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
         body = try container.decode(String.self, forKey: .body)
         tags = try container.decode(String.self, forKey: .tags)
         attributes = try rows(AttributeDraft.self, .attributes, limit: Policy.maxAttributes)
+        pasted = container.contains(.pasted) ? try rows(NoteImage.self, .pasted, limit: Policy.maxFiles) : nil
         fileNames = try rows(String.self, .fileNames, limit: Policy.maxFiles)
         removedNames = try rows(String.self, .removedNames, limit: Policy.maxFiles)
         updated = try container.decode(Date.self, forKey: .updated)

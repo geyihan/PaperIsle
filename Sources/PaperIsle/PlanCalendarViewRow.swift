@@ -176,9 +176,11 @@ struct PlanCalendarTaskRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onHover { hovered = $0 }
             .accessibilityValue(justCreated ? Layout.created : "")
             .help(rowHelp)
+            if !compact || hovered {
+                PlanChildButton(item: item)
+            }
             if !compact {
                 if let due = item.due {
                     Text(due.formatted(TaskPanelLayout.date) + " 截止")
@@ -191,7 +193,9 @@ struct PlanCalendarTaskRow: View {
             }
         }
         .contentShape(Rectangle())
+        .onHover { hovered = $0 }
         .contextMenu {
+            PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)
             if mark.canToggle { Button(mark.toggleLabel, action: toggle) }
             if canReveal { Button(mark.sourceLabel, action: reveal) }

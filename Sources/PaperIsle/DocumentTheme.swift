@@ -41,12 +41,11 @@ struct DocumentPalette {
         let lineFactor: CGFloat
         let faces: [String]
         var darkFaces: [String]?
-        var lightMonospacedHeading: String?
         var centeredDepth: Int?
 
         static let one = Self(
-            levels: [2.5, 1.7, 1.5, 1.25, 1.15, 1], decorations: [2: .underline, 3: .stripe],
-            lineFactor: 0.35, faces: ["Cascadia Code"], lightMonospacedHeading: "CascadiaCode-Light", centeredDepth: 1
+            levels: [2, 1.6, 1.3, 1.15, 1.05, 1], decorations: [2: .underline, 3: .stripe],
+            lineFactor: 0.35, faces: [], centeredDepth: 1
         )
         static let mdmdt = Self(
             levels: [2, 1.75, 1.5, 1.25, 1.125, 1], decorations: [1: .underline],
@@ -89,9 +88,6 @@ struct DocumentPalette {
 
     func headingFont(size: CGFloat, depth: Int, serif: Bool) -> NSFont {
         let points = baseSize(size) * headingScale(depth)
-        if !serif, let light = typography.lightMonospacedHeading {
-            return NSFont(name: light, size: points) ?? .monospacedSystemFont(ofSize: points, weight: .light)
-        }
         return face(size: points, strong: true, serif: serif)
     }
 
@@ -107,9 +103,6 @@ struct DocumentPalette {
             return strong ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : font
         }
         let weight: NSFont.Weight = strong ? .semibold : .regular
-        if typography.lightMonospacedHeading != nil && !serif {
-            return .monospacedSystemFont(ofSize: size, weight: weight)
-        }
         return .systemFont(ofSize: size, weight: weight)
     }
 
@@ -127,9 +120,9 @@ struct DocumentPalette {
     private static let oneSelection = rgb(0x3266D0), white = rgb(0xFFFFFF)
     fileprivate static let oneLight = Self(
         typography: .one, isDark: false,
-        canvas: rgb(0xF2F2F2), body: rgb(0x000000), secondary: rgb(0x5C6270), heading: rgb(0x000000),
+        canvas: white, body: rgb(0x30343B), secondary: rgb(0x5C6270), heading: rgb(0x20242B),
         accent: oneAccent, link: rgb(0xA227C2), quote: rgb(0x262626), quoteBackground: rgb(0xE4ECFC),
-        code: rgb(0xB2B2B2), codeBackground: rgb(0x282C34), inlineCode: rgb(0xBA321F), inlineBackground: rgb(0xE6E7E9),
+        code: rgb(0x30343B), codeBackground: rgb(0xF5F7F9), inlineCode: rgb(0xBA321F), inlineBackground: rgb(0xE6E7E9),
         emphasis: oneAccent, selection: oneSelection, selectionText: white, rule: oneRule, quoteRule: oneRule, gradient: []
     )
     fileprivate static let oneDark = Self(

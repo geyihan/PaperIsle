@@ -41,12 +41,15 @@ struct LiveMarkdown: Sendable {
     static let maxOrderedDigits = 9
     let lines: [Line]
     let tables: [MarkdownTable]
+    let codeBlocks: [LiveCodeBlock]
+    let spacers: [LiveCodeBlock.Spacer]
 
     /// Rendering and Return must agree on whether a line is source code.
     /// A deeper quote cannot close a fence, and a fence inside a quote
     /// stops protecting lines after that quote ends.
     struct Fences {
         private var open: (fence: ChecklistParser.Fence, depth: Int)?
+        var isOpen: Bool { open != nil }
 
         mutating func consume(_ line: Substring, quoted: Substring?) -> Block? {
             let body = quoted ?? line
@@ -67,6 +70,8 @@ struct LiveMarkdown: Sendable {
         var currentTable = tables.startIndex
         let text = source as NSString
         var output = [Line](), offset = Int.zero
+        var blocks = [LiveCodeBlock](), spaces = [LiveCodeBlock.Spacer]()
+        var opener: (range: NSRange, language: String?)?
         var fences = Fences()
         while offset < text.length {
             try Task.checkCancellation()
@@ -80,6 +85,23 @@ struct LiveMarkdown: Sendable {
             let line = row.drop(while: ChecklistSyntax.spaces.contains)
             let quoted = Self.quotedContent(in: line)
             let protected = fences.consume(line, quoted: quoted)
+            if protected == .fence {
+                // Folding needs a confirmed pair. Quoted and incomplete
+                // blocks stay literal, as do malformed closing markers.
+                if fences.isOpen {
+                    opener = quoted == nil ? (range, CodeSyntax.language(line)) : nil
+                } else if let start = opener {
+                    let code = NSRange(NSMaxRange(start.range)..<offset)
+                    blocks.append(LiveCodeBlock(opening: start.range, closing: range, language: start.language,
+                                                tokens: CodeSyntax.tokens(in: text, range: code, language: start.language)))
+                    spaces.append(.init(range: start.range, kind: start.language == nil ? .edge : .header))
+                    spaces.append(.init(range: range, kind: .edge))
+                    opener = nil
+                }
+            } else if protected == nil {
+                opener = nil
+                if contentEnd == offset { spaces.append(.init(range: range, kind: .blank)) }
+            }
             while currentTable < tables.count && NSMaxRange(tables[currentTable].range) <= offset {
                 currentTable += 1
             }
@@ -108,6 +130,8 @@ struct LiveMarkdown: Sendable {
         }
         try Task.checkCancellation()
         lines = output
+        codeBlocks = blocks
+        spacers = spaces
     }
 
     /// Keep the original digits, including leading zeros, for continued lists.

@@ -145,7 +145,7 @@ struct BrowserCommands: View {
             }
             Menu {
                 Button("导入文件…") { model.browseFiles() }
-                Button("导入普通文件夹…") { model.browseDirectory() }
+                Button(FolderOpeningUI.importFolder) { model.browseDirectory() }
                 if let shelf = model.scopedShelf, shelf.mode.writable {
                     Button("同步访达文件夹…") { model.panel = .folderSync(shelf.library, model.currentFolderID) }
                 }
@@ -174,7 +174,9 @@ struct BrowserCommands: View {
 
     @ViewBuilder private var libraryActions: some View {
         Button { model.panel = .create } label: { Label("新建知识库", systemImage: "books.vertical") }
-        Button { model.mountExisting() } label: { Label("挂载", systemImage: "folder.badge.plus") }
+        Button { model.browseDirectory() } label: {
+            Label(FolderOpeningUI.open, systemImage: "folder.badge.plus")
+        }.help(FolderOpeningUI.picker)
     }
 
     private var newNote: some View {
@@ -541,7 +543,7 @@ struct StartWritingActions: View {
     }
 
     private var importFolder: some View {
-        Button { model.browseDirectory() } label: { Label("导入文件夹…", systemImage: "folder") }
+        Button { model.browseDirectory() } label: { Label(FolderOpeningUI.importFolder, systemImage: FolderOpeningUI.folder) }
     }
 
     private var newNote: some View {

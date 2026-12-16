@@ -181,6 +181,7 @@ struct MarkdownControls<Details: View>: View {
 
 @MainActor final class MarkdownTextView: NSTextView {
     let typography = MarkdownTypesetter()
+    var pictures = PictureSet.empty
     let selectionTools = WritingSelectionTools()
     let wiki = MarkdownWikiOverlay()
     private let history = UndoManager()
@@ -191,6 +192,16 @@ struct MarkdownControls<Details: View>: View {
     override var acceptsFirstResponder: Bool { isEditable && super.acceptsFirstResponder }
     var didUnmark: (() -> Void)?
     var updatingMark = false
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), isEditable, ImagePaste.accepts(.general) { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func paste(_ sender: Any?) {
+        if let session = delegate as? MarkdownSession, session.pasteImage(from: .general) { return }
+        super.paste(sender)
+    }
 
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
@@ -248,9 +259,16 @@ struct MarkdownControls<Details: View>: View {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         _ = MarkdownGrid.draw(typography.grids, in: self, dirty: dirtyRect, theme: theme)
+        _ = MarkdownPicture.draw(typography.pictures, in: self, dirty: dirtyRect)
     }
 
     override func mouseDown(with event: NSEvent) {
+        if isEditable, !hasMarkedText(), let hit = MarkdownPicture.draw(typography.pictures, in: self,
+             dirty: visibleRect, hit: convert(event.locationInWindow, from: nil)) {
+            window?.makeFirstResponder(self)
+            setSelectedRange(hit)
+            return
+        }
         selectionTools.dismiss()
         wiki.dismiss()
         if isEditable, typography.live, event.clickCount == 1,
@@ -306,6 +324,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     let active: Bool
     let live: Bool
     let theme: DocumentTheme
+    var pictures = PictureSet.empty
     @Environment(\.isEnabled) private var enabled
     @EnvironmentObject private var workspace: Workspace
 
@@ -353,6 +372,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.view?.pictures = pictures
         context.coordinator.wikiWorkspace = active && enabled ? workspace : nil
         context.coordinator.update(binding: $text, active: active && enabled, theme: theme, live: live)
     }
@@ -535,6 +555,37 @@ struct MarkdownCanvas: NSViewRepresentable {
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard let view, textView === view, !hasPendingInput else { return false }
         return view.wiki.handle(selector, in: view)
+    }
+
+    @discardableResult
+    func pasteImage(from board: NSPasteboard) -> Bool {
+        guard ImagePaste.accepts(board) else { return false }
+        do {
+            guard let view = writingTarget, view.selectedRanges.count == ImagePaste.single,
+                  let workspace = wikiWorkspace, let editor = workspace.activeEditor,
+                  editor.markdown === self, wikiSource() != nil else { throw MarkdownPolicy.stale }
+            guard let candidate = try ImagePaste.read(board) else { return false }
+            let path: String
+            let stored = editor.original.sources.first { $0.digest == candidate.digest }
+            if let stored, let existing = NoteImage.path(for: stored) {
+                guard !editor.input.removedIDs.contains(stored.id) else { throw NoteImage.inUse }
+                path = existing
+            } else {
+                let image = editor.knownPaste(candidate.digest) ?? candidate
+                guard editor.available > .zero || editor.input.pasted.contains(where: { $0.digest == image.digest })
+                else { throw NoteImage.tooMany }
+                path = image.path
+            }
+            let edit = try ImagePaste.edit(path: path, in: view.string, selection: view.selectedRange())
+            if stored == nil { try editor.rememberPaste(candidate) }
+            try apply(edit, label: ImagePaste.title)
+            issue = nil
+            MarkdownLayout.log.info("Inserted local image, bytes: \(candidate.bytes.count, privacy: .public)")
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.warning("Image paste rejected")
+        }
+        return true
     }
 
     func wikiSource() -> MarkdownWiki? {

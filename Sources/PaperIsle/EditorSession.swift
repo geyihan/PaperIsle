@@ -19,7 +19,7 @@ enum WritingPolicy {
     static let folderInUse = Problem("仍有笔记标签页或草稿准备保存到这个文件夹，请先更改保存位置。")
     static let organizationWriteFailed = "整理已保存，但本机草稿未同步。原草稿仍保留，请核对草稿箱和未保存的标签页。"
     static let copyAction = "另存为新草稿"
-    static let copyNotice = "保留原文和旧草稿。新草稿只保留文字、标签、属性和待添加的资料名称。"
+    static let copyNotice = "保留原文和旧草稿。新草稿保留文字、正文配图、标签、属性和待添加的资料名称。"
     static let copySaved = "已另存为本机草稿。请核对保存位置和资料，再保存为新笔记。"
 }
 
@@ -33,6 +33,7 @@ struct EditorInput: Equatable, Sendable {
     var body: String
     var tags: String
     var attributes: [AttributeDraft]
+    var pasted: [NoteImage]
     var files: [URL]
     var removedIDs = Set<UUID>()
     var pendingFiles: [String]
@@ -45,6 +46,7 @@ struct EditorInput: Equatable, Sendable {
         body = recovered?.body ?? original.body
         tags = recovered?.tags ?? original.tags.joined(separator: LibraryTags.separator)
         attributes = recovered?.attributes ?? AttributeDraft.rows(original.attributes)
+        pasted = recovered?.pasted ?? []
         self.files = files
         pendingFiles = recovered?.fileNames ?? []
         pendingRemovals = asCopy ? [] : recovered?.removedNames ?? []
@@ -88,7 +90,7 @@ struct EditorInput: Equatable, Sendable {
         removed += pendingRemovals.filter { !removed.contains($0) }
         return try DraftRecord(id: id, library: library, original: original, existing: existing, folderID: folderID,
                                title: title, body: body, tags: tags, attributes: attributes,
-                               fileNames: imported, removedNames: removed, updated: updated)
+                               fileNames: imported, removedNames: removed, pasted: pasted, updated: updated)
     }
 }
 
@@ -124,6 +126,20 @@ final class EditorSession: ObservableObject, Identifiable {
     private var organizing = false
     private var resumeCheckpoint = false
 
+    // The native undo stack can reinsert a link after the edited body dropped it.
+    // Keep bounded bytes for this session only. Checkpoints store just live links.
+    private var pasteHistory = [NoteImage]()
+    func rememberPaste(_ image: NoteImage) throws {
+        guard !isReadOnly, !closing, !sourceChanged else { throw WritingPolicy.stale }
+        if pasteHistory.contains(where: { $0.digest == image.digest }) { return }
+        guard pasteHistory.reduce(image.bytes.count, { $0 + $1.bytes.count }) <= Policy.maxBatchBytes else {
+            throw NoteImage.invalid
+        }
+        pasteHistory.append(image)
+    }
+
+    func knownPaste(_ digest: String) -> NoteImage? { pasteHistory.first { $0.digest == digest } }
+
     @Published private var editableInput: EditorInput
     var input: EditorInput {
         get { editableInput }
@@ -135,7 +151,13 @@ final class EditorSession: ObservableObject, Identifiable {
             if newValue.libraryID != oldValue.libraryID {
                 selectedRoot = workspace?.writable.first { $0.id == newValue.libraryID }?.library.root
             }
-            editableInput = newValue
+            var next = newValue
+            if !pasteHistory.isEmpty {
+                next.pasted = pasteHistory.filter { image in
+                    !original.sources.contains { $0.digest == image.digest } && NoteImage.used(image.path, in: next.body)
+                }
+            }
+            editableInput = next
             if newValue.libraryID != oldValue.libraryID || newValue.folderID != oldValue.folderID {
                 workspace?.commandDestinationChanged(self)
             }
@@ -171,6 +193,7 @@ final class EditorSession: ObservableObject, Identifiable {
         self.asCopy = asCopy
         let values = EditorInput(library: library, original: document, files: files, recovered: recovered, asCopy: asCopy)
         initial = values
+        pasteHistory = values.pasted
         editableInput = values
         let prior = asCopy ? nil : recovered
         id = prior?.id ?? UUID()
@@ -180,7 +203,7 @@ final class EditorSession: ObservableObject, Identifiable {
         if prior != nil { draftStatus = WritingPolicy.saved }
     }
 
-    var attachmentCount: Int { input.files.count + original.sources.count - input.removedIDs.count }
+    var attachmentCount: Int { input.files.count + input.pasted.count + original.sources.count - input.removedIDs.count }
     var available: Int { Policy.maxFiles - attachmentCount }
     private var hasEdits: Bool {
         guard !isReadOnly else { return false }
@@ -314,7 +337,7 @@ final class EditorSession: ObservableObject, Identifiable {
         let library = try destination(input, in: workspace)
         let doc = try input.document(from: original)
         try await workspace.save(doc, in: library, files: input.files, removing: input.removedIDs,
-                                 finishing: lastRecord, editor: self)
+                                 images: input.pasted, finishing: lastRecord, editor: self)
         guard let current = workspace.writable.first(where: { $0.id == library.id })?.library,
               let saved = current.documents.first(where: { $0.id == doc.id }) else { throw WritingPolicy.stale }
         let retained = lastRecord.map { workspace.drafts?.items.contains($0) == true } ?? false
@@ -424,9 +447,13 @@ final class EditorSession: ObservableObject, Identifiable {
         defer { closing = false; workspace.inProgress = false }
         await stopPendingWrite()
         let snapshot = input, library = target.library
+        let source = workspace.writable.first { $0.id == key.library && $0.library.root == openedRoot }?.library
+        let owner = original.id
         do {
             let record = try await Task.detached(priority: .userInitiated) {
-                try snapshot.independentDraft(in: library)
+                var ready = snapshot
+                ready.pasted = try ImagePaste.forCopy(body: snapshot.body, pasted: snapshot.pasted, document: owner, in: source)
+                return try ready.independentDraft(in: library)
             }.value
             guard let blank = record.original(in: library) else { throw DraftPolicy.changed }
             try await workspace.replaceDraft(nil, with: record)

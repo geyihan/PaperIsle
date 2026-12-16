@@ -91,6 +91,8 @@ struct FolderSheet: View {
                 TextField("知识库名称", text: $name)
                 Text("在所选位置创建同名文件夹。这个文件夹可以整库分享。")
                     .foregroundStyle(.secondary)
+                Button(FolderOpeningUI.open) { workspace.browseDirectory() }
+                    .buttonStyle(.link).help(FolderOpeningUI.picker)
             }
             if !problem.isEmpty { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
             HStack {

@@ -1,8 +1,8 @@
 import AppKit
 
 enum LiveWritingMetrics {
-    static let headingSizes: [CGFloat] = [26, 22, 19, 17, 16, 15]
-    static let paragraphGap: CGFloat = 5, headingGap: CGFloat = 8, listGap: CGFloat = 3
+    static let headingSizes: [CGFloat] = [28, 23, 19, 17, 16, 15]
+    static let paragraphGap: CGFloat = 4, headingGap: CGFloat = 7, headingAfter: CGFloat = 6, listGap: CGFloat = 3
     static let indent: CGFloat = 23, codeSize: CGFloat = 14, obliqueness: CGFloat = 0.22
     static let markerSize: CGFloat = 14, markerGap: CGFloat = 7, bulletSize: CGFloat = 5
     static let checkRadius: CGFloat = 4, edge: CGFloat = 1.25, hitSlop: CGFloat = 2
@@ -22,7 +22,10 @@ enum LiveWritingMetrics {
     private(set) var live = false
     private(set) var plan: LiveMarkdown?
     private(set) var grids = [MarkdownGrid]()
+    private(set) var pictures = [MarkdownPicture]()
+    private var pictureRequest: PictureRequest?
     private var hidden = IndexSet()
+    private var folded = Set<Int>()
     private var blocks = [LiveMarkdown.Line]()
     private var pending: Task<Void, Never>?
     private var rendering = false
@@ -37,7 +40,8 @@ enum LiveWritingMetrics {
         guard !rendering, !view.updatingMark, !view.hasMarkedText() else { return }
         showingSource = finding
         let body = view.string
-        if self.live == live, theme == view.theme, source?.utf8.elementsEqual(body.utf8) == true {
+        if self.live == live, theme == view.theme, pictureRequest == view.pictures.request,
+           source?.utf8.elementsEqual(body.utf8) == true {
             reveal(in: view)
             return
         }
@@ -46,6 +50,7 @@ enum LiveWritingMetrics {
         let wasLive = self.live
         self.live = live
         theme = view.theme
+        pictureRequest = view.pictures.request
         source = body
         plan = nil
         view.layoutManager?.delegate = live ? self : nil
@@ -89,6 +94,7 @@ enum LiveWritingMetrics {
                      range changed: NSRange, changeInLength delta: Int) {
         guard actions.contains(.editedCharacters), !rendering else { return }
         suspend()
+        pictures.removeAll()
         let end = NSMaxRange(changed) - delta
         guard changed.location >= .zero, end >= changed.location, NSMaxRange(changed) <= storage.length else {
             hidden.removeAll()
@@ -127,9 +133,17 @@ enum LiveWritingMetrics {
         rendering = true
         defer { rendering = false }
         plan = parsed
+        let panels = parsed?.codeBlocks ?? []
+        var panel = panels.startIndex
         blocks = parsed?.lines.filter {
             switch $0.block {
-            case .bullet, .task, .quote, .code, .fence: return $0.range.length > .zero
+            case .bullet, .task, .quote: return $0.range.length > .zero
+            case .code, .fence:
+                while panel < panels.endIndex && NSMaxRange(panels[panel].range) <= $0.range.location {
+                    panel += 1
+                }
+                return $0.range.length > .zero &&
+                    (panel == panels.endIndex || panels[panel].range.location > $0.range.location)
             default: return false
             }
         } ?? []
@@ -140,13 +154,18 @@ enum LiveWritingMetrics {
         // registration here. A native edit remains a single undo operation.
         storage.beginEditing()
         storage.setAttributes(style.body, range: whole)
+        folded = collapsedLines(in: view)
         if let parsed {
             for line in parsed.lines where line.range.length > .zero {
                 style.apply(line, to: storage)
             }
+            for block in panels { CodeSyntax.apply(block.tokens, to: storage, palette: view.theme.palette) }
+            for spacer in parsed.spacers where folded.contains(spacer.range.location) { spacer.collapse(in: storage) }
         }
         grids = visibleGrids(in: view)
         for grid in grids { grid.arrange(in: storage) }
+        pictures = visiblePictures(in: view)
+        for picture in pictures { picture.arrange(in: storage) }
         storage.endEditing()
         view.typingAttributes = style.body
         (view.enclosingScrollView as? MarkdownScrollView)?.scheduleRestore()
@@ -182,6 +201,19 @@ enum LiveWritingMetrics {
         return result
     }
 
+    private func visiblePictures(in view: MarkdownTextView) -> [MarkdownPicture] {
+        guard let plan, !showingSource, !view.pictures.images.isEmpty,
+              view.selectedRanges.count == 1 else { return [] }
+        let selection = view.selectedRange()
+        let text = view.string as NSString
+        return plan.lines.compactMap { line in
+            guard line.block == .body,
+                  let picture = MarkdownPicture(range: line.range, text: text, pictures: view.pictures),
+                  !picture.intersects(selection) else { return nil }
+            return picture
+        }
+    }
+
     private func visibleGrids(in view: MarkdownTextView) -> [MarkdownGrid] {
         guard let plan, !showingSource, view.selectedRanges.count == 1 else { return [] }
         let selection = view.selectedRange()
@@ -189,6 +221,36 @@ enum LiveWritingMetrics {
             let grid = MarkdownGrid(table)
             return grid.intersects(selection) ? nil : grid
         }
+    }
+
+    private func collapsedLines(in view: MarkdownTextView) -> Set<Int> {
+        guard let plan, !showingSource, view.selectedRanges.count == 1 else { return [] }
+        let selection = view.selectedRange()
+        return Set(plan.spacers.lazy.filter { $0.folded(for: selection) }.map { $0.range.location })
+    }
+
+    private func revealLines(in view: MarkdownTextView) {
+        guard let plan, !plan.spacers.isEmpty, let storage = view.textStorage else { return }
+        let next = collapsedLines(in: view)
+        guard next != folded else { return }
+        let changed = folded.symmetricDifference(next)
+        rendering = true
+        defer { rendering = false }
+        let style = LiveWritingStyle(theme: view.theme, live: true)
+        storage.beginEditing()
+        for spacer in plan.spacers where changed.contains(spacer.range.location) {
+            if next.contains(spacer.range.location) { spacer.collapse(in: storage) }
+            else {
+                storage.setAttributes(style.body, range: spacer.range)
+                if spacer.kind != .blank {
+                    style.apply(.init(range: spacer.range, prefix: nil, block: .fence, spans: []), to: storage)
+                }
+            }
+        }
+        folded = next
+        storage.endEditing()
+        view.typingAttributes = style.body
+        view.setNeedsDisplay(view.visibleRect, avoidAdditionalLayout: true)
     }
 
     private func revealTables(in view: MarkdownTextView) {
@@ -213,6 +275,12 @@ enum LiveWritingMetrics {
     func reveal(in view: MarkdownTextView) {
         guard !rendering, plan != nil, !view.hasMarkedText(), !view.updatingMark,
               source?.utf8.elementsEqual(view.string.utf8) == true else { return }
+        revealLines(in: view)
+        if let plan, (!pictures.isEmpty || !view.pictures.images.isEmpty),
+           visiblePictures(in: view).map(\.range) != pictures.map(\.range) {
+            paint(plan, in: view)
+            return
+        }
         revealTables(in: view)
         let next = markers(in: view)
         if next == hidden { return }
@@ -239,7 +307,7 @@ enum LiveWritingMetrics {
     // The same TextKit geometry drives both painting and hit testing. Never
     // infer a task's identity from its label or an old screen coordinate.
     func decorations(in view: MarkdownTextView, rect: NSRect, hit: NSPoint? = nil) -> NSRange? {
-        guard !blocks.isEmpty, let manager = view.layoutManager, let container = view.textContainer,
+        guard !blocks.isEmpty || plan?.codeBlocks.isEmpty == false, let manager = view.layoutManager, let container = view.textContainer,
               container.size.width > .zero, !rendering else { return nil }
         if hit != nil {
             guard plan != nil, !view.updatingMark, !view.hasMarkedText(),
@@ -249,6 +317,12 @@ enum LiveWritingMetrics {
         let local = rect.offsetBy(dx: -origin.x, dy: -origin.y)
         let glyphs = manager.glyphRange(forBoundingRect: local, in: container)
         let visible = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        if hit == nil, let plan {
+            for block in plan.codeBlocks {
+                if block.range.location >= NSMaxRange(visible) { break }
+                block.draw(in: view, visible: visible, folded: folded)
+            }
+        }
         let palette = view.theme.palette
         let accent = palette?.accent ?? NSColor.controlAccentColor
         for line in blocks {
@@ -357,13 +431,17 @@ enum LiveWritingMetrics {
             attributes[.font] = font
             attributes[.foregroundColor] = palette?.heading ?? NSColor.labelColor
             if line.range.location > .zero { paragraph.paragraphSpacingBefore = Metrics.headingGap }
+            paragraph.paragraphSpacing = Metrics.headingAfter
+            paragraph.lineSpacing = .zero
         case .quote:
             attributes[.foregroundColor] = palette?.quote ?? NSColor.secondaryLabelColor
             paragraph.headIndent = DocumentMetrics.inset
             paragraph.firstLineHeadIndent = paragraph.headIndent
         case .code, .fence:
-            paragraph.headIndent = DocumentMetrics.inset
+            paragraph.headIndent = CodeSurface.horizontal
             paragraph.firstLineHeadIndent = paragraph.headIndent
+            paragraph.tailIndent = -CodeSurface.horizontal
+            paragraph.lineSpacing = CodeSurface.spacing
             paragraph.paragraphSpacing = .zero
             attributes[.font] = code
             attributes[.foregroundColor] = palette?.code ?? NSColor.labelColor

@@ -54,7 +54,7 @@ struct PaperIsleApp: App {
                 Button("模板中心…") { model.panel = .templates(nil) }
                     .keyboardShortcut("n", modifiers: [.command, .option]).disabled(model.panel != nil || model.inProgress)
                 Button("导入资料…") { model.browseFiles() }.keyboardShortcut("o")
-                Button("导入普通文件夹…") { model.browseDirectory() }
+                Button(FolderOpeningUI.importFolder) { model.browseDirectory() }
                     .keyboardShortcut("o", modifiers: [.command, .option])
                 Button("同步访达文件夹…") {
                     if let shelf = model.commandShelf { model.panel = .folderSync(shelf.library, model.commandFolderID) }
@@ -64,7 +64,9 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil || model.inProgress || model.commandFolderParent?.mode.writable != true)
                 Divider()
                 Button("新建知识库…") { model.panel = .create }
-                Button("挂载知识库…") { model.mountExisting() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button(FolderOpeningUI.open) { model.browseDirectory() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(model.panel != nil || model.inProgress)
                 Button("知识库用量…") {
                     if let shelf = model.commandShelf { model.panel = .usage(shelf.library) }
                 }.disabled(model.panel != nil || model.commandShelf == nil)
@@ -274,8 +276,9 @@ extension Workspace {
         if !urls.isEmpty { receive(urls) }
     }
     func browseDirectory() {
-        guard let folder = FilePanels.directory("选择普通资料文件夹。纸屿会先列出将导入的文件。", action: "预览导入") else { return }
-        receive([folder])
+        guard canSwitchEditor, panel == nil || panel?.id == Panel.create.id,
+              let folder = FilePanels.directory(FolderOpeningUI.picker, action: FolderOpeningUI.choose) else { return }
+        panel = .openFolder(folder)
     }
 }
 
@@ -429,6 +432,7 @@ struct RootView: View {
                         selectionName: folder.name, branchID: folder.id)
         case let .organize(library, action): OrganizationSheet(library: library, action: action)
         case let .importPreview(urls): ImportPreview(urls: urls)
+        case let .openFolder(root): FolderOpeningSheet(root: root)
         case .export(let library, let selected): FolderSheet(library: library, selected: selected)
         case let .source(entry, source, query): SourceSheet(entry: entry, source: source, query: query)
         case .summary(let entry): SummarySheet(entry: entry)

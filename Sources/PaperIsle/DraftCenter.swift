@@ -12,7 +12,7 @@ private enum DraftLayout {
     static let untitled = "无标题笔记"
     static let conflict = "原文已变化，或原库和目录暂不可用。可将文字另存为新笔记，保留原文和这份草稿。"
     static let attachmentWarning = "上次的资料变动只保留了名称，继续编辑时需要核对。"
-    static let copyNotice = "另存时保留原草稿，原件和链接绑定不会复制。"
+    static let copyNotice = "另存时保留原草稿，复制正文配图，不复制其他原件和链接绑定。"
 }
 
 struct DraftSelection: Sendable {
@@ -205,8 +205,13 @@ struct DraftCenter: View {
     }
 
     private func resume(_ item: DraftRecord, copyID: UUID? = nil) {
-        do { try model.continueDraft(item, asCopyIn: copyID) }
-        catch { issue = error.localizedDescription }
+        guard !busy else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do { try await model.continueDraft(item, asCopyIn: copyID) }
+            catch { issue = error.localizedDescription }
+        }
     }
 
     private func remove(_ item: DraftRecord) {

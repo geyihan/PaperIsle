@@ -41,6 +41,8 @@ struct OmniTaskEditor: View {
     private let creationSource: AnyView?
     private let creationCheck: ((OmniTaskValues) throws -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.planInsertion) private var insertion
+    @UIState private var nextInsertion: PlanInsertion?
     @UIState private var form: OmniEditDraft
     @UIState private var choosing = false
     @UIState private var confirming = false
@@ -197,17 +199,27 @@ struct OmniTaskEditor: View {
                 Button(UI.close) { finish(.needsRefresh(unconfirmed)) }.keyboardShortcut(.cancelAction)
             } else {
                 Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button(UI.submit) {
-                    do {
-                        try PlanPolicy.checkInput(form.values.title, UI.task, limit: PlanPolicy.maxTitle)
-                        form.values.title = form.values.title.clean
-                        _ = try form.change()
-                        problem = nil
-                        confirming = true
-                    } catch { problem = error.localizedDescription }
-                }.mistPrimaryAction().disabled(!canSend)
+                if form.id == nil, insertion != nil {
+                    Menu(PlanOutlineUI.sync) {
+                        Button(PlanInsertion.child.saveTitle) { prepare(then: .child) }
+                            .disabled(form.values.completed)
+                        Button(PlanInsertion.sibling.saveTitle) { prepare(then: .sibling) }
+                    }.menuStyle(.borderlessButton).fixedSize().disabled(!canSend)
+                }
+                Button(UI.submit) { prepare(then: nil) }.mistPrimaryAction().disabled(!canSend)
             }
         }.padding(.horizontal, Layout.margin).frame(height: TaskPanelLayout.footerHeight)
+    }
+
+    private func prepare(then kind: PlanInsertion?) {
+        do {
+            try PlanPolicy.checkInput(form.values.title, UI.task, limit: PlanPolicy.maxTitle)
+            form.values.title = form.values.title.clean
+            _ = try form.change()
+            nextInsertion = kind
+            problem = nil
+            confirming = true
+        } catch { problem = error.localizedDescription }
     }
 
     private var parentPicker: some View {
@@ -277,7 +289,13 @@ struct OmniTaskEditor: View {
                     return model.taskLinks.items
                 }
                 switch result {
-                case .saved: finish(result)
+                case .saved(let item):
+                    finish(result)
+                    // Continue only after verified readback, never on an
+                    // ambiguous response or an unconfirmed external write.
+                    if let nextInsertion, let current = model.plans.items.first(where: { $0.id == item.id }) {
+                        insertion?.submit(current, nextInsertion)
+                    }
                 case .needsRefresh(let message): unconfirmed = message
                 }
             } catch { problem = error.localizedDescription }

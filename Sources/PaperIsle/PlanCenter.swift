@@ -317,6 +317,7 @@ struct PlanCenter: View {
                     .disabled(importing || store.issue != nil)
             }
             sectionContent
+            .environment(\.planInsertion, insertionAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(plain ? Ink.sheet : Ink.paper)
             footer
@@ -442,6 +443,7 @@ struct PlanCenter: View {
             }
         case .creation(let input):
             PlanCreationView(model: model, request: input, finish: finishCreation)
+                .environment(\.planInsertion, insertionAction).id(input.id)
         case let .editor(item, old):
             PlanEditor(model: model, item: item, original: old, write: compose, navigate: edit) { saved in
                 dialog = nil
@@ -469,7 +471,7 @@ struct PlanCenter: View {
                 } else {
                     feedback = "已保存到本机计划。"
                 }
-            }.id(item.id)
+            }.environment(\.planInsertion, insertionAction).id(item.id)
         case .omni(let draft):
             OmniTaskEditor(model: model, draft: draft) { outcome in
                 dialog = nil
@@ -487,7 +489,7 @@ struct PlanCenter: View {
                 case .needsRefresh(let message):
                     problem = message
                 }
-            }
+            }.environment(\.planInsertion, insertionAction).id(draft.version)
         case .settings(let tree):
             PlanTagSettings(store: store, tree: tree)
         case .workScope(let input, let readOnly):
@@ -1213,6 +1215,24 @@ struct PlanCenter: View {
 
     private func showDay(_ date: Date) { filter.selectDay(date) }
 
+    private var insertionAction: PlanInsertionAction {
+        PlanInsertionAction(external: model.omniEnabled && store.catalog?.supportsWriting == true &&
+                            !sync.requiresRefresh, submit: insert)
+    }
+
+    private func insert(_ anchor: PlanItem, kind: PlanInsertion) {
+        guard !associationFailed else { return }
+        guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
+              insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
+        if anchor.origin == .omniFocus {
+            compose(kind == .child ? .child(anchor) : .sibling(anchor))
+        } else {
+            create(.init(version: store.generation, day: anchor.planned,
+                         filter: viewingCalendar ? filter : PlanFilter(),
+                         insertion: LocalInsertion(anchor: anchor, kind: kind)))
+        }
+    }
+
     private func create(_ request: PlanCreationRequest) {
         clearFeedback()
         guard !importing, !writes.busy else { problem = OmniWritePolicy.busy.message; return }
@@ -1288,14 +1308,15 @@ struct PlanCenter: View {
             create(.init(version: store.generation, day: date, filter: PlanFilter(customer: activeCustomer),
                          projectID: project, tagID: tag, preferOmni: true))
             return
-        case .child, .edit: break
+        case .child, .sibling, .edit: break
         }
         perform {
             guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
             guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
             guard !importing, !model.omniWrites.busy else { throw OmniWritePolicy.busy }
+            let work = try store.preferences.workScope.resolve(catalog: store.catalog)
             let draft = try OmniEditDraft(target: target, catalog: store.catalog, items: store.items,
-                                          version: store.generation)
+                                          version: store.generation, work: work)
             dialog = .omni(draft)
         }
     }

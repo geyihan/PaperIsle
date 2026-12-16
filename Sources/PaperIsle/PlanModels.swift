@@ -214,6 +214,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var markdown: PlanMarkdown?
     var note = ""
     var moves: [PlanMove] = []
+    var localParentID: UUID?
 
     func validate() throws {
         typealias P = PlanPolicy
@@ -224,6 +225,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
               Set(tags.map(\.id)).count == tags.count,
               status == .done || completed == nil,
               origin == .omniFocus || (remoteID == nil && !missing && remotePlan == nil && reviewID == nil),
+              localParentID == nil || (origin == .local && localParentID != id),
               origin == .markdown || markdown == nil else { throw P.invalid }
         try project?.validate()
         for tag in tags { try tag.validate() }

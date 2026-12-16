@@ -72,8 +72,19 @@
 | 0.52.0 | [文件夹原地展开](MarkdownEditor.md#在当前层展开文件夹) | 按行预览子文件夹与直属文章，保留父目录的操作范围和返回位置 | 189 组 1380 项通过。模拟目录验收覆盖卡片、列表、窄窗、读写标签、返回和重启。四组长列表从 39 篇切换到 2 篇的场景通过 |
 | 0.53.0 | [后台打开文章与原地新建笔记](MarkdownEditor.md#连续打开多篇文章) | 后台标签保留知识库浏览位置，展开区直接新建到指定目录 | 191 组 1396 项通过。模拟知识库连续打开三篇文章，核对首次访问、重复打开、草稿与子目录保存位置 |
 | 0.54.0 | [双文档对照写作与知识库整理](MarkdownEditor.md#双文档对照写作) | 同窗左写右读、文件夹批量选择、固定和搜索标签、本库双链补全、历史往返、按库自定义首页 | 198 组 1442 项通过。模拟库原生窗口核对换边保存、批选三篇、固定项恢复、中文组字与撤销、历史往返和首页偏好 |
+| 0.55.0 | [多级任务、打开已有知识库与 Markdown 图文写作](MarkdownEditor.md#粘贴图片与导出图文) | 本机任务大纲，原地打开已有库，正文相对配图和可移植导出，代码围栏折叠 | 205 组 1489 项通过。隔离窗口核对连续新建四层任务、可写与只读打开、图片撤销和分享、浅深色代码排版 |
 
 已完成本机计划中心与首个内置任务适配器，新增跨设备共享仍暂缓。已有发布、订阅和挂载保持兼容。`Deferred/` 只保留早期草稿，正式服务在 `Sources/IsleMCP/`。各版本保留独立应用与镜像。
+
+## 0.55.0 多级任务、打开已有知识库与 Markdown 图文写作
+
+| 输入 | 处理与输出 | 异常与验证 |
+| --- | --- | --- |
+| [本机任务](../Sources/PaperIsle/LocalTaskTree.swift)和所选上级 | 以任务标识记录上级，按当前可见集合投影。含层级且无外部目录时使用格式 5，有外部目录时使用格式 6。计划日、完成和统计仍按原任务计算 | [任务树测试](../Tests/PaperIsleTests/LocalTaskTreeTests.swift)检查成环、跨项目、整支深度和移除上级。隔离窗口连续保存四层，核对折叠、同级新增及重读。外部任务使用模拟输入 |
+| [所选目录](../Sources/IsleCore/LibraryOpening.swift)和打开权限 | 区分已有库与普通资料，已有库确认前复核身份及内容。保存前比对已加载清单，避免整库重复导入和覆盖已到达的更改 | [目录检查](../Tests/IsleCoreTests/LibraryOpeningTests.swift)和[挂载测试](../Tests/PaperIsleTests/FolderOpeningTests.swift)检查占位、冲突、路径变更及重启权限。云端状态由测试构造，未做双机实网同步 |
+| [剪贴板](../Sources/PaperIsle/ImagePaste.swift)和正文选区 | [图片](../Sources/IsleCore/NoteImage.swift)以内容摘要绑定原件。草稿保留尚未保存的图片数据，保存时复用现有资料存储。与仅记录文件位置相比，移动原文件不会断图，但草稿容量消耗更快 | [粘贴测试](../Tests/PaperIsleTests/ImagePasteTests.swift)检查剪贴板类型、无效输入、撤销和恢复。用隔离剪贴板复核 TIFF 粘贴、重做、正式保存和阅读 |
+| [已保存正文](../Sources/IsleCore/PortableMarkdown.swift)和[勾选的文件](../Sources/IsleCore/MarkdownImageBatch.swift) | 导出时校验图片归属并改写相对路径，暂存完成后整体交付。导入时仅配对同批选择的图片。达到 12 张配图时保留正文和全部配图，不再额外附加原始 Markdown 文件 | [导出测试](../Tests/IsleCoreTests/PortableMarkdownTests.swift)覆盖同名目录、失效原件、代码示例和长标题回导。验证 80 字中文标题及 12 张图的往返 |
+| [代码行](../Sources/PaperIsle/LiveCodeBlock.swift)和光标位置 | 在显示层收起成对围栏，保留原文偏移。编辑、预览和阅读使用同一套基础词法着色，不执行代码 | [围栏测试](../Tests/PaperIsleTests/LiveCodeBlockTests.swift)检查未闭合、光标和源码可见性。使用隔离窗口复核浅深色排版。着色不覆盖完整语言语法 |
 
 ## 0.54.0 双文档对照写作与知识库整理
 

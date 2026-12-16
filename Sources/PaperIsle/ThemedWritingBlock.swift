@@ -36,12 +36,7 @@ struct ThemedWritingBlock: View {
         case .heading:
             heading
         case .code:
-            Text(verbatim: block.text)
-                .font(.system(size: Self.points, design: .monospaced))
-                .foregroundStyle(Color(nsColor: palette.code))
-                .padding(Metrics.inset)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: palette.codeBackground), in: RoundedRectangle(cornerRadius: Metrics.radius))
+            WritingCodePreview(block: block, palette: palette)
         case .body:
             if let quote = block.blockQuote {
                 Text(Self.inline(quote, palette: palette))
@@ -92,5 +87,34 @@ struct ThemedWritingBlock: View {
 
     private var gradient: LinearGradient {
         LinearGradient(colors: palette.gradient.map { Color(nsColor: $0) }, startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+struct WritingCodePreview: View {
+    let block: Paragraph
+    let palette: DocumentPalette?
+
+    private var attributed: AttributedString {
+        let text = NSMutableAttributedString(string: block.text)
+        let range = NSRange(location: .zero, length: text.length)
+        CodeSyntax.apply(CodeSyntax.tokens(in: text.mutableString, range: range, language: block.language),
+                         to: text, palette: palette)
+        return (try? AttributedString(text, including: \.appKit)) ?? AttributedString(block.text)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DocumentMetrics.gap) {
+            if let language = block.language {
+                Text(verbatim: language).font(.system(size: CodeSurface.labelSize, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: palette?.secondary ?? .secondaryLabelColor))
+            }
+            Text(attributed).font(.system(size: LiveWritingMetrics.codeSize, design: .monospaced))
+                .lineSpacing(CodeSurface.spacing)
+                .foregroundStyle(Color(nsColor: palette?.code ?? .labelColor))
+        }
+        .padding(.horizontal, CodeSurface.horizontal)
+        .padding(.vertical, CodeSurface.inset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: CodeSurface.background(palette)), in: RoundedRectangle(cornerRadius: DocumentMetrics.radius))
     }
 }

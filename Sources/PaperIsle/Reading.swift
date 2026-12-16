@@ -7,6 +7,7 @@ struct Paragraph: Identifiable, Equatable {
     let text: String
     let role: Role
     var level: Int = 0
+    var language: String?
     private static let quotePrefix = "> "
     var blockQuote: Paragraph? {
         guard role == .body, text.hasPrefix(Self.quotePrefix) else { return nil }
@@ -37,10 +38,12 @@ struct Paragraph: Identifiable, Equatable {
     static func parse(_ body: String) -> [Self] {
         var output = [Self]()
         var activeFence: WikiLinks.Fence?
+        var language: String?
         var block = [String]()
         func flush() {
             guard !block.isEmpty else { return }
-            output.append(.init(id: output.count, text: block.joined(separator: "\n"), role: activeFence == nil ? .body : .code))
+            output.append(.init(id: output.count, text: block.joined(separator: "\n"),
+                                role: activeFence == nil ? .body : .code, language: language))
             block.removeAll()
         }
         for line in WikiLinks.lines(in: body) {
@@ -49,12 +52,14 @@ struct Paragraph: Identifiable, Equatable {
                 if fence.ends(at: content) {
                     flush()
                     activeFence = nil
+                    language = nil
                 } else {
                     block.append(line)
                 }
             } else if let fence = WikiLinks.Fence(content) {
                 flush()
                 activeFence = fence
+                language = CodeSyntax.language(content)
             } else if line.clean.isEmpty {
                 flush()
             } else if let section = heading(line) {

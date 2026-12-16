@@ -28,9 +28,12 @@ struct DocumentThemeTests {
             let centered = depths.filter(palette.centersHeading)
             switch theme {
             case .oneLight, .oneDark:
-                #expect(scales == [2.5, 1.7, 1.5, 1.25, 1.15, 1])
+                #expect(scales == [2, 1.6, 1.3, 1.15, 1.05, 1])
                 #expect(decorations == [.none, .underline, .stripe, .none, .none, .none])
                 #expect(centered == [1])
+                let base = CGFloat(ReadingSize.regular.rawValue)
+                #expect(!palette.font(size: base, strong: false, serif: false).isFixedPitch)
+                #expect(!palette.headingFont(size: base, depth: 1, serif: false).isFixedPitch)
             case .mdmdtLight, .mdmdtDark:
                 #expect(scales == [2, 1.75, 1.5, 1.25, 1.125, 1])
                 #expect(decorations == [.underline, .none, .none, .none, .none, .none])

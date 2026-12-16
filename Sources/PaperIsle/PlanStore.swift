@@ -6,6 +6,7 @@ import OSLog
 enum PlanArchivePolicy: LocalArchivePolicy {
     static let file = "plans.json"
     static let legacy = 1, weekly = 2, schema = 3, reviewSchema = 4
+    static let outlineSchema = 5, syncedOutlineSchema = 6
     static let maxProjectDocuments = PlanPolicy.maxItems
     static let maxBytes = 32 * Policy.mebibyte
     static let log = Logger(subsystem: Policy.subsystem, category: "plans")
@@ -68,7 +69,10 @@ final class PlanStore: ObservableObject {
              weeks: [WeekSnapshot], catalog: OmniCatalog?, projectDocuments: [String: [EntryKey]] = [:]) {
             // Old clients must reject archives with a catalog. Require both collections
             // even when empty so a truncated history or document map cannot pass as empty.
-            if catalog == nil {
+            if items.contains(where: { $0.localParentID != nil }) {
+                // Prevent a pre-outline client from silently dropping every edge on save.
+                schema = catalog == nil ? Config.outlineSchema : Config.syncedOutlineSchema
+            } else if catalog == nil {
                 schema = weeks.isEmpty ? Config.legacy : Config.weekly
             } else {
                 // Older versions cannot round-trip a separate occurrence identity.
@@ -87,7 +91,7 @@ final class PlanStore: ObservableObject {
             let schema = try fields.decode(Int.self, forKey: .schema)
             let catalog: OmniCatalog?
             let documents: [String: [EntryKey]]
-            if schema == Config.schema || schema == Config.reviewSchema {
+            if schema == Config.schema || schema == Config.reviewSchema || schema == Config.syncedOutlineSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -99,9 +103,9 @@ final class PlanStore: ObservableObject {
             switch schema {
             case Config.legacy:
                 guard !fields.contains(.weeks) else { throw Config.unavailable }
-            case Config.weekly, Config.schema, Config.reviewSchema:
+            case Config.weekly, Config.schema, Config.reviewSchema, Config.outlineSchema, Config.syncedOutlineSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
-                guard catalog != nil || !records.isAtEnd,
+                guard catalog != nil || schema == Config.outlineSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -195,6 +199,7 @@ final class PlanStore: ObservableObject {
             guard catalog != nil || !items.contains(where: { $0.reviewID != nil }) else {
                 throw Config.invalidSync
             }
+            try LocalTaskTree.check(items)
             try WeekIdentities.validate(items)
             if let catalog {
                 guard lastSync != nil, let projectDocuments else { throw Config.invalidSync }
@@ -287,6 +292,12 @@ final class PlanStore: ObservableObject {
         try PlanPolicy.validateDate(item.planned)
         var next = items
         var updated = item
+        if let parentID = item.localParentID, parentID != original?.localParentID {
+            guard item.origin == .local, let parent = items.first(where: { $0.id == parentID }),
+                  parent.origin == .local, item.id != parent.id else { throw LocalTaskTree.Rule.invalid }
+            guard LocalTaskTree.open(parent.status) else { throw LocalTaskTree.Rule.inactive }
+            guard parent.project?.id == item.project?.id else { throw LocalTaskTree.Rule.project }
+        }
         if let original {
             guard let index = items.firstIndex(where: { $0.id == item.id }), items[index] == original,
                   original.origin == item.origin, original.original == item.original,
@@ -306,9 +317,13 @@ final class PlanStore: ObservableObject {
             guard item.origin != .omniFocus else { throw Config.remoteOnly }
             guard item.original == nil, item.moves.isEmpty else { throw Config.stale }
             try schedule(&updated, previous: nil, reason: reason.clean, at: Date())
-            next.insert(updated, at: .zero)
+            if updated.localParentID == nil { next.insert(updated, at: .zero) }
+            else { next.append(updated) }
         }
         try publish(snapshot(items: next), operation: .save)
+        if item.localParentID != original?.localParentID {
+            Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
+        }
     }
 
     private func checkWeek(_ start: Date, version: UUID) throws {
@@ -478,7 +493,13 @@ final class PlanStore: ObservableObject {
         guard let index = items.firstIndex(of: item) else { throw Config.stale }
         var next = items
         next.remove(at: index)
+        var lifted = Int.zero
+        for offset in next.indices where next[offset].localParentID == item.id {
+            next[offset].localParentID = item.localParentID
+            lifted += LocalTaskTree.Rule.rootDepth
+        }
         try publish(snapshot(items: next), operation: .remove)
+        if lifted > .zero { Config.log.info("Promoted local tasks after removal, count=\(lifted)") }
     }
 
     /// Owned by the open sync detail only. Keep original offsets so undo

@@ -37,7 +37,15 @@ struct EditorPane: View {
     @StateObject private var markdown: MarkdownSession
     @ObservedObject var session: EditorSession
     let active: Bool
+    @UIState private var pictures = PictureSet.empty
     @UIState private var previewSource: Source?
+    private var pictureRequest: PictureRequest {
+        var doc = session.original
+        doc.body = session.input.body
+        doc.sources.removeAll { session.input.removedIDs.contains($0.id) }
+        return PictureRequest(doc, in: target, pasted: session.input.pasted)
+    }
+    private var gallery: PictureSet { pictures.request == pictureRequest ? pictures : .empty }
     @UIState private var titleFocused = false
     @UIState private var reviewingFiles = false
     @FocusState private var naming: Bool
@@ -93,6 +101,12 @@ struct EditorPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
         .disabled(busy || !active)
+        .task(id: pictureRequest) {
+            let request = pictureRequest
+            guard !request.empty else { pictures = .empty; return }
+            let loaded = await PictureSet.load(request, in: target, pasted: session.input.pasted)
+            if !Task.isCancelled && request == pictureRequest { pictures = loaded }
+        }
         .onAppear {
             session.markdown = markdown
             titleFocused = session.input.title.isEmpty && (session.resumePosition == nil || session.input.body.isEmpty)
@@ -248,7 +262,6 @@ struct EditorPane: View {
         .padding(.top, WritingLayout.inset)
         .padding(.bottom, WritingLayout.gap)
         .background(Color(nsColor: palette?.canvas ?? .textBackgroundColor), in: outline)
-        .overlay { outline.strokeBorder(Ink.edge, lineWidth: DocumentMetrics.rule).allowsHitTesting(false) }
         .transformEnvironment(\.colorScheme) { scheme in
             if let palette { scheme = palette.isDark ? .dark : .light }
         }
@@ -257,7 +270,7 @@ struct EditorPane: View {
     private var writing: some View {
         HStack(spacing: .zero) {
             MarkdownCanvas(text: $session.input.body, session: markdown, active: active && mode != .preview,
-                           live: mode == .live, theme: workspace.appearance.documentTheme)
+                           live: mode == .live, theme: workspace.appearance.documentTheme, pictures: gallery)
                 .overlay(alignment: .topLeading) {
                     if session.input.body.isEmpty && !markdown.composing {
                         Text(placeholder).font(.system(size: WritingLayout.pointSize))
@@ -272,7 +285,7 @@ struct EditorPane: View {
             if mode == .split { Divider().padding(.horizontal, WritingLayout.gap) }
             if mode == .split || mode == .preview {
                 WritingPreview(text: session.input.body, live: mode == .split,
-                               theme: workspace.appearance.documentTheme, serif: workspace.serif)
+                               theme: workspace.appearance.documentTheme, serif: workspace.serif, pictures: gallery)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -301,7 +314,10 @@ struct EditorPane: View {
                 }
             }.foregroundStyle(removed ? Ink.secondary : Ink.accent).help("预览已保存的原件")
             Button {
-                if removed { session.input.removedIDs.remove(source.id) } else { session.input.removedIDs.insert(source.id) }
+                if removed { session.input.removedIDs.remove(source.id) }
+                else if let path = NoteImage.path(for: source), NoteImage.used(path, in: session.input.body) {
+                    workspace.notify(NoteImage.inUse.localizedDescription)
+                } else { session.input.removedIDs.insert(source.id) }
             } label: { Image(systemName: removed ? "arrow.uturn.backward.circle" : "xmark.circle") }
                 .disabled(removed && session.available <= 0)
                 .help(removed ? "撤销移除" : "保存时从文档移除")
@@ -438,6 +454,7 @@ struct WritingPreview: View {
     let live: Bool
     var theme: DocumentTheme = .standard
     var serif = false
+    var pictures = PictureSet.empty
     @UIState private var blocks = [MarkdownPreviewBlock]()
 
     var body: some View {
@@ -451,7 +468,11 @@ struct WritingPreview: View {
                     if let table = section.table {
                         MarkdownGridPreview(table: table, palette: palette)
                     } else if let block = section.paragraph {
-                        prose(block, palette: palette)
+                        if block.role == .body, let path = NoteImage.destination(block.text), let image = pictures.images[path] {
+                            Image(nsImage: image).resizable().scaledToFit()
+                                .frame(maxWidth: min(PictureLayout.width, image.size.width), maxHeight: PictureLayout.height)
+                                .accessibilityLabel(NoteImage.label)
+                        } else { prose(block, palette: palette) }
                     }
                 }
             }.padding(.vertical, WritingLayout.compact).textSelection(.enabled)
@@ -471,7 +492,9 @@ struct WritingPreview: View {
     }
 
     @ViewBuilder private func prose(_ block: Paragraph, palette: DocumentPalette?) -> some View {
-        if let palette {
+        if block.role == .code {
+            WritingCodePreview(block: block, palette: palette)
+        } else if let palette {
             ThemedWritingBlock(block: block, palette: palette, serif: serif)
         } else if let quoted = block.blockQuote {
             Text(quoted.styled).foregroundStyle(Ink.secondary)
@@ -479,7 +502,7 @@ struct WritingPreview: View {
                 .overlay(alignment: .leading) { Divider() }
         } else {
             Text(block.styled)
-                .font(block.role == .heading ? WritingLayout.headingFont : block.role == .code ? .body.monospaced() : .body)
+                .font(block.role == .heading ? WritingLayout.headingFont : .system(size: WritingLayout.pointSize))
                 .lineSpacing(WritingLayout.lineSpacing)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

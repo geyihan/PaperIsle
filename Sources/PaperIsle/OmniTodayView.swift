@@ -421,6 +421,7 @@ struct OmniTodayView: View {
         let item = row.item
         if mark.canToggle { Button(mark.toggleLabel) { toggle(item) } }
         Button(UI.local) { edit(item) }
+        if mark.marker != .past { PlanInsertionButtons(item: item) }
         if item.key != nil { Button(UI.openDocument) { reveal(item) } }
         if row.canOpenOmniFocus {
             if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }

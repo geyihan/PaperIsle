@@ -9,12 +9,14 @@ enum OmniEditTarget: Identifiable {
     case scheduled(project: String?, tag: String?, planned: Date?, folderID: String?,
                    requireProject: Bool, projectIDs: Set<String>? = nil)
     case child(PlanItem)
+    case sibling(PlanItem)
     case edit(PlanItem)
 
     var id: String {
         switch self {
         case .create, .today, .scheduled: "omni-new"
         case .child(let item): "omni-child-" + item.id.uuidString
+        case .sibling(let item): "omni-sibling-" + item.id.uuidString
         case .edit(let item): "omni-edit-" + item.id.uuidString
         }
     }
@@ -158,6 +160,13 @@ struct OmniEditDraft {
                   parent.status == .todo || parent.status == .doing else { throw Rule.parent }
             values.parentID = remote
             values.projectID = parent.project?.id
+        case .sibling(let item):
+            guard let remote = item.remoteID, tasks[remote] == item, item.status != .cancelled,
+                  !access.isHistorical(remote), catalog.displayOnly?.contains(remote) == false
+            else { throw Rule.unavailable }
+            values.parentID = catalog.parents[remote]
+            values.projectID = item.project?.id
+            values.planned = catalog.plannedDates?[remote]
         case .edit(let item):
             guard let remote = item.remoteID, tasks[remote] == item, item.status != .cancelled else { throw Rule.unavailable }
             guard catalog.displayOnly?.contains(remote) != true else { throw Rule.protectedTitle }

@@ -199,8 +199,8 @@ struct Sidebar: View {
                         IconButton("magnifyingglass", "跳转文件夹 ⌘P") { model.panel = .jump }
                         Menu {
                             Button("新建知识库…") { model.panel = .create }
+                            Button(FolderOpeningUI.open) { model.browseDirectory() }
                             Button("新建智能文件夹…") { model.panel = .smart(.init()) }
-                            Button("挂载已有文件夹…") { model.mountExisting() }
                             Button("管理发布…") { model.panel = .publications }
                             Divider()
                             Button("全部折叠") { model.expanded.removeAll() }

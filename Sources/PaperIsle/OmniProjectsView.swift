@@ -696,6 +696,9 @@ struct OmniProjectsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).help(title).accessibilityLabel(title + PlanPolicy.separator + item.status.label)
                 .accessibilityValue(sources == .all ? item.origin.label + PlanPolicy.separator + timing : timing)
+            if item.origin == .local || (row.canAddChild && mark.marker != .past) {
+                PlanChildButton(item: item)
+            }
             Menu { taskActions(row, mark: mark) } label: { Image(systemName: UI.menu) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help(UI.actions).accessibilityLabel(title + PlanPolicy.separator + UI.actions)
@@ -726,6 +729,7 @@ struct OmniProjectsView: View {
             Button(mark.toggleLabel) { toggleTask(row.item) }
         }
         Button(UI.local) { edit(row.item) }
+        if row.item.origin == .local { PlanInsertionButtons(item: row.item) }
         if row.item.origin == .omniFocus {
             Divider()
             if mark.marker == .past {
@@ -736,6 +740,7 @@ struct OmniProjectsView: View {
                 }
                 Button(UI.sync) { write(.edit(row.item)) }.disabled(!row.editable)
                 Button(UI.child) { write(.child(row.item)) }.disabled(!row.canAddChild)
+                Button(PlanInsertion.sibling.title) { write(.sibling(row.item)) }.disabled(!row.editable)
             } else {
                 Button(UI.refresh, action: read).help(OmniWritePolicy.refresh.message)
             }

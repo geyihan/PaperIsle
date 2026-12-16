@@ -91,7 +91,8 @@ private struct ReferencePane: View {
         // Suppress editing actions in the rendered page, even for a writable
         // document. Reference offsets must not replace the main reader's mark.
         _reader = StateObject(wrappedValue: ReadingSession(
-            entry: Entry(library: entry.library, mode: .readOnly, doc: entry.doc), history: model.referenceHistory))
+            entry: Entry(library: entry.library, mode: .readOnly, doc: entry.doc), history: model.referenceHistory,
+            pasted: model.editor(for: entry.id)?.input.pasted ?? []))
     }
 
     var body: some View {

@@ -345,6 +345,7 @@ private struct GanttMoveMenu: ViewModifier {
         if let move, row.canMove, let day = row.item.planned {
             content
                 .contextMenu {
+                    PlanInsertionButtons(item: row.item)
                     Button(GanttDragUI.menu) { move(row.item, day) }
                 }
                 .accessibilityAction(named: Text(GanttDragUI.menu)) { move(row.item, day) }
@@ -353,6 +354,6 @@ private struct GanttMoveMenu: ViewModifier {
                     move(row.item, day)
                     return .handled
                 }
-        } else { content }
+        } else { content.contextMenu { PlanInsertionButtons(item: row.item) } }
     }
 }

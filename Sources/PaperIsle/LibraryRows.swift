@@ -180,6 +180,8 @@ struct EntryActions: View {
         Button(favorite ? "取消收藏" : "收藏") { model.toggleStar(entry.id) }
         Divider()
         Button("复制文档链接") { FilePanels.copy(entry.id.link); model.notify("已复制文档链接") }
+        Button(PortableMarkdownUI.menu) { model.exportPortableMarkdown(entry, preview: preview) }
+            .help(PortableMarkdownUI.hint).disabled(model.inProgress || entry.doc.body.clean.isEmpty)
         Button("分享文档…") { model.panel = .export(entry.library, selected: entry.doc.id) }
         if entry.mode.writable {
             Divider()

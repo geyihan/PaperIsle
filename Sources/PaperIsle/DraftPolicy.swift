@@ -6,6 +6,7 @@ import OSLog
 enum DraftPolicy: LocalArchivePolicy {
     static let file = "drafts.json"
     static let schema = 1
+    static let pictureSchema = 2
     static let maxItems = 64
     // Background writes can overlap a short shared lock held by a grant preview.
     static let lockRetryMicroseconds: [useconds_t] = [2_000, 4_000, 8_000, 16_000, 32_000]

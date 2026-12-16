@@ -382,8 +382,7 @@ struct PlanCalendarView: View {
     }
 
     private func visibleRows(_ day: PlanDay) -> [PlanCalendarOutline.Row] {
-        guard omniEnabled else { return PlanCalendarOutline(flat: day.items).rows }
-        return day.outline.visible(collapsed: collapsed)
+        day.outline.visible(collapsed: collapsed)
     }
 
     private func card(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {

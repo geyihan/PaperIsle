@@ -22,6 +22,7 @@ final class ReadingSession: ObservableObject {
         var match: NSRange? = nil
     }
     let entry: Entry
+    @Published private(set) var pictures = PictureSet.empty
     let history: ReadingHistory
     @Published private(set) var page: ReadingPage
     @Published private(set) var jump: Jump
@@ -57,7 +58,8 @@ final class ReadingSession: ObservableObject {
     var match: NSRange? { matches.ranges.indices.contains(selection) ? matches.ranges[selection] : nil }
     var source: Source? { entry.doc.sources.first { $0.id == page.sourceID } }
 
-    init(entry: Entry, history: ReadingHistory, query: String = "", target: ReadingSearchTarget? = nil) {
+    init(entry: Entry, history: ReadingHistory, query: String = "", target: ReadingSearchTarget? = nil,
+         pasted: [NoteImage] = []) {
         self.entry = entry
         self.history = history
         let mark = history.lookup(entry)
@@ -71,6 +73,15 @@ final class ReadingSession: ObservableObject {
         jump = Jump(offset: offset)
         if let target { locate(target) }
         else if !clean.isEmpty { search(clean, immediate: true) }
+        if entry.doc.body.contains(NoteImage.prefix) {
+            let request = PictureRequest(entry.doc, in: entry.library, pasted: pasted)
+            if !request.empty {
+                Task { [weak self] in
+                    let pictures = await PictureSet.load(request, in: entry.library, pasted: pasted)
+                    self?.pictures = pictures
+                }
+            }
+        }
     }
 
     deinit { searchTask?.cancel() }
