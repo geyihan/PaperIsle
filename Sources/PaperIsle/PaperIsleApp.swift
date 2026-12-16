@@ -38,6 +38,9 @@ struct PaperIsleApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("新建笔记") { model.newDocument() }.keyboardShortcut("n")
                     .disabled(model.panel != nil || model.inProgress)
+                Button(ClosedEditors.label) { model.reopenEditor() }
+                    .keyboardShortcut(ClosedEditors.shortcut, modifiers: Workbench.modifiers)
+                    .disabled(!model.canReopenEditor)
                 if !model.editorTabs.isEmpty {
                     Button("返回知识库") { model.activateEditor(nil) }
                         .keyboardShortcut("0").disabled(model.panel != nil || model.activeEditorID == nil)

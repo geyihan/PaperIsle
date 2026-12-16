@@ -104,6 +104,7 @@ struct LocalState: Codable {
     var appearance: MistAppearance?
     var extensions: ExtensionPreferences?
     var lastFocus: Bool?
+    var writingTabs: EditorWorkspace?
     var prefersFocus: Bool { lastFocus ?? ReadingPolicy.defaultFocus }
     var lastBrowse: Scope?
     var lastSurface: BrowserSurface?

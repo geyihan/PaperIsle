@@ -101,6 +101,7 @@ struct EditorWindowBridge: NSViewRepresentable {
             guard model.panel == nil, sender.attachedSheet == nil, model.canSwitchEditor,
                   original?.windowShouldClose?(sender) != false else { return false }
             guard model.editorTabs.contains(where: \.needsDecision) else {
+                model.rememberEditorTabs()
                 for tab in model.editorTabs { model.releaseEditor(tab) }
                 return true
             }

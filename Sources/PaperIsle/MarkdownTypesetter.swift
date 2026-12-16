@@ -149,6 +149,7 @@ enum LiveWritingMetrics {
         for grid in grids { grid.arrange(in: storage) }
         storage.endEditing()
         view.typingAttributes = style.body
+        (view.enclosingScrollView as? MarkdownScrollView)?.scheduleRestore()
         // Attribute edits already invalidate layout. Requesting display for
         // the whole resizable view would synchronously typeset offscreen lines.
         view.setNeedsDisplay(view.visibleRect, avoidAdditionalLayout: true)

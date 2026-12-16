@@ -26,6 +26,7 @@ enum TabPolicy {
 struct EditorTabState {
     private(set) var tabs = [EditorSession]()
     private(set) var selection: UUID?
+    private(set) var orderVersion = UUID()
     var active: EditorSession? { tabs.first { $0.id == selection } }
     func editor(for key: EntryKey) -> EditorSession? { tabs.first { $0.key == key } }
 
@@ -34,6 +35,7 @@ struct EditorTabState {
             selection = existing.id
         } else {
             tabs.append(tab)
+            orderVersion = UUID()
             selection = tab.id
         }
     }
@@ -50,9 +52,22 @@ struct EditorTabState {
         return tabs[(start + step + tabs.count) % tabs.count].id
     }
 
+    /// The destination is the final slot. Only the range between the two
+    /// sessions shifts, and the selected session (or library) stays selected.
+    @discardableResult
+    mutating func move(_ id: UUID, onto target: UUID) -> Bool {
+        guard id != target, let from = tabs.firstIndex(where: { $0.id == id }),
+              let to = tabs.firstIndex(where: { $0.id == target }) else { return false }
+        let session = tabs.remove(at: from)
+        tabs.insert(session, at: to)
+        orderVersion = UUID()
+        return true
+    }
+
     mutating func remove(_ tab: EditorSession) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tabs.remove(at: index)
+        orderVersion = UUID()
         guard selection == tab.id else { return }
         selection = tabs.isEmpty ? nil : tabs[min(index, tabs.count - TabPolicy.next)].id
     }
@@ -126,6 +141,7 @@ extension Workspace {
         }
         let session = EditorSession(library: live, document: document, files: files, recovered: recovered, asCopy: asCopy)
         panel = nil
+        recentlyClosed.forget(session.key)
         tabState.open(session)
         session.attach(to: self)
         Desktop.log.info("Opened editor tab, count \(self.editorTabs.count, privacy: .public)")
@@ -155,16 +171,23 @@ extension Workspace {
             activateEditor(tab.id)
             closingEditor = tab
         } else {
-            releaseEditor(tab)
+            releaseEditor(tab, remember: true)
         }
     }
 
-    func releaseEditor(_ session: EditorSession) {
+    func releaseEditor(_ session: EditorSession, remember: Bool = false) {
         guard editorTabs.contains(where: { $0 === session }) else { return }
+        if remember { recentlyClosed.remember(session, in: tabState, shelves: shelves) }
         session.detach()
         tabState.remove(session)
         if closingEditor === session { closingEditor = nil }
         Desktop.log.info("Closed editor tab, count \(self.editorTabs.count, privacy: .public)")
+    }
+
+    func verifyEditorDrafts(_ records: [DraftRecord]) async throws {
+        guard !records.isEmpty else { return }
+        guard let store = drafts else { throw DraftPolicy.unavailable }
+        try await Task.detached(priority: .userInitiated) { try store.verify(records) }.value
     }
 
     /// Capture the exact list before starting the async write. Even if a later
@@ -181,6 +204,9 @@ extension Workspace {
                 return false
             }
         }
+        do { try await verifyEditorDrafts(editorTabs.compactMap(\.restorationDraft)) }
+        catch { report(error); return false }
+        rememberEditorTabs()
         return true
     }
 
@@ -199,7 +225,10 @@ extension Workspace {
     func editorTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !editorTabs.isEmpty else { return .terminateNow }
         guard canSwitchEditor else { return .terminateCancel }
-        guard editorTabs.contains(where: \.needsDecision) else { return .terminateNow }
+        guard editorTabs.contains(where: \.needsDecision) else {
+            rememberEditorTabs()
+            return .terminateNow
+        }
         guard confirmEditorExit() else { return .terminateCancel }
         Task { sender.reply(toApplicationShouldTerminate: await stageEditorTabs()) }
         return .terminateLater

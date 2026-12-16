@@ -31,24 +31,26 @@ enum WritingLayout {
     static let previewDelay: Duration = .milliseconds(160)
 }
 
-private enum WritingMode: String, CaseIterable {
-    case live = "即时", source = "源码", split = "分栏", preview = "预览"
-}
-
 struct EditorPane: View {
     @EnvironmentObject private var workspace: Workspace
-    @StateObject private var markdown = MarkdownSession()
+    @StateObject private var markdown: MarkdownSession
     @ObservedObject var session: EditorSession
     let active: Bool
     @UIState private var previewSource: Source?
-    @UIState private var focused = false
-    @UIState private var showingOutline = false
-    @UIState private var wide = false
     @UIState private var titleFocused = false
     @UIState private var reviewingFiles = false
-    @UIState private var mode = WritingMode.live
     @FocusState private var naming: Bool
 
+    init(session: EditorSession, active: Bool) {
+        self.session = session
+        self.active = active
+        _markdown = StateObject(wrappedValue: MarkdownSession(restoring: session.resumePosition))
+    }
+
+    private var focused: Bool { markdown.focused }
+    private var showingOutline: Bool { markdown.showingOutline }
+    private var wide: Bool { markdown.wide }
+    private var mode: WritingMode { markdown.mode }
     private var target: Library? { workspace.writable.first { $0.id == session.input.libraryID }?.library }
     private var heading: String {
         if session.asCopy { return "草稿另存为新笔记" }
@@ -92,7 +94,7 @@ struct EditorPane: View {
         .disabled(busy || !active)
         .onAppear {
             session.markdown = markdown
-            titleFocused = session.input.title.isEmpty
+            titleFocused = session.input.title.isEmpty && (session.resumePosition == nil || session.input.body.isEmpty)
             restoreFocus()
         }
         .onReceive(session.commands) { command in
@@ -147,7 +149,7 @@ struct EditorPane: View {
     }
 
     private func focusBody() {
-        if mode == .preview { mode = .live }
+        if mode == .preview { markdown.mode = .live }
         titleFocused = false
         naming = false
         DispatchQueue.main.async {
@@ -157,17 +159,17 @@ struct EditorPane: View {
     }
 
     private func toggleFocus() {
-        if mode == .preview { mode = .live }
-        focused.toggle()
+        if mode == .preview { markdown.mode = .live }
+        markdown.focused.toggle()
         focusBody()
     }
 
     private func toggleOutline() {
         if mode == .preview || focused {
-            if mode == .preview { mode = .live }
-            focused = false
-            showingOutline = true
-        } else { showingOutline.toggle() }
+            if mode == .preview { markdown.mode = .live }
+            markdown.focused = false
+            markdown.showingOutline = true
+        } else { markdown.showingOutline.toggle() }
     }
 
     private var header: some View {
@@ -179,8 +181,8 @@ struct EditorPane: View {
             }
             Spacer()
             if !focused {
-                Picker("视图", selection: $mode) {
-                    ForEach(WritingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                Picker("视图", selection: $markdown.mode) {
+                    ForEach(WritingMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.labelsHidden().pickerStyle(.segmented).fixedSize().help(WritingLayout.modeHint)
                 DocumentThemeMenu(model: workspace)
                 IconButton(WritingLayout.outlineSymbol,
@@ -188,7 +190,7 @@ struct EditorPane: View {
                     toggleOutline()
                 }
                 IconButton(wide ? WritingLayout.narrowSymbol : WritingLayout.wideSymbol,
-                           wide ? "使用舒适行宽" : "铺满写作区", active: wide) { wide.toggle() }
+                           wide ? "使用舒适行宽" : "铺满写作区", active: wide) { markdown.wide.toggle() }
                     .disabled(mode == .split)
             }
             IconButton(focused ? WritingLayout.unfocusSymbol : WritingLayout.focusSymbol,
@@ -398,7 +400,7 @@ struct EditorPane: View {
         } else {
             session.input.body = try addition.appending(to: session.input.body, from: session.original, in: library)
         }
-        if mode == .preview { mode = .live }
+        if mode == .preview { markdown.mode = .live }
     }
 
     private func append(_ urls: [URL]) {

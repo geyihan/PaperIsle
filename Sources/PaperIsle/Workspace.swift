@@ -191,6 +191,7 @@ final class Workspace: ObservableObject {
     private var publicationPreview: UUID?
     @Published private(set) var drafts: DraftStore?
     @Published var tabState = EditorTabState()
+    @Published var recentlyClosed = ClosedEditors()
     @Published var closingEditor: EditorSession?
     @Published var leavingEditors = false
     private let draftWrites = DraftWriteQueue()
@@ -284,14 +285,19 @@ final class Workspace: ObservableObject {
     }
     var writable: [Shelf] { shelves.filter(\.mode.writable) }
 
+    private var openingWindow = false
+
     func launch() {
-        guard !started else { return }
+        // In background mode the app outlives its last window. Reload the
+        // libraries before reusing its checkpoint, including current grants.
+        guard !started || (!inProgress && editorTabs.isEmpty && local.writingTabs?.enabled == true) else { return }
         started = true
+        openingWindow = true
         refresh()
     }
 
     func refresh() {
-        guard !inProgress, draftWrites.reserve() else { return }
+        guard !inProgress, !leavingEditors, draftWrites.reserve() else { return }
         inProgress = true
         Task {
             defer { inProgress = false; draftWrites.release() }
@@ -342,6 +348,10 @@ final class Workspace: ObservableObject {
                 if let recentLibraryID, indexes[recentLibraryID] == nil { self.recentLibraryID = nil }
                 expandPath()
                 checked.removeAll()
+                if openingWindow {
+                    openingWindow = false
+                    restoreEditorTabs()
+                }
                 if let target = pending {
                     pending = nil
                     follow(target)
@@ -1242,14 +1252,7 @@ extension Workspace {
             let blank = Document(title: "", body: "")
             openEditor(library, blank, [], recovered: record, asCopy: true)
         } else {
-            guard record.matches(library) else { throw DraftPolicy.changed }
-            let original: Document
-            if record.existing {
-                guard let live = library.documents.first(where: { $0.id == record.documentID }) else { throw DraftPolicy.changed }
-                original = live
-            } else {
-                original = Document(id: record.documentID, title: "", body: "", folderID: record.folderID)
-            }
+            guard let original = record.original(in: library) else { throw DraftPolicy.changed }
             openEditor(library, original, [], recovered: record)
         }
     }

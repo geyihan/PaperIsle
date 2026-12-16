@@ -49,6 +49,25 @@ struct DraftStore: Sendable {
         }
     }
 
+    /// A resumed or unchanged tab can skip its last write. Before releasing
+    /// that editor verify its draft still exists, even after an external edit.
+    func verify(_ expected: [DraftRecord]) throws {
+        guard !expected.isEmpty else { return }
+        let current: [DraftRecord]
+        do {
+            let data = try File(home: home).read()
+            if data == baseline { current = items }
+            else if let data { current = try JSONDecoder().decode(Archive.self, from: data).items }
+            else { current = [] }
+        } catch { throw DraftPolicy.unavailable }
+        guard expected.allSatisfy({ record in
+            current.contains { $0 == record && $0.body.utf8.elementsEqual(record.body.utf8) }
+        }) else {
+            DraftPolicy.log.error("Draft checkpoint changed before close")
+            throw DraftPolicy.stale
+        }
+    }
+
     func saving(_ record: DraftRecord, replacingCommitted committed: DraftRecord? = nil) throws -> Self {
         let prior = items.first(where: { $0.id == record.id })
         if let committed {

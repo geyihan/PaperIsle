@@ -223,9 +223,15 @@ struct Preferences: View {
             }.fixedSize()
         }
         AppearanceSettings(model: workspace)
-        Toggle("打开文档时进入专注阅读", isOn: Binding(get: { workspace.local.prefersFocus },
-                                                   set: { workspace.preferFocus($0) }))
-            .help("阅读时按 ⇧⌘F 切换布局，也会记住选择。")
+        HStack {
+            Toggle("打开文档时进入专注阅读", isOn: Binding(get: { workspace.local.prefersFocus },
+                                                       set: { workspace.preferFocus($0) }))
+                .help("阅读时按 ⇧⌘F 切换布局，也会记住选择。")
+            Spacer()
+            Toggle(EditorRestorePolicy.label, isOn: Binding(get: { workspace.local.restoresEditors },
+                                                            set: { workspace.setRestoreEditors($0) }))
+                .help(EditorRestorePolicy.help)
+        }
         Divider()
         HStack {
             Text("已挂载的文件夹").font(.headline)

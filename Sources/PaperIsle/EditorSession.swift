@@ -79,7 +79,7 @@ final class EditorSession: ObservableObject, Identifiable {
     private(set) var original: Document
     private(set) var existing: Bool
     private(set) var asCopy: Bool
-    private var openedRoot: URL
+    private(set) var openedRoot: URL
     private var initial: EditorInput
     let id: UUID
     private var resumed: Bool
@@ -87,6 +87,8 @@ final class EditorSession: ObservableObject, Identifiable {
     enum Command { case focus, outline }
     let commands = PassthroughSubject<Command, Never>()
     weak var markdown: MarkdownSession?
+    var resumePosition: EditorPosition?
+    var restorationDraft: DraftRecord? { lastRecord }
     private var operation: Task<Void, Never>?
     private var lastRecord: DraftRecord?
     private var retainedAfterSave = false
@@ -283,13 +285,16 @@ final class EditorSession: ObservableObject, Identifiable {
                 try await persist(in: workspace)
             case .keep:
                 try await checkpoint()
-                if lastRecord != nil { workspace.notify("已存入本机草稿箱") }
+                if let lastRecord {
+                    try await workspace.verifyEditorDrafts([lastRecord])
+                    workspace.notify("已存入本机草稿箱")
+                }
             case .discard:
                 if let record = lastRecord { try await workspace.replaceDraft(record, with: nil) }
             }
             Desktop.log.info("Editor tab action completed")
             if dismiss ?? (action != .save) {
-                workspace.releaseEditor(self)
+                workspace.releaseEditor(self, remember: action != .discard)
             } else {
                 closing = false
             }

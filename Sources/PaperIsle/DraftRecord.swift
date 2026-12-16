@@ -77,7 +77,7 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    private static func pathDigest(_ url: URL) -> Data? {
+    static func pathDigest(_ url: URL) -> Data? {
         typealias Limits = ImportScan.Limits
         guard url.isFileURL, url.host == nil || url.host == "" || url.host == Limits.allowedHost,
               url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
@@ -100,6 +100,14 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
             remaining.remove(at: index)
         }
         return true
+    }
+
+    /// Both explicit recovery and automatic reopening validate the same
+    /// original fingerprint, location, document identity and folder.
+    func original(in library: Library) -> Document? {
+        guard matches(library) else { return nil }
+        if existing { return library.documents.first(where: { $0.id == documentID }) }
+        return Document(id: documentID, title: "", body: "", folderID: folderID)
     }
 
     func canReplace(_ prior: Self) -> Bool {

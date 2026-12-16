@@ -286,7 +286,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     func makeCoordinator() -> MarkdownSession { session }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = MarkdownScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
@@ -316,6 +316,7 @@ struct MarkdownCanvas: NSViewRepresentable {
         view.defaultParagraphStyle = paragraph
         view.setAccessibilityLabel("Markdown 正文")
         view.string = text
+        context.coordinator.restorePosition(in: view, scroll: scroll)
         view.delegate = context.coordinator
         view.didUnmark = { [weak session] in session?.commit() }
         scroll.documentView = view
@@ -337,6 +338,28 @@ struct MarkdownCanvas: NSViewRepresentable {
 }
 
 @MainActor final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
+    @Published var mode = WritingMode.live
+    @Published var focused = false
+    @Published var showingOutline = false
+    @Published var wide = false
+    private var initialPosition: EditorPosition?
+
+    convenience init(restoring position: EditorPosition?) {
+        self.init()
+        guard let position else { return }
+        mode = position.mode
+        focused = position.focused
+        showingOutline = position.showingOutline
+        wide = position.wide
+        initialPosition = position
+    }
+
+    func restorePosition(in view: MarkdownTextView, scroll: MarkdownScrollView) {
+        guard let position = initialPosition else { return }
+        initialPosition = nil
+        scroll.prepare(position, in: view)
+    }
+
     weak var view: MarkdownTextView? {
         didSet { if view !== oldValue { writingRevision = UUID() } }
     }
@@ -378,6 +401,8 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func textViewDidChangeSelection(_ notification: Notification) {
         guard let view, notification.object as? MarkdownTextView === view else { return }
+        if let scroll = view.enclosingScrollView as? MarkdownScrollView,
+           scroll.pending?.selection != view.selectedRange() { scroll.cancelRestore() }
         view.selectionTools.dismiss()
         guard !updating else { return }
         view.typography.reveal(in: view)
@@ -435,6 +460,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func textDidChange(_ notification: Notification) {
+        (view?.enclosingScrollView as? MarkdownScrollView)?.cancelRestore()
         view?.selectionTools.dismiss()
         writingRevision = UUID()
         commit()
@@ -627,6 +653,7 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func startSearch() {
         guard let view else { return }
+        (view.enclosingScrollView as? MarkdownScrollView)?.cancelRestore()
         view.selectionTools.dismiss()
         finding = true
         render()

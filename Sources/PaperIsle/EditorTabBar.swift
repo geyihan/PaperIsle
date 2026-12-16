@@ -8,6 +8,9 @@ private enum TabLayout {
     static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的笔记"
     static let closeHelp = "关闭标签 ⌘W", edited = "尚未正式保存", error = "保存有误"
     static let search = "快速打开笔记 ⇧⌘P"
+    static let left = "向左移动", right = "向右移动"
+    static let leftIcon = "arrow.left", rightIcon = "arrow.right"
+    static let orderHelp = "拖到另一个标签的位置，或右键调整顺序"
     static let libraryIcon = "books.vertical", fileIcon = "doc.text", dirtyIcon = "circle.fill"
     static let closeIcon = "xmark", addIcon = "plus", listIcon = "chevron.down"
     static let check = "checkmark", failure = "exclamationmark.circle"
@@ -15,6 +18,7 @@ private enum TabLayout {
 
 struct EditorTabBar: View {
     @ObservedObject var model: Workspace
+    @UIState private var reveal: UUID?
     private typealias Style = TabLayout
 
     var body: some View {
@@ -31,13 +35,19 @@ struct EditorTabBar: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Style.gap) {
                         ForEach(model.editorTabs) { tab in
-                            EditorTab(session: tab, selected: tab.id == model.activeEditorID, model: model)
-                                .id(tab.id)
+                            EditorTab(session: tab, selected: tab.id == model.activeEditorID, model: model) {
+                                reveal = $0
+                            }.id(tab.id)
                         }
                     }.padding(.horizontal, Style.rule)
                 }
                 .onChange(of: model.activeEditorID, initial: true) { _, current in
                     if let current { proxy.scrollTo(current) }
+                }
+                .onChange(of: reveal) { _, current in
+                    guard let current else { return }
+                    proxy.scrollTo(current)
+                    reveal = nil
                 }
             }
             IconButton(Workbench.quickSymbol, Style.search) { model.panel = .quickOpen }
@@ -45,6 +55,11 @@ struct EditorTabBar: View {
             Menu {
                 ForEach(model.editorTabs) { tab in
                     EditorMenuRow(session: tab, model: model)
+                }
+                if !model.recentlyClosed.items.isEmpty {
+                    Divider()
+                    Button(ClosedEditors.label) { model.reopenEditor() }
+                        .disabled(!model.canReopenEditor)
                 }
             } label: { Image(systemName: Style.listIcon) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -72,17 +87,39 @@ private struct EditorTab: View {
     @ObservedObject var session: EditorSession
     let selected: Bool
     let model: Workspace
+    let reveal: (UUID) -> Void
     @UIState private var hovering = false
+    @UIState private var targeted = false
     private typealias Style = TabLayout
     private var failed: Bool { !session.draftIssue.isEmpty || !session.error.isEmpty }
     private var subtitle: String {
         let name = model.writable.first { $0.id == session.input.libraryID }?.displayName ?? ""
         let path = model.writable.first { $0.id == session.input.libraryID }?.library.folderPath(session.input.folderID) ?? ""
-        return [name, path, session.tabName, failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus)]
+        let help = model.editorTabs.count > EditorTabTransfer.single ? Style.orderHelp : ""
+        return [name, path, session.tabName, failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus), help]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    private var transfer: EditorTabTransfer {
+        EditorTabTransfer(source: model.canArrangeEditors ? session.id : nil, version: model.tabState.orderVersion)
+    }
+
+    private func moveButton(_ title: String, _ symbol: String, by step: Int) -> some View {
+        Button {
+            guard let target = model.tabState.adjacent(to: session.id, by: step),
+                  model.moveEditor(session.id, onto: target) else { return }
+            reveal(session.id)
+        } label: { Label(title, systemImage: symbol) }
+        .disabled(!model.canArrangeEditors || model.tabState.adjacent(to: session.id, by: step) == nil)
+    }
+
+    @ViewBuilder private var orderActions: some View {
+        moveButton(Style.left, Style.leftIcon, by: TabPolicy.previous)
+        moveButton(Style.right, Style.rightIcon, by: TabPolicy.next)
+    }
+
     var body: some View {
+        let highlight = targeted && model.canArrangeEditors
         HStack(spacing: Style.gap) {
             Button { model.activateEditor(session.id) } label: {
                 HStack(spacing: Style.gap) {
@@ -97,6 +134,13 @@ private struct EditorTab: View {
                 .frame(height: Style.bodyHeight).contentShape(Rectangle())
             }.buttonStyle(.plain).help(subtitle)
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityActions { orderActions }
+                .draggable(transfer) {
+                    Label(session.tabName, systemImage: Style.fileIcon)
+                        .lineLimit(1).truncationMode(.middle).padding(.horizontal, Style.inset)
+                        .frame(width: Style.tabWidth, height: Style.bodyHeight)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Style.radius))
+                }
             Button { model.closeEditor(session) } label: {
                 Image(systemName: Style.closeIcon).font(.caption)
                     .frame(width: Style.close, height: Style.close).contentShape(Rectangle())
@@ -105,14 +149,38 @@ private struct EditorTab: View {
         }
         .padding(.leading, Style.inset).padding(.trailing, Style.gap)
         .frame(width: Style.tabWidth, height: Style.bodyHeight)
-        .background(selected ? Ink.sheet : (hovering ? Ink.wash : .clear),
+        .background(highlight ? Ink.selected : (selected ? Ink.sheet : (hovering ? Ink.wash : .clear)),
                     in: RoundedRectangle(cornerRadius: Style.radius))
         .overlay {
             RoundedRectangle(cornerRadius: Style.radius)
-                .strokeBorder(selected ? Ink.edge : .clear, lineWidth: Style.rule)
+                .strokeBorder(highlight ? Ink.accent : (selected ? Ink.edge : .clear), lineWidth: Style.rule)
                 .allowsHitTesting(false)
         }
         .onHover { hovering = $0 }
+        .contextMenu { orderActions }
+        .dropDestination(for: EditorTabTransfer.self) { items, _ in
+            guard let source = model.tabState.dragSource(items),
+                  model.moveEditor(source, onto: session.id) else { return false }
+            reveal(source)
+            return true
+        } isTargeted: { over in
+            targeted = over
+            if over && model.canArrangeEditors { reveal(session.id) }
+        }
+    }
+}
+
+/// Restore the tab strip immediately. Allocate the text view on first visit,
+/// then retain that exact view for selection, scroll position and undo.
+private struct MountedEditor: View {
+    @UIState private var visited = false
+    @ObservedObject var session: EditorSession
+    let active: Bool
+
+    var body: some View {
+        if active || visited {
+            EditorPane(session: session, active: active).onAppear { visited = true }
+        }
     }
 }
 
@@ -123,7 +191,7 @@ struct EditorStack: View {
         ZStack {
             ForEach(model.editorTabs) { session in
                 let active = model.activeEditorID == session.id
-                EditorPane(session: session, active: active)
+                MountedEditor(session: session, active: active)
                     .opacity(active ? 1 : 0).allowsHitTesting(active).accessibilityHidden(!active)
             }
         }
