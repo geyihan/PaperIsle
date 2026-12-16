@@ -43,6 +43,7 @@ enum FolderPageLayout {
     static let collapseIcon = "chevron.up"
     static let nextIcon = "chevron.right"
     static let sortIcon = "arrow.up.arrow.down"
+    static let openedIcon = "rectangle.on.rectangle"
     static let articleIcon = "doc.text"
     static let shortcutIcon = "arrow.turn.up.right"
     static let removeIcon = "xmark"
@@ -51,6 +52,7 @@ enum FolderPageLayout {
     static let pin = "pin.fill"
     static let menuIcon = "ellipsis"
     static let folderIcon = "folder.fill"
+    static let newNoteIcon = "square.and.pencil"
     static let addIcon = "folder.badge.plus"
     static let actionSize: CGFloat = 30
 
@@ -226,6 +228,15 @@ struct FolderPage: View {
                     .foregroundStyle((folder.profile?.color ?? .standard).ink)
                 Text(verbatim: folder.name).font(.headline).lineLimit(Layout.single).truncationMode(.middle)
                 Spacer(minLength: .zero)
+                if shelf.mode.writable {
+                    Button { model.newDocument(in: preview) } label: {
+                        Label(Labels.newHere, systemImage: Layout.newNoteIcon)
+                            .font(.callout).foregroundStyle(Ink.accent).fixedSize()
+                    }
+                    .help([Labels.newHere, folder.name].joined(separator: Labels.separator))
+                    .disabled(!model.canSwitchEditor)
+                    Divider().frame(height: Layout.name)
+                }
                 Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
                     HStack(spacing: Layout.small) {
                         Text(Labels.enter)

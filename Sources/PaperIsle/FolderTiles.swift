@@ -149,7 +149,11 @@ struct FolderArticle: View {
 
     var body: some View {
         let height = mode == .cards ? Style.articleHeight : Style.listHeight
-        Button { model.openFolderArticle(entry, preview: preview) } label: {
+        let opened = model.editor(for: entry.id) != nil
+        Button {
+            let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+            model.openFolderArticle(entry, preview: preview, opening: TabOpening(modifiers: flags))
+        } label: {
             Group {
                 if mode == .cards {
                     VStack(alignment: .leading, spacing: Style.gap) {
@@ -178,8 +182,16 @@ struct FolderArticle: View {
             .modifier(FolderSurface(mode: mode, height: height, targeted: targeted))
         }
         .buttonStyle(.plain)
-        .help(Labels.open + Labels.separator + entry.doc.title)
-        .contextMenu { EntryActions(model: model, entry: entry, fromHome: true) }
+        .help([entry.doc.title, opened ? Labels.alreadyOpen : Labels.open, Labels.backgroundHint]
+            .joined(separator: Labels.separator))
+        .contextMenu {
+            if !opened {
+                Button(Labels.background) {
+                    model.openFolderArticle(entry, preview: preview, opening: .background)
+                }
+            }
+            EntryActions(model: model, entry: entry, fromHome: true)
+        }
         .draggable(DocumentTransfer(libraryID: entry.library.id, revision: entry.library.revision, ids: [entry.doc.id])) {
             Label(entry.doc.title, systemImage: Style.articleIcon)
         }
@@ -200,7 +212,10 @@ struct FolderArticle: View {
                 Image(systemName: Style.bookmark).font(.caption).foregroundStyle(Ink.accent)
             }
             Spacer(minLength: .zero)
-            if mode == .cards {
+            if model.editor(for: entry.id) != nil {
+                Image(systemName: Style.openedIcon).font(.callout).foregroundStyle(Ink.accent)
+                    .accessibilityLabel(Labels.alreadyOpen).help(Labels.alreadyOpen)
+            } else if mode == .cards {
                 Image(systemName: Style.openIcon).font(.callout).foregroundStyle(Ink.secondary)
             }
         }

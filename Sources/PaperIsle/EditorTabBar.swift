@@ -45,6 +45,11 @@ struct EditorTabBar: View {
                 .onChange(of: model.activeEditorID, initial: true) { _, current in
                     if let current { proxy.scrollTo(current) }
                 }
+                .onChange(of: model.editorTabs.count) { before, after in
+                    guard after > before, model.activeEditorID == nil, let tab = model.editorTabs.last,
+                          model.tabState.pendingVisits.contains(tab.id) else { return }
+                    proxy.scrollTo(tab.id)
+                }
                 .onChange(of: reveal) { _, current in
                     guard let current else { return }
                     proxy.scrollTo(current)

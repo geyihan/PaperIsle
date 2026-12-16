@@ -73,15 +73,13 @@ extension EditorTabState {
         return selected.library.root == entry.library.root && ReadingRevision(selected) == ReadingRevision(entry)
     }
 
-    mutating func openReadOnly(_ entry: Entry, in shelves: [Shelf]) throws {
+    mutating func openReadOnly(_ entry: Entry, in shelves: [Shelf], opening: TabOpening = .foreground) throws {
         guard let tab = EditorSession(reading: entry, in: shelves) else { throw Problem(ReadOnlyTabPolicy.unavailable) }
         if let existing = editor(for: entry.id) {
             guard existing.isReadOnly else { throw TabPolicy.inUse }
             guard existing.reading?.resolve(in: shelves) != nil else { throw Problem(ReadOnlyTabPolicy.unavailable) }
-            select(existing.id)
-        } else {
-            open(tab)
         }
+        open(tab, opening: opening)
     }
 
     mutating func pruneReadOnlyTabs(in shelves: [Shelf]) -> Int {
@@ -96,10 +94,10 @@ extension EditorTabState {
 extension Workspace {
     var writingActive: Bool { activeEditor?.isReadOnly == false }
 
-    func openReadOnlyTab(_ entry: Entry) {
+    func openReadOnlyTab(_ entry: Entry, opening: TabOpening = .foreground) {
         guard canSwitchEditor, panel == nil else { NSSound.beep(); return }
         do {
-            try tabState.openReadOnly(entry, in: shelves)
+            try tabState.openReadOnly(entry, in: shelves, opening: opening)
             Desktop.log.info("Opened read-only document tab")
         } catch { report(error) }
     }

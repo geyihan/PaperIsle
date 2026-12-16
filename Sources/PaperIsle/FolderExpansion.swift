@@ -83,6 +83,13 @@ struct FolderPreview: Equatable, Sendable {
         return articles.sorted(by: order.precedes)
     }
 
+    func creation(in shelf: Shelf, index: LibraryIndex, scope: Scope,
+                  state: FolderExpansionState) -> CommandDestination.Creation? {
+        guard shelf.mode.writable, root.isFileURL,
+              self == state.preview(in: scope, shelf: shelf, index: index, order: order) else { return nil }
+        return CommandDestination.Creation(shelf: shelf, folderID: folderID, tags: [])
+    }
+
     func current(_ entry: Entry, in shelf: Shelf, index: LibraryIndex, scope: Scope,
                  state: FolderExpansionState) -> Entry? {
         guard self == state.preview(in: scope, shelf: shelf, index: index, order: order) else { return nil }
@@ -107,6 +114,19 @@ extension Workspace {
             return
         }
         Desktop.log.info("Changed inline folder preview, expanded: \(self.folderPreview != nil, privacy: .public)")
+    }
+
+    /// Explicit placement never falls back to the parent or a personal library.
+    func newDocument(in preview: FolderPreview) {
+        guard canSwitchEditor, panel == nil, browsing, showingHome, activeEditorID == nil,
+              folderPreview == preview, let shelf = scopedShelf, let index = scopedIndex,
+              let target = preview.creation(in: shelf, index: index, scope: scope, state: folderExpansion) else {
+            Desktop.log.warning("Rejected outdated inline note destination")
+            notify(FolderBrowsePolicy.unavailable)
+            return
+        }
+        Desktop.log.info("Creating note in expanded folder")
+        newDocument(at: target, files: [])
     }
 
     func folderArticle(_ entry: Entry, preview: FolderPreview?) -> Entry? {

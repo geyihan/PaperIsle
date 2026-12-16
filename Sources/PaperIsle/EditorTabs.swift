@@ -20,24 +20,48 @@ enum TabPolicy {
     static let cycleKeys: NSEvent.ModifierFlags = [.control, .shift]
 }
 
+enum TabOpening: Equatable {
+    case foreground, background
+
+    init(modifiers: NSEvent.ModifierFlags) {
+        self = modifiers.intersection(TabPolicy.keys) == .command ? .background : .foreground
+    }
+}
+
 /// Publish the order and selection together, including when closing the last
 /// tab. The library is the nil selection and does not consume an editor slot.
 @MainActor
 struct EditorTabState {
     private(set) var tabs = [EditorSession]()
-    private(set) var selection: UUID?
+    private(set) var pendingVisits = Set<UUID>()
+    private(set) var selection: UUID? {
+        didSet {
+            if let selection { pendingVisits.remove(selection) }
+        }
+    }
     private(set) var orderVersion = UUID()
     var active: EditorSession? { tabs.first { $0.id == selection } }
     func editor(for key: EntryKey) -> EditorSession? { tabs.first { $0.key == key } }
 
-    mutating func open(_ tab: EditorSession) {
+    mutating func open(_ tab: EditorSession, opening: TabOpening = .foreground) {
         if let existing = editor(for: tab.key) ?? tabs.first(where: { $0.id == tab.id }) {
-            selection = existing.id
-        } else {
-            tabs.append(tab)
-            orderVersion = UUID()
-            selection = tab.id
+            if opening == .foreground { selection = existing.id }
+            return
         }
+        tabs.append(tab)
+        orderVersion = UUID()
+        switch opening {
+        case .foreground: selection = tab.id
+        case .background: pendingVisits.insert(tab.id)
+        }
+    }
+
+    // Includes selecting a neighbour by closing its active sibling. An unopened
+    // tab removed in the background never appears in recent visits.
+    func firstVisit(after previous: EditorTabState) -> EntryKey? {
+        guard let selection, selection != previous.selection, previous.pendingVisits.contains(selection),
+              let active, previous.tabs.contains(where: { $0 === active }) else { return nil }
+        return active.key
     }
 
     mutating func select(_ id: UUID?) {
@@ -77,6 +101,7 @@ struct EditorTabState {
 
     mutating func remove(_ tab: EditorSession) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        pendingVisits.remove(tab.id)
         tabs.remove(at: index)
         orderVersion = UUID()
         guard selection == tab.id else { return }
@@ -120,7 +145,7 @@ extension Workspace {
     /// All document-producing routes converge here, including routes coming
     /// from another sheet. Keep one writer per library/document, never per title.
     func openEditor(_ library: Library, _ document: Document, _ files: [URL],
-                    recovered: DraftRecord? = nil, asCopy: Bool = false) {
+                    recovered: DraftRecord? = nil, asCopy: Bool = false, opening: TabOpening = .foreground) {
         guard canSwitchEditor else { NSSound.beep(); return }
         let key = EntryKey(library: library.id, document: document.id)
         if let existing = editor(for: key) {
@@ -129,11 +154,11 @@ extension Workspace {
                 panel = nil
                 return
             }
-            openEditorTab(existing)
+            if opening == .foreground { openEditorTab(existing) }
             return
         }
         if !asCopy, let recovered, let tab = editorTabs.first(where: { $0.id == recovered.id }) {
-            openEditorTab(tab)
+            if opening == .foreground { openEditorTab(tab) }
             return
         }
         guard let live = writable.first(where: { $0.id == library.id && $0.library.root == library.root })?.library,
@@ -153,7 +178,7 @@ extension Workspace {
         let session = EditorSession(library: live, document: document, files: files, recovered: recovered, asCopy: asCopy)
         panel = nil
         recentlyClosed.forget(session.key)
-        tabState.open(session)
+        tabState.open(session, opening: opening)
         session.attach(to: self)
         Desktop.log.info("Opened editor tab, count \(self.editorTabs.count, privacy: .public)")
     }

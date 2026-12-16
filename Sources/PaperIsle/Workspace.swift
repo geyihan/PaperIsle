@@ -207,7 +207,13 @@ final class Workspace: ObservableObject {
     @Published private(set) var publications: PublicationStore?
     private var publicationPreview: UUID?
     @Published private(set) var drafts: DraftStore?
-    @Published var tabState = EditorTabState()
+    @Published var tabState = EditorTabState() {
+        didSet {
+            if let key = tabState.firstVisit(after: oldValue), containsDocument(key) {
+                update { $0.recordVisit(key) }
+            }
+        }
+    }
     @Published var recentlyClosed = ClosedEditors()
     @Published var closingEditor: EditorSession?
     @Published var leavingEditors = false
@@ -630,6 +636,11 @@ final class Workspace: ObservableObject {
     func newDocument(files: [URL] = []) {
         guard !inProgress, panel == nil else { return }
         guard let destination = commandDestination.creation else { rejectInvalidDestination(); return }
+        newDocument(at: destination, files: files)
+    }
+
+    func newDocument(at destination: CommandDestination.Creation, files: [URL]) {
+        guard !inProgress, panel == nil, destination.shelf.mode.writable else { return }
         guard files.count <= Policy.maxFiles else { errorMessage = "一次最多导入 \(Policy.maxFiles) 个文件。"; return }
         guard files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
         else { errorMessage = AttachmentFormat.supported; return }
@@ -639,14 +650,17 @@ final class Workspace: ObservableObject {
         openEditor(destination.shelf.library, document, files)
     }
 
-    func edit(_ entry: Entry) {
+    func edit(_ entry: Entry, opening: TabOpening = .foreground) {
         guard entry.mode.writable else { errorMessage = "该知识库以只读方式打开。"; return }
         if let tab = editor(for: entry.id) {
-            openEditorTab(tab)
+            if opening == .foreground { openEditorTab(tab) }
+        } else if opening == .background && (drafts == nil || changingDrafts) {
+            notify(FolderBrowsePolicy.checkDrafts)
         } else if drafts?.items.contains(where: { $0.existing && $0.documentID == entry.doc.id && $0.libraryID == entry.library.id }) == true {
-            panel = .drafts(entry.id)
+            if opening == .foreground { panel = .drafts(entry.id) }
+            else { notify(FolderBrowsePolicy.chooseDraft) }
         } else {
-            openEditor(entry.library, entry.doc, [])
+            openEditor(entry.library, entry.doc, [], opening: opening)
         }
     }
 

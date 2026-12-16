@@ -66,11 +66,17 @@ enum FolderBrowsePolicy {
     static let emptyLibrary = "知识库里还没有内容"
     static let emptyHint = "新建笔记或文件夹，也可以拖入资料。"
     static let readOnlyHint = "此位置为只读，刷新后可查看新增内容。"
+    static let newHere = "在此新建笔记"
     static let newNote = "新建笔记"
     static let newFolder = "新建文件夹"
     static let sort = "文章排序"
     static let layout = "浏览方式"
     static let open = "在标签中打开"
+    static let background = "在后台标签中打开"
+    static let backgroundHint = "按住 ⌘ 点按，在后台标签中打开"
+    static let alreadyOpen = "已在标签中打开"
+    static let checkDrafts = "暂时无法核对草稿，请稍后重试。"
+    static let chooseDraft = "这篇文章有本机草稿，直接点按文章可选择要打开的版本。"
     static let expand = "展开"
     static let collapse = "收起"
     static let enter = "进入文件夹"
@@ -122,7 +128,7 @@ extension Workspace {
         openFolder(parent)
     }
 
-    func openFolderArticle(_ entry: Entry, preview: FolderPreview? = nil) {
+    func openFolderArticle(_ entry: Entry, preview: FolderPreview? = nil, opening: TabOpening = .foreground) {
         // A preview is validated against its own revision and parent. The
         // parent catalogue may still be loading when its preview is ready.
         guard canSwitchEditor, (!busySearching || preview != nil), panel == nil, browsing, showingHome, activeEditorID == nil,
@@ -131,11 +137,19 @@ extension Workspace {
             notify(FolderBrowsePolicy.staleArticle)
             return
         }
-        if live.mode.writable { edit(live) }
-        else { openReadOnlyTab(live) }
-        if activeEditor?.key == live.id {
-            update { $0.recordVisit(live.id) }
-            Desktop.log.info("Opened article tab from folder page, writable: \(live.mode.writable, privacy: .public)")
+        let existing = editor(for: live.id)
+        if opening == .background, existing != nil {
+            notify(FolderBrowsePolicy.alreadyOpen)
+            return
         }
+        let pending = existing.map { tabState.pendingVisits.contains($0.id) } ?? false
+        if live.mode.writable { edit(live, opening: opening) }
+        else { openReadOnlyTab(live, opening: opening) }
+        guard editor(for: live.id) != nil else { return }
+        // First activation of a background tab is already handled by tabState.
+        if opening == .foreground, !pending, activeEditor?.key == live.id {
+            update { $0.recordVisit(live.id) }
+        }
+        Desktop.log.info("Opened folder article, background: \(opening == .background, privacy: .public), writable: \(live.mode.writable, privacy: .public)")
     }
 }
