@@ -95,6 +95,11 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil || model.inProgress)
             }
             CommandMenu("知识库") {
+                Button(TrailDirection.back.title) { model.travel(.back) }
+                    .keyboardShortcut(TrailDirection.back.key).disabled(!model.canTravel(.back))
+                Button(TrailDirection.forward.title) { model.travel(.forward) }
+                    .keyboardShortcut(TrailDirection.forward.key).disabled(!model.canTravel(.forward))
+                Divider()
                 Button("快速打开…") { model.panel = .quickOpen }
                     .keyboardShortcut(Workbench.quickKey, modifiers: Workbench.modifiers)
                     .disabled(model.panel != nil || model.inProgress)
@@ -290,21 +295,26 @@ struct RootView: View {
     var body: some View {
         VStack(spacing: .zero) {
             if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
-            ZStack {
-                // Keep the folder scroll view alive behind writing and reading
-                // tabs. Inactive library controls must not receive keystrokes.
-                if model.activeEditorID == nil || (model.browsing && model.showingHome) {
-                    library.opacity(model.activeEditorID == nil ? 1 : 0)
-                        .disabled(model.activeEditorID != nil)
-                        .allowsHitTesting(model.activeEditorID == nil)
-                        .accessibilityHidden(model.activeEditorID != nil)
+            ReferenceSplit(model: model) {
+                ZStack {
+                    // Keep the folder scroll view alive behind writing and reading
+                    // tabs. Inactive library controls must not receive keystrokes.
+                    if model.activeEditorID == nil || (model.browsing && model.showingHome) {
+                        library.opacity(model.activeEditorID == nil ? 1 : 0)
+                            .disabled(model.activeEditorID != nil)
+                            .allowsHitTesting(model.activeEditorID == nil)
+                            .accessibilityHidden(model.activeEditorID != nil)
+                    }
+                    EditorStack(model: model)
+                        .allowsHitTesting(model.activeEditorID != nil)
+                        .accessibilityHidden(model.activeEditorID == nil)
                 }
-                EditorStack(model: model)
-                    .allowsHitTesting(model.activeEditorID != nil)
-                    .accessibilityHidden(model.activeEditorID == nil)
             }
         }
-        .background { if !model.editorTabs.isEmpty { EditorWindowBridge(model: model) } }
+        .onChange(of: model.trailStop, initial: true) { _, next in
+            if let next, next != model.browseTrail.current { model.browseTrail.record(next) }
+        }
+        .background { if !model.editorTabs.isEmpty || model.reference != nil { EditorWindowBridge(model: model) } }
         .background(plain ? Ink.sheet : Ink.chrome)
         .ignoresSafeArea(.container, edges: .top)
         .foregroundStyle(Ink.primary).paperTint()
@@ -349,7 +359,7 @@ struct RootView: View {
                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
             }
             HStack(spacing: 0) {
-                if !model.focus {
+                if !model.focus && model.reference == nil {
                     Sidebar(model: model).frame(width: plain ? PaperLayout.sideWidth : Desktop.sidebarWidth)
                     if !plain { Rectangle().fill(Ink.edge).frame(width: MistLayout.separator) }
                     if !model.browsing {
@@ -478,6 +488,9 @@ private struct TopBar: View {
                 } else { Text(model.scopeTitle).lineLimit(1) }
             }
             Spacer(minLength: MistLayout.gap)
+            if model.reference == nil && (model.canTravel(.back) || model.canTravel(.forward)) {
+                BrowseTrailButtons(model: model).labelStyle(.iconOnly).buttonStyle(.plain)
+            }
             if model.inProgress { ProgressView().controlSize(.small) }
             if model.browsing {
                 if plain {

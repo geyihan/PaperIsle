@@ -13,13 +13,14 @@ private enum TabLayout {
     static let orderHelp = "拖到另一个标签的位置，或右键调整顺序"
     static let libraryIcon = "books.vertical", fileIcon = "doc.text", dirtyIcon = "circle.fill"
     static let closeIcon = "xmark", addIcon = "plus", listIcon = "chevron.down"
-    static let check = "checkmark", failure = "exclamationmark.circle"
+    static let failure = "exclamationmark.circle"
 }
 
 struct EditorTabBar: View {
     static let height = TabLayout.height
     @ObservedObject var model: Workspace
     @UIState private var reveal: UUID?
+    @UIState private var showingTabs = false
     private typealias Style = TabLayout
 
     var body: some View {
@@ -58,18 +59,8 @@ struct EditorTabBar: View {
             }
             IconButton(Workbench.quickSymbol, Style.search) { model.panel = .quickOpen }
             IconButton(Style.addIcon, Style.add) { model.newDocument() }
-            Menu {
-                ForEach(model.editorTabs) { tab in
-                    EditorMenuRow(session: tab, model: model)
-                }
-                if !model.recentlyClosed.items.isEmpty {
-                    Divider()
-                    Button(ClosedEditors.label) { model.reopenEditor() }
-                        .disabled(!model.canReopenEditor)
-                }
-            } label: { Image(systemName: Style.listIcon) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help(Style.list).accessibilityLabel(Style.list)
+            IconButton(Style.listIcon, Style.list, active: showingTabs) { showingTabs.toggle() }
+                .popover(isPresented: $showingTabs, arrowEdge: .bottom) { OpenTabPicker(model: model) }
         }
         .padding(.leading, MistLayout.lightsClearance).padding(.trailing, MistLayout.toolbarInset)
         .frame(height: Style.height)
@@ -79,25 +70,15 @@ struct EditorTabBar: View {
     }
 }
 
-private struct EditorMenuRow: View {
-    @ObservedObject var session: EditorSession
-    let model: Workspace
-    var body: some View {
-        Button { model.activateEditor(session.id) } label: {
-            Label(session.tabName, systemImage: session.id == model.activeEditorID ? TabLayout.check :
-                    (session.isReadOnly ? ReadOnlyTabPolicy.symbol : TabLayout.fileIcon))
-        }
-    }
-}
-
 private struct EditorTab: View {
     @ObservedObject var session: EditorSession
     let selected: Bool
-    let model: Workspace
+    @ObservedObject var model: Workspace
     let reveal: (UUID) -> Void
     @UIState private var hovering = false
     @UIState private var targeted = false
     private typealias Style = TabLayout
+    private var pinned: Bool { model.tabState.pinned.contains(session.id) }
     private var failed: Bool { !session.draftIssue.isEmpty || !session.error.isEmpty }
     private var icon: String {
         if session.isReadOnly { return ReadOnlyTabPolicy.symbol }
@@ -110,7 +91,7 @@ private struct EditorTab: View {
         let status = session.isReadOnly ? (shelf?.mode.label ?? ReadOnlyTabPolicy.unavailable) :
             (failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus))
         let help = model.editorTabs.count > EditorTabTransfer.single ? Style.orderHelp : ""
-        return [name, path, session.tabName, status, help].filter { !$0.isEmpty }.joined(separator: " · ")
+        return [name, path, session.tabName, status, pinned ? TabManagementPolicy.pinned : "", help].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var transfer: EditorTabTransfer {
@@ -126,7 +107,16 @@ private struct EditorTab: View {
         .disabled(!model.canArrangeEditors || model.tabState.adjacent(to: session.id, by: step) == nil)
     }
 
-    @ViewBuilder private var orderActions: some View {
+    @ViewBuilder private var tabActions: some View {
+        Button(pinned ? TabManagementPolicy.unpin : TabManagementPolicy.pin) {
+            if model.toggleEditorPin(session) { reveal(session.id) }
+        }.disabled(model.panel != nil || !model.canSwitchEditor)
+        Button(ReferencePolicy.open) { model.openReference(tab: session) }
+            .disabled(!model.canReference(tab: session))
+        Button(TabManagementPolicy.closeOthers) { model.closeOtherEditors(keeping: session) }
+            .disabled(!model.canCloseOtherEditors(keeping: session))
+            .help(TabManagementPolicy.closeHelp)
+
         moveButton(Style.left, Style.leftIcon, by: TabPolicy.previous)
         moveButton(Style.right, Style.rightIcon, by: TabPolicy.next)
     }
@@ -136,6 +126,10 @@ private struct EditorTab: View {
         HStack(spacing: Style.gap) {
             Button { model.activateEditor(session.id) } label: {
                 HStack(spacing: Style.gap) {
+                    if pinned {
+                        Image(systemName: TabManagementPolicy.pinIcon).font(.caption)
+                            .foregroundStyle(Ink.accent).accessibilityLabel(TabManagementPolicy.pinned)
+                    }
                     Image(systemName: icon)
                         .font(.system(size: session.needsDecision && !failed ? Style.dot : Style.icon))
                         .frame(width: Style.icon)
@@ -147,7 +141,7 @@ private struct EditorTab: View {
                 .frame(height: Style.bodyHeight).contentShape(Rectangle())
             }.buttonStyle(.plain).help(subtitle)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityActions { orderActions }
+                .accessibilityActions { tabActions }
                 .draggable(transfer) {
                     Label(session.tabName, systemImage: icon)
                         .lineLimit(1).truncationMode(.middle).padding(.horizontal, Style.inset)
@@ -170,7 +164,7 @@ private struct EditorTab: View {
                 .allowsHitTesting(false)
         }
         .onHover { hovering = $0 }
-        .contextMenu { orderActions }
+        .contextMenu { tabActions }
         .dropDestination(for: EditorTabTransfer.self) { items, _ in
             guard let source = model.tabState.dragSource(items),
                   model.moveEditor(source, onto: session.id) else { return false }

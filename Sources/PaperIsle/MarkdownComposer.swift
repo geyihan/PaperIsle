@@ -29,6 +29,7 @@ struct MarkdownControls<Details: View>: View {
     let active: Bool
     @ViewBuilder let details: () -> Details
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
+    @Environment(\.compactMainPane) private var compact
     @FocusState private var findFocus: Field?
     @UIState private var confirm = false
 
@@ -39,7 +40,7 @@ struct MarkdownControls<Details: View>: View {
         VStack(alignment: .leading, spacing: Layout.gap) {
             HStack {
                 if active { controls } else { Spacer() }
-                details()
+                details().labelStyle(PaneActionLabel(compact: compact))
             }
             if active {
                 if session.finding { searchBar }
@@ -91,6 +92,11 @@ struct MarkdownControls<Details: View>: View {
                 Button("一级标题") { session.format(.title) }
                 Button("二级标题") { session.format(.section) }
                 Button("三级标题") { session.format(.subsection) }
+                if compact {
+                    Divider()
+                    Button("撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
+                    Button("重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
+                }
             } label: { Text("标题") }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("设置当前行或所选行的标题层级，再选同一项可取消")
@@ -106,9 +112,13 @@ struct MarkdownControls<Details: View>: View {
                 session.format(.task)
             }
             IconButton(TableEditorPolicy.symbol, TableEditorPolicy.title) { session.openTable() }
-            Divider().frame(height: MarkdownLayout.dividerHeight).padding(.horizontal, MarkdownLayout.gap)
-            IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
-            IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
+            IconButton(MarkdownWikiPolicy.symbol, MarkdownWikiPolicy.hint) { session.startWiki() }
+                .disabled(session.finding || session.hasPendingInput)
+            if !compact {
+                Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
+                IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
+                IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
+            }
             Spacer(minLength: .zero)
             if appleWritingEnabled {
                 IconButton(AppleWritingUI.symbol, AppleWritingUI.title) {
@@ -172,6 +182,7 @@ struct MarkdownControls<Details: View>: View {
 @MainActor final class MarkdownTextView: NSTextView {
     let typography = MarkdownTypesetter()
     let selectionTools = WritingSelectionTools()
+    let wiki = MarkdownWikiOverlay()
     private let history = UndoManager()
     private lazy var canvas = DocumentCanvas(self)
     private lazy var originalCursor = insertionPointColor
@@ -184,6 +195,7 @@ struct MarkdownControls<Details: View>: View {
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         selectionTools.dismiss()
+        wiki.dismiss()
         return true
     }
 
@@ -214,6 +226,7 @@ struct MarkdownControls<Details: View>: View {
 
     func performHistory(redo: Bool) {
         guard isEditable, !hasMarkedText(), !updatingMark else { return }
+        wiki.dismiss()
         window?.makeFirstResponder(self)
         breakUndoCoalescing()
         if redo {
@@ -239,6 +252,7 @@ struct MarkdownControls<Details: View>: View {
 
     override func mouseDown(with event: NSEvent) {
         selectionTools.dismiss()
+        wiki.dismiss()
         if isEditable, typography.live, event.clickCount == 1,
            let session = delegate as? MarkdownSession,
            let hit = MarkdownGrid.draw(typography.grids, in: self, dirty: visibleRect, theme: theme,
@@ -256,6 +270,16 @@ struct MarkdownControls<Details: View>: View {
         super.mouseDown(with: event)
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        wiki.hover(convert(event.locationInWindow, from: nil), in: self)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        wiki.endHover()
+        super.mouseExited(with: event)
+    }
+
     override func insertNewline(_ sender: Any?) {
         if (delegate as? MarkdownSession)?.continueLine() == true { return }
         super.insertNewline(sender)
@@ -263,6 +287,7 @@ struct MarkdownControls<Details: View>: View {
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         selectionTools.dismiss()
+        wiki.dismiss()
         typography.suspend()
         updatingMark = true
         defer { updatingMark = false }
@@ -282,6 +307,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     let live: Bool
     let theme: DocumentTheme
     @Environment(\.isEnabled) private var enabled
+    @EnvironmentObject private var workspace: Workspace
 
     func makeCoordinator() -> MarkdownSession { session }
 
@@ -292,6 +318,8 @@ struct MarkdownCanvas: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         let view = MarkdownTextView(frame: .zero)
+        view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+            .mouseMoved, .mouseEnteredAndExited], owner: view, userInfo: nil))
         view.isRichText = false
         view.importsGraphics = false
         view.isAutomaticQuoteSubstitutionEnabled = false
@@ -325,10 +353,13 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.wikiWorkspace = active && enabled ? workspace : nil
         context.coordinator.update(binding: $text, active: active && enabled, theme: theme, live: live)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
+        coordinator.view?.wiki.dismiss()
+        coordinator.wikiWorkspace = nil
         coordinator.view?.selectionTools.dismiss()
         coordinator.view?.typography.stop()
         coordinator.view?.delegate = nil
@@ -338,6 +369,7 @@ struct MarkdownCanvas: NSViewRepresentable {
 }
 
 @MainActor final class MarkdownSession: NSObject, ObservableObject, NSTextViewDelegate {
+    weak var wikiWorkspace: Workspace?
     @Published var mode = WritingMode.live
     @Published var focused = false
     @Published var showingOutline = false
@@ -401,6 +433,7 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func textViewDidChangeSelection(_ notification: Notification) {
         guard let view, notification.object as? MarkdownTextView === view else { return }
+        view.wiki.selectionChanged(in: view)
         if let scroll = view.enclosingScrollView as? MarkdownScrollView,
            scroll.pending?.selection != view.selectedRange() { scroll.cancelRestore() }
         view.selectionTools.dismiss()
@@ -411,6 +444,8 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func update(binding: Binding<String>, active: Bool, theme: DocumentTheme, live: Bool = false) {
         guard let view else { return }
+        if !active || live != requestedLive { view.wiki.dismiss() }
+        else { view.wiki.validate(in: self) }
         if !active || !live || requestedTheme != theme { view.selectionTools.dismiss() }
         self.binding = binding
         if live != requestedLive {
@@ -462,6 +497,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     func textDidChange(_ notification: Notification) {
         (view?.enclosingScrollView as? MarkdownScrollView)?.cancelRestore()
         view?.selectionTools.dismiss()
+        view?.wiki.dismiss()
         writingRevision = UUID()
         commit()
     }
@@ -477,6 +513,7 @@ struct MarkdownCanvas: NSViewRepresentable {
             try MarkdownPolicy.validate(view.string)
             issue = nil
             binding.wrappedValue = view.string
+            if !finding, wikiWorkspace != nil { view.wiki.changed(in: view) }
             if finding { search(scroll: false) }
         } catch {
             updating = true
@@ -493,6 +530,51 @@ struct MarkdownCanvas: NSViewRepresentable {
               !view.hasMarkedText(), !view.updatingMark,
               view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return nil }
         return view
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard let view, textView === view, !hasPendingInput else { return false }
+        return view.wiki.handle(selector, in: view)
+    }
+
+    func wikiSource() -> MarkdownWiki? {
+        guard let model = wikiWorkspace, model.panel == nil, !model.inProgress, !model.leavingEditors,
+              let editor = model.activeEditor, editor.markdown === self, !editor.isReadOnly,
+              !editor.closing, !editor.sourceChanged, mode != .preview,
+              let library = model.writable.first(where: { $0.id == editor.key.library })?.library,
+              editor.acceptsCommandTarget(library),
+              library.documents.contains(where: { $0.id == editor.original.id }) == editor.existing
+        else { return nil }
+        return MarkdownWiki(original: editor.original, library: library)
+    }
+
+    func startWiki() {
+        guard let view = writingTarget, view.selectedRanges.count == 1, !finding, wikiSource() != nil else { return }
+        do {
+            let range = view.selectedRange()
+            try MarkdownPolicy.check(range, in: view.string)
+            let selected = (view.string as NSString).substring(with: range)
+            guard (try? MarkdownPolicy.field(selected)) != nil else { throw MarkdownWikiPolicy.blocked }
+            let token = MarkdownWikiPolicy.opening + selected
+            let edit = MarkdownEdit(range: range, replacement: token,
+                                    selection: NSRange(location: range.location + token.utf16.count, length: .zero))
+            let body = try edit.applying(to: view.string)
+            guard MarkdownWikiQuery(in: body, selection: edit.selection) != nil else { throw MarkdownWikiPolicy.blocked }
+            try apply(edit, label: MarkdownWikiPolicy.action)
+        } catch { issue = error.localizedDescription }
+    }
+
+    func insertWiki(_ item: MarkdownWiki.Item, request: MarkdownWikiQuery, in source: MarkdownWiki) {
+        guard let view = writingTarget, view.selectedRanges.count == 1, !hasPendingInput,
+              !finding, mode != .preview, writing == nil, table == nil else { return }
+        do {
+            let edit = try source.edit(item, request: request, body: view.string, selection: view.selectedRange())
+            try apply(edit, label: MarkdownWikiPolicy.action)
+            MarkdownLayout.log.info("Inserted a document link in Markdown")
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected a stale or ambiguous Markdown link")
+        }
     }
 
     func cancelWriting() {
@@ -653,6 +735,7 @@ struct MarkdownCanvas: NSViewRepresentable {
 
     func startSearch() {
         guard let view else { return }
+        view.wiki.dismiss()
         (view.enclosingScrollView as? MarkdownScrollView)?.cancelRestore()
         view.selectionTools.dismiss()
         finding = true

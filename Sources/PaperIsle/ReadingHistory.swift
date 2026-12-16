@@ -72,8 +72,12 @@ final class ReadingHistory {
     private var dirty = false
     private var canWrite = true
 
-    init(file: URL = Desktop.home.appending(path: ReadingPolicy.historyName)) {
+    init(file: URL = Desktop.home.appending(path: ReadingPolicy.historyName), transient: Bool = false) {
         self.file = file
+        if transient {
+            canWrite = false
+            return
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             do { record = try ReadingRecord.read(file) }
             catch {

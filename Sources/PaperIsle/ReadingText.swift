@@ -315,7 +315,7 @@ struct ReadingText: NSViewRepresentable {
     @ObservedObject var session: ReadingSession
     let format: ReadingFormat
     let action: (ReadingLink) -> Void
-    let capture: (NSRange) -> Void
+    let capture: ((NSRange) -> Void)?
     var createTask: ((NSRange) -> Void)? = nil
     var planSelection: ((NSRange) -> Void)? = nil
     var writing: ((UUID, NSRange) -> Void)? = nil
@@ -421,8 +421,10 @@ struct ReadingText: NSViewRepresentable {
             }
         }
 
+        func owns(_ responder: NSResponder) -> Bool { view === responder }
+
         func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at index: Int) -> NSMenu? {
-            guard textView.selectedRange().length > 0, textView.selectedRanges.count == 1 else { return menu }
+            guard capture != nil, textView.selectedRange().length > 0, textView.selectedRanges.count == 1 else { return menu }
             let item = NSMenuItem(title: "摘录所选文字…", action: #selector(captureText), keyEquivalent: "")
             item.target = self
             menu.insertItem(.separator(), at: 0)
@@ -496,7 +498,7 @@ struct ReadingText: NSViewRepresentable {
         }
 
         func update(session: ReadingSession, format: ReadingFormat, action: @escaping (ReadingLink) -> Void,
-                    capture: @escaping (NSRange) -> Void, createTask: ((NSRange) -> Void)? = nil,
+                    capture: ((NSRange) -> Void)?, createTask: ((NSRange) -> Void)? = nil,
                     planSelection: ((NSRange) -> Void)? = nil, writing: ((UUID, NSRange) -> Void)? = nil,
                     articleActions: PaperArticleActions? = nil) {
             guard let view, let manager = view.layoutManager else { return }

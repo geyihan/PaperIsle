@@ -276,8 +276,9 @@ struct Reader: View {
     }
 }
 
-private struct FindBar: View {
+struct FindBar: View {
     @ObservedObject var session: ReadingSession
+    var reference: ReferenceFocus? = nil
     @FocusState private var active: Bool
     private var result: String {
         if session.findText.clean.isEmpty { return "" }
@@ -303,6 +304,11 @@ private struct FindBar: View {
         }.foregroundStyle(Ink.secondary).padding(.horizontal, 16).frame(height: 38)
             .onAppear { active = true }
             .onChange(of: session.focusedField) { _, _ in active = true }
+            .onChange(of: active) { _, focused in
+                if focused { reference?.field = session }
+                else if reference?.field === session { reference?.field = nil }
+            }
+            .onDisappear { if reference?.field === session { reference?.field = nil } }
     }
 }
 

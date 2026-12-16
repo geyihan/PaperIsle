@@ -127,6 +127,7 @@ struct BrowserPath: View {
 }
 
 struct BrowserCommands: View {
+    @Environment(\.compactMainPane) private var compact
     @ObservedObject var model: Workspace
     @Environment(\.paperStyle) private var paperStyle
     private typealias Layout = BrowserPageLayout
@@ -161,7 +162,7 @@ struct BrowserCommands: View {
             } else {
                 newNote.foregroundStyle(Ink.accent)
             }
-        }.buttonStyle(.plain).fixedSize().disabled(model.inProgress)
+        }.labelStyle(PaneActionLabel(compact: compact)).buttonStyle(.plain).fixedSize().disabled(model.inProgress)
     }
 
     private var hasEmptyHomeActions: Bool {

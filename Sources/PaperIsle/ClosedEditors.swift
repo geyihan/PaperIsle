@@ -19,7 +19,8 @@ struct ClosedEditors {
     @MainActor mutating func remember(_ tab: EditorSession, in state: EditorTabState, shelves: [Shelf]) {
         guard let slot = state.tabs.firstIndex(where: { $0 === tab }),
               let shelf = shelves.first(where: { $0.id == tab.key.library && $0.mode.writable }),
-              let reference = EditorWorkspace.Item(tab, library: shelf.library) else { return }
+              let reference = EditorWorkspace.Item(tab, library: shelf.library, pinned: state.pinned.contains(tab.id))
+        else { return }
         forget(tab.key)
         items.append(Entry(reference: reference, slot: slot))
         if items.count > Self.limit { items.removeFirst() }
@@ -34,9 +35,13 @@ struct ClosedEditors {
         guard state.editor(for: item.key) == nil,
               let session = item.resolve(in: shelves, drafts: drafts),
               !state.tabs.contains(where: { $0.id == session.id }) else { return nil }
-        let neighbor = state.tabs.indices.contains(entry.slot) ? state.tabs[entry.slot].id : nil
         state.open(session)
-        if let neighbor { state.move(session.id, onto: neighbor) }
+        if item.pinned == true { state.togglePin(session.id) }
+        // Other tabs may have been pinned or unpinned since this one closed.
+        let start = item.pinned == true ? .zero : state.pinned.count
+        let end = item.pinned == true ? state.pinned.count : state.tabs.count
+        let slot = min(max(start, entry.slot), end - TabPolicy.next)
+        state.move(session.id, onto: state.tabs[slot].id)
         return session
     }
 }

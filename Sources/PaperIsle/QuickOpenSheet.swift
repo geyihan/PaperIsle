@@ -119,6 +119,11 @@ struct QuickOpenSheet: View {
                             QuickOpenLine(row: row, selected: cursor.index == offset)
                         }
                         .buttonStyle(.plain).id(row.id)
+                        .contextMenu {
+                            if case .document = row.id {
+                                Button(ReferencePolicy.open) { open(row, reference: true) }
+                            }
+                        }
                         .accessibilityAddTraits(cursor.index == offset ? .isSelected : [])
                     }
                 }
@@ -158,7 +163,7 @@ struct QuickOpenSheet: View {
         model.panel = nil
     }
 
-    private func open(_ row: QuickOpenPage.Row) {
+    private func open(_ row: QuickOpenPage.Row, reference: Bool = false) {
         guard case .quickOpen = model.panel, !model.inProgress, loaded == request,
               let shelf = model.shelves.first(where: { $0.id == row.id.libraryID }) else { return }
         switch row.id {
@@ -168,8 +173,11 @@ struct QuickOpenSheet: View {
             else { missing(); return }
             let editing = model.activeEditorID != nil && shelf.mode.writable
             close()
-            if editing {
-                model.edit(Entry(library: shelf.library, mode: shelf.mode, doc: document))
+            let entry = Entry(library: shelf.library, mode: shelf.mode, doc: document)
+            if reference {
+                model.openReference(entry)
+            } else if editing {
+                model.edit(entry)
             } else {
                 model.navigate(key)
             }

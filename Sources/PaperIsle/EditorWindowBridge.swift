@@ -57,6 +57,7 @@ struct EditorWindowBridge: NSViewRepresentable {
         private func handle(_ event: NSEvent) -> Bool {
             guard let model, let owner, event.window === owner, owner.attachedSheet == nil,
                   model.panel == nil, model.closingEditor == nil else { return false }
+            if model.referenceFocus.command(event, in: owner, model: model) { return true }
             let flags = event.modifierFlags.intersection(TabPolicy.keys)
             if event.keyCode == TabPolicy.tabCode && (flags == .control || flags == TabPolicy.cycleKeys) {
                 model.cycleEditor(flags.contains(.shift) ? TabPolicy.previous : TabPolicy.next)

@@ -137,6 +137,12 @@ extension Workspace {
             notify(FolderBrowsePolicy.staleArticle)
             return
         }
+        openVerifiedArticle(live, opening: opening)
+    }
+
+    /// Both folder rows and root shortcuts validate their own membership
+    /// before entering the common tab, draft and reading-history path.
+    func openVerifiedArticle(_ live: Entry, opening: TabOpening) {
         let existing = editor(for: live.id)
         if opening == .background, existing != nil {
             notify(FolderBrowsePolicy.alreadyOpen)

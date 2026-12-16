@@ -24,8 +24,9 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
         let location: Data
         let bodyDigest: Data
         let position: EditorPosition?
+        let pinned: Bool?
 
-        private enum CodingKeys: CodingKey { case key, draft, location, bodyDigest, position }
+        private enum CodingKeys: CodingKey { case key, draft, location, bodyDigest, position, pinned }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -34,12 +35,13 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
             location = try values.decode(Data.self, forKey: .location)
             bodyDigest = try values.decode(Data.self, forKey: .bodyDigest)
             position = try? values.decode(EditorPosition.self, forKey: .position)
+            pinned = try? values.decode(Bool.self, forKey: .pinned)
         }
 
         static func digest(_ body: String) -> Data { Data(SHA256.hash(data: Data(body.utf8))) }
 
         @MainActor
-        init?(_ tab: EditorSession, library: Library) {
+        init?(_ tab: EditorSession, library: Library, pinned: Bool = false) {
             guard !tab.isReadOnly, tab.key.library == library.id, tab.existing || tab.restorationDraft != nil,
                   !tab.existing || tab.openedRoot == library.root,
                   let path = DraftRecord.pathDigest(library.root) else { return nil }
@@ -48,6 +50,7 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
             location = path
             bodyDigest = Self.digest(tab.input.body)
             position = tab.markdown == nil ? tab.resumePosition : EditorPosition.capture(tab)
+            self.pinned = pinned ? true : nil
         }
 
         @MainActor
@@ -133,7 +136,7 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
         let items = candidates.compactMap { tab -> Item? in
             guard kept.contains(tab.id), let shelf = shelves.first(where: { $0.id == tab.key.library && $0.mode.writable })
             else { return nil }
-            return Item(tab, library: shelf.library)
+            return Item(tab, library: shelf.library, pinned: state.pinned.contains(tab.id))
         }
         guard !items.isEmpty else { return nil }
         let selected = items.first { $0.key == state.active?.key }?.key
@@ -147,6 +150,7 @@ struct EditorWorkspace: Codable, Equatable, Sendable {
         for item in items {
             guard let session = item.resolve(in: shelves, drafts: drafts) else { continue }
             state.open(session)
+            if item.pinned == true { state.togglePin(session.id) }
         }
         state.select(selected.flatMap { state.editor(for: $0)?.id })
         return state

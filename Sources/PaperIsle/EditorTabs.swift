@@ -33,6 +33,7 @@ enum TabOpening: Equatable {
 @MainActor
 struct EditorTabState {
     private(set) var tabs = [EditorSession]()
+    private(set) var pinned = Set<UUID>()
     private(set) var pendingVisits = Set<UUID>()
     private(set) var selection: UUID? {
         didSet {
@@ -76,11 +77,28 @@ struct EditorTabState {
         return tabs[(start + step + tabs.count) % tabs.count].id
     }
 
+    /// Maintain a single contiguous prefix. Crossing its boundary always
+    /// requires an explicit pin action, even for a drag already in flight.
+    @discardableResult
+    mutating func togglePin(_ id: UUID) -> Bool {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        let tab = tabs.remove(at: index)
+        if pinned.remove(id) == nil {
+            tabs.insert(tab, at: pinned.count)
+            pinned.insert(id)
+        } else {
+            tabs.insert(tab, at: pinned.count)
+        }
+        orderVersion = UUID()
+        return true
+    }
+
     /// The destination is the final slot. Only the range between the two
     /// sessions shifts, and the selected session (or library) stays selected.
     @discardableResult
     mutating func move(_ id: UUID, onto target: UUID) -> Bool {
-        guard id != target, let from = tabs.firstIndex(where: { $0.id == id }),
+        guard id != target, pinned.contains(id) == pinned.contains(target),
+              let from = tabs.firstIndex(where: { $0.id == id }),
               let to = tabs.firstIndex(where: { $0.id == target }) else { return false }
         let session = tabs.remove(at: from)
         tabs.insert(session, at: to)
@@ -95,6 +113,7 @@ struct EditorTabState {
               editor(for: copy.key) == nil, !tabs.contains(where: { $0.id == copy.id })
         else { throw DraftPolicy.stale }
         tabs[index] = copy
+        if pinned.remove(prior.id) != nil { pinned.insert(copy.id) }
         selection = copy.id
         orderVersion = UUID()
     }
@@ -102,6 +121,7 @@ struct EditorTabState {
     mutating func remove(_ tab: EditorSession) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         pendingVisits.remove(tab.id)
+        pinned.remove(tab.id)
         tabs.remove(at: index)
         orderVersion = UUID()
         guard selection == tab.id else { return }

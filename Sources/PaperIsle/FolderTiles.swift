@@ -144,15 +144,45 @@ struct FolderArticle: View {
     @ObservedObject var model: Workspace
     let entry: Entry
     let mode: FolderViewMode
-    var preview: FolderPreview? = nil
+    let preview: FolderPreview?
+    let selection: FolderBatchSelection?
+    let toggle: (Bool) -> Void
     @UIState private var targeted = false
 
+    private var height: CGFloat { mode == .cards ? Style.articleHeight : Style.listHeight }
+    private var checked: Bool { selection?.ids.contains(entry.doc.id) == true }
+    private var transfer: DocumentTransfer {
+        let ids = selection?.dragIDs(for: entry, from: preview) ?? [entry.doc.id]
+        return DocumentTransfer(libraryID: entry.library.id, revision: entry.library.revision, ids: ids)
+    }
+
     var body: some View {
-        let height = mode == .cards ? Style.articleHeight : Style.listHeight
+        if entry.mode.writable {
+            article.draggable(transfer) {
+                let count = transfer.ids.count
+                Label(count > Style.single ? FolderBatchUI.quantity(count) : entry.doc.title, systemImage: Style.articleIcon)
+                    .lineLimit(Style.single).padding(Style.inline)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Style.corner))
+            }
+            .dropDestination(for: DocumentTransfer.self) { items, point in
+                model.documentDrop(items, by: entry, after: point.y >= height * Style.midpoint)
+            } isTargeted: { targeted = $0 }
+        } else {
+            article
+        }
+    }
+
+    private var article: some View {
         let opened = model.editor(for: entry.id) != nil
-        Button {
+        let hint = selection == nil ? (opened ? Labels.alreadyOpen : Labels.open) : FolderBatchUI.selectHint
+        return Button {
             let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
-            model.openFolderArticle(entry, preview: preview, opening: TabOpening(modifiers: flags))
+            let opening = TabOpening(modifiers: flags)
+            if selection != nil && opening != .background {
+                toggle(flags.contains(.shift))
+            } else {
+                model.openFolderArticle(entry, preview: preview, opening: opening)
+            }
         } label: {
             Group {
                 if mode == .cards {
@@ -179,10 +209,11 @@ struct FolderArticle: View {
                     }
                 }
             }
-            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted))
+            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted || checked))
         }
         .buttonStyle(.plain)
-        .help([entry.doc.title, opened ? Labels.alreadyOpen : Labels.open, Labels.backgroundHint]
+        .accessibilityAddTraits(checked ? .isSelected : [])
+        .help([entry.doc.title, hint, Labels.backgroundHint]
             .joined(separator: Labels.separator))
         .contextMenu {
             if !opened {
@@ -190,19 +221,18 @@ struct FolderArticle: View {
                     model.openFolderArticle(entry, preview: preview, opening: .background)
                 }
             }
-            EntryActions(model: model, entry: entry, fromHome: true)
+            EntryActions(model: model, entry: entry, fromHome: true, preview: preview)
         }
-        .draggable(DocumentTransfer(libraryID: entry.library.id, revision: entry.library.revision, ids: [entry.doc.id])) {
-            Label(entry.doc.title, systemImage: Style.articleIcon)
-        }
-        .dropDestination(for: DocumentTransfer.self) { items, point in
-            model.documentDrop(items, by: entry, after: point.y >= height * Style.midpoint)
-        } isTargeted: { targeted = $0 && entry.mode.writable }
     }
 
     private var title: some View {
         HStack(spacing: Style.inline) {
-            Image(systemName: Style.articleIcon).foregroundStyle(Ink.accent).font(.title3)
+            if selection != nil {
+                Image(systemName: checked ? FolderBatchUI.check : FolderBatchUI.blank)
+                    .foregroundStyle(checked ? Ink.accent : Ink.secondary).font(.title3).accessibilityHidden(true)
+            } else {
+                Image(systemName: Style.articleIcon).foregroundStyle(Ink.accent).font(.title3)
+            }
             Text(verbatim: entry.doc.title).font(.system(size: Style.name, weight: .semibold))
                 .foregroundStyle(Ink.primary).lineLimit(Style.single)
             if model.pinnedDocuments.contains(entry.id) {

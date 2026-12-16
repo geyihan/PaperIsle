@@ -33,6 +33,7 @@ enum WritingLayout {
 
 struct EditorPane: View {
     @EnvironmentObject private var workspace: Workspace
+    @Environment(\.compactMainPane) private var compact
     @StateObject private var markdown: MarkdownSession
     @ObservedObject var session: EditorSession
     let active: Bool
@@ -88,7 +89,7 @@ struct EditorPane: View {
             feedback
             actions
         }
-        .padding(.horizontal, WritingLayout.inset).padding(.vertical, WritingLayout.gap)
+        .padding(.horizontal, compact ? WritingLayout.gap : WritingLayout.inset).padding(.vertical, WritingLayout.gap)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
         .disabled(busy || !active)
@@ -173,10 +174,10 @@ struct EditorPane: View {
     }
 
     private var header: some View {
-        HStack(spacing: WritingLayout.gap) {
-            Text(heading).font(.headline)
+        HStack(spacing: compact ? WritingLayout.compact : WritingLayout.gap) {
+            Text(heading).font(.headline).lineLimit(1)
             if session.draftIssue.isEmpty {
-                Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary)
+                Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
                     .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
             }
             Spacer()

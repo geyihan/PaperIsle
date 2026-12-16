@@ -164,6 +164,7 @@ final class Workspace: ObservableObject {
             for tab in editorTabs where tab.existing && !tab.isReadOnly && !tab.closing {
                 tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
             }
+            reconcileReference()
             refreshIndex()
             recognition.synchronize(shelves, reload: reloading)
         }
@@ -207,8 +208,13 @@ final class Workspace: ObservableObject {
     @Published private(set) var publications: PublicationStore?
     private var publicationPreview: UUID?
     @Published private(set) var drafts: DraftStore?
+    @Published var browseTrail = BrowseTrail()
+    @Published var reference: ReferenceTarget?
+    let referenceFocus = ReferenceFocus()
+    let referenceHistory = ReadingHistory(transient: true)
     @Published var tabState = EditorTabState() {
         didSet {
+            if reference != nil { reconcileReference(previous: oldValue) }
             if let key = tabState.firstVisit(after: oldValue), containsDocument(key) {
                 update { $0.recordVisit(key) }
             }
@@ -405,6 +411,23 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func restoreBrowser(_ page: BrowsePage) {
+        guard page.valid(shelves: shelves, indexes: indexes, rules: local.rules ?? []) else { return }
+        if activeEditorID != nil { tabState.select(nil) }
+        if trailStop == .page(page) { return }
+        checked.removeAll()
+        scope = page.scope
+        surface = page.surface
+        recentLibraryID = page.recent
+        browsing = page.reader == nil
+        focus = page.focus
+        filters = page.filters
+        query = page.query
+        current = page.reader
+        expandPath()
+        search(prefer: page.reader, restoring: page)
+    }
+
     func setScope(_ newValue: Scope, surface next: BrowserSurface = .directory) {
         if activeEditorID != nil { tabState.select(nil) }
         surface = next.accepts(newValue) ? next : .directory
@@ -529,7 +552,8 @@ final class Workspace: ObservableObject {
         if showingHome && self.scope == scope { search() }
     }
 
-    private func search(prefer: EntryKey? = nil, delay: Bool = false, afterInlineEdit: Bool = false) {
+    private func search(prefer: EntryKey? = nil, delay: Bool = false, afterInlineEdit: Bool = false,
+                        restoring page: BrowsePage? = nil) {
         finder?.cancel()
         openFirstWhenReady = false
         let data = shelves, scope = scope, raw = query, key = prefer ?? current
@@ -595,14 +619,19 @@ final class Workspace: ObservableObject {
             results = hits
             checked.formIntersection(hits.map(\.id))
             let retained = hits.contains(where: { $0.id == key })
-            if afterInlineEdit, !retained, !browsing, current == key {
-                // Changing a status can remove the open document from the filtered set.
+            let lostReader = !retained && key != nil && !browsing && current == key
+            if lostReader && (afterInlineEdit || page?.reader != nil) {
+                // A historical match may now be gone, even though the document
+                // still exists. Never open a different hit as its replacement.
                 browsing = true
                 focus = false
             }
             current = retained ? key : hits.first?.id
             if current == nil { focus = false }
             busySearching = false
+            if lostReader, let page, let fallback = trailStop {
+                browseTrail.recover(page, with: fallback)
+            }
             if openFirstWhenReady {
                 openFirstWhenReady = false
                 if panel == nil, browsing, let first = hits.first { choose(first.id) }

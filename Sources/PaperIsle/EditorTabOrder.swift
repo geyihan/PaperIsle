@@ -28,7 +28,8 @@ extension EditorTabState {
         guard step == TabPolicy.previous || step == TabPolicy.next,
               let index = tabs.firstIndex(where: { $0.id == id }) else { return nil }
         let target = index + step
-        return tabs.indices.contains(target) ? tabs[target].id : nil
+        guard tabs.indices.contains(target), pinned.contains(id) == pinned.contains(tabs[target].id) else { return nil }
+        return tabs[target].id
     }
 }
 

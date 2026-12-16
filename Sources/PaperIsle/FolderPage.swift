@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import OSLog
 
 enum FolderPageLayout {
     static let edge = BrowserLayout.inset
@@ -83,6 +84,7 @@ struct FolderPage: View {
     // A disappearing page can receive a final workspace update for the next
     // scope. Keep this instance bound to the same identity as its .id.
     let scope: Scope
+    @UIState private var selection: FolderBatchSelection?
     @UIState private var loadedPreview: FolderPreview?
     @UIState private var previewArticles = [Entry]()
     private var mode: FolderViewMode { model.folderView(in: scope) }
@@ -117,6 +119,8 @@ struct FolderPage: View {
             }
         }
         .buttonStyle(.plain)
+        .onChange(of: selectionPage) { _, _ in selection = nil }
+        .onChange(of: preview) { _, next in selection?.changePreview(next) }
         .task(id: preview) {
             guard let preview else {
                 loadedPreview = nil
@@ -152,7 +156,7 @@ struct FolderPage: View {
                         heading(folders.isEmpty ? Labels.articleTitle : Labels.directTitle, count: articles.count)
                         LazyVGrid(columns: grid(width, count: articles.count, folders: false), spacing: spacing) {
                             ForEach(articles) { entry in
-                                FolderArticle(model: model, entry: entry, mode: mode)
+                                article(entry)
                             }
                         }
                     }
@@ -259,7 +263,7 @@ struct FolderPage: View {
             } else if !previewArticles.isEmpty {
                 LazyVGrid(columns: grid(inner, count: previewArticles.count, folders: false), spacing: spacing) {
                     ForEach(previewArticles) { entry in
-                        FolderArticle(model: model, entry: entry, mode: mode, preview: preview)
+                        article(entry, preview: preview)
                     }
                 }
             } else if children.isEmpty && shortcuts.isEmpty {
@@ -298,7 +302,13 @@ struct FolderPage: View {
                 Spacer(minLength: .zero)
                 controls
             }
-            if !summary.isEmpty {
+            if let selection {
+                FolderBatchBar(selection: selection, total: articleCount, ready: selectionReady,
+                               selectAll: selectAll, perform: perform) { self.selection = nil }
+                    .disabled(model.inProgress || model.activeEditorID != nil)
+            } else if scope == .library(shelf.id) {
+                LibraryHomeShortcuts(model: model, shelf: shelf, index: index)
+            } else if !summary.isEmpty {
                 Text(verbatim: summary).font(.callout).foregroundStyle(Ink.secondary)
                     .lineLimit(Layout.summaryLines).help(summary)
             }
@@ -307,6 +317,15 @@ struct FolderPage: View {
 
     private var controls: some View {
         return HStack(spacing: Layout.inline) {
+            if selection == nil && articleCount > .zero {
+                Button(action: beginSelection) {
+                    Label(FolderBatchUI.start, systemImage: FolderBatchUI.startIcon)
+                        .foregroundStyle(Ink.accent)
+                }.help(FolderBatchUI.startHint).disabled(!selectionReady)
+            }
+            if scope == .library(shelf.id) {
+                LibraryHomeSettingsButton(model: model, shelf: shelf)
+            }
             if shelf.mode.writable {
                 IconButton(Layout.addIcon, Labels.newFolder) { model.startFolder() }
             }
@@ -365,5 +384,74 @@ struct FolderPage: View {
                 }.disabled(model.inProgress)
             }
         }.frame(maxWidth: .infinity).padding(.top, BrowserLayout.emptyTop)
+    }
+}
+
+private extension FolderPage {
+    var selectionPage: FolderBatchSelection.Page? {
+        FolderBatchSelection.Page(shelf: shelf, index: index, scope: scope)
+    }
+
+    var expandedRows: [Entry] {
+        guard let loadedPreview, loadedPreview == model.folderPreview else { return [] }
+        return previewArticles
+    }
+
+    var articleCount: Int { model.folderArticles.count + expandedRows.count }
+
+    var selectionReady: Bool {
+        guard model.browsing, model.showingHome, model.scope == scope,
+              !model.busySearching, !model.inProgress, model.panel == nil, model.activeEditorID == nil,
+              let live = model.scopedShelf, let liveIndex = model.scopedIndex, let page = selectionPage,
+              page == FolderBatchSelection.Page(shelf: live, index: liveIndex, scope: model.scope)
+        else { return false }
+        let preview = model.folderPreview
+        guard preview == nil || preview == loadedPreview else { return false }
+        if let selection { return selection.page == page && selection.preview == preview }
+        return true
+    }
+
+    func beginSelection() {
+        guard selection == nil, selectionReady, articleCount > .zero, let page = selectionPage else { return }
+        selection = FolderBatchSelection(page: page, preview: model.folderPreview)
+    }
+
+    func article(_ entry: Entry, preview: FolderPreview? = nil) -> some View {
+        FolderArticle(model: model, entry: entry, mode: mode, preview: preview, selection: selection) { extending in
+            guard selectionReady, model.folderArticle(entry, preview: preview) != nil,
+                  selection?.toggle(entry, from: preview, extending: extending,
+                                    direct: model.folderArticles, expanded: expandedRows) == true else {
+                rejectSelection()
+                return
+            }
+        }
+    }
+
+    func selectAll() {
+        guard selectionReady,
+              selection?.toggleAll(direct: model.folderArticles, expanded: expandedRows) == true else {
+            rejectSelection()
+            return
+        }
+    }
+
+    func perform(_ action: FolderBatchSelection.Action) {
+        guard selectionReady, let selection, let live = model.scopedShelf, let liveIndex = model.scopedIndex,
+              selection.permits(action, in: live, index: liveIndex, scope: model.scope, preview: model.folderPreview)
+        else { rejectSelection(); return }
+        let ids = selection.ids
+        Desktop.log.info("Opening folder batch action, articles: \(ids.count, privacy: .public)")
+        switch action {
+        case .move: model.panel = .organize(live.library, .moveDocuments(ids))
+        case .addTags: model.panel = .organize(live.library, .addTags(ids))
+        case .removeTags: model.panel = .organize(live.library, .removeTags(ids))
+        case .share: model.panel = .selection(live.library, ids, nil)
+        }
+    }
+
+    func rejectSelection() {
+        Desktop.log.warning("Rejected stale folder selection")
+        selection = nil
+        model.notify(FolderBatchUI.stale)
     }
 }

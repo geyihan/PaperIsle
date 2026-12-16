@@ -110,6 +110,7 @@ struct LocalState: Codable {
     var lastSurface: BrowserSurface?
     @FolderHomeFlag var lastFolderHome: Bool? = nil
     var folderViews: FolderViewPreferences?
+    var homeSections: LibraryHomePreferences?
     var visits: [RecentVisit]?
     var pinnedDocuments: [EntryKey]?
     var searches: [SavedSearch]?
