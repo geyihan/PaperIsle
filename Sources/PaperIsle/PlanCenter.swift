@@ -180,6 +180,15 @@ struct PlanCenter: View {
     @UIState private var result: PlanProjection?
     @UIState private var rendered: PlanRequest?
     @UIState private var dialog: PlanDialog?
+    @UIState private var inlineEntry: InlineTaskEntry?
+    @UIState private var inlinePreparation: UUID?
+    private var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
+    private var supportsInline: Bool {
+        viewingProjects || viewingToday || (viewingCalendar && filter.scope != .month && filter.scope != .review)
+    }
+    private var inlineAccess: InlineTaskAccess? {
+        inlineEntry.map { InlineTaskAccess(entry: $0, submit: submitInline, cancel: cancelInline) }
+    }
     @UIState private var workUndo: PlanWorkScope.Undo?
     @UIState private var pendingFolder: (input: PlanWorkScope.Input, folder: OmniCatalog.Folder)?
     @UIState private var ganttZoom = GanttZoom.day
@@ -264,7 +273,7 @@ struct PlanCenter: View {
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
-        if confirmClear || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
+        if entering || confirmClear || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
     }
@@ -288,14 +297,15 @@ struct PlanCenter: View {
                           completion: completion,
                           edit: edit, toggle: toggle, write: compose, locate: locate,
                           read: { confirmSync = true }, open: openInOmni, reveal: reveal,
-                          createdOutside: { feedback = PlanCreationUI.outside })
+                          createdOutside: { creationOutside() })
                 .disabled(importing)
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
                              reveal: $revealTask, completion: completion, toggleTask: toggle,
                              initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
                              createdID: createdID, creationVisibility: creationVisibility,
-                             sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 })
+                             sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 },
+                             detailed: { compose($0, detailed: true) })
                 .disabled(importing)
         } else if let result, canShowSnapshot {
             content(result).disabled(importing || rendered != request)
@@ -308,22 +318,32 @@ struct PlanCenter: View {
 
     var body: some View {
         VStack(spacing: .zero) {
-            if viewingCalendar { header } else { projectHeader }
+            Group {
+                if viewingCalendar { header } else { projectHeader }
+            }.disabled(entering)
             if !plain { Divider() }
             if let activeCustomer {
                 CustomerScopeBar(store: store, scope: activeCustomer, showConditions: !viewingToday,
                                  choose: { dialog = .customer }, clear: { setCustomer(nil) },
                                  open: { showProjects(activeCustomer.folderID) }, switchSources: switchSources)
-                    .disabled(importing || store.issue != nil)
+                    .disabled(entering || importing || store.issue != nil)
             }
             sectionContent
+            .environment(\.inlineTask, inlineAccess)
+            .disabled(inlinePreparation != nil)
             .environment(\.planInsertion, insertionAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(plain ? Ink.sheet : Ink.paper)
-            footer
+            if let inlineEntry {
+                InlineTaskBar(entry: inlineEntry, cancel: cancelInline)
+            } else if inlinePreparation != nil {
+                ProgressView(InlinePlanUI.preparing).controlSize(.small).frame(height: Layout.footer)
+            } else {
+                footer
+            }
         }
         .disabled(completing)
-        .interactiveDismissDisabled(completing)
+        .interactiveDismissDisabled(completing || entering)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .task(id: viewingCalendar ? request : nil) {
@@ -375,6 +395,7 @@ struct PlanCenter: View {
             model.editingPlan = blocked
         }
         .onDisappear {
+            inlinePreparation = nil
             model.plannerVisible = false
             sync.plannerClosed()
             model.editingPlan = false
@@ -567,6 +588,9 @@ struct PlanCenter: View {
                 }
                 .disabled(importing || store.issue != nil)
                 .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
+                .contextMenu {
+                    Button(InlinePlanUI.detail) { compose(todayFilter.newTask(at: .now), detailed: true) }
+                }
                 .themedPrimary()
             }
             if plain { closeButton.paperAction(primary: false) } else { closeButton }
@@ -749,16 +773,25 @@ struct PlanCenter: View {
     private var createButton: some View {
         Button { add(filter.scope == .unscheduled ? nil : filter.focus) } label: {
             Label(PlanCreationUI.add, systemImage: OmniTodayUI.add)
-        }.disabled(importing || store.issue != nil)
+        }
+        .disabled(importing || store.issue != nil)
+        .contextMenu {
+            if supportsInline {
+                Button(InlinePlanUI.detail) {
+                    create(.init(version: store.generation, day: filter.scope == .unscheduled ? nil : filter.focus,
+                                 filter: filter), detailed: true)
+                }
+            }
+        }
     }
 
     private var closeButton: some View {
-        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("完成") { if !entering { dismiss() } }.keyboardShortcut(entering ? nil : .cancelAction)
     }
 
     private func content(_ page: PlanProjection) -> some View {
         VStack(spacing: Layout.gap) {
-            filters(page)
+            filters(page).disabled(entering)
             if filter.scope != .unscheduled {
                 PlanSummary(stats: page.stats)
             }
@@ -1224,7 +1257,11 @@ struct PlanCenter: View {
         guard !associationFailed else { return }
         guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
               insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
-        if anchor.origin == .omniFocus {
+        if supportsInline && dialog == nil {
+            startInline(.init(version: store.generation, day: anchor.planned,
+                              filter: viewingCalendar ? filter : PlanFilter(),
+                              insertion: LocalInsertion(anchor: anchor, kind: kind)))
+        } else if anchor.origin == .omniFocus {
             compose(kind == .child ? .child(anchor) : .sibling(anchor))
         } else {
             create(.init(version: store.generation, day: anchor.planned,
@@ -1233,11 +1270,99 @@ struct PlanCenter: View {
         }
     }
 
-    private func create(_ request: PlanCreationRequest) {
+    private func create(_ request: PlanCreationRequest, detailed: Bool = false) {
+        guard !entering else { return }
+        if supportsInline && !detailed && request.seed == nil && dialog == nil {
+            startInline(request)
+            return
+        }
         clearFeedback()
         guard !importing, !writes.busy else { problem = OmniWritePolicy.busy.message; return }
         createdID = nil
         dialog = .creation(request)
+    }
+
+    private func startInline(_ request: PlanCreationRequest, continuing: Bool = false) {
+        guard !entering, dialog == nil, !importing, !writes.busy, store.issue == nil,
+              !model.inProgress, request.version == store.generation else {
+            problem = OmniWritePolicy.busy.message
+            return
+        }
+        if !continuing { clearFeedback(); createdID = nil; createdToday = nil }
+        inlinePreparation = request.id
+        let items = store.items, catalog = store.catalog, preferences = store.preferences
+        let pending = sync.requiresRefresh, enabled = model.omniEnabled
+        let initialSection = section
+        Task { @MainActor in
+            let job = Task.detached(priority: .userInitiated) {
+                try InlineTaskDraft.prepare(request, items: items, preferences: preferences, catalog: catalog,
+                                            enabled: enabled, pending: pending)
+            }
+            defer { if inlinePreparation == request.id { inlinePreparation = nil } }
+            do {
+                let prepared = try await job.value
+                guard inlinePreparation == request.id else { return }
+                guard request.version == store.generation, store.issue == nil, section == initialSection,
+                      dialog == nil, !importing, !writes.busy, enabled == model.omniEnabled,
+                      !prepared.useOmni || !sync.requiresRefresh else { throw PlanArchivePolicy.stale }
+                inlineEntry = InlineTaskEntry(prepared)
+                PlanWorkflow.log.debug("Opened inline task, external=\(prepared.useOmni), depth=\(prepared.depth)")
+            } catch {
+                guard inlinePreparation == request.id else { return }
+                problem = (continuing ? InlinePlanUI.noNext : "") + error.localizedDescription
+                PlanWorkflow.log.warning("Could not prepare inline task, continued=\(continuing)")
+            }
+        }
+    }
+
+    private func cancelInline(_ entry: InlineTaskEntry) {
+        guard inlineEntry === entry, !entry.busy else { return }
+        inlineEntry = nil
+        PlanWorkflow.log.debug("Cancelled uncommitted inline task")
+    }
+
+    private func submitInline(_ entry: InlineTaskEntry, _ more: Bool) {
+        guard inlineEntry === entry, !entry.busy else { return }
+        let draft = entry.draft
+        if draft.title.clean.isEmpty && draft.note.isEmpty { cancelInline(entry); return }
+        entry.busy = true
+        entry.issue = nil
+        Task { @MainActor in
+            guard inlineEntry === entry else { return }
+            do {
+                guard !importing, !writes.busy, dialog == nil, !model.inProgress,
+                      store.issue == nil, draft.version == store.generation else { throw PlanArchivePolicy.stale }
+                let saved: PlanItem
+                if draft.useOmni {
+                    let remote = try draft.checkedOmni()
+                    switch try await InlineOmniWrite.submit(remote, model: model, writer: completionWriter,
+                                                            reader: completionReader) {
+                    case .saved(let verified):
+                        saved = verified
+                    case .needsRefresh(let message):
+                        inlineEntry = nil
+                        problem = message
+                        return
+                    }
+                } else {
+                    saved = try draft.saveLocal(store: store, enabled: model.omniEnabled)
+                }
+                inlineEntry = nil
+                finishCreation(saved, nil)
+                // A read-back can reorder rows or move one outside the active filter.
+                // Follow the confirmed identity only. Never submit the previous draft again.
+                if more && (createdID == saved.id || createdToday == saved.id) {
+                    startInline(.init(version: store.generation, day: saved.planned,
+                                      filter: viewingCalendar ? filter : PlanFilter(),
+                                      insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
+                }
+            } catch {
+                entry.issue = error.localizedDescription
+                entry.busy = false
+                entry.focus = UUID()
+                PlanWorkflow.log.warning("Inline task rejected, external=\(draft.useOmni)")
+            }
+        }
     }
 
     private func add(_ date: Date?) {
@@ -1253,9 +1378,20 @@ struct PlanCenter: View {
         }
     }
 
+    // The destination may be outside a date or project filter after the
+    // refreshed list is projected. Stop only a not-yet-typed continuation.
+    private func creationOutside() {
+        if let entry = inlineEntry, entry.anchor != nil, !entry.busy,
+           entry.draft.title.isEmpty, entry.draft.note.isEmpty {
+            inlineEntry = nil
+        }
+        inlinePreparation = nil
+        feedback = PlanCreationUI.outside
+    }
+
     private func creationVisibility(_ id: UUID, _ visible: Bool) {
         guard createdID == id else { return }
-        if !visible { feedback = PlanCreationUI.outside }
+        if !visible { creationOutside() }
         createdID = nil
     }
 
@@ -1290,9 +1426,14 @@ struct PlanCenter: View {
     }
 
     private func compose(_ target: OmniEditTarget) {
+        compose(target, detailed: false)
+    }
+
+    private func compose(_ target: OmniEditTarget, detailed: Bool) {
+        guard !entering else { return }
         switch target {
         case .create(let project):
-            create(.init(version: store.generation, day: nil, projectID: project, preferOmni: true))
+            create(.init(version: store.generation, day: nil, projectID: project, preferOmni: true), detailed: detailed)
             return
         case let .scheduled(project, tag, date, folder, required, ids):
             guard ids?.isEmpty != true, !required || folder != nil || ids != nil || project != nil else {
@@ -1302,11 +1443,17 @@ struct PlanCenter: View {
             let sources = viewingProjects ? projectSources : activeCustomer?.sources ?? .omni
             let scope = folder.map { OmniCustomerScope(folderID: $0, projectID: project, tagID: tag, sources: sources) }
             create(.init(version: store.generation, day: date, filter: PlanFilter(customer: scope),
-                         ganttProjects: ids ?? [], projectID: project, tagID: tag, preferOmni: true))
+                         ganttProjects: ids ?? [], projectID: project, tagID: tag, preferOmni: true), detailed: detailed)
             return
         case let .today(project, tag, date):
             create(.init(version: store.generation, day: date, filter: PlanFilter(customer: activeCustomer),
-                         projectID: project, tagID: tag, preferOmni: true))
+                         projectID: project, tagID: tag, preferOmni: true), detailed: detailed)
+            return
+        case .child(let anchor) where supportsInline && dialog == nil && !detailed:
+            insert(anchor, kind: .child)
+            return
+        case .sibling(let anchor) where supportsInline && dialog == nil && !detailed:
+            insert(anchor, kind: .sibling)
             return
         case .child, .sibling, .edit: break
         }

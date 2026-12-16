@@ -98,6 +98,8 @@ struct PlanCalendarView: View {
     var mixedCustomer = false
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
+    @Environment(\.inlineTask) private var inline
+    private var locating: UUID? { inline?.entry.anchor ?? createdID }
 
     private typealias Layout = PlanCalendarLayout
     private var plain: Bool { paperStyle == .plain }
@@ -112,7 +114,7 @@ struct PlanCalendarView: View {
     }
 
     private var target: Target? {
-        guard let createdID else { return nil }
+        guard let createdID = locating else { return nil }
         for day in days {
             let path = day.outline.path(to: createdID)
             if !path.isEmpty { return Target(id: createdID, date: day.date, path: path) }
@@ -139,6 +141,11 @@ struct PlanCalendarView: View {
             }
             // A new store revision can arrive before the projected rows.
             // Wait for a visible destination, then open just its branch.
+            .task(id: inline?.entry.id) {
+                guard let entry = inline?.entry else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
+            }
             .task(id: destination) {
                 guard let destination else { return }
                 collapsed.subtract(destination.path)
@@ -159,7 +166,7 @@ struct PlanCalendarView: View {
         VStack(spacing: .zero) {
             HStack(spacing: .zero) {
                 ForEach(days, id: \.date) { day in
-                    weekHeader(day)
+                    weekHeader(day).disabled(inline != nil)
                         .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -249,17 +256,23 @@ struct PlanCalendarView: View {
 
     private func weekItems(_ day: PlanDay) -> some View {
         let rows = visibleRows(day)
+        let preview = day.outline.weekPreview(rows, revealing: locating)
         // Keep the per-day preview and disclosure order, but avoid creating
         // seven columns of offscreen controls for the first accessibility pass.
         return LazyVStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
-            ForEach(day.outline.weekPreview(rows, revealing: createdID)) { row in
-                card(row, compact: true).id(row.id)
+            ForEach(preview) { row in
+                calendarRow(row, compact: true).id(row.id)
             }
-            if rows.count > Layout.weekPreview {
+            if let inline, inline.entry.anchor == nil, let date = inline.entry.day,
+               calendar.isDate(day.date, inSameDayAs: date) {
+                InlineTaskRow(inline, compact: true, previous: preview.last { $0.depth == .zero }?.item)
+                    .id(inline.entry.id)
+            }
+            if inline == nil && rows.count > Layout.weekPreview {
                 Button(Layout.Outline.all(rows.count)) { selectDay(day.date) }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).font(.callout)
             }
-            if !plain {
+            if !plain && inline == nil {
                 Button { add(day.date) } label: {
                     HStack(spacing: Layout.taskGap) {
                         Image(systemName: "plus").frame(width: Layout.statusSize)
@@ -352,7 +365,7 @@ struct PlanCalendarView: View {
 
     @ViewBuilder private func agenda(_ day: PlanDay, scheduled: Bool) -> some View {
         let value = scheduled ? day.date : nil
-        if day.items.isEmpty {
+        if day.items.isEmpty && inline == nil {
             VStack(spacing: .zero) {
                 BlankState(symbol: scheduled ? "calendar" : "tray", title: scheduled ? "当天没有任务" : "没有未排期任务",
                            detail: "可新建任务，或调整筛选范围。")
@@ -364,17 +377,24 @@ struct PlanCalendarView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: .zero) {
-                    ForEach(visibleRows(day)) { row in
-                        card(row, compact: false)
+                    let rows = visibleRows(day)
+                    ForEach(rows) { row in
+                        calendarRow(row, compact: false)
                             .padding(.vertical, Layout.columnInset)
                             .overlay(alignment: .bottom) {
                                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
                             }
                             .id(row.id)
                     }
-                    Button { add(value) } label: { Label(Layout.add, systemImage: "plus") }
-                        .buttonStyle(.plain).foregroundStyle(Ink.accent)
-                        .padding(.vertical, Layout.agendaInset)
+                    if let inline {
+                        if inline.entry.anchor == nil {
+                            InlineTaskRow(inline, previous: rows.last { $0.depth == .zero }?.item).id(inline.entry.id)
+                        }
+                    } else {
+                        Button { add(value) } label: { Label(Layout.add, systemImage: "plus") }
+                            .buttonStyle(.plain).foregroundStyle(Ink.accent)
+                            .padding(.vertical, Layout.agendaInset)
+                    }
                 }
                 .padding(.horizontal, Layout.agendaInset)
             }
@@ -383,6 +403,15 @@ struct PlanCalendarView: View {
 
     private func visibleRows(_ day: PlanDay) -> [PlanCalendarOutline.Row] {
         day.outline.visible(collapsed: collapsed)
+    }
+
+    private func calendarRow(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: .zero) {
+            card(row, compact: compact).disabled(inline != nil)
+            if let inline, inline.entry.anchor == row.id {
+                InlineTaskRow(inline, depth: row.depth, compact: compact)
+            }
+        }
     }
 
     private func card(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {

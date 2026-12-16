@@ -282,6 +282,15 @@ struct OmniEditDraft {
         }
     }
 
+    /// Indentation may change before the title exists. Check the placement
+    /// against this draft's validated graph, just as at final submission.
+    func checkParent() throws {
+        if let parent = values.parentID {
+            guard let item = tasks[parent], item.project?.id == values.projectID,
+                  before?.parentID == parent || parentIDs.contains(parent) else { throw Rule.parent }
+        }
+    }
+
     func change(direct: Bool = false) throws -> OmniTaskChange {
         guard !isHistorical else { throw OmniCompletionAccess.history }
         guard !needsProjectSelection else { throw Rule.missingProject }
@@ -317,10 +326,7 @@ struct OmniEditDraft {
                 throw Rule.group
             }
         } else if values.completed && inheritsRecurrence { throw Rule.openChild }
-        if let parent = values.parentID {
-            guard let item = tasks[parent], item.project?.id == values.projectID,
-                  before?.parentID == parent || parentIDs.contains(parent) else { throw Rule.parent }
-        }
+        try checkParent()
         return change
     }
 }

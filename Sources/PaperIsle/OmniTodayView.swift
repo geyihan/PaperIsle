@@ -130,6 +130,7 @@ struct OmniTodayView: View {
     @UIState private var issue: String?
     @UIState private var folded = Set<Index.Group>()
     @UIState private var highlighted: UUID?
+    @Environment(\.inlineTask) private var inline
 
     private var request: Request { Request(version: store.generation, filter: filter, clock: clock) }
 
@@ -150,10 +151,15 @@ struct OmniTodayView: View {
                 Button(PlannerLayout.read, action: read).themedPrimary()
                 Spacer()
             } else {
-                toolbar
+                toolbar.disabled(inline != nil)
                 Divider()
                 ScrollViewReader { proxy in
                     results(input).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .task(id: display?.request == input ? inline?.entry.id : nil) {
+                            guard let entry = inline?.entry else { return }
+                            await Task.yield()
+                            if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
+                        }
                         .task(id: display?.request == input ? created : nil) {
                             guard let id = created, let display, display.request == input else { return }
                             guard let group = display.page.group(containing: id), scope.includes(group) else {
@@ -275,7 +281,7 @@ struct OmniTodayView: View {
                                    detail: page.selection.workScoped ? CustomerUI.outOfScope : UI.removedHint)
                         Button(UI.reset, action: reset).help(resetHelp)
                     }
-                } else if scope.count(in: page) == .zero {
+                } else if scope.count(in: page) == .zero && inline == nil {
                     empty
                 } else {
                     ScrollView {
@@ -286,12 +292,20 @@ struct OmniTodayView: View {
                                     Section {
                                         if !folded.contains(group) {
                                             ForEach(entries) { row in
-                                                task(row, at: display.date).id(row.id)
-                                                Divider()
+                                                VStack(alignment: .leading, spacing: .zero) {
+                                                    task(row, at: display.date).disabled(inline != nil)
+                                                    if let inline, inline.entry.anchor == row.id {
+                                                        InlineTaskRow(inline)
+                                                    }
+                                                    Divider()
+                                                }.id(row.id)
                                             }
                                         }
-                                    } header: { heading(group, entries.count) }
+                                    } header: { heading(group, entries.count).disabled(inline != nil) }
                                 }
+                            }
+                            if let inline, inline.entry.anchor == nil {
+                                InlineTaskRow(inline).id(inline.entry.id)
                             }
                         }
                         // An OmniFocus task keeps its UUID when it moves between
@@ -370,6 +384,7 @@ struct OmniTodayView: View {
                 label.help(project)
             }
             timestamp(row, at: date)
+            if mark.marker != .past { PlanChildButton(item: item) }
             Menu { actions(row, mark: mark) } label: { Image(systemName: UI.more) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(UI.actions)
                 .accessibilityLabel(UI.actions)

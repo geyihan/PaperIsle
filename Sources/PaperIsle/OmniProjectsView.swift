@@ -42,6 +42,7 @@ struct OmniProjectsView: View {
         static let reload = "重新载入本机计划", changed = "计划存档已变化或无法核对，已停止显示旧的客户资料。"
         static let sidebar: CGFloat = 254, step: CGFloat = 14, maxSteps = 6
         static let height: CGFloat = 32, icon: CGFloat = 16, taskIndent: CGFloat = 18
+        static let entryGutter: CGFloat = 11
         static let inset: CGFloat = 14, bar: CGFloat = 96, title: CGFloat = 19
         static let highlightDuration = Duration.seconds(3)
         static let all = "全部项目", documents = "关联文档", tasks = "任务"
@@ -54,7 +55,7 @@ struct OmniProjectsView: View {
         static let inbox = "tray", folder = "folder", project = "list.bullet", group = "rectangle.stack"
         static let inboxHint = "尚未分配项目的 OmniFocus 任务。"
         static let noProjectHint = "未分配项目的任务请在收件箱查看。"
-        static let create = "新建任务…", createIcon = "plus"
+        static let create = "新建任务", createIcon = "plus"
         static let createHint = "可选择范围内的项目。允许使用收件箱时，未选项目的任务放入收件箱。"
         static let createProjectHint = "默认放入当前项目。"
         static let actions = "任务操作", menu = "ellipsis.circle"
@@ -134,6 +135,8 @@ struct OmniProjectsView: View {
     var creationVisibility: ((UUID, Bool) -> Void)? = nil
     var sourcesChanged: ((CustomerSources) -> Void)? = nil
     var folderChanged: ((String?) -> Void)? = nil
+    var detailed: ((OmniEditTarget) -> Void)? = nil
+    @Environment(\.inlineTask) private var inline
     @UIState private var initialized = false
     @UIState private var clock = UUID()
     @UIState private var selection: Index.Key?
@@ -261,7 +264,7 @@ struct OmniProjectsView: View {
                     }
                 }
             }
-            .padding(MistLayout.interval).frame(width: UI.sidebar).background(Ink.sidebar)
+            .padding(MistLayout.interval).frame(width: UI.sidebar).background(Ink.sidebar).disabled(inline != nil)
             Divider()
             ScrollViewReader { proxy in
                 let target = creation(for: input)
@@ -412,6 +415,36 @@ struct OmniProjectsView: View {
         }
     }
 
+    private func addButton(_ data: Listing, page: Index.Page) -> some View {
+        let folder: String? = {
+            if case .folder(let id) = data.current?.id { return id }
+            return nil
+        }()
+        let unavailable = folder != nil && page.projectIDs.isEmpty
+        let hint = folder != nil ? (unavailable ? UI.noProjects : CustomerUI.pickProject) :
+            (projectID == nil ? UI.createHint : UI.createProjectHint)
+        let target: OmniEditTarget
+        if let id = folder ?? (projectID == nil ? nil : projectFolderID) {
+            target = .scheduled(project: projectID, tag: nil, planned: nil, folderID: id, requireProject: true)
+        } else { target = .create(project: projectID) }
+        return Button {
+            guard selection == data.current?.id, rendered == request, !unavailable else { return }
+            pane = .tasks
+            write(target)
+        } label: {
+            Label(UI.create, systemImage: UI.createIcon)
+        }
+        .fixedSize().disabled(unavailable).help(hint).accessibilityHint(hint)
+        .contextMenu {
+            if let detailed {
+                Button(InlinePlanUI.detail) {
+                    guard selection == data.current?.id, rendered == request, !unavailable else { return }
+                    detailed(target)
+                }
+            }
+        }
+    }
+
     private func detail(_ data: Listing, page: Index.Page, proxy: ScrollViewProxy) -> some View {
         let inbox = data.current?.id == .inbox
         let subtitle = inbox ? UI.inboxHint : data.current?.path ?? UI.noProjectHint
@@ -432,36 +465,16 @@ struct OmniProjectsView: View {
                     }.fixedSize()
                 }
                 if store.catalog?.supportsWriting == true && !model.omniRefresh.requiresRefresh {
-                    if case .folder(let id) = data.current?.id {
-                        let hint = page.projectIDs.isEmpty ? UI.noProjects : CustomerUI.pickProject
-                        Button {
-                            guard selection == .folder(id), rendered == request, !page.projectIDs.isEmpty else { return }
-                            write(.scheduled(project: nil, tag: nil, planned: nil, folderID: id, requireProject: true))
-                        } label: {
-                            Label(UI.create, systemImage: UI.createIcon)
-                        }
-                        .fixedSize().disabled(page.projectIDs.isEmpty).help(hint).accessibilityHint(hint)
-                    } else {
-                        Button {
-                            guard selection == data.current?.id, rendered == request else { return }
-                            if let projectFolderID, let projectID {
-                                write(.scheduled(project: projectID, tag: nil, planned: nil,
-                                                 folderID: projectFolderID, requireProject: true))
-                            } else { write(.create(project: projectID)) }
-                        } label: {
-                            Label(UI.create, systemImage: UI.createIcon)
-                        }
-                        .fixedSize().help(projectID == nil ? UI.createHint : UI.createProjectHint)
-                    }
+                    addButton(data, page: page)
                 } else {
                     Button(UI.refresh, action: read).fixedSize().help(OmniWritePolicy.refresh.message)
                 }
-            }
+            }.disabled(inline != nil)
             if case .folder(let id) = data.current?.id, let progress = page.progress {
-                folderActions(id, projects: progress)
+                folderActions(id, projects: progress).disabled(inline != nil)
                 Picker(UI.navigation, selection: $pane) {
                     ForEach(CustomerWorkbenchPane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented)
+                }.labelsHidden().pickerStyle(.segmented).disabled(inline != nil)
                 .onChange(of: pane) { _, value in
                     if value != .tasks { scope = .all }
                 }
@@ -472,7 +485,7 @@ struct OmniProjectsView: View {
                         select(.folder(folder))
                     }
                     sourcePicker
-                }.controlSize(.small)
+                }.controlSize(.small).disabled(inline != nil)
             }
             if pane.usesWorkbench, let board = data.workbench, let key = rendered?.customer {
                 CustomerWorkbenchView(model: model, store: store, key: key, board: board, projectIDs: page.projectIDs,
@@ -492,12 +505,12 @@ struct OmniProjectsView: View {
                     .id(data.current?.id)
             } else {
                 if page.progress != nil {
-                    folderStrip(page)
+                    folderStrip(page).disabled(inline != nil)
                 } else {
-                    ScrollView(.horizontal) { scopeStrip(page) }.frame(height: PlannerLayout.stripHeight)
+                    ScrollView(.horizontal) { scopeStrip(page).disabled(inline != nil) }.frame(height: PlannerLayout.stripHeight)
                 }
                 Divider()
-                if page.rows.isEmpty {
+                if page.rows.isEmpty && inline == nil {
                     let hint = inbox ? UI.inboxHint : page.progress?.isEmpty == true ? UI.noProjects :
                         data.current == nil ? UI.noProjectHint : UI.emptyHint
                     let cancelledOnly = scope == .all && page.hasCancelled
@@ -508,8 +521,26 @@ struct OmniProjectsView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: .zero) {
-                            ForEach(page.rows) { row in taskRow(row).id(row.id) }
+                            ForEach(page.rows) { row in
+                                VStack(alignment: .leading, spacing: .zero) {
+                                    taskRow(row).disabled(inline != nil)
+                                    if let inline, inline.entry.anchor == row.id {
+                                        InlineTaskRow(inline, depth: row.depth, step: UI.taskIndent)
+                                            .padding(.leading, UI.entryGutter)
+                                    }
+                                }.id(row.id)
+                            }
+                            if let inline, inline.entry.anchor == nil {
+                                let previous = page.rows.last { $0.depth == .zero }?.item
+                                InlineTaskRow(inline, step: UI.taskIndent, previous: previous)
+                                    .padding(.leading, UI.entryGutter).id(inline.entry.id)
+                            }
                         }
+                    }
+                    .task(id: inline?.entry.id) {
+                        guard let entry = inline?.entry else { return }
+                        await Task.yield()
+                        if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
                     }
                     .task(id: reveal.flatMap { target in
                         rendered?.version == store.generation && rendered?.selected == selection &&
