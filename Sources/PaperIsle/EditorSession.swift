@@ -101,6 +101,14 @@ final class EditorSession: ObservableObject, Identifiable {
     private(set) var asCopy: Bool
     private(set) var openedRoot: URL
     private var initial: EditorInput
+    private var selectedRoot: URL?
+
+    func acceptsCommandTarget(_ library: Library) -> Bool {
+        guard library.id == input.libraryID else { return false }
+        if library.id == initial.libraryID { return library.root == openedRoot }
+        // Only an unsaved document can change libraries in the editor.
+        return !existing && (workspace == nil || selectedRoot == library.root)
+    }
     let id: UUID
     private var resumed: Bool
     private weak var workspace: Workspace?
@@ -124,7 +132,13 @@ final class EditorSession: ObservableObject, Identifiable {
             // its own observer can recursively invoke the synthesized setter.
             guard !isReadOnly else { return }
             let oldValue = editableInput
+            if newValue.libraryID != oldValue.libraryID {
+                selectedRoot = workspace?.writable.first { $0.id == newValue.libraryID }?.library.root
+            }
             editableInput = newValue
+            if newValue.libraryID != oldValue.libraryID || newValue.folderID != oldValue.folderID {
+                workspace?.commandDestinationChanged(self)
+            }
             guard workspace != nil, !closing,
                   newValue != oldValue || !newValue.body.utf8.elementsEqual(oldValue.body.utf8) else { return }
             error = ""

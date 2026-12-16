@@ -34,11 +34,17 @@ struct ReadOnlyTab {
         return true
     }
 
+    // Full document identity is checked on mount changes and by the reader.
+    // Menus only need the immutable library snapshot and its access level.
+    func belongs(to shelf: Shelf) -> Bool {
+        !shelf.mode.writable && shelf.id == revision.key.library && shelf.mode == revision.mode &&
+            shelf.library.root == root && shelf.library.revision == revision.libraryRevision
+    }
+
     func resolve(in shelves: [Shelf]) -> Entry? {
         guard revision.mode == .readOnly || revision.mode == .example, root.isFileURL else { return nil }
         let candidates = shelves.filter { $0.id == revision.key.library }
-        guard candidates.count == 1, let shelf = candidates.first, shelf.mode == revision.mode,
-              shelf.library.root == root, shelf.library.revision == revision.libraryRevision,
+        guard candidates.count == 1, let shelf = candidates.first, belongs(to: shelf),
               shelf.library.documents.count <= Policy.maxTopics else { return nil }
         let documents = shelf.library.documents.filter { $0.id == revision.key.document }
         guard documents.count == 1, let live = documents.first else { return nil }
@@ -88,13 +94,6 @@ extension EditorTabState {
 }
 
 extension Workspace {
-    var commandShelf: Shelf? {
-        guard let scope = tabState.readingScope else { return scopedShelf }
-        return shelves.first { $0.id == scope.libraryID && !$0.mode.writable }
-    }
-
-    var commandFolderID: UUID? { (tabState.readingScope ?? scope).folderID }
-    var commandLibrary: Shelf? { tabState.readingScope == nil ? active : commandShelf }
     var writingActive: Bool { activeEditor?.isReadOnly == false }
 
     func openReadOnlyTab(_ entry: Entry) {

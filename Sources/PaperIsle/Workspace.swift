@@ -188,7 +188,12 @@ final class Workspace: ObservableObject {
     }
 
     var recognitionScope: OCRScope {
-        if let tab = activeEditor, tab.isReadOnly { return .document(tab.key) }
+        if let tab = activeEditor {
+            if tab.isReadOnly || (tab.existing && tab.original.sources.contains(where: \.supportsRecognition)) {
+                return .document(tab.key)
+            }
+            return .place(tab.key.library, tab.input.folderID)
+        }
         if !browsing, let selected, selected.doc.sources.contains(where: \.supportsRecognition) {
             return .document(selected.id)
         }
@@ -622,19 +627,14 @@ final class Workspace: ObservableObject {
 
     func newDocument(files: [URL] = []) {
         guard !inProgress, panel == nil else { return }
-        let parent = activeEditor?.input
-        let inherited = writable.first { $0.id == parent?.libraryID }
-        guard let target = inherited ?? active.flatMap({ $0.mode.writable ? $0 : nil }) ?? writable.first else {
-            errorMessage = "没有可写入的知识库。请先创建知识库。"; return
-        }
+        guard let destination = commandDestination.creation else { rejectInvalidDestination(); return }
         guard files.count <= Policy.maxFiles else { errorMessage = "一次最多导入 \(Policy.maxFiles) 个文件。"; return }
         guard files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
         else { errorMessage = AttachmentFormat.supported; return }
         let title = files.first?.deletingPathExtension().lastPathComponent ?? ""
-        let folder = inherited == nil ? (target.id == scope.libraryID ? currentFolderID : nil) : parent?.folderID
-        let tags = inherited == nil ? filters.tag.map { [$0] } ?? [] : []
-        openEditor(target.library, Document(title: String(title.prefix(Policy.maxName)), body: "",
-                                            folderID: folder, tags: tags), files)
+        let document = Document(title: String(title.prefix(Policy.maxName)), body: "",
+                                folderID: destination.folderID, tags: destination.tags)
+        openEditor(destination.shelf.library, document, files)
     }
 
     func edit(_ entry: Entry) {
@@ -1036,8 +1036,9 @@ extension Workspace {
     }
 
     func startFolder() {
-        guard let target = scopedShelf ?? writable.first, target.mode.writable else { return }
-        panel = .organize(target.library, .create(parentID: scope.folderID))
+        guard panel == nil, !inProgress else { return }
+        guard let target = commandFolderParent, target.mode.writable else { rejectInvalidDestination(); return }
+        panel = .organize(target.library, .create(parentID: commandFolderID))
     }
 
     func shareFolder(_ library: Library, folderID: UUID) {
@@ -1117,6 +1118,11 @@ extension Workspace {
             message = "已更新 \(ids.count) 篇文档的标签"
         }
         panel = nil
+        if case .create = change, activeEditorID != nil {
+            search(prefer: current)
+            notify(message)
+            return
+        }
         setScope(destination, surface: showingHome ? .home : .directory)
         if case .renameTag(_, let label) = change {
             let actual = indexes[library.id]?.tags.first { Organization.key($0.name) == Organization.key(label.clean) }
@@ -1185,7 +1191,8 @@ extension Workspace {
         var destination = folderID
         if let first = added.first, added.allSatisfy({ $0.folderID == first.folderID }) { destination = first.folderID }
         panel = nil
-        setScope(.place(libraryID, destination), surface: showingHome ? .home : .directory)
+        if activeEditorID != nil { search(prefer: current) }
+        else { setScope(.place(libraryID, destination), surface: showingHome ? .home : .directory) }
         notify("已导入 \(count) 篇文档" + (skipped > 0 ? "，跳过 \(skipped) 份重复资料" : ""))
     }
 }

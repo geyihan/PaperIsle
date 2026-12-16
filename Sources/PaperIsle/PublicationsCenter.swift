@@ -5,11 +5,16 @@ struct PublicationButton: View {
     @ObservedObject var model: Workspace
     let shelf: Shelf
     let folderID: UUID?
+    var followsActiveTab = false
 
     var body: some View {
         let existing = model.publication(for: shelf.id, folderID: folderID) != nil
         let title = folderID == nil ? "发布整个知识库…" : "发布文件夹…"
         Button(existing ? "更新发布…" : title) {
+            if followsActiveTab && !model.commandDestination.allowsPublication(of: shelf, folder: folderID) {
+                model.rejectInvalidDestination()
+                return
+            }
             model.panel = .publication(shelf, folderID)
         }.disabled(!shelf.mode.writable || model.panel != nil || model.inProgress)
     }

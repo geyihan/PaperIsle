@@ -61,7 +61,7 @@ struct PaperIsleApp: App {
                 }.disabled(model.panel != nil || model.inProgress || model.commandShelf?.mode.writable != true)
                 Button("新建文件夹…") { model.startFolder() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(model.panel != nil || model.commandShelf?.mode.writable == false)
+                    .disabled(model.panel != nil || model.inProgress || model.commandFolderParent?.mode.writable != true)
                 Divider()
                 Button("新建知识库…") { model.panel = .create }
                 Button("挂载知识库…") { model.mountExisting() }.keyboardShortcut("o", modifiers: [.command, .shift])
@@ -70,7 +70,7 @@ struct PaperIsleApp: App {
                 }.disabled(model.panel != nil || model.commandShelf == nil)
                 Button("导出知识库副本…") {
                     if let library = model.commandLibrary?.library { model.panel = .export(library) }
-                }.disabled(model.commandLibrary == nil)
+                }.disabled(model.panel != nil || model.inProgress || model.commandLibrary == nil)
                 Button("回收站…") { model.panel = .recovery }
                 Button("新建智能文件夹…") { model.panel = .smart(SmartRule()) }
                 Button("跳转文件夹…") { model.panel = .jump }.keyboardShortcut("p")
@@ -116,7 +116,7 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil || model.inProgress || model.commandShelf == nil)
                 Divider()
                 if let shelf = model.commandShelf, shelf.mode.writable {
-                    PublicationButton(model: model, shelf: shelf, folderID: model.commandFolderID)
+                    PublicationButton(model: model, shelf: shelf, folderID: model.commandFolderID, followsActiveTab: true)
                 }
                 Button("管理发布…") { model.panel = .publications }
                     .disabled(model.panel != nil || model.inProgress)
@@ -135,11 +135,22 @@ struct PaperIsleApp: App {
                 Button("重复资料…") { if let shelf = model.commandLibrary { model.panel = .duplicates(shelf) } }
                     .disabled(model.panel != nil || model.commandLibrary == nil || model.inProgress)
                 Divider()
-                Button(OCRLayout.menu) { model.panel = .recognition(model.recognitionScope) }
+                Button(OCRLayout.menu) {
+                    guard model.activeEditorID == nil || model.commandShelf != nil else {
+                        model.rejectInvalidDestination()
+                        return
+                    }
+                    model.panel = .recognition(model.recognitionScope)
+                }
                     .keyboardShortcut(OCRLayout.shortcut, modifiers: [.option, .command])
                     .disabled(model.panel != nil || model.inProgress)
                 Button(BackupLayout.menu) {
-                    model.panel = .backup(model.commandShelf ?? model.writable.first)
+                    guard let target = model.commandFolderParent else {
+                        if model.activeEditorID == nil && model.scope.libraryID == nil { model.panel = .backup(nil) }
+                        else { model.rejectInvalidDestination() }
+                        return
+                    }
+                    model.panel = .backup(target)
                 }
                     .keyboardShortcut(BackupLayout.key, modifiers: [.option, .command])
                     .disabled(model.panel != nil || model.inProgress)

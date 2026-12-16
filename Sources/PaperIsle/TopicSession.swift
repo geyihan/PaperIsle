@@ -5,7 +5,7 @@ import OSLog
 
 extension Workspace {
     var canOpenTopic: Bool {
-        guard panel == nil, !inProgress, !busySearching,
+        guard activeEditorID == nil, panel == nil, !inProgress, !busySearching,
               (TopicPolicy.minDocuments...TopicPolicy.maxDocuments).contains(checked.count),
               let id = checked.first?.library, checked.allSatisfy({ $0.library == id }) else { return false }
         return shelves.contains { $0.id == id }

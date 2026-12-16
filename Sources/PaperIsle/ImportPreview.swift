@@ -159,13 +159,12 @@ struct ImportPreview: View {
 
     private func load() async {
         guard scan == nil else { return }
-        let active = workspace.active
-        if let active, active.mode.writable {
-            libraryID = active.id
-            folderID = workspace.currentFolderID
-        } else {
-            libraryID = workspace.writable.first?.id
+        guard let destination = workspace.commandDestination.creation else {
+            scanError = CommandDestination.unavailable
+            return
         }
+        libraryID = destination.shelf.id
+        folderID = destination.folderID
         let inputs = urls
         let job = Task.detached(priority: .userInitiated) { try ImportScan.scan(inputs) }
         do {

@@ -25,18 +25,15 @@ private struct TemplateEdit {
 
 extension Workspace {
     var templateDestination: Shelf? {
-        active.flatMap { $0.mode.writable ? $0 : nil } ?? writable.first
+        commandDestination.creation?.shelf
     }
 
     /// Match the regular new-document destination, including an active folder and tag.
     func newDocument(template: TemplatePattern) throws {
         guard case .templates = panel, !inProgress, !editingTemplate else { throw Problem("请先结束当前操作。") }
-        guard let target = templateDestination else {
-            throw Problem("没有可写入的知识库。")
-        }
-        let folder = target.id == scope.libraryID ? currentFolderID : nil
-        if let folder, indexes[target.id]?.byID[folder] == nil { throw Problem("当前文件夹暂不可用。") }
-        let original = Document(title: "", body: "", folderID: folder, tags: filters.tag.map { [$0] } ?? [])
+        guard let destination = commandDestination.creation else { throw Problem(CommandDestination.unavailable) }
+        let target = destination.shelf
+        let original = Document(title: "", body: "", folderID: destination.folderID, tags: destination.tags)
         let doc = try template.applying(to: original)
         openEditor(target.library, doc, [])
     }
