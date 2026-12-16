@@ -260,6 +260,25 @@ final class PageScrollView: NSScrollView {
 /// keyboard navigation and the text copied to the clipboard stay unchanged.
 @MainActor
 final class ReadingBodyView: NSTextView {
+    var grids = [MarkdownGrid]()
+    var gridTheme = DocumentTheme.standard
+    var gridSize = GridMetrics.pointSize
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        _ = MarkdownGrid.draw(grids, in: self, dirty: dirtyRect, theme: gridTheme, size: gridSize)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let hit = MarkdownGrid.draw(grids, in: self, dirty: visibleRect, theme: gridTheme,
+                                       size: gridSize, hit: convert(event.locationInWindow, from: nil)) {
+            window?.makeFirstResponder(self)
+            setSelectedRange(hit.range)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     private var dividers = [CGFloat]()
     private var decorations: ReadingDecorations?
     private let edgeColor = Ink.native(Ink.edge, style: .plain)
@@ -490,7 +509,15 @@ struct ReadingText: NSViewRepresentable {
             self.planSelection = planSelection
             self.writing = writing
             let pageChanged = pageID != session.page.id
-            if pageChanged || !format.sharesTypesetting(with: self.format) {
+            let surface = view as? ReadingBodyView
+            let grids = session.page.grids.filter { grid in
+                guard !session.matches.ranges.contains(where: grid.intersects),
+                      !session.markedText.contains(where: grid.intersects),
+                      session.visibleTarget.map(grid.intersects) != true else { return false }
+                return pageChanged || !view.selectedRanges.contains { grid.intersects($0.rangeValue) }
+            }
+            let tablesChanged = surface?.grids.map(\.range) != grids.map(\.range)
+            if pageChanged || tablesChanged || !format.sharesTypesetting(with: self.format) {
                 positioning = true
                 if self.format?.theme != format.theme {
                     let colors = format.theme.palette
@@ -506,7 +533,18 @@ struct ReadingText: NSViewRepresentable {
                     lineOffset = .zero
                 }
                 let ranges = pageChanged ? [] : view.selectedRanges
-                view.textStorage?.setAttributedString(format.render(session.page))
+                let rendered = format.render(session.page)
+                surface?.grids = grids
+                surface?.gridTheme = format.theme
+                let size = CGFloat(format.size.rawValue)
+                surface?.gridSize = size
+                if grids.isEmpty {
+                    view.textStorage?.setAttributedString(rendered)
+                } else {
+                    let styled = NSMutableAttributedString(attributedString: rendered)
+                    for grid in grids { grid.arrange(in: styled, size: size) }
+                    view.textStorage?.setAttributedString(styled)
+                }
                 if !ranges.isEmpty { view.selectedRanges = ranges }
                 actionBar?.removeFromSuperview()
                 actionBar = nil

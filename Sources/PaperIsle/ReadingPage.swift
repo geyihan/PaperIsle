@@ -65,6 +65,7 @@ struct ReadingPage {
     private(set) var text = ""
     private(set) var runs = [Run]()
     private(set) var documentLinks = [DocumentLink]()
+    private(set) var grids = [MarkdownGrid]()
     private(set) var referenceCounts: [String: Int] = [:]
     var referenceLabels: Set<String> { Set(referenceCounts.keys) }
     private(set) var outline = [Section]()
@@ -165,7 +166,14 @@ struct ReadingPage {
         let formatted = item.styled
         append(item.text, style, formatted: formatted, depth: depth)
         let original = WikiLinks.spans(in: item.text)
-        guard !original.isEmpty else { return }
+        guard !original.isEmpty else {
+            // A grid must never cover a clickable wiki link. Keep the page's
+            // existing text, including offsets used by clippings and search.
+            if style == .body, let tables = MarkdownGrid.reading(item.text, display: formatted, offset: start) {
+                grids.append(contentsOf: tables)
+            }
+            return
+        }
         let display = WikiLinks.spans(in: String(formatted.characters))
         var code = [NSRange]()
         var offset = 0

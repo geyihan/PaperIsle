@@ -212,6 +212,7 @@ final class EditorSession: ObservableObject {
     @discardableResult
     func finish(_ action: Action, dismiss: Bool = true) async -> Bool {
         guard let workspace, !closing, !workspace.inProgress else { return false }
+        guard markdown?.table == nil else { return false }
         guard markdown?.hasPendingInput != true else {
             error = MarkdownPolicy.composition.localizedDescription
             return false
@@ -252,7 +253,7 @@ final class EditorSession: ObservableObject {
     }
 
     func requestTermination(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard !closing, markdown?.hasPendingInput != true else { return .terminateCancel }
+        guard !closing, markdown?.table == nil, markdown?.hasPendingInput != true else { return .terminateCancel }
         guard needsDecision else { return .terminateNow }
         let prompt = NSAlert()
         prompt.messageText = "保留当前编辑并退出？"

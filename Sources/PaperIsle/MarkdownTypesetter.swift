@@ -21,6 +21,7 @@ enum LiveWritingMetrics {
     private var theme: DocumentTheme?
     private(set) var live = false
     private var plan: LiveMarkdown?
+    private(set) var grids = [MarkdownGrid]()
     private var hidden = IndexSet()
     private var blocks = [LiveMarkdown.Line]()
     private var pending: Task<Void, Never>?
@@ -92,7 +93,15 @@ enum LiveWritingMetrics {
         guard changed.location >= .zero, end >= changed.location, NSMaxRange(changed) <= storage.length else {
             hidden.removeAll()
             blocks.removeAll()
+            grids.removeAll()
             return
+        }
+        grids = grids.compactMap { grid in
+            if NSMaxRange(grid.range) <= changed.location { return grid }
+            if grid.range.location >= end {
+                return MarkdownGrid(grid.table, offset: grid.offset + delta)
+            }
+            return nil
         }
         hidden.remove(integersIn: changed.location..<end)
         hidden.shift(startingAt: end, by: delta)
@@ -136,6 +145,8 @@ enum LiveWritingMetrics {
                 style.apply(line, to: storage)
             }
         }
+        grids = visibleGrids(in: view)
+        for grid in grids { grid.arrange(in: storage) }
         storage.endEditing()
         view.typingAttributes = style.body
         // Attribute edits already invalidate layout. Requesting display for
@@ -170,9 +181,38 @@ enum LiveWritingMetrics {
         return result
     }
 
+    private func visibleGrids(in view: MarkdownTextView) -> [MarkdownGrid] {
+        guard let plan, !showingSource, view.selectedRanges.count == 1 else { return [] }
+        let selection = view.selectedRange()
+        return plan.tables.compactMap { table in
+            let grid = MarkdownGrid(table)
+            return grid.intersects(selection) ? nil : grid
+        }
+    }
+
+    private func revealTables(in view: MarkdownTextView) {
+        guard let plan, !plan.tables.isEmpty, let storage = view.textStorage else { return }
+        let next = visibleGrids(in: view)
+        let oldRanges = Set(grids.map(\.range)), nextRanges = Set(next.map(\.range))
+        guard oldRanges != nextRanges else { return }
+        rendering = true
+        defer { rendering = false }
+        let style = LiveWritingStyle(theme: view.theme, live: true)
+        storage.beginEditing()
+        for grid in grids where !nextRanges.contains(grid.range) {
+            storage.setAttributes(style.body, range: storage.mutableString.lineRange(for: grid.range))
+        }
+        for grid in next where !oldRanges.contains(grid.range) { grid.arrange(in: storage) }
+        grids = next
+        storage.endEditing()
+        view.typingAttributes = style.body
+        view.setNeedsDisplay(view.visibleRect, avoidAdditionalLayout: true)
+    }
+
     func reveal(in view: MarkdownTextView) {
         guard !rendering, plan != nil, !view.hasMarkedText(), !view.updatingMark,
               source?.utf8.elementsEqual(view.string.utf8) == true else { return }
+        revealTables(in: view)
         let next = markers(in: view)
         if next == hidden { return }
         let difference = hidden.symmetricDifference(next)

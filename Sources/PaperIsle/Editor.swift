@@ -336,7 +336,7 @@ struct WritingPreview: View {
     let live: Bool
     var theme: DocumentTheme = .standard
     var serif = false
-    @UIState private var blocks = [Paragraph]()
+    @UIState private var blocks = [MarkdownPreviewBlock]()
 
     var body: some View {
         let palette = theme.palette
@@ -345,18 +345,11 @@ struct WritingPreview: View {
                 if text.clean.isEmpty {
                     Text("暂无正文").foregroundStyle(palette.map { Color(nsColor: $0.secondary) } ?? .secondary)
                 }
-                ForEach(blocks) { block in
-                    if let palette {
-                        ThemedWritingBlock(block: block, palette: palette, serif: serif)
-                    } else if let quoted = block.blockQuote {
-                        Text(quoted.styled).foregroundStyle(Ink.secondary)
-                            .padding(.leading, WritingLayout.gap)
-                            .overlay(alignment: .leading) { Divider() }
-                    } else {
-                        Text(block.styled)
-                            .font(block.role == .heading ? WritingLayout.headingFont : block.role == .code ? .body.monospaced() : .body)
-                            .lineSpacing(WritingLayout.lineSpacing)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(blocks) { section in
+                    if let table = section.table {
+                        MarkdownGridPreview(table: table, palette: palette)
+                    } else if let block = section.paragraph {
+                        prose(block, palette: palette)
                     }
                 }
             }.padding(.vertical, WritingLayout.compact).textSelection(.enabled)
@@ -370,8 +363,23 @@ struct WritingPreview: View {
         .task(id: text) {
             if live { try? await Task.sleep(for: WritingLayout.previewDelay) }
             guard !Task.isCancelled else { return }
-            let next = await Task.detached(priority: .userInitiated) { [text] in Paragraph.parse(text) }.value
+            let next = await Task.detached(priority: .userInitiated) { [text] in MarkdownPreviewBlock.parse(text) }.value
             if !Task.isCancelled { blocks = next }
+        }
+    }
+
+    @ViewBuilder private func prose(_ block: Paragraph, palette: DocumentPalette?) -> some View {
+        if let palette {
+            ThemedWritingBlock(block: block, palette: palette, serif: serif)
+        } else if let quoted = block.blockQuote {
+            Text(quoted.styled).foregroundStyle(Ink.secondary)
+                .padding(.leading, WritingLayout.gap)
+                .overlay(alignment: .leading) { Divider() }
+        } else {
+            Text(block.styled)
+                .font(block.role == .heading ? WritingLayout.headingFont : block.role == .code ? .body.monospaced() : .body)
+                .lineSpacing(WritingLayout.lineSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

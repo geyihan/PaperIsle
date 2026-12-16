@@ -40,6 +40,7 @@ struct LiveMarkdown: Sendable {
 
     static let maxOrderedDigits = 9
     let lines: [Line]
+    let tables: [MarkdownTable]
 
     /// Rendering and Return must agree on whether a line is source code.
     /// A deeper quote cannot close a fence, and a fence inside a quote
@@ -62,7 +63,8 @@ struct LiveMarkdown: Sendable {
 
     init(_ source: String) throws {
         try Task.checkCancellation()
-        try MarkdownPolicy.validate(source)
+        tables = try MarkdownTable.parse(source)
+        var currentTable = tables.startIndex
         let text = source as NSString
         var output = [Line](), offset = Int.zero
         var fences = Fences()
@@ -77,7 +79,14 @@ struct LiveMarkdown: Sendable {
             let row = text.substring(with: NSRange(location: offset, length: contentEnd - offset))
             let line = row.drop(while: ChecklistSyntax.spaces.contains)
             let quoted = Self.quotedContent(in: line)
-            if let block = fences.consume(line, quoted: quoted) {
+            let protected = fences.consume(line, quoted: quoted)
+            while currentTable < tables.count && NSMaxRange(tables[currentTable].range) <= offset {
+                currentTable += 1
+            }
+            if currentTable < tables.count, NSLocationInRange(offset, tables[currentTable].range) {
+                // Keep table cells literal. The grid owns their presentation.
+                output.append(Line(range: range, prefix: nil, block: .body, spans: []))
+            } else if let block = protected {
                 output.append(Line(range: range, prefix: nil, block: block, spans: []))
             } else {
                 let (block, body) = Self.classify(line, quoted: quoted)

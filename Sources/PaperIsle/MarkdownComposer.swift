@@ -57,6 +57,14 @@ struct MarkdownControls<Details: View>: View {
         .onChange(of: appleWritingEnabled) { _, enabled in
             if !enabled { session.cancelWriting() }
         }
+        .sheet(item: $session.table, onDismiss: {
+            guard let view = session.view, view.isEditable else { return }
+            view.window?.makeFirstResponder(view)
+        }) { request in
+            MarkdownTableEditor(request: request) { draft in
+                try session.applyTable(draft, to: request)
+            }
+        }
         .sheet(item: $session.writing) { selection in
             AppleWritingSheet(context: .markdown, text: selection.text,
                               isCurrent: { appleWritingEnabled && session.writing?.id == selection.id && session.isCurrent(selection) },
@@ -96,6 +104,7 @@ struct MarkdownControls<Details: View>: View {
             IconButton(Workbench.checklistSymbol, "将当前行或所选行设为任务，保留已有勾选状态") {
                 session.format(.task)
             }
+            IconButton(TableEditorPolicy.symbol, TableEditorPolicy.title) { session.openTable() }
             Divider().frame(height: MarkdownLayout.dividerHeight).padding(.horizontal, MarkdownLayout.gap)
             IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
             IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
@@ -211,7 +220,19 @@ struct MarkdownControls<Details: View>: View {
         _ = typography.decorations(in: self, rect: rect)
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        _ = MarkdownGrid.draw(typography.grids, in: self, dirty: dirtyRect, theme: theme)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if isEditable, typography.live, event.clickCount == 1,
+           let session = delegate as? MarkdownSession,
+           let hit = MarkdownGrid.draw(typography.grids, in: self, dirty: visibleRect, theme: theme,
+                                       hit: convert(event.locationInWindow, from: nil)) {
+            session.openTable(at: hit)
+            return
+        }
         if isEditable, typography.live, event.clickCount == 1,
            let session = delegate as? MarkdownSession,
            let prefix = typography.decorations(in: self, rect: visibleRect,
@@ -312,6 +333,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     private var lookup: MarkdownLookup?
     @Published private(set) var composing = false
     @Published var writing: WritingTextSelection?
+    @Published var table: MarkdownTableRequest?
     @Published private(set) var finding = false
     @Published private(set) var issue: String?
     @Published private var index = 0
@@ -457,6 +479,47 @@ struct MarkdownCanvas: NSViewRepresentable {
         _ = try edit.applying(to: view.string)
         try apply(edit, label: MarkdownLayout.writingName, focus: false)
         MarkdownLayout.log.info("Applied confirmed writing result to Markdown selection")
+    }
+
+    func openTable(at hit: MarkdownGrid.Hit? = nil) {
+        guard table == nil, writing == nil else { return }
+        do {
+            guard !hasPendingInput else { throw MarkdownPolicy.composition }
+            guard let view = writingTarget, view.selectedRanges.count == 1 else { throw MarkdownPolicy.stale }
+            let body = view.string, selection = view.selectedRange()
+            try MarkdownPolicy.check(selection, in: body)
+            let parsed = try MarkdownTable.parse(body)
+            let existing = parsed.first { table in
+                if let hit { return hit.range == table.range }
+                return selection.location >= table.range.location && NSMaxRange(selection) <= NSMaxRange(table.range)
+            }
+            if let hit {
+                guard let existing, requestedLive, existing.rows.indices.contains(hit.cell.row),
+                      existing.alignments.indices.contains(hit.cell.column) else { throw TableEditorPolicy.stale }
+            }
+            guard existing != nil || selection.length == .zero else { throw TableEditorPolicy.selection }
+            issue = nil
+            let cell = hit?.cell ?? existing?.cell(at: selection.location, in: body) ?? .first
+            table = MarkdownTableRequest(revision: writingRevision, source: body, selection: selection,
+                                         table: existing, cell: cell)
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected opening Markdown table")
+        }
+    }
+
+    func applyTable(_ draft: MarkdownTableDraft, to request: MarkdownTableRequest) throws {
+        guard !hasPendingInput else { throw MarkdownPolicy.composition }
+        guard let view = writingTarget, table?.id == request.id, writingRevision == request.revision,
+              view.selectedRanges.count == 1, view.selectedRange() == request.selection,
+              view.string.utf8.elementsEqual(request.source.utf8) else { throw TableEditorPolicy.stale }
+        let replacing = request.table
+        if let change = try draft.edit(in: request.source, selection: replacing?.range ?? request.selection,
+                                       replacing: replacing) {
+            try apply(change, label: replacing == nil ? TableEditorPolicy.insert : TableEditorPolicy.update, focus: false)
+            MarkdownLayout.log.info("Applied Markdown table rows: \(draft.rows.count, privacy: .public), columns: \(draft.alignments.count, privacy: .public)")
+        }
+        table = nil
     }
 
     func continueLine() -> Bool {
