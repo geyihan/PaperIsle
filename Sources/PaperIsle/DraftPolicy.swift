@@ -9,6 +9,12 @@ enum DraftPolicy: LocalArchivePolicy {
     static let maxItems = 64
     // Background writes can overlap a short shared lock held by a grant preview.
     static let lockRetryMicroseconds: [useconds_t] = [2_000, 4_000, 8_000, 16_000, 32_000]
+    // Only an outstanding checkpoint after a committed change gets extra
+    // attempts. Wait outside the shared draft queue so other tabs can write.
+    static let checkpointRetries: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
+    struct Contention: LocalizedError {
+        var errorDescription: String? { "草稿箱正忙，最新输入尚未暂存。" }
+    }
     static let maxBytes = 16 * Policy.mebibyte
     static let scalarBytes = MemoryLayout<Unicode.Scalar>.size
     static let forbiddenBody = CharacterSet.controlCharacters.subtracting(.whitespacesAndNewlines)

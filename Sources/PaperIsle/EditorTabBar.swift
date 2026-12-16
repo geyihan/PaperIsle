@@ -205,10 +205,17 @@ struct EditorStack: View {
             if session.canKeep {
                 Button(TabPolicy.draftClose) { Task { await session.finish(.keep) } }
             }
+            if session.canSaveAsNewDraft {
+                Button(WritingPolicy.copyAction) {
+                    model.closingEditor = nil
+                    Task { await session.saveAsNewDraft() }
+                }
+            }
             Button(TabPolicy.discard, role: .destructive) { Task { await session.finish(.discard) } }
             Button(TabPolicy.resume, role: .cancel) {}
-        } message: { _ in
-            Text("仅关闭这篇笔记。\(WritingPolicy.newAttachment)")
+        } message: { session in
+            if session.canSaveAsNewDraft { Text(WritingPolicy.copyNotice) }
+            else { Text("仅关闭这篇笔记。\(WritingPolicy.newAttachment)") }
         }
     }
 }

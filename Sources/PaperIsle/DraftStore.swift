@@ -71,32 +71,87 @@ struct DraftStore: Sendable {
     func saving(_ record: DraftRecord, replacingCommitted committed: DraftRecord? = nil) throws -> Self {
         let prior = items.first(where: { $0.id == record.id })
         if let committed {
-            // A completed document save changed the base. Replace its exact
+            // A document or organization commit changed the base. Replace its exact
             // leftover snapshot in one publication, without a delete/write gap.
             guard prior == committed, record.canFollowSave(of: committed) else { throw DraftPolicy.stale }
         } else if let prior, !record.canReplace(prior) {
             DraftPolicy.log.error("Rejected stale draft replacement")
             throw DraftPolicy.stale
         }
-        return try commit([record] + items.filter { $0.id != record.id })
+        return try prepare([record] + items.filter { $0.id != record.id }).publish(recovering: committed != nil)
     }
 
     func removing(_ id: UUID) throws -> Self {
         guard items.contains(where: { $0.id == id }) else { throw DraftPolicy.stale }
-        return try commit(items.filter { $0.id != id })
+        return try prepare(items.filter { $0.id != id }).publish()
     }
 
-    private func commit(_ items: [DraftRecord]) throws -> Self {
+    // Only this store can create a publication. Preflight its exact encoded
+    // bytes before the library commit, then compare the baseline again on disk.
+    struct Publication {
+        fileprivate let store: DraftStore
+        fileprivate let records: [DraftRecord]
+        fileprivate let bytes: Data
+
+        func publish(recovering: Bool = false) throws -> DraftStore {
+            try store.publish(records, bytes: bytes, recovering: recovering)
+        }
+    }
+
+    func prepareOrganization(from before: Library, to after: Library,
+                             updates: [UUID: OrganizationCommit.Update]) throws -> Publication? {
+        guard before.id == after.id, before.root == after.root else { throw DraftPolicy.changed }
+        var changed = false
+        let records = try items.map { record -> DraftRecord in
+            guard record.libraryID == before.id, let original = record.original(in: before),
+                  !record.matches(after) else { return record }
+            if let folder = record.folderID, !after.folders.contains(where: { $0.id == folder }) {
+                throw WritingPolicy.folderInUse
+            }
+            guard record.existing, let current = after.documents.first(where: { $0.id == original.id })
+            else { throw DraftPolicy.changed }
+            changed = true
+            if let update = updates[record.id], update.prior == record {
+                // A newer keystroke can already have resolved a conflict in the
+                // last checkpoint. Advance the exact live input in this write.
+                return try update.input.draft(id: record.id, library: after, original: current, existing: true,
+                                              updated: record.updated)
+            }
+            let raw = EditorInput(library: before, original: original, files: [], recovered: record, asCopy: false)
+            let next = try OrganizationCommit.reconcile(raw, original: original, current: current, in: after)
+            return try DraftRecord(id: record.id, library: after, original: current, existing: true,
+                                   folderID: next.folderID, title: record.title, body: record.body, tags: next.tags,
+                                   attributes: record.attributes, fileNames: record.fileNames,
+                                   removedNames: record.removedNames, updated: record.updated)
+        }
+        guard try File(home: home).read() == baseline else { throw DraftPolicy.stale }
+        guard changed else { return nil }
+        return try prepare(records)
+    }
+
+    private func prepare(_ records: [DraftRecord]) throws -> Publication {
+        let bytes = try JSONEncoder().encode(Archive(records))
+        guard bytes.count <= DraftPolicy.maxBytes else { throw DraftPolicy.full }
+        return Publication(store: self, records: records, bytes: bytes)
+    }
+
+    private func publish(_ items: [DraftRecord], bytes: Data, recovering: Bool) throws -> Self {
         let trace = UUID().uuidString
         DraftPolicy.log.info("Draft commit started \(trace, privacy: .public)")
         do {
-            let bytes = try JSONEncoder().encode(Archive(items))
-            guard bytes.count <= DraftPolicy.maxBytes else { throw DraftPolicy.full }
-            try File(home: home).publish(bytes, replacing: baseline, retryDelays: DraftPolicy.lockRetryMicroseconds)
+            let file = try File(home: home)
+            if recovering {
+                try file.exclusively(retryDelays: DraftPolicy.lockRetryMicroseconds, busy: DraftPolicy.Contention()) {
+                    try file.replaceLocked(bytes, replacing: baseline)
+                }
+            } else {
+                try file.publish(bytes, replacing: baseline, retryDelays: DraftPolicy.lockRetryMicroseconds)
+            }
             DraftPolicy.log.info("Draft commit finished \(trace, privacy: .public), count \(items.count, privacy: .public)")
             return Self(home: home, baseline: bytes, items: items)
         } catch {
             DraftPolicy.log.error("Draft commit failed \(trace, privacy: .public)")
+            if error is DraftPolicy.Contention { throw error }
             throw error as? Problem ?? DraftPolicy.writeFailure
         }
     }

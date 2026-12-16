@@ -311,6 +311,7 @@ struct EditorPane: View {
     private var problem: String? {
         if !session.error.isEmpty { return session.error }
         if !session.draftIssue.isEmpty { return "\(WritingPolicy.notStaged) · \(session.draftIssue)" }
+        if session.sourceChanged { return WritingPolicy.stale.message }
         if let issue = AttributeDraft.issue(session.input.attributes) { return "打开“属性”修正。\(issue)" }
         if session.input.title.clean.count > Policy.maxName { return "标题最多 \(Policy.maxName) 个字符。" }
         if target == nil { return WritingPolicy.stale.message }
@@ -318,7 +319,18 @@ struct EditorPane: View {
     }
 
     @ViewBuilder private var feedback: some View {
-        if let problem {
+        if session.canSaveAsNewDraft {
+            HStack(spacing: WritingLayout.gap) {
+                VStack(alignment: .leading) {
+                    let reason = problem ?? WritingPolicy.stale.message
+                    Text(reason).foregroundStyle(.red).textSelection(.enabled).help(reason)
+                    Text(WritingPolicy.copyNotice).foregroundStyle(.secondary)
+                }.font(.callout)
+                Spacer()
+                Button(WritingPolicy.copyAction) { Task { await session.saveAsNewDraft() } }
+                    .disabled(session.pendingInput)
+            }
+        } else if let problem {
             Text(problem).font(.callout).foregroundStyle(.red).lineLimit(WritingLayout.messageLines)
                 .textSelection(.enabled).help(problem)
         }

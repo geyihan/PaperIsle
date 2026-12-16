@@ -83,12 +83,13 @@ package enum LibraryStore {
         return bytes
     }
 
-    package static func organize(_ change: LibraryChange, in library: Library) throws -> Library {
+    package static func organize(_ change: LibraryChange, in library: Library,
+                                 beforeCommit: (Library) throws -> Void = { _ in }) throws -> Library {
         try logged(.organize) {
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
             try snapshot.manifest.apply(change)
-            return try snapshot.commitOrganization(in: library, to: folder)
+            return try snapshot.commitOrganization(in: library, to: folder, beforeCommit: beforeCommit)
         }
     }
 
@@ -597,7 +598,8 @@ package enum LibraryStore {
             return (selected, bytes)
         }
 
-        mutating func commitOrganization(in previous: Library, to folder: LibraryFiles) throws -> Library {
+        mutating func commitOrganization(in previous: Library, to folder: LibraryFiles,
+                                         beforeCommit: (Library) throws -> Void = { _ in }) throws -> Library {
             manifest.prepareForWrite()
             try manifest.validate()
             for (i, page) in manifest.documents.enumerated() {
@@ -611,9 +613,13 @@ package enum LibraryStore {
                     documents != previous.documents else { return previous }
             manifest.revision = UUID()
             let encoded = try manifest.encoded()
+            // Validate dependent edits against the actual proposed manifest,
+            // including siblings renumbered by a move, before publishing it.
+            let proposed = library(at: previous.root)
+            try beforeCommit(proposed)
             try folder.verify(contents)
             try folder.publish(encoded, replacing: originalManifest)
-            return library(at: previous.root)
+            return proposed
         }
 
         mutating func commit(_ updated: Document, replacing previous: Format.Page?, adding added: Set<String>, to folder: LibraryFiles) throws {

@@ -160,6 +160,9 @@ final class Workspace: ObservableObject {
             for shelf in shelves where previous[shelf.id] != shelf.library.revision || indexes[shelf.id] == nil || reloading {
                 indexes[shelf.id] = LibraryIndex(shelf.library)
             }
+            for tab in editorTabs where tab.existing && !tab.closing {
+                tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
+            }
             refreshIndex()
             recognition.synchronize(shelves, reload: reloading)
         }
@@ -1025,16 +1028,30 @@ extension Workspace {
     }
 
     func organize(_ change: LibraryChange, in library: Library) async throws {
-        guard !inProgress, let shelf = writable.first(where: { $0.id == library.id }),
+        guard canSwitchEditor, let shelf = writable.first(where: { $0.id == library.id }),
               shelf.library.root == library.root,
-              shelf.library.revision == library.revision else { throw Problem("知识库已更新或只读，未修改。") }
+              shelf.library.revision == library.revision else { throw WritingPolicy.organizationUnavailable }
         inProgress = true
         defer { inProgress = false }
-        let updated = try await Task.detached(priority: .userInitiated) {
-            try LibraryStore.organize(change, in: library)
+        let tabs = editorTabs.filter { $0.key.library == library.id }
+        for tab in tabs { await tab.pauseOrganization() }
+        defer { for tab in tabs { tab.resumeOrganization() } }
+        await draftWrites.acquire()
+        defer { draftWrites.release() }
+        let snapshots = tabs.map(OrganizationCommit.Editor.init)
+        let archive = drafts
+        let result = try await Task.detached(priority: .userInitiated) {
+            try OrganizationCommit.apply(change, in: shelf.library, editors: snapshots, drafts: archive)
         }.value
         guard let index = shelves.firstIndex(where: { $0.id == library.id }) else { throw Problem("知识库已移除。") }
-        shelves[index].library = updated
+        drafts = result.drafts
+        for (tab, snapshot) in zip(tabs, snapshots) {
+            if let update = result.updates[tab.id] {
+                tab.adoptOrganization(update, snapshot: snapshot, archive: drafts, failed: result.draftFailure)
+            }
+        }
+        shelves[index].library = result.library
+        if result.draftFailure { errorMessage = WritingPolicy.organizationWriteFailed }
         var destination = scope
         let message: String
         switch change {

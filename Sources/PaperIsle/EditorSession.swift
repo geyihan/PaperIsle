@@ -13,7 +13,14 @@ enum WritingPolicy {
     static let invalidTitle = "标题为空、包含控制字符或超出长度限制。"
     static let newAttachment = "草稿只记下资料名称。重新打开时，添加和移除操作需重新选择。"
     static let recoveredAttachments = "草稿未恢复附件操作。保存前请核对下方资料。"
-    static let stale = Problem("原文或目标位置已变化。本次未保存，请先保留草稿并刷新。")
+    static let stale = Problem("原文或目标位置已变化。本次未保存，请核对最新内容。")
+    static let organizationUnavailable = Problem("知识库已更新、只读或正忙，未修改。")
+    static let organizationConflict = Problem("整理与正在编辑的笔记或草稿冲突。请先核对目录和标签，本次整理未写入。")
+    static let folderInUse = Problem("仍有笔记标签页或草稿准备保存到这个文件夹，请先更改保存位置。")
+    static let organizationWriteFailed = "整理已保存，但本机草稿未同步。原草稿仍保留，请核对草稿箱和未保存的标签页。"
+    static let copyAction = "另存为新草稿"
+    static let copyNotice = "保留原文和旧草稿。新草稿只保留文字、标签、属性和待添加的资料名称。"
+    static let copySaved = "已另存为本机草稿。请核对保存位置和资料，再保存为新笔记。"
 }
 
 /// Mutable input is isolated from the immutable original, even for a resumed edit.
@@ -61,16 +68,27 @@ struct EditorInput: Equatable, Sendable {
         return updated
     }
 
-    func draft(id: UUID, library: Library, original: Document, existing: Bool) throws -> DraftRecord {
+    /// Only explicitly entered fields may cross to a fresh document. Selected
+    /// file URLs become reminders. Original source IDs and removals stay behind.
+    func independentDraft(in library: Library) throws -> DraftRecord {
+        var copy = self
+        copy.libraryID = library.id
+        copy.folderID = nil
+        copy.removedIDs = []
+        copy.pendingRemovals = []
+        return try copy.draft(id: UUID(), library: library, original: Document(title: "", body: ""), existing: false)
+    }
+
+    func draft(id: UUID, library: Library, original: Document, existing: Bool, updated: Date = Date()) throws -> DraftRecord {
         guard library.id == libraryID else { throw WritingPolicy.stale }
         var imported = files.map(\.lastPathComponent)
         var removed = original.sources.filter { removedIDs.contains($0.id) }.map(\.name)
         // A restored name is only a reminder. Never turn it into a path or an attachment ID.
-        for name in pendingFiles where !imported.contains(name) { imported.append(name) }
-        for name in pendingRemovals where !removed.contains(name) { removed.append(name) }
+        imported += pendingFiles.filter { !imported.contains($0) }
+        removed += pendingRemovals.filter { !removed.contains($0) }
         return try DraftRecord(id: id, library: library, original: original, existing: existing, folderID: folderID,
                                title: title, body: body, tags: tags, attributes: attributes,
-                               fileNames: imported, removedNames: removed)
+                               fileNames: imported, removedNames: removed, updated: updated)
     }
 }
 
@@ -91,18 +109,22 @@ final class EditorSession: ObservableObject, Identifiable {
     var restorationDraft: DraftRecord? { lastRecord }
     private var operation: Task<Void, Never>?
     private var lastRecord: DraftRecord?
-    private var retainedAfterSave = false
+    private var retainedAfterCommit = false
     private var storedInput: EditorInput?
+    private var organizing = false
+    private var resumeCheckpoint = false
 
     @Published var input: EditorInput {
         didSet {
             guard workspace != nil, !closing,
                   input != oldValue || !input.body.utf8.elementsEqual(oldValue.body.utf8) else { return }
             error = ""
-            schedule()
+            if organizing { resumeCheckpoint = true }
+            else { schedule() }
         }
     }
     @Published private(set) var closing = false
+    @Published private(set) var sourceChanged = false
     @Published private(set) var draftStatus = WritingPolicy.unchanged
     @Published private(set) var draftIssue = ""
     @Published var error = ""
@@ -139,9 +161,12 @@ final class EditorSession: ObservableObject, Identifiable {
         markdown?.hasPendingInput == true || markdown?.table != nil || markdown?.writing != nil
     }
     var needsDecision: Bool { hasEdits || lastRecord != nil || operation != nil }
-    var canKeep: Bool { hasEdits }
+    private var checkpointIsCurrent: Bool {
+        storedInput == input && storedInput?.body.utf8.elementsEqual(input.body.utf8) == true
+    }
+    var canKeep: Bool { hasEdits && (!sourceChanged || checkpointIsCurrent) }
     var ready: Bool {
-        !input.title.clean.isEmpty && input.title.clean.count <= Policy.maxName &&
+        !sourceChanged && !input.title.clean.isEmpty && input.title.clean.count <= Policy.maxName &&
         input.body.count <= Policy.maxNote && (!input.body.clean.isEmpty || attachmentCount > 0) &&
         available >= 0 && AttributeDraft.issue(input.attributes) == nil && !input.needsAttachmentReview
     }
@@ -155,6 +180,16 @@ final class EditorSession: ObservableObject, Identifiable {
 
     func detach() {
         workspace = nil
+    }
+
+    /// Recheck on shelf changes instead of scanning the library on each
+    /// keystroke. Writes still revalidate the destination independently.
+    func checkSource(in library: Library?) {
+        guard existing else { return }
+        let current = library?.documents.first(where: { $0.id == original.id })
+        let changed = library?.id != initial.libraryID || library?.root != openedRoot ||
+            current != original || current?.body.utf8.elementsEqual(original.body.utf8) != true
+        if sourceChanged != changed { sourceChanged = changed }
     }
 
     private func destination(_ state: EditorInput, in model: Workspace) throws -> Library {
@@ -181,7 +216,7 @@ final class EditorSession: ObservableObject, Identifiable {
                 try await Task.sleep(for: WritingPolicy.debounce)
                 try Task.checkCancellation()
                 guard let self else { return }
-                try await self.checkpoint()
+                try await self.autosave()
             } catch {
                 if !Task.isCancelled {
                     self?.draftStatus = WritingPolicy.notStaged
@@ -192,24 +227,39 @@ final class EditorSession: ObservableObject, Identifiable {
         }
     }
 
+    private func autosave() async throws {
+        var retries = DraftPolicy.checkpointRetries.makeIterator()
+        while true {
+            try Task.checkCancellation()
+            do { return try await checkpoint() }
+            catch let busy as DraftPolicy.Contention {
+                guard retainedAfterCommit, let delay = retries.next() else { throw busy }
+                draftIssue = busy.localizedDescription
+                draftStatus = WritingPolicy.notStaged
+                DraftPolicy.log.info("Waiting to retry an interrupted checkpoint")
+                try await Task.sleep(for: delay)
+            }
+        }
+    }
+
     private func checkpoint() async throws {
         guard let workspace else { throw WritingPolicy.stale }
         let snapshot = input
         if hasEdits {
-            if storedInput != snapshot || storedInput?.body.utf8.elementsEqual(snapshot.body.utf8) == false {
+            if !checkpointIsCurrent {
                 let library = try destination(snapshot, in: workspace)
                 let key = id, document = original, editing = existing
                 let record = try await Task.detached(priority: .utility) {
                     try snapshot.draft(id: key, library: library, original: document, existing: editing)
                 }.value
-                try await workspace.replaceDraft(lastRecord, with: record, afterCommit: retainedAfterSave)
-                retainedAfterSave = false
+                try await workspace.replaceDraft(lastRecord, with: record, afterCommit: retainedAfterCommit)
+                retainedAfterCommit = false
                 lastRecord = record
                 storedInput = snapshot
             }
         } else if let record = lastRecord {
             try await workspace.replaceDraft(record, with: nil)
-            retainedAfterSave = false
+            retainedAfterCommit = false
             lastRecord = nil
             storedInput = nil
         }
@@ -241,6 +291,7 @@ final class EditorSession: ObservableObject, Identifiable {
               stored == saved, stored.body.utf8.elementsEqual(saved.body.utf8),
               saved.body.utf8.elementsEqual(input.body.utf8) else { throw WritingPolicy.stale }
         original = saved
+        sourceChanged = false
         openedRoot = current.root
         existing = true
         asCopy = false
@@ -251,7 +302,7 @@ final class EditorSession: ObservableObject, Identifiable {
         storedInput = nil
         // A failed cleanup must not make a subsequent autosave overwrite an
         // unrelated draft. Keep the exact prior value for the next comparison.
-        retainedAfterSave = retainedDraft
+        retainedAfterCommit = retainedDraft
         if retainedDraft {
             draftIssue = TabPolicy.cleanup
         } else {
@@ -266,6 +317,99 @@ final class EditorSession: ObservableObject, Identifiable {
         operation?.cancel()
         await operation?.value
         operation = nil
+    }
+
+    // Drain a write already in flight before the workspace reserves the
+    // draft queue. Never wait for a tab while holding that queue.
+    func pauseOrganization() async {
+        organizing = true
+        resumeCheckpoint = operation != nil
+        await stopPendingWrite()
+    }
+
+    func resumeOrganization() {
+        organizing = false
+        guard resumeCheckpoint else { return }
+        resumeCheckpoint = false
+        if hasEdits {
+            if !checkpointIsCurrent { schedule() }
+            else if draftStatus == WritingPolicy.waiting { draftStatus = WritingPolicy.saved }
+        } else if lastRecord != nil { schedule() }
+        else if draftStatus == WritingPolicy.waiting { draftStatus = WritingPolicy.unchanged }
+    }
+
+    func adoptOrganization(_ update: OrganizationCommit.Update, snapshot: OrganizationCommit.Editor,
+                           archive: DraftStore?, failed: Bool) {
+        original = update.document
+        initial.folderID = original.folderID
+        initial.tags = original.tags.joined(separator: LibraryTags.separator)
+        // Only replace the metadata that was inspected. The editor stays
+        // mounted and keeps its own undo history, selection and attachment IDs.
+        var next = input
+        if next.folderID == snapshot.input.folderID { next.folderID = update.input.folderID }
+        if next.tags.utf8.elementsEqual(snapshot.input.tags.utf8) { next.tags = update.input.tags }
+        input = next
+        guard let prior = lastRecord, !retainedAfterCommit else { return }
+        guard !failed, let record = archive?.items.first(where: { $0.id == prior.id }) else {
+            retainedAfterCommit = true
+            storedInput = nil
+            draftStatus = WritingPolicy.notStaged
+            draftIssue = WritingPolicy.organizationWriteFailed
+            resumeCheckpoint = hasEdits
+            return
+        }
+        lastRecord = record
+        storedInput = update.input
+        draftStatus = WritingPolicy.saved
+        draftIssue = ""
+    }
+
+    var canSaveAsNewDraft: Bool {
+        guard existing, hasEdits else { return false }
+        if sourceChanged || !error.isEmpty { return true }
+        guard !draftIssue.isEmpty, let workspace else { return false }
+        return (try? destination(input, in: workspace)) == nil
+    }
+
+    /// Keep the original tab until an independent local checkpoint exists.
+    /// A subsequent explicit save is the only operation that adds a document.
+    @discardableResult
+    func saveAsNewDraft() async -> Bool {
+        guard let workspace, workspace.activeEditor === self, workspace.canSwitchEditor,
+              canSaveAsNewDraft, !pendingInput else { return false }
+        guard let target = workspace.writable.first(where: { $0.id == key.library && $0.library.root == openedRoot })
+                ?? workspace.writable.first(where: { $0.mode == .local }) else {
+            error = WritingPolicy.stale.message
+            return false
+        }
+        workspace.inProgress = true
+        closing = true
+        defer { closing = false; workspace.inProgress = false }
+        await stopPendingWrite()
+        let snapshot = input, library = target.library
+        do {
+            let record = try await Task.detached(priority: .userInitiated) {
+                try snapshot.independentDraft(in: library)
+            }.value
+            guard let blank = record.original(in: library) else { throw DraftPolicy.changed }
+            try await workspace.replaceDraft(nil, with: record)
+            guard workspace.activeEditor === self, input == snapshot,
+                  input.body.utf8.elementsEqual(snapshot.body.utf8) else { throw DraftPolicy.stale }
+            let copy = EditorSession(library: library, document: blank, files: [], recovered: record)
+            copy.resumePosition = EditorPosition.capture(self) ?? resumePosition
+            try workspace.tabState.replaceActive(self, with: copy)
+            detach()
+            copy.attach(to: workspace)
+            workspace.notify(WritingPolicy.copySaved)
+            Desktop.log.info("Recovered conflicting input as independent draft")
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            draftIssue = error.localizedDescription
+            draftStatus = WritingPolicy.notStaged
+            Desktop.log.error("Independent draft rejected; kept editing session")
+            return false
+        }
     }
 
     /// Saving is a checkpoint. Only an explicit close releases this session.

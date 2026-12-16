@@ -41,6 +41,7 @@ protocol LocalArchivePolicy {
 extension TemplatePolicy: LocalArchivePolicy {}
 
 private enum ArchiveMode {
+    static let busy = Problem("本机资料目录正忙，请稍后重试。")
     static let readOnly = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
     static let reportChanges: DispatchSource.FileSystemEvent = [.write, .extend, .rename, .delete, .revoke]
     static let staging = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
@@ -160,13 +161,15 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
 
     // Only background draft writes opt into waiting. Never retry a failed
     // comparison or a publication that may have already changed the file.
-    func exclusively<T>(retryDelays: [useconds_t] = [], _ work: () throws -> T) throws -> T {
+    func exclusively<T>(retryDelays: [useconds_t] = [], busy: Error = ArchiveMode.busy,
+                        _ work: () throws -> T) throws -> T {
         var delays = retryDelays.makeIterator()
         while flock(directory, LOCK_EX | LOCK_NB) != .zero {
             let code = errno
             guard code == EWOULDBLOCK, let delay = delays.next() else {
                 Desktop.log.warning("Archive lock unavailable, errno \(code, privacy: .public)")
-                throw Problem("本机资料目录正忙，请稍后重试。")
+                guard code == EWOULDBLOCK else { throw Settings.unavailable }
+                throw busy
             }
             usleep(delay)
         }

@@ -64,6 +64,17 @@ struct EditorTabState {
         return true
     }
 
+    /// Publish the independent draft in the same slot without momentarily
+    /// selecting or mounting a neighboring editor.
+    mutating func replaceActive(_ prior: EditorSession, with copy: EditorSession) throws {
+        guard active === prior, let index = tabs.firstIndex(where: { $0 === prior }),
+              editor(for: copy.key) == nil, !tabs.contains(where: { $0.id == copy.id })
+        else { throw DraftPolicy.stale }
+        tabs[index] = copy
+        selection = copy.id
+        orderVersion = UUID()
+    }
+
     mutating func remove(_ tab: EditorSession) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tabs.remove(at: index)
