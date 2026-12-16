@@ -86,6 +86,8 @@ struct FolderTile: View {
     let mode: FolderViewMode
     let children: Int
     let count: Int
+    var expanded = false
+    var disclosure: (() -> Void)?
     @UIState private var targeted = false
 
     var body: some View {
@@ -104,11 +106,30 @@ struct FolderTile: View {
                     }
                 }
                 Spacer(minLength: .zero)
-                Image(systemName: Style.nextIcon).font(.caption).foregroundStyle(Ink.secondary)
+                if disclosure == nil {
+                    Image(systemName: Style.nextIcon).font(.caption).foregroundStyle(Ink.secondary)
+                } else {
+                    Color.clear.frame(width: Style.actionSize, height: Style.actionSize)
+                }
             }
-            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted))
+            .modifier(FolderSurface(mode: mode, height: height, targeted: targeted || expanded))
         }
         .buttonStyle(.plain).help([Labels.openFolder, folder.name, detail].joined(separator: Labels.separator))
+        .overlay(alignment: .trailing) {
+            if let disclosure {
+                let label = [expanded ? Labels.collapse : Labels.expand, folder.name].joined(separator: Labels.separator)
+                Button(action: disclosure) {
+                    Image(systemName: expanded ? Style.collapseIcon : Style.expandIcon)
+                        .font(.system(size: Style.secondary, weight: .semibold))
+                        .foregroundStyle(expanded ? Ink.accent : Ink.secondary)
+                        .frame(width: Style.actionSize, height: Style.actionSize)
+                        .background(expanded ? Ink.sheet : Ink.wash, in: Circle())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel(Text(verbatim: label)).help(label)
+                .padding(.trailing, mode == .cards ? Style.inset : Style.inline)
+            }
+        }
         .contextMenu { FolderActions(model: model, shelf: shelf, folderID: folder.id) }
         .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: folder.id)) {
             Label(folder.name, systemImage: Style.folderIcon)
@@ -123,11 +144,12 @@ struct FolderArticle: View {
     @ObservedObject var model: Workspace
     let entry: Entry
     let mode: FolderViewMode
+    var preview: FolderPreview? = nil
     @UIState private var targeted = false
 
     var body: some View {
         let height = mode == .cards ? Style.articleHeight : Style.listHeight
-        Button { model.openFolderArticle(entry) } label: {
+        Button { model.openFolderArticle(entry, preview: preview) } label: {
             Group {
                 if mode == .cards {
                     VStack(alignment: .leading, spacing: Style.gap) {

@@ -39,6 +39,8 @@ enum FolderPageLayout {
     static let cardIcon = "square.grid.2x2"
     static let listIcon = "list.bullet"
     static let backIcon = "chevron.left"
+    static let expandIcon = "chevron.down"
+    static let collapseIcon = "chevron.up"
     static let nextIcon = "chevron.right"
     static let sortIcon = "arrow.up.arrow.down"
     static let articleIcon = "doc.text"
@@ -51,6 +53,15 @@ enum FolderPageLayout {
     static let folderIcon = "folder.fill"
     static let addIcon = "folder.badge.plus"
     static let actionSize: CGFloat = 30
+
+    // Lower bound for the content height, excluding headings and padding.
+    static func gridHeight(width: CGFloat, count: Int, folders: Bool, mode: FolderViewMode) -> CGFloat {
+        guard count > .zero else { return .zero }
+        let columns = columns(width: width, count: count, folders: folders, mode: mode)
+        let gaps = (count - single) / columns
+        let height = mode == .list ? listHeight : (folders ? tileHeight : articleHeight)
+        return CGFloat(gaps + single) * height + CGFloat(gaps) * (mode == .cards ? gap : .zero)
+    }
 
     static func columns(width: CGFloat, count: Int, folders: Bool, mode: FolderViewMode) -> Int {
         guard mode == .cards, width.isFinite, width > .zero, count > .zero else { return single }
@@ -67,17 +78,21 @@ struct FolderPage: View {
     @ObservedObject var model: Workspace
     let shelf: Shelf
     let index: LibraryIndex
-    private var mode: FolderViewMode { model.folderView(in: model.scope) }
-    private var folders: [LibraryFolder] { index.branches[model.currentFolderID] ?? [] }
-    private var profile: FolderProfile? { model.currentFolderID.flatMap { index.byID[$0]?.profile } }
+    // A disappearing page can receive a final workspace update for the next
+    // scope. Keep this instance bound to the same identity as its .id.
+    let scope: Scope
+    @UIState private var loadedPreview: FolderPreview?
+    @UIState private var previewArticles = [Entry]()
+    private var mode: FolderViewMode { model.folderView(in: scope) }
+    private var folders: [LibraryFolder] { index.branches[scope.folderID] ?? [] }
+    private var profile: FolderProfile? { scope.folderID.flatMap { index.byID[$0]?.profile } }
     private var summary: String {
         [profile?.owner, profile?.summary].compactMap { $0?.clean }.filter { !$0.isEmpty }
             .joined(separator: Labels.separator)
     }
 
     var body: some View {
-        let articles = model.folderArticles
-        let shortcuts = model.local.shortcutEntries(in: shelf, folderID: model.currentFolderID)
+        let preview = model.folderPreview
         VStack(alignment: .leading, spacing: .zero) {
             header
                 .padding(.horizontal, Layout.edge)
@@ -85,50 +100,168 @@ struct FolderPage: View {
                 .padding(.bottom, Layout.edge)
             GeometryReader { pane in
                 let width = pane.size.width - Layout.edge - Layout.edge
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: Layout.sectionGap) {
-                        if !folders.isEmpty {
-                            VStack(alignment: .leading, spacing: Layout.gap) {
-                                heading(Labels.folderTitle, count: folders.count)
-                                LazyVGrid(columns: grid(width, count: folders.count, folders: true), spacing: spacing) {
-                                    ForEach(folders) { folder in
-                                        FolderTile(model: model, shelf: shelf, folder: folder, mode: mode,
-                                                   children: index.branches[folder.id]?.count ?? .zero,
-                                                   count: index.directCounts[folder.id] ?? .zero)
-                                    }
-                                }
-                            }
+                ScrollViewReader { reader in
+                    browser(width: width, preview: preview)
+                        .onChange(of: preview?.folderID) { previous, selected in
+                            // Removing an earlier panel can lift the newly tapped
+                            // folder above the viewport. Scroll only as far as needed.
+                            guard let previous, let selected,
+                                  let old = folders.firstIndex(where: { $0.id == previous }),
+                                  let new = folders.firstIndex(where: { $0.id == selected }) else { return }
+                            let columns = Layout.columns(width: width, count: folders.count, folders: true, mode: mode)
+                            if new / columns > old / columns { reader.scrollTo(selected) }
                         }
-                        if !articles.isEmpty {
-                            VStack(alignment: .leading, spacing: Layout.gap) {
-                                heading(folders.isEmpty ? Labels.articleTitle : Labels.directTitle, count: articles.count)
-                                LazyVGrid(columns: grid(width, count: articles.count, folders: false), spacing: spacing) {
-                                    ForEach(articles) { entry in
-                                        FolderArticle(model: model, entry: entry, mode: mode)
-                                    }
-                                }
-                            }
-                        } else if model.busySearching {
-                            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                        } else if folders.isEmpty && shortcuts.isEmpty {
-                            empty
-                        }
-                        if let id = model.currentFolderID, !shortcuts.isEmpty {
-                            VStack(alignment: .leading, spacing: Layout.gap) {
-                                heading(Labels.shortcuts, count: shortcuts.count)
-                                FolderShortcutRows(model: model, folderID: id, links: shortcuts)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, Layout.edge)
-                    // The first article opens the tab strip above this view.
-                    // Leave enough room for the final row at the same offset.
-                    .padding(.bottom, max(Layout.sectionGap, EditorTabBar.height))
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
             }
         }
         .buttonStyle(.plain)
+        .task(id: preview) {
+            guard let preview else {
+                loadedPreview = nil
+                previewArticles = []
+                return
+            }
+            guard loadedPreview != preview else { return }
+            let job = Task.detached(priority: .userInitiated) { [shelf, index] in
+                preview.articles(in: shelf, index: index)
+            }
+            let rows = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+            guard !Task.isCancelled, preview == model.folderPreview else { return }
+            previewArticles = rows
+            loadedPreview = preview
+        }
+    }
+
+    private func browser(width: CGFloat, preview: FolderPreview?) -> some View {
+        let articles = model.folderArticles
+        let shortcuts = model.local.shortcutEntries(in: shelf, folderID: scope.folderID)
+        return ScrollView {
+            // Only three sections. Measure their real heights when a large
+            // preview is replaced, while keeping the rows inside each grid lazy.
+            VStack(alignment: .leading, spacing: Layout.sectionGap) {
+                if !folders.isEmpty {
+                    VStack(alignment: .leading, spacing: Layout.gap) {
+                        heading(Labels.folderTitle, count: folders.count)
+                        folderRows(width: width, preview: preview)
+                    }
+                }
+                if !articles.isEmpty {
+                    VStack(alignment: .leading, spacing: Layout.gap) {
+                        heading(folders.isEmpty ? Labels.articleTitle : Labels.directTitle, count: articles.count)
+                        LazyVGrid(columns: grid(width, count: articles.count, folders: false), spacing: spacing) {
+                            ForEach(articles) { entry in
+                                FolderArticle(model: model, entry: entry, mode: mode)
+                            }
+                        }
+                    }
+                } else if model.busySearching {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                } else if folders.isEmpty && shortcuts.isEmpty {
+                    empty
+                }
+                if let id = scope.folderID, !shortcuts.isEmpty {
+                    VStack(alignment: .leading, spacing: Layout.gap) {
+                        heading(Labels.shortcuts, count: shortcuts.count)
+                        FolderShortcutRows(model: model, folderID: id, links: shortcuts)
+                    }
+                }
+            }
+            .padding(.horizontal, Layout.edge)
+            // The first article opens the tab strip above this view.
+            // Leave enough room for the final row at the same offset.
+            .padding(.bottom, max(Layout.sectionGap, EditorTabBar.height))
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(FolderScrollProbe(memory: model.folderScrollMemory, shelf: shelf, scope: scope,
+                                          mode: mode, ready: !model.busySearching && (preview == nil || preview == loadedPreview),
+                                          minimumHeight: gridHeight(width, articles: articles.count, preview: preview)))
+        }
+    }
+
+    private func gridHeight(_ width: CGFloat, articles: Int, preview: FolderPreview?) -> CGFloat {
+        let base = Layout.gridHeight(width: width, count: articles, folders: false, mode: mode)
+            + Layout.gridHeight(width: width, count: folders.count, folders: true, mode: mode)
+        guard let preview, loadedPreview == preview else { return base }
+        let inner = width - Layout.gap - Layout.gap
+        let children = index.branches[preview.folderID]?.count ?? .zero
+        return base + Layout.gridHeight(width: inner, count: children, folders: true, mode: mode)
+            + Layout.gridHeight(width: inner, count: previewArticles.count, folders: false, mode: mode)
+    }
+
+    @ViewBuilder
+    private func folderRows(width: CGFloat, preview: FolderPreview?) -> some View {
+        let columns = grid(width, count: folders.count, folders: true)
+        if let preview, let slot = folders.firstIndex(where: { $0.id == preview.folderID }) {
+            // Keep both grids the original width, even when the last row is incomplete.
+            let end = min(folders.count, (slot / columns.count + Layout.single) * columns.count)
+            folderGrid(folders.prefix(end), columns: columns, selected: preview.folderID)
+            previewPanel(preview, folder: folders[slot], width: width)
+            if end < folders.count {
+                folderGrid(folders.dropFirst(end), columns: columns, selected: nil)
+            }
+        } else {
+            folderGrid(folders[...], columns: columns, selected: nil)
+        }
+    }
+
+    private func folderGrid(_ items: ArraySlice<LibraryFolder>, columns: [GridItem], selected: UUID?) -> some View {
+        LazyVGrid(columns: columns, spacing: spacing) {
+            ForEach(items) { folder in
+                FolderTile(model: model, shelf: shelf, folder: folder, mode: mode,
+                           children: index.branches[folder.id]?.count ?? .zero,
+                           count: index.directCounts[folder.id] ?? .zero, expanded: folder.id == selected) {
+                    model.toggleFolderPreview(folder.id, in: scope, shelf: shelf)
+                }
+            }
+        }
+    }
+
+    private func previewPanel(_ preview: FolderPreview, folder: LibraryFolder, width: CGFloat) -> some View {
+        let children = index.branches[folder.id] ?? []
+        let shortcuts = model.local.shortcutEntries(in: shelf, folderID: folder.id)
+        let inner = width - Layout.gap - Layout.gap
+        let shape = RoundedRectangle(cornerRadius: Layout.corner, style: .continuous)
+        return VStack(alignment: .leading, spacing: Layout.gap) {
+            HStack(spacing: Layout.inline) {
+                Image(systemName: folder.profile?.icon.rawValue ?? Layout.folderIcon)
+                    .foregroundStyle((folder.profile?.color ?? .standard).ink)
+                Text(verbatim: folder.name).font(.headline).lineLimit(Layout.single).truncationMode(.middle)
+                Spacer(minLength: .zero)
+                Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
+                    HStack(spacing: Layout.small) {
+                        Text(Labels.enter)
+                        Image(systemName: Layout.openIcon)
+                    }
+                    .font(.callout).foregroundStyle(Ink.accent).fixedSize()
+                }
+            }
+            if !children.isEmpty {
+                LazyVGrid(columns: grid(inner, count: children.count, folders: true), spacing: spacing) {
+                    ForEach(children) { child in
+                        FolderTile(model: model, shelf: shelf, folder: child, mode: mode,
+                                   children: index.branches[child.id]?.count ?? .zero,
+                                   count: index.directCounts[child.id] ?? .zero)
+                    }
+                }
+            }
+            if preview != loadedPreview {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            } else if !previewArticles.isEmpty {
+                LazyVGrid(columns: grid(inner, count: previewArticles.count, folders: false), spacing: spacing) {
+                    ForEach(previewArticles) { entry in
+                        FolderArticle(model: model, entry: entry, mode: mode, preview: preview)
+                    }
+                }
+            } else if children.isEmpty && shortcuts.isEmpty {
+                Text(Labels.emptyFolder).foregroundStyle(Ink.secondary)
+            }
+            if !shortcuts.isEmpty {
+                heading(Labels.shortcuts, count: shortcuts.count)
+                FolderShortcutRows(model: model, folderID: folder.id, links: shortcuts)
+            }
+        }
+        .padding(Layout.gap)
+        .background(Ink.wash, in: shape)
+        .overlay { shape.strokeBorder(Ink.edge, lineWidth: Layout.rule) }
     }
 
     private var spacing: CGFloat { mode == .cards ? Layout.gap : .zero }
@@ -162,7 +295,6 @@ struct FolderPage: View {
     }
 
     private var controls: some View {
-        let scope = model.scope
         return HStack(spacing: Layout.inline) {
             if shelf.mode.writable {
                 IconButton(Layout.addIcon, Labels.newFolder) { model.startFolder() }
@@ -207,13 +339,13 @@ struct FolderPage: View {
     }
 
     private var menuHint: String {
-        model.currentFolderID == nil ? BrowserPageLayout.menuHint : BrowserPageLayout.folderHint
+        scope.folderID == nil ? BrowserPageLayout.menuHint : BrowserPageLayout.folderHint
     }
 
     private var empty: some View {
         VStack(spacing: Layout.inset) {
             BlankState(symbol: Layout.folderIcon,
-                       title: model.currentFolderID == nil ? Labels.emptyLibrary : Labels.emptyFolder,
+                       title: scope.folderID == nil ? Labels.emptyLibrary : Labels.emptyFolder,
                        detail: shelf.mode.writable ? Labels.emptyHint : Labels.readOnlyHint)
             if shelf.mode.writable {
                 HStack(spacing: Layout.gap) {

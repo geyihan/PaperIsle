@@ -156,11 +156,11 @@ final class Workspace: ObservableObject {
     @Published private(set) var shelves: [Shelf] = [] {
         didSet {
             pruneReadOnlyTabs()
-            let previous = Dictionary(oldValue.map { ($0.id, $0.library.revision) }, uniquingKeysWith: { a, _ in a })
             indexes = indexes.filter { id, _ in shelves.contains { $0.id == id } }
-            for shelf in shelves where previous[shelf.id] != shelf.library.revision || indexes[shelf.id] == nil || reloading {
+            for shelf in shelves where reloading || indexes[shelf.id]?.matches(shelf.library) != true {
                 indexes[shelf.id] = LibraryIndex(shelf.library)
             }
+            folderExpansion.prune(shelves: shelves, indexes: indexes)
             for tab in editorTabs where tab.existing && !tab.isReadOnly && !tab.closing {
                 tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
             }
@@ -169,6 +169,8 @@ final class Workspace: ObservableObject {
         }
     }
     private(set) var indexes = [UUID: LibraryIndex]()
+    @Published var folderExpansion = FolderExpansionState()
+    let folderScrollMemory = FolderScrollMemory()
     private var reloading = false
     private(set) lazy var recognition = OCRService(changed: { [weak self] in
         guard let self else { return }

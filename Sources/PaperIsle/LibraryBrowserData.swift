@@ -82,10 +82,22 @@ struct LibraryIndex {
     let byID: [UUID: LibraryFolder]
     let counts: [UUID: Int]
     let directCounts: [UUID: Int]
+    let directPositions: [UUID: [Int]]
+    private let libraryID: UUID
+    private let revision: UUID
+    private let root: URL
+
+    func matches(_ library: Library) -> Bool {
+        libraryID == library.id && revision == library.revision && root == library.root
+    }
+
     let tags: [LibraryTagCount]
     let sourceCount: Int
     let totals: Int
     init(_ library: Library) {
+        libraryID = library.id
+        revision = library.revision
+        root = library.root
         branches = Dictionary(grouping: library.folders, by: \.parentID).mapValues { children in
             children.sorted {
                 let left = $0.profile?.order, right = $1.profile?.order
@@ -96,18 +108,20 @@ struct LibraryIndex {
         }
         let map = Dictionary(library.folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         byID = map
-        var tally = [UUID: Int]()
+        var positions = [UUID: [Int]]()
         var tagCounts = [String: LibraryTagCount]()
         var sources = Set<String>()
-        for doc in library.documents {
-            if let folder = doc.folderID { tally[folder, default: 0] += 1 }
+        for (offset, doc) in library.documents.enumerated() {
+            if let folder = doc.folderID { positions[folder, default: []].append(offset) }
             sources.formUnion(doc.sources.map(\.digest))
             for tag in doc.tags {
                 let key = Organization.key(tag)
                 tagCounts[key, default: LibraryTagCount(name: tag, id: key, count: 0)].count += 1
             }
         }
-        directCounts = tally
+        directPositions = positions
+        directCounts = positions.mapValues(\.count)
+        var tally = directCounts
         // Aggregate children only once. A chain with hundreds of documents stays linear.
         var pending = map.mapValues { _ in 0 }
         for child in map.values {

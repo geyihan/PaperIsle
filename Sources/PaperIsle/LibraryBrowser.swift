@@ -213,7 +213,7 @@ struct LibraryBrowser: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.showingHome, let shelf = model.scopedShelf, let index = model.scopedIndex {
-                FolderPage(model: model, shelf: shelf, index: index).id(model.scope)
+                FolderPage(model: model, shelf: shelf, index: index, scope: model.scope).id(model.scope)
             } else {
                 header.padding(.horizontal, plain && model.showingOverview ? Layout.plainHomeInset : BrowserLayout.inset)
                     .padding(.top, plain ? Layout.plainTop : Layout.top)

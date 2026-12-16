@@ -71,6 +71,9 @@ enum FolderBrowsePolicy {
     static let sort = "文章排序"
     static let layout = "浏览方式"
     static let open = "在标签中打开"
+    static let expand = "展开"
+    static let collapse = "收起"
+    static let enter = "进入文件夹"
     static let openFolder = "打开文件夹"
     static let fileTag = "资料"
     static let hash = "#"
@@ -119,9 +122,11 @@ extension Workspace {
         openFolder(parent)
     }
 
-    func openFolderArticle(_ entry: Entry) {
-        guard canSwitchEditor, !busySearching, panel == nil, browsing, showingHome, activeEditorID == nil,
-              let shelf = scopedShelf, let live = FolderBrowsePolicy.current(entry, in: shelf, scope: scope) else {
+    func openFolderArticle(_ entry: Entry, preview: FolderPreview? = nil) {
+        // A preview is validated against its own revision and parent. The
+        // parent catalogue may still be loading when its preview is ready.
+        guard canSwitchEditor, (!busySearching || preview != nil), panel == nil, browsing, showingHome, activeEditorID == nil,
+              let live = folderArticle(entry, preview: preview) else {
             Desktop.log.error("Rejected stale document on folder page")
             notify(FolderBrowsePolicy.staleArticle)
             return
