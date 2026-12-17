@@ -1,4 +1,23 @@
-# 纸屿 0.57.0 · Markdown 写作
+# 纸屿 0.58.0 · Markdown 写作
+
+## 代码块和列表换行
+
+在「即时」视图单独一行输入三个反引号，紧接着输入 `go`，按回车。光标直接进入第一行代码，可以开始写 `package main`。结束标记已经补好。只写三个反引号也可以，语言名用于选择语法配色。
+
+![写完 Go 代码后在块外继续输入](Images/Markdown-go-input.png)
+
+| 光标所在位置 | 按键 | 结果 |
+| --- | --- | --- |
+| 代码正文中 | 回车 | 留在代码块内，代码里的数字、短横线不触发列表续写 |
+| 已闭合的代码块中 | ⌘回车 | 到结束标记后的空行写正文。后面已有段落时会在它前面留出一行 |
+| 在 `3. 运行` 末尾 | 回车 | 生成下一行 `4. `，可直接输入内容 |
+| 在 `3. 运行` 末尾 | ⇧回车 | 插入普通换行，跳过自动编号 |
+| 只有空编号 `4. ` | 退格或回车 | 一次清掉编号、标点及尾部空格，光标停在空行 |
+| 在 `4. 运行` 的「运」前 | 退格 | 只去掉编号，保留「运行」。在字词之间退格仍逐字删除 |
+
+引用中的列表先退出列表，再退出引用。旧版删除过空格的 `4.` 如果紧跟上一项 `3. 运行`，也可以直接退出。单独的 `2026.`、小数和不连续的裸数字不会按空列表移除。
+
+自动补齐支持反引号和波浪线，沿用起始标记的长度、缩进和引用前缀。已有结束标记时直接复用。⌘Z 撤销本次编辑，⇧⌘Z 重做。选区替换、输入法组字、源码和分栏左侧沿用原生文本操作。⇧回车写入普通换行，不额外写入空格或 HTML 标签。
 
 ## 粘贴图片与导出图文
 
@@ -18,7 +37,7 @@
 
 ### 即时排版
 
-正文和标题使用比例字体。写完代码块的结束围栏后，编辑区显示语言和代码。移动到标记所在行，或使用查找、源码模式，即可核对原文。未闭合的围栏仍按原文展示。详见[即时编辑中的代码块](Appearance.md#即时编辑中的代码块)。
+正文和标题使用比例字体。代码块自动补齐后，编辑区显示语言和代码。移动到标记所在行，或使用查找、源码模式，即可核对原文。未闭合的围栏仍按原文展示。详见[即时编辑中的代码块](Appearance.md#即时编辑中的代码块)。
 
 ![即时模式中的层级标题、代码和引用](Images/Markdown-code.png)
 
@@ -190,7 +209,7 @@
 | 视图 | 编辑方式 |
 | --- | --- |
 | 即时 | 直接在排版后的正文中输入。行首和行内标记在不编辑时收起。将插入点移进标记或行内文字即可看到对应原文 |
-| [源码](Images/Live-source.png) | 显示每个 Markdown 字符，适合精确修改缩进、链接地址和围栏。回车按普通文本处理 |
+| [源码](Images/Live-source.png) | 显示每个 Markdown 字符，适合精确修改缩进、链接地址和围栏。回车和退格按普通文本处理 |
 | 分栏 | 左边写源码，右边在短暂停顿后按阅读器规则预览 |
 | 预览 | 只展示正文的阅读效果，切回可编辑视图后可以继续输入 |
 
@@ -209,7 +228,7 @@
 | 单独成行的本篇图片链接 | 直接显示图片，点图片可编辑标记。远程链接不下载 |
 | 方括号中的文字后紧接圆括号地址 | 链接文字带下划线，移入后可修改地址。编辑器不请求网址或执行脚本 |
 
-续写列表、任务和引用时，在空项再按一次回车退出当前层。勾选、换行和退出各自可撤销。草稿和正式文档分开保存，点任务框不会立即改动已保存文档、全库清单或计划。⌘S 正式保存后，任务清单才会读取新状态。只有标题时可暂存草稿，正式保存还需要正文或至少一份资料。
+续写列表、任务和引用时，在空项按一次退格或再按一次回车可以退出当前层。勾选、换行和退出各自可撤销。草稿和正式文档分开保存，点任务框不会立即改动已保存文档、全库清单或计划。⌘S 正式保存后，任务清单才会读取新状态。只有标题时可暂存草稿，正式保存还需要正文或至少一份资料。
 
 公式和图片没有专用的可视化编辑控件。图片标记保留原文，本地图片可用「添加资料」保存为原件。未闭合的格式可以继续输入。为限制异常嵌套的处理量，单个行内格式跨度超过 8,192 个 UTF-16 单元时保留原标记，解析栈超过 32 层时该行停止行内排版。两种情况都不截断文字。
 
@@ -273,8 +292,8 @@
 
 [MarkdownEditingTests](../Tests/PaperIsleTests/MarkdownEditingTests.swift) 覆盖选区边界、中文、带肤色修饰符的字符、组合重音、换行、空末行、大小写切换、过期匹配和超限替换。桌面检查可在空笔记输入两行正文，选中一行切换标题，再查找多处重复文字、全部替换、按 ⌘Z，核对预览和保存后的内容。
 
-[即时解析](../Sources/PaperIsle/LiveMarkdown.swift)输出基于原文的 UTF-16 行、前缀和行内范围。[原生排版](../Sources/PaperIsle/MarkdownTypesetter.swift)只调整字体、段落、标记的显示和装饰。超过 4,096 个 UTF-16 单元的正文停顿 70 毫秒后在后台解析，输入或切换视图会取消旧任务，应用排版前还会复核正文。[回车续写](../Sources/PaperIsle/MarkdownContinuation.swift)复用同一套围栏和前缀规则。
+[即时解析](../Sources/PaperIsle/LiveMarkdown.swift)输出基于原文的 UTF-16 行、前缀和行内范围。[原生排版](../Sources/PaperIsle/MarkdownTypesetter.swift)只调整字体、段落、标记的显示和装饰。超过 4,096 个 UTF-16 单元的正文停顿 70 毫秒后在后台解析，输入或切换视图会取消旧任务，应用排版前还会复核正文。[代码块补齐](../Sources/PaperIsle/MarkdownFenceInput.swift)和[列表按键](../Sources/PaperIsle/MarkdownContinuation.swift)复用同一套围栏和前缀规则。
 
 [表格解析](../Sources/PaperIsle/MarkdownTable.swift)按行判断围栏、列数和对齐，记录每行的 UTF-16 位置。[表格草稿](../Sources/PaperIsle/MarkdownTableDraft.swift)将编辑结果写成一次替换，再解析验证行列、对齐和文字。[网格](../Sources/PaperIsle/MarkdownGrid.swift)使用同一行的位置绘制并判断点击。表格日志只记操作类型和行列数量。
 
-运行 `Scripts/test.sh --filter 'Editor|Markdown|Checklist|WritingTextSelection|DocumentTheme|Reading'` 可复核[语法范围](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[回车续写](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)与[原生文字排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)，并一起检查任务清单、文档主题和写作选区。
+运行 `Scripts/test.sh --filter 'Editor|Markdown|Checklist|WritingTextSelection|DocumentTheme|Reading'` 可复核[语法范围](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[代码块补齐与退出](../Tests/PaperIsleTests/MarkdownFenceInputTests.swift)、[列表续写与删除](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)与[原生文字排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)，并一起检查任务清单、文档主题和写作选区。

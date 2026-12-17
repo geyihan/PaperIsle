@@ -15,6 +15,10 @@ struct MarkdownTypesetterTests {
             .joined(separator: "\r\n")
         static let canvas = NSRect(x: .zero, y: .zero, width: 480, height: 320)
         static let unicodeLine = "e\u{301}𠮷\r\n"
+        static let fence = String(repeating: MarkdownFormat.code.rawValue, count: 3)
+        static let opening = fence + "go"
+        static let code = "package main"
+        static let item = "3. 检查", next = "4. "
         static let lastLine = "\n# 末行"
         static let maxWait = Duration.seconds(5)
         static let retry = Duration.milliseconds(20)
@@ -174,6 +178,86 @@ struct MarkdownTypesetterTests {
         plain.show(live: false)
         plain.view.insertNewline(nil)
         #expect(plain.body == source + "\n")
+    }
+
+    @Test("代码块回车直接进入代码，写完跳到正文，源码不配对")
+    func codeInput() throws {
+        let edit = Editor(Sample.opening)
+        edit.view.insertNewline(nil)
+        let first = Sample.opening + "\n"
+        let last = "\n" + Sample.fence + "\n"
+        #expect(edit.body == first + last)
+        #expect(edit.view.selectedRange() == NSRange(location: first.utf16.count, length: .zero))
+        #expect(edit.view.typography.plan?.codeBlocks.first?.language == "go")
+        #expect(try edit.value(.foregroundColor, Sample.opening) as? NSColor == .clear)
+        edit.view.insertText(Sample.code, replacementRange: edit.view.selectedRange())
+        #expect(edit.body == first + Sample.code + last)
+        #expect(edit.session.exitCode())
+        #expect(edit.view.selectedRange().location == edit.body.utf16.count)
+        #expect(!edit.session.exitCode())
+        edit.view.insertText(Sample.heading, replacementRange: edit.view.selectedRange())
+        #expect(edit.body == first + Sample.code + last + Sample.heading)
+        let undo = Editor(Sample.opening)
+        undo.view.insertNewline(nil)
+        undo.view.performHistory(redo: false)
+        #expect(undo.body == Sample.opening)
+        undo.view.performHistory(redo: true)
+        #expect(undo.body == first + last)
+        #expect(undo.view.selectedRange().location == first.utf16.count)
+        undo.view.performHistory(redo: false)
+        undo.view.performHistory(redo: true)
+        undo.view.insertText(Sample.code, replacementRange: undo.view.selectedRange())
+        #expect(undo.body == first + Sample.code + last)
+        let plain = Editor(Sample.opening)
+        plain.show(live: false)
+        plain.view.insertNewline(nil)
+        #expect(plain.body == first)
+    }
+
+    @Test("自动续号后一次退格，正文开头去编号和强制换行支持撤销")
+    func listKeys() throws {
+        let edit = Editor(Sample.item)
+        edit.view.insertNewline(nil)
+        let start = Sample.item + "\n"
+        #expect(edit.body == start + Sample.next)
+        edit.view.deleteBackward(nil)
+        #expect(edit.body == start)
+        #expect(edit.view.selectedRange() == NSRange(location: start.utf16.count, length: .zero))
+        // Independent keystrokes normally arrive on separate event-loop turns.
+        let single = Editor(start + Sample.next)
+        single.view.deleteBackward(nil)
+        single.view.performHistory(redo: false)
+        #expect(single.body == start + Sample.next)
+        #expect(single.view.selectedRange() == NSRange(location: single.body.utf16.count, length: .zero))
+        single.view.performHistory(redo: true)
+        #expect(single.body == start)
+        let item = Editor(Sample.next + Sample.heading)
+        item.view.setSelectedRange(.init(location: Sample.next.utf16.count, length: .zero))
+        item.view.deleteBackward(nil)
+        #expect(item.body == Sample.heading)
+        #expect(item.view.selectedRange().location == .zero)
+        let shift = Editor(Sample.item)
+        #expect(shift.session.continueLine(.lineBreak))
+        #expect(shift.body == start)
+        shift.view.performHistory(redo: false)
+        #expect(shift.body == Sample.item)
+    }
+
+    @Test("源码、选区和输入法组字时不拦截列表退格或代码块快捷键")
+    func rawInput() throws {
+        let edit = Editor(Sample.next)
+        edit.show(live: false)
+        #expect(!edit.session.continueLine(.backspace))
+        #expect(!edit.session.continueLine(.lineBreak))
+        edit.show()
+        edit.view.setSelectedRange(try edit.range(Sample.next))
+        #expect(!edit.session.continueLine(.backspace))
+        edit.end()
+        edit.view.updatingMark = true
+        #expect(!edit.session.continueLine(.backspace))
+        #expect(!edit.session.continueLine(.lineBreak))
+        #expect(!edit.session.exitCode())
+        #expect(edit.body == Sample.next)
     }
 
     @Test("输入法组合期间保留上次正文并延后样式切换")

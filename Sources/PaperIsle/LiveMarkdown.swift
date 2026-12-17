@@ -51,9 +51,13 @@ struct LiveMarkdown: Sendable {
         private var open: (fence: ChecklistParser.Fence, depth: Int)?
         var isOpen: Bool { open != nil }
 
+        static func depth(_ line: Substring, quoted: Substring?) -> Int {
+            line[..<(quoted ?? line).startIndex].lazy.filter { $0 == Syntax.quote }.count
+        }
+
         mutating func consume(_ line: Substring, quoted: Substring?) -> Block? {
             let body = quoted ?? line
-            let depth = line[..<body.startIndex].lazy.filter { $0 == Syntax.quote }.count
+            let depth = Self.depth(line, quoted: quoted)
             if let active = open, depth >= active.depth {
                 guard depth == active.depth, active.fence.ends(at: body) else { return .code }
                 open = nil
@@ -134,11 +138,13 @@ struct LiveMarkdown: Sendable {
         spacers = spaces
     }
 
+    static func isNumberEnd(_ character: Character) -> Bool { Syntax.numberEnds.contains(character) }
+
     /// Keep the original digits, including leading zeros, for continued lists.
     static func orderedMarker(in line: Substring) -> Substring? {
         let digits = line.prefix(maxOrderedDigits).prefix { $0.isASCII && $0.isNumber }
         let rest = line[digits.endIndex...]
-        guard !digits.isEmpty, let separator = rest.first, Syntax.numberEnds.contains(separator),
+        guard !digits.isEmpty, let separator = rest.first, isNumberEnd(separator),
               let gap = rest.dropFirst().first, ChecklistSyntax.spaces.contains(gap) else { return nil }
         return digits
     }

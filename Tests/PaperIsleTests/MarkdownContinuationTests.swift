@@ -100,6 +100,67 @@ struct MarkdownContinuationTests {
         #expect(try apply(outer) == blank)
     }
 
+    private func action(_ action: MarkdownContinuation.Action, in source: String, after prefix: String? = nil) throws -> String? {
+        let selection = NSRange(location: (prefix ?? source).utf16.count, length: .zero)
+        let change = try MarkdownContinuation.edit(in: source, selection: selection, action: action)
+        return try change?.applying(to: source)
+    }
+
+    @Test("空编号一次退格或回车退出，包括旧编辑器退格留下的连续裸编号")
+    func eraseMarker() throws {
+        for ending in S.endings {
+            let start = "3. " + S.label + ending
+            let marker = start + "4."
+            #expect(try action(.backspace, in: marker + " ", after: start + "4") == start)
+            for key in [MarkdownContinuation.Action.backspace, .newline] {
+                #expect(try action(key, in: marker) == start)
+                #expect(try action(key, in: marker + " \t") == start)
+                #expect(try action(key, in: marker + " ", after: marker) == start)
+                #expect(try action(key, in: marker + " " + ending + S.tail, after: marker + " ") == start + ending + S.tail)
+            }
+        }
+        let start = S.outer + "009) " + S.label + S.crlf + S.outer
+        #expect(try action(.backspace, in: start + "010)") == start)
+        #expect(try action(.backspace, in: start + "010) [ ] ") == start)
+    }
+
+    @Test("正文开头退格去整段标记，正文中间或选区仍由原生编辑器删除")
+    func eraseAtLabel() throws {
+        for (marker, _) in S.prefixes {
+            let text = marker + S.cluster + S.tail
+            let expected = marker.hasPrefix(S.inner) && marker != S.inner ? S.inner
+                : marker.hasPrefix(S.outer) && marker != S.outer ? S.outer : S.blank
+            #expect(try action(.backspace, in: text, after: marker) == expected + S.cluster + S.tail)
+            #expect(try action(.backspace, in: text, after: marker + S.cluster) == nil)
+        }
+        let source = "4. " + S.cluster
+        let range = (source as NSString).range(of: S.cluster)
+        #expect(try MarkdownContinuation.edit(in: source, selection: range, action: .backspace) == nil)
+    }
+
+    @Test("普通数字、非连续编号、代码示例和换行符边界不触发整段删除")
+    func preserveText() throws {
+        let intro = "3. " + S.label + S.lf
+        for line in ["4.", "2026.", "4.1", intro + "5.", intro + "4)", intro + " 4.", intro + "04.",
+                     intro + "4.1", S.tick + S.language + S.lf + intro + "4. ", S.tick + S.lf + intro + "4."] {
+            #expect(try action(.backspace, in: line) == nil)
+            #expect(try edit(line) == nil)
+        }
+        let before = S.intro + S.cr + "4. "
+        #expect(try action(.backspace, in: before + S.lf, after: before) == nil)
+    }
+
+    @Test("强制换行不产生编号、任务或引用前缀")
+    func breakWithoutMarker() throws {
+        for ending in S.endings {
+            for marker in ["3. ", S.outer, S.check, S.bullet, S.blank] {
+                let source = S.intro + ending + marker + S.label
+                #expect(try action(.lineBreak, in: source) == source + ending)
+                #expect(try action(.lineBreak, in: source + S.tail, after: source) == source + ending + S.tail)
+            }
+        }
+    }
+
     @Test("围栏内不续写，短围栏、错误符号与带语言后缀的闭合行无效")
     func fencedCode() throws {
         let row = S.bullet + S.label

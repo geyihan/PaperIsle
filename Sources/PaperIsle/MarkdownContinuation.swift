@@ -1,8 +1,9 @@
 import Foundation
 
-/// A plain Return either inserts one line break and its marker or removes
-/// the empty item. The editor can apply and undo either as one replacement.
+/// Structured keystrokes are single, reversible plain-text edits.
 enum MarkdownContinuation {
+    enum Action { case newline, backspace, lineBreak }
+
     private typealias Syntax = ChecklistSyntax
     private enum Format {
         static let newline = "\n", carriageReturn: Character = "\r"
@@ -10,19 +11,35 @@ enum MarkdownContinuation {
         static let delimiters = CharacterSet(charactersIn: MarkdownFormat.code.rawValue + MarkdownFormat.strike.rawValue)
     }
 
-    static func edit(in text: String, selection: NSRange) throws -> MarkdownEdit? {
+    static func edit(in text: String, selection: NSRange, action: Action = .newline) throws -> MarkdownEdit? {
         try MarkdownPolicy.validate(text)
         guard selection.length == .zero, (try? MarkdownPolicy.check(selection, in: text)) != nil else { return nil }
         let source = text as NSString
         var start = Int.zero, end = Int.zero, content = Int.zero
         source.getLineStart(&start, end: &end, contentsEnd: &content, for: selection)
         let range = NSRange(location: start, length: content - start)
-        guard start < content, selection.location <= content, let indices = Range(range, in: text) else { return nil }
+        guard selection.location <= content, let indices = Range(range, in: text) else { return nil }
         let line = text[indices]
-        guard let prefix = Prefix(line), selection.location >= start + prefix.width,
-              !protected(source, through: range) else { return nil }
-
         let previous = text[..<line.startIndex].last
+        func ending() -> String {
+            content < end
+                ? source.substring(with: NSRange(content..<end))
+                : previous.map(String.init) ?? Format.newline
+        }
+        if action == .lineBreak {
+            let change = replacing(selection, with: ending())
+            _ = try change.applying(to: text)
+            return change
+        }
+
+        let offset = selection.location - start
+        guard offset > .zero, let prefix = Prefix.recoveringMarker(line, in: text) ?? Prefix(line) else { return nil }
+        if prefix.empty, let digits = prefix.digitsEnd {
+            guard action == .backspace ? offset >= digits : offset > digits else { return nil }
+        } else {
+            guard offset >= prefix.width, action != .backspace || offset == prefix.width else { return nil }
+        }
+        guard !protected(source, through: range) else { return nil }
         let change: MarkdownEdit
         if prefix.empty {
             // Removing a marker between a lone CR and a lone LF would turn
@@ -32,12 +49,11 @@ enum MarkdownContinuation {
                 return nil
             }
             change = replacing(range, with: prefix.outer)
+        } else if action == .backspace {
+            change = replacing(NSRange(start..<selection.location), with: prefix.outer)
         } else {
             guard let next = prefix.next else { return nil }
-            let ending = content < end
-                ? source.substring(with: NSRange(location: content, length: end - content))
-                : previous.map(String.init) ?? Format.newline
-            change = replacing(selection, with: ending + next)
+            change = replacing(selection, with: ending() + next)
         }
         _ = try change.applying(to: text)
         return change
@@ -53,6 +69,20 @@ enum MarkdownContinuation {
         let empty: Bool
         let next: String?
         let outer: String
+        private(set) var digitsEnd: Int?
+
+        // Older edits could leave "4." without a space. Only recover an
+        // exact continuation of the preceding item, including indentation.
+        static func recoveringMarker(_ line: Substring, in text: String) -> Prefix? {
+            guard let last = line.last, LiveMarkdown.isNumberEnd(last),
+                  let breakIndex = text[..<line.startIndex].indices.last else { return nil }
+            let before = text[..<breakIndex]
+            let start = before.lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+            let preceding = before[start...]
+            guard let prior = Prefix(preceding), !prior.empty, let next = prior.next,
+                  next.hasPrefix(line), next.dropFirst(line.count).allSatisfy(Syntax.spaces.contains) else { return nil }
+            return Prefix(next[...])
+        }
 
         init?(_ line: Substring) {
             let stripped = line.drop(while: Syntax.spaces.contains)
@@ -73,6 +103,7 @@ enum MarkdownContinuation {
                 let padding = String(repeating: Format.zero, count: max(.zero, digits.count - number.count))
                 marker = number.count <= LiveMarkdown.maxOrderedDigits ? padding + number + String(punctuation) : nil
                 tail = item[digits.endIndex...].dropFirst()
+                digitsEnd = line[..<digits.endIndex].utf16.count
             } else {
                 guard quoted != nil, let symbol = stripped.first, let last = lead.lastIndex(of: symbol) else { return nil }
                 width = lead.utf16.count
@@ -85,6 +116,7 @@ enum MarkdownContinuation {
             var body = tail.drop(while: Syntax.spaces.contains)
             var space = String(tail[..<body.startIndex])
             if let box = Syntax.marker(in: body) {
+                digitsEnd = nil
                 let closing = box.dropFirst()
                 body = closing.dropFirst().drop(while: Syntax.spaces.contains)
                 space += String(Syntax.opening) + Syntax.pending + closing[..<body.startIndex]

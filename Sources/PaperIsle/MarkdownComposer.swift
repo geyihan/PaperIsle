@@ -13,12 +13,17 @@ enum MarkdownLayout {
     static let next: KeyEquivalent = "g"
     static let bold: KeyEquivalent = "b"
     static let italic: KeyEquivalent = "i"
+    static let returnKeys: Set<String> = ["\r", "\n", "\u{3}"]
     static let historyKey = "z"
     static let historyModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
     static let undoName = "正文修改"
     static let formatName = "Markdown 格式"
     static let replaceName = "替换正文"
     static let continuationName = "列表与引用换行"
+    static let removeMarkerName = "移除列表或引用标记"
+    static let lineBreakName = "插入换行"
+    static let startCodeName = "插入代码块"
+    static let exitCodeName = "退出代码块"
     static let toggleName = "切换任务完成状态"
     static let writingName = "替换所选文字"
     static let log = Logger(subsystem: Policy.subsystem, category: "editor")
@@ -227,6 +232,7 @@ struct MarkdownControls<Details: View>: View {
     // undoable edits. Route only the first responder's own history shortcuts.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(MarkdownLayout.historyModifiers)
+        if window?.firstResponder === self, modifiers == .command, handleModifiedReturn(event) { return true }
         if window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == MarkdownLayout.historyKey,
            modifiers == .command || modifiers == [.command, .shift] {
             performHistory(redo: modifiers.contains(.shift))
@@ -249,6 +255,17 @@ struct MarkdownControls<Details: View>: View {
         }
         (delegate as? MarkdownSession)?.commit()
         scrollRangeToVisible(selectedRange())
+    }
+
+    // Undo runs the group in reverse. Register before deleting a marker
+    // to restore its caret on undo, or after inserting a fence for redo.
+    func rememberCaret(_ caret: NSRange, restoreOnUndo: Bool) {
+        history.registerUndo(withTarget: self) { editor in
+            if restoreOnUndo, (try? MarkdownPolicy.check(caret, in: editor.string)) != nil {
+                editor.setSelectedRange(caret)
+            }
+            editor.rememberCaret(caret, restoreOnUndo: !restoreOnUndo)
+        }
     }
 
     override func drawBackground(in rect: NSRect) {
@@ -296,6 +313,25 @@ struct MarkdownControls<Details: View>: View {
     override func mouseExited(with event: NSEvent) {
         wiki.endHover()
         super.mouseExited(with: event)
+    }
+
+    private func handleModifiedReturn(_ event: NSEvent) -> Bool {
+        guard let key = event.charactersIgnoringModifiers, MarkdownLayout.returnKeys.contains(key),
+              let session = delegate as? MarkdownSession else { return false }
+        switch event.modifierFlags.intersection(MarkdownLayout.historyModifiers) {
+        case .shift: return session.continueLine(.lineBreak)
+        case .command: return session.exitCode()
+        default: return false
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !handleModifiedReturn(event) { super.keyDown(with: event) }
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        if (delegate as? MarkdownSession)?.continueLine(.backspace) == true { return }
+        super.deleteBackward(sender)
     }
 
     override func insertNewline(_ sender: Any?) {
@@ -724,15 +760,55 @@ struct MarkdownCanvas: NSViewRepresentable {
         table = nil
     }
 
-    func continueLine() -> Bool {
-        guard requestedLive, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+    func continueLine(_ action: MarkdownContinuation.Action = .newline) -> Bool {
+        guard requestedLive, !hasPendingInput, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+        let selection = view.selectedRange()
         do {
-            guard let edit = try MarkdownContinuation.edit(in: view.string, selection: view.selectedRange())
+            if action == .newline, let edit = try MarkdownFenceInput.edit(in: view.string, selection: selection) {
+                try apply(edit, label: MarkdownLayout.startCodeName)
+                view.rememberCaret(edit.selection, restoreOnUndo: false)
+                MarkdownLayout.log.debug("Inserted Markdown code line")
+                return true
+            }
+            guard let edit = try MarkdownContinuation.edit(in: view.string, selection: selection, action: action)
             else { return false }
-            try apply(edit, label: MarkdownLayout.continuationName)
+            let label = switch action {
+            case .backspace: MarkdownLayout.removeMarkerName
+            case .lineBreak: MarkdownLayout.lineBreakName
+            case .newline: MarkdownLayout.continuationName
+            }
+            if edit.range.length > .zero {
+                view.breakUndoCoalescing()
+                view.rememberCaret(selection, restoreOnUndo: true)
+            }
+            try apply(edit, label: label)
+            MarkdownLayout.log.debug("Applied Markdown structural edit")
+        } catch {
+            MarkdownLayout.log.info("Rejected Markdown continuation")
+            // Never prevent native deletion from repairing oversized input.
+            if action == .backspace { return false }
+            issue = error.localizedDescription
+        }
+        return true
+    }
+
+    func exitCode() -> Bool {
+        guard requestedLive, !hasPendingInput, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+        do {
+            guard let edit = try MarkdownFenceInput.exit(in: view.string, selection: view.selectedRange())
+            else { return false }
+            if edit.replacement.isEmpty {
+                view.breakUndoCoalescing()
+                view.setSelectedRange(edit.selection)
+                view.scrollRangeToVisible(edit.selection)
+            } else {
+                try apply(edit, label: MarkdownLayout.exitCodeName)
+                view.rememberCaret(edit.selection, restoreOnUndo: false)
+            }
+            MarkdownLayout.log.debug("Exited Markdown code block")
         } catch {
             issue = error.localizedDescription
-            MarkdownLayout.log.info("Rejected Markdown continuation")
+            MarkdownLayout.log.info("Rejected Markdown code block exit")
         }
         return true
     }
