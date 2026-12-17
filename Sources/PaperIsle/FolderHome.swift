@@ -49,6 +49,9 @@ struct FolderProfileSheet: View {
                     }
                 }.pickerStyle(.segmented)
             }
+            if !model.local.placeIcon(in: Scope.folder(library.id, folder.id)).isEmpty {
+                Text(PlaceIconUI.sharedNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Text("目录简介和维护人会随普通选集及整库共享。\(Desktop.enrichedNotice)")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !error.isEmpty { Text(error).foregroundStyle(.red) }
@@ -193,6 +196,16 @@ struct FolderJump: View {
         let rows: [Library.FolderOption]
     }
 
+    private func icon(library: UUID, folder: UUID?) -> some View {
+        let profile = folder.flatMap { model.indexes[library]?.byID[$0]?.profile }
+        let rootSymbol = folder == nil ? model.shelves.first(where: { $0.id == library })?.mode.placeSymbol : nil
+        let display = model.placeIcon(.place(library, folder),
+                                      defaultSymbol: rootSymbol ?? (profile?.icon ?? .folder).rawValue,
+                                      defaultTint: profile?.color.ink ?? Ink.accent)
+        return BrowserPlaceIcon(display: display, fallbackSymbol: FolderIcon.folder.rawValue)
+            .foregroundStyle(Ink.accent)
+    }
+
     var body: some View {
         VStack(spacing: 14) {
             HStack {
@@ -224,7 +237,7 @@ struct FolderJump: View {
                                     dismiss()
                                 } label: {
                                     HStack {
-                                        Image(systemName: "folder").foregroundStyle(Ink.accent)
+                                        icon(library: item.id, folder: row.id)
                                         Text(row.compactPath).truncationMode(.middle).lineLimit(1)
                                         Spacer()
                                         if row.depth > BrowserLayout.previewDepth {

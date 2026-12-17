@@ -11,12 +11,43 @@ enum BrowserLayout {
     static let gap: CGFloat = 10
     static let rowHeight: CGFloat = 56
     static let folderHeight: CGFloat = 38
+    static let directoryIconSize: CGFloat = 17
+    static let directoryIconOpacity = 0.78
+    static let librarySymbol = "books.vertical"
     static let shownAncestors = 2
     static let previewDepth = 4
     static let visibleLevels = 5
     static let indent: CGFloat = 9
     static let homeLinks = 3
     static let emptyTop: CGFloat = 44
+}
+
+extension Workspace {
+    /// Resolve each folder against its own shelf, including inline previews
+    /// and links to a folder outside the current selection.
+    func browserIcon(in shelf: Shelf, folder: LibraryFolder? = nil,
+                     defaultFolder: String = FolderIcon.folder.rawValue,
+                     defaultTint: Color = Ink.accent) -> PlaceIconDisplay {
+        let symbol = folder?.profile?.icon.rawValue ?? (folder == nil ? shelf.mode.placeSymbol : defaultFolder)
+        return placeIcon(.place(shelf.id, folder?.id), defaultSymbol: symbol,
+                         defaultTint: folder?.profile?.color.ink ?? defaultTint)
+    }
+}
+
+/// Plain headers and breadcrumbs previously had no icon. Preserve that
+/// spacing until the user picks a symbol or a color for the location.
+struct BrowserPlaceIcon: View {
+    let display: PlaceIconDisplay
+    var showDefault = false
+    var fallbackSymbol: String?
+
+    var body: some View {
+        if showDefault || display.hasCustomSymbol || display.hasCustomTint {
+            Image(systemName: display.symbol).foregroundStyle(display.tint).accessibilityHidden(true)
+        } else if let fallbackSymbol {
+            Image(systemName: fallbackSymbol).accessibilityHidden(true)
+        }
+    }
 }
 
 /// Keep the home header, directory and recent visits on the same grid.
@@ -61,15 +92,16 @@ struct BrowserPath: View {
     var body: some View {
         if let shelf = model.scopedShelf {
             let path = model.scopedIndex?.path(to: model.currentFolderID) ?? []
+            let libraryIcon = model.browserIcon(in: shelf)
             HStack(spacing: Layout.pathGap) {
                 if !path.isEmpty {
                     IconButton(FolderPageLayout.backIcon, FolderBrowsePolicy.up) { model.openParentFolder() }
                 }
                 Button { model.showHome() } label: {
-                    if paperStyle == .plain {
-                        Text(verbatim: shelf.displayName).lineLimit(1).truncationMode(.middle)
+                    if paperStyle != .plain && !libraryIcon.hasCustomSymbol && !libraryIcon.hasCustomTint {
+                        Label(shelf.displayName, systemImage: BrowserLayout.librarySymbol).lineLimit(FolderPageLayout.single)
                     } else {
-                        Label(shelf.displayName, systemImage: "books.vertical").lineLimit(1)
+                        pathLabel(shelf.displayName, icon: libraryIcon)
                     }
                 }.help(shelf.library.root.path)
                 if model.showingOverview {
@@ -94,17 +126,24 @@ struct BrowserPath: View {
                 }
                 ForEach(path.suffix(BrowserLayout.shownAncestors)) { folder in
                     Image(systemName: "chevron.right").font(.caption2)
-                    Button(folder.name) { model.openFolder(.folder(shelf.id, folder.id)) }
-                        .lineLimit(FolderPageLayout.single).truncationMode(.middle)
-                        .help(FolderBrowsePolicy.browse + FolderBrowsePolicy.separator + folder.name)
+                    Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
+                        pathLabel(folder.name, icon: model.browserIcon(in: shelf, folder: folder))
+                    }.help(FolderBrowsePolicy.browse + FolderBrowsePolicy.separator + folder.name)
                 }
             }.buttonStyle(.plain)
         } else {
             if paperStyle == .plain {
                 Text("知识库").foregroundStyle(Ink.secondary)
             } else {
-                Label("知识库", systemImage: "books.vertical")
+                Label("知识库", systemImage: BrowserLayout.librarySymbol)
             }
+        }
+    }
+
+    private func pathLabel(_ title: String, icon: PlaceIconDisplay) -> some View {
+        HStack(spacing: FolderPageLayout.small) {
+            BrowserPlaceIcon(display: icon)
+            Text(verbatim: title).lineLimit(FolderPageLayout.single).truncationMode(.middle)
         }
     }
 
@@ -263,9 +302,10 @@ struct LibraryBrowser: View {
 
     private var header: some View {
         HStack(spacing: Layout.commandGap) {
-            if let id = model.currentFolderID, let folder = model.scopedIndex?.byID[id] {
-                Image(systemName: folder.profile?.icon.rawValue ?? "folder")
-                    .font(.system(size: Layout.folderIcon)).foregroundStyle(folder.profile?.color.ink ?? Ink.accent)
+            if let shelf = model.scopedShelf {
+                let folder = model.currentFolderID.flatMap { model.scopedIndex?.byID[$0] }
+                BrowserPlaceIcon(display: model.browserIcon(in: shelf, folder: folder), showDefault: folder != nil)
+                    .font(.system(size: Layout.folderIcon))
             }
             VStack(alignment: .leading, spacing: Layout.titleGap) {
                 Text(model.scopeTitle).font(.system(size: plain ? Layout.plainTitleSize : Layout.titleSize, weight: .semibold)).lineLimit(1).help(model.scopeTitle)

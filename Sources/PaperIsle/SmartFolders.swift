@@ -126,7 +126,8 @@ struct SmartFolderSheet: View {
         }.padding(22).frame(width: 456)
             .confirmationDialog("删除智能文件夹？原文档将保留。", isPresented: $removing, titleVisibility: .visible) {
                 Button("删除规则", role: .destructive) {
-                    model.update { $0.rules?.removeAll { $0.id == draft.id } }
+                    model.update { $0.removeSmartRule(draft.id) }
+                    guard !exists else { return }
                     if model.scope == .smart(draft.id) { model.setScope(.all) }
                     dismiss()
                 }

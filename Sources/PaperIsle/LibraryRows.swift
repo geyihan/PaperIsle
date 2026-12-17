@@ -10,13 +10,14 @@ struct DirectoryLine: View {
     private var count: Int { model.indexes[shelf.id]?.counts[folder.id] ?? 0 }
 
     var body: some View {
+        let icon = model.browserIcon(in: shelf, folder: folder, defaultFolder: FolderPageLayout.folderIcon,
+                                     defaultTint: Ink.accent.opacity(BrowserLayout.directoryIconOpacity))
         HStack(spacing: BrowserLayout.gap) {
             Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
                 HStack(spacing: BrowserLayout.gap) {
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Ink.secondary)
                         .frame(width: BrowserLayout.checkWidth)
-                    Image(systemName: folder.profile?.icon.rawValue ?? "folder.fill").font(.system(size: 17))
-                        .foregroundStyle(folder.profile?.color.ink ?? Ink.accent.opacity(0.78))
+                    BrowserPlaceIcon(display: icon, showDefault: true).font(.system(size: BrowserLayout.directoryIconSize))
                         .frame(width: BrowserLayout.iconWidth)
                     Text(folder.name).font(.body.weight(.medium)).lineLimit(1)
                     if let profile = folder.profile, !profile.summary.isEmpty {
@@ -31,7 +32,8 @@ struct DirectoryLine: View {
                 }.contentShape(Rectangle()).frame(height: BrowserLayout.folderHeight)
             }.buttonStyle(.plain)
             .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: folder.id)) {
-                Label(folder.name, systemImage: "folder").padding(8).background(.regularMaterial)
+                Label { Text(verbatim: folder.name) } icon: { BrowserPlaceIcon(display: icon, showDefault: true) }
+                    .padding(FolderPageLayout.inline).background(.regularMaterial)
             }.help("拖到同级行上半部或下半部排序，拖到左栏目录可移动到其中。手动顺序需纸屿 0.5。")
             Menu { FolderActions(model: model, shelf: shelf, folderID: folder.id) } label: {
                 Image(systemName: "ellipsis").frame(width: BrowserLayout.menuWidth)

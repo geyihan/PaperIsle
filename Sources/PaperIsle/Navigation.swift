@@ -31,7 +31,7 @@ enum PlainSidebarLayout {
     static let separator = " · "
 }
 
-private enum SidebarAction {
+enum SidebarAction {
     static let drafts = "草稿箱", draftIcon = "doc.badge.clock"
     static let updates = "订阅更新", updateIcon = "tray"
     static let importTitle = "导入资料", importIcon = "square.and.arrow.down"
@@ -178,21 +178,24 @@ struct Sidebar: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: plain ? PlainSidebarLayout.rowSpacing : SidebarLayout.rowSpacing) {
-                    row(.all, "全部文档", "doc.on.doc")
-                    row(.all, "最近访问", "clock", recent: true)
-                    row(.saved, "我的收藏", "bookmark")
+                    row(.all, icon: .all)
+                    row(.all, icon: .recent)
+                    row(.saved, icon: .saved)
                     if !plain { draftButton }
                     Button { model.showPlans() } label: {
-                        SidebarLabel(title: PlanPolicy.groupLabel, symbol: PlanPolicy.symbol)
+                        navigationLabel(.plans)
                     }.buttonStyle(.plain).disabled(model.inProgress).help(PlanPolicy.help)
+                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.plans)) }
                     if model.omniEnabled {
                         Button { model.showPlans(startToday: true) } label: {
-                            SidebarLabel(title: OmniTodayUI.shortTitle, symbol: OmniTodayUI.icon)
+                            navigationLabel(.today)
                         }.buttonStyle(.plain).disabled(model.inProgress).help(OmniTodayUI.hint)
+                            .contextMenu { PlaceIconButton(model: model, target: .sidebar(.today)) }
                     }
                     Button { model.panel = .checklist(nil) } label: {
-                        SidebarLabel(title: "任务清单", symbol: Workbench.checklistSymbol)
+                        navigationLabel(.checklist)
                     }.buttonStyle(.plain).disabled(model.inProgress).help(Workbench.checklistHelp)
+                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.checklist)) }
                     if plain { moreMenu } else { otherButtons }
                     PinnedFolders(model: model)
                     HeaderLabel(title: "知识库") {
@@ -220,14 +223,13 @@ struct Sidebar: View {
                         IconButton("plus", "新建智能文件夹") { model.panel = .smart(.init()) }
                     }
                     ForEach(model.local.rules ?? []) { rule in
-                        row(.smart(rule.id), rule.name, "line.3.horizontal.decrease.circle")
-                            .contextMenu { Button("编辑规则…") { model.panel = .smart(rule) } }
+                        smartRow(rule)
                     }
                     if (model.local.rules ?? []).isEmpty {
                         Button {
                             model.panel = .smart(.init(name: "最近更新", window: .recent))
                         } label: {
-                            SidebarLabel(title: "按条件收集文档…", symbol: "line.3.horizontal.decrease.circle")
+                            SidebarLabel(title: "按条件收集文档…", symbol: PlaceIconCatalog.smart)
                         }.buttonStyle(.plain).foregroundStyle(Ink.secondary)
                     }
                     TagSidebar(model: model)
@@ -244,8 +246,10 @@ struct Sidebar: View {
         return Menu {
             draftButton
             otherButtons
+            Divider()
+            PlaceIconButton(model: model, target: .sidebar(.more))
         } label: {
-            SidebarLabel(title: PlainSidebarLayout.more, symbol: PlainSidebarLayout.moreSymbol, activity: badges)
+            navigationLabel(.more, activity: badges)
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
         .help(badges.isEmpty ? PlainSidebarLayout.moreHelp : badges.detail)
@@ -253,32 +257,35 @@ struct Sidebar: View {
     }
 
     private var draftButton: some View {
-        shortcut(SidebarAction.drafts, symbol: SidebarAction.draftIcon, panel: .drafts(nil),
+        shortcut(.drafts, panel: .drafts(nil),
                  count: model.drafts?.items.count)
             .disabled(model.inProgress).help("继续未保存的编辑 ⇧⌘D")
     }
 
     @ViewBuilder private var otherButtons: some View {
-        shortcut("我的摘录", symbol: "highlighter", panel: .clippings(nil)).help("查看、检索和导出本机摘录 ⇧⌘L")
-        shortcut("模板中心", symbol: "doc.on.clipboard", panel: .templates(nil)).help("浏览模板或从模板新建文档 ⌥⌘N")
-        shortcut(SidebarAction.updates, symbol: SidebarAction.updateIcon, panel: .subscriptions,
+        shortcut(.clippings, panel: .clippings(nil)).help("查看、检索和导出本机摘录 ⇧⌘L")
+        shortcut(.templates, panel: .templates(nil)).help("浏览模板或从模板新建文档 ⌥⌘N")
+        shortcut(.updates, panel: .subscriptions,
                  count: activity.updates, emphasized: true)
             .disabled(model.inProgress).help("查看只读知识库的更新")
         if model.publications?.items.isEmpty == false {
-            shortcut("我的发布", symbol: "folder.badge.person.crop", panel: .publications)
+            shortcut(.publications, panel: .publications)
                 .disabled(model.inProgress).help("查看和更新已发布的共享目录")
         }
     }
 
-    @ViewBuilder private func shortcut(_ title: String, symbol: String, panel: Panel,
+    @ViewBuilder private func shortcut(_ icon: SidebarIcon, panel: Panel,
                                        count: Int? = nil, emphasized: Bool = false) -> some View {
         if plain {
+            let title = icon.item.title
             let name = count.flatMap { $0 > .zero ? title + PlainSidebarLayout.separator + String($0) : nil } ?? title
-            Button { model.panel = panel } label: { Label(name, systemImage: symbol) }
+            let appearance = model.navigationIcon(icon)
+            Button { model.panel = panel } label: { Label(name, systemImage: appearance.symbol) }
         } else {
             Button { model.panel = panel } label: {
-                SidebarLabel(title: title, symbol: symbol, count: count, emphasizedCount: emphasized)
+                navigationLabel(icon, count: count, emphasized: emphasized)
             }.buttonStyle(.plain)
+                .contextMenu { PlaceIconButton(model: model, target: .sidebar(icon)) }
         }
     }
 
@@ -306,11 +313,33 @@ struct Sidebar: View {
         }.padding(.top, plain ? .zero : SidebarAction.footerInset)
     }
 
-    private func row(_ value: Scope, _ title: String, _ image: String, recent: Bool = false) -> some View {
+    private func navigationLabel(_ icon: SidebarIcon, active: Bool = false, count: Int? = nil,
+                                 emphasized: Bool = false, activity: SidebarActivity? = nil) -> some View {
+        let appearance = model.navigationIcon(icon, active: active)
+        return SidebarLabel(title: icon.item.title, symbol: appearance.symbol, active: active,
+                            count: count, emphasizedCount: emphasized, iconTint: appearance.tint, activity: activity)
+    }
+
+    private func row(_ value: Scope, icon: SidebarIcon) -> some View {
+        let recent = icon == .recent
         let active = model.scope == value && model.showingRecent == recent
         return Button { if recent { model.showRecent() } else { model.setScope(value) } } label: {
-            SidebarLabel(title: title, symbol: image, active: active)
+            navigationLabel(icon, active: active)
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+            .contextMenu { PlaceIconButton(model: model, target: .sidebar(icon)) }
+    }
+
+    private func smartRow(_ rule: SmartRule) -> some View {
+        let key = Scope.smart(rule.id)
+        let active = model.scope == key && !model.showingRecent
+        let appearance = model.placeIcon(key, defaultSymbol: PlaceIconCatalog.smart, defaultTint: active ? Ink.accent : Ink.secondary)
+        return Button { model.setScope(key) } label: {
+            SidebarLabel(title: rule.name, symbol: appearance.symbol, active: active, iconTint: appearance.tint)
+        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+            .contextMenu {
+                PlaceIconButton(model: model, target: .place(key))
+                Button("编辑规则…") { model.panel = .smart(rule) }
+            }
     }
 }
 
@@ -326,12 +355,16 @@ private struct PinnedFolders: View {
             ForEach(visible, id: \.self) { key in
                 if let lib = key.libraryID, let id = key.folderID, let folder = model.indexes[lib]?.byID[id] {
                     let active = model.scope == key
+                    let icon = model.placeIcon(key, defaultSymbol: FolderPageLayout.pin,
+                                               defaultTint: folder.profile?.color.ink ?? (active ? Ink.accent : Ink.secondary))
                     Button { model.openFolder(key) } label: {
-                        SidebarLabel(title: folder.name, symbol: "pin.fill", active: active,
-                                     iconTint: folder.profile?.color.ink)
+                        SidebarLabel(title: folder.name, symbol: icon.symbol, active: active, iconTint: icon.tint)
                     }.buttonStyle(.plain).help(model.indexes[lib]?.compactPath(to: id) ?? folder.name)
                     .accessibilityAddTraits(active ? .isSelected : [])
-                    .contextMenu { Button("取消置顶") { model.togglePin(key) } }
+                    .contextMenu {
+                        PlaceIconButton(model: model, target: .place(key))
+                        Button("取消置顶") { model.togglePin(key) }
+                    }
                 }
             }
         }

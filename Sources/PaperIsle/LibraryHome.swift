@@ -105,20 +105,19 @@ struct LibraryHome: View {
             LazyVStack(alignment: .leading, spacing: HomeLayout.sectionGap) {
                 ForEach(chapters) { chapter in
                     let folder = chapter.folder
-                    let profile = folder.profile ?? FolderProfile()
+                    let icon = model.browserIcon(in: shelf, folder: folder)
                     if chapter.id != chapters.first?.id { Divider() }
                     VStack(alignment: .leading, spacing: HomeLayout.rowGap) {
                         Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
                             HStack(spacing: BrowserLayout.gap) {
-                                Image(systemName: profile.icon.rawValue)
+                                BrowserPlaceIcon(display: icon, showDefault: true)
                                     .frame(width: HomeLayout.lessonNumberWidth)
-                                    .foregroundStyle(profile.color.ink)
                                 Text(verbatim: folder.name)
                                     .font(plain ? .system(size: HomeLayout.plainHeading, weight: .semibold) : .headline)
                                 Image(systemName: HomeLayout.chapterChevron)
                                     .font(.caption).foregroundStyle(Ink.secondary)
                             }.contentShape(Rectangle())
-                        }.help(profile.summary)
+                        }.help(folder.profile?.summary ?? "")
                         ForEach(chapter.lessons) { lesson in
                             HomeDocumentRow(model: model, entry: lesson.entry, lesson: lesson)
                         }
@@ -301,12 +300,12 @@ struct LibraryHome: View {
                       spacing: BrowserLayout.gap) {
                 ForEach(shortcuts.prefix(allFolders ? shortcuts.count : HomeLayout.folderLimit)) { item in
                     let folder = item.folder
-                    let profile = folder.profile ?? FolderProfile()
+                    let icon = model.browserIcon(in: shelf, folder: folder)
                     let index = model.indexes[shelf.id]
                     let parent = index?.compactPath(to: folder.parentID) ?? ""
                     Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: BrowserLayout.gap) {
-                            Image(systemName: profile.icon.rawValue).foregroundStyle(profile.color.ink)
+                            BrowserPlaceIcon(display: icon, showDefault: true)
                             VStack(alignment: .leading, spacing: HomeLayout.rowGap) {
                                 Text(folder.name).fixedSize(horizontal: false, vertical: true)
                                 HStack(spacing: HomeLayout.rowGap) {

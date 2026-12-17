@@ -408,6 +408,7 @@ struct RootView: View {
         case .recovery: RecoverySheet()
         case .backup(let shelf): BackupSheet(model: model, shelf: shelf)
         case .recognition(let scope): OCRSheet(model: model, scope: scope)
+        case .placeIcon(let target): PlaceIconSheet(model: model, target: target)
         case let .folderInfo(library, folder): FolderProfileSheet(library: library, folder: folder)
         case let .trashFolder(library, folder): TrashFolderSheet(library: library, folder: folder)
         case .jump: FolderJump()
@@ -484,11 +485,7 @@ private struct TopBar: View {
                     BrowserPath(model: model)
                 } else if let entry = model.selected {
                     IconButton("chevron.left", MistLayout.back) { model.showDirectory() }
-                    Image(systemName: "books.vertical")
-                    Text(model.active?.displayName ?? entry.library.name).lineLimit(1)
-                    Image(systemName: "chevron.right").font(.caption2)
-                    Text(entry.doc.folderID.map { model.indexes[entry.library.id]?.byID[$0]?.name ?? "文件夹" }
-                         ?? (entry.doc.sources.isEmpty ? "笔记" : "专题")).lineLimit(1)
+                    readerPath(entry)
                 } else { Text(model.scopeTitle).lineLimit(1) }
             }
             Spacer(minLength: MistLayout.gap)
@@ -525,6 +522,25 @@ private struct TopBar: View {
                     }
                 }
             } else { Ink.chrome }
+        }
+    }
+
+    @ViewBuilder private func readerPath(_ entry: Entry) -> some View {
+        let library = entry.library.id
+        let shelf = model.shelves.first { $0.id == library }
+        let display = model.placeIcon(.library(library), defaultSymbol: shelf?.mode.placeSymbol ?? BrowserLayout.librarySymbol,
+                                      defaultTint: Ink.primary)
+        BrowserPlaceIcon(display: display, fallbackSymbol: BrowserLayout.librarySymbol)
+        Text(shelf?.displayName ?? entry.library.name).lineLimit(FolderPageLayout.single)
+        Image(systemName: FolderPageLayout.nextIcon).font(.caption2)
+        if let id = entry.doc.folderID {
+            let folder = model.indexes[library]?.byID[id]
+            if let shelf, let folder {
+                BrowserPlaceIcon(display: model.browserIcon(in: shelf, folder: folder))
+            }
+            Text(folder?.name ?? "文件夹").lineLimit(FolderPageLayout.single)
+        } else {
+            Text(entry.doc.sources.isEmpty ? "笔记" : "专题").lineLimit(FolderPageLayout.single)
         }
     }
 

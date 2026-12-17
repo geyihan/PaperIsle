@@ -8,6 +8,8 @@ struct FolderActions: View {
 
     var body: some View {
         let library = shelf.library
+        PlaceIconButton(model: model, target: .place(.place(shelf.id, folderID)))
+        Divider()
         Button(OCRLayout.menu) { model.panel = .recognition(.place(shelf.id, folderID)) }
             .disabled(model.inProgress)
         Button("文档看板…") { model.panel = .board(shelf, folderID) }
@@ -80,7 +82,10 @@ struct LibraryBranch: View {
                     ForEach(rows) { row in
                         BranchRow(model: model, shelf: shelf, line: row, canExpand: row.hasChildren)
                             .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: row.id)) {
-                                Label(row.folder.name, systemImage: "folder").padding(8).background(.regularMaterial)
+                                let icon = model.browserIcon(in: shelf, folder: row.folder, defaultTint: .primary)
+                                Label { Text(verbatim: row.folder.name) } icon: {
+                                    BrowserPlaceIcon(display: icon, fallbackSymbol: FolderIcon.folder.rawValue)
+                                }.padding(FolderPageLayout.inline).background(.regularMaterial)
                             }
                     }
                 }
@@ -100,15 +105,6 @@ private struct BranchRow: View {
 
     private var key: Scope { .place(shelf.id, line?.id) }
     private var title: String { line?.folder.name ?? shelf.displayName }
-    private var icon: String {
-        if let line { return line.folder.profile?.icon.rawValue ?? "folder" }
-        switch shelf.mode {
-        case .local: return "book.closed"
-        case .editor: return "books.vertical"
-        case .readOnly: return "lock"
-        case .example: return "book"
-        }
-    }
     private var details: String {
         if let line {
             let path = model.indexes[shelf.id]?.compactPath(to: line.id) ?? line.folder.name
@@ -119,6 +115,9 @@ private struct BranchRow: View {
 
     var body: some View {
         let selected = key == model.scope
+        let profile = line?.folder.profile
+        let baseSymbol = line == nil ? shelf.mode.placeSymbol : (profile?.icon ?? .folder).rawValue
+        let icon = model.placeIcon(key, defaultSymbol: baseSymbol, defaultTint: profile?.color.ink ?? (selected ? Ink.accent : Ink.secondary))
         let emphasized = selected && paperStyle == .plain
         let detailInk = emphasized ? Ink.accent : Ink.secondary
         let expanded = model.expanded.contains(key)
@@ -133,8 +132,8 @@ private struct BranchRow: View {
             } else { Color.clear.frame(width: SidebarLayout.disclosureWidth) }
             Button { model.openFolder(key) } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: icon).frame(width: 15).font(.system(size: 13))
-                        .foregroundStyle(line?.folder.profile?.color.ink ?? (selected ? Ink.accent : Ink.secondary))
+                    Image(systemName: icon.symbol).frame(width: 15).font(.system(size: 13))
+                        .foregroundStyle(icon.tint)
                     Text(title).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(emphasized ? Ink.accent : Ink.primary)
                         .fontWeight(emphasized ? .semibold : .regular)

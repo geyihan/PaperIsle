@@ -41,35 +41,41 @@ private enum FolderGlyphLayout {
     static let frontHeight: CGFloat = 28
     static let radius: CGFloat = 5
     static let markSize: CGFloat = 14
+    static let outlineOpacity = 0.18
     static let highlight = 0.28
     static let compact: CGFloat = 22
 }
 
 private struct FolderGlyph: View {
     private typealias Size = FolderGlyphLayout
-    let profile: FolderProfile?
+    let display: PlaceIconDisplay
     let mode: FolderViewMode
 
     var body: some View {
-        let tint = (profile?.color ?? .standard).ink
+        let marked = display.hasCustomSymbol || display.symbol != FolderIcon.folder.rawValue
         if mode == .list {
-            Image(systemName: Style.folderIcon).font(.title2).foregroundStyle(tint).frame(width: Size.compact)
+            Image(systemName: marked ? display.symbol : Style.folderIcon)
+                .font(.title2).foregroundStyle(display.tint).frame(width: Size.compact)
         } else {
             ZStack(alignment: .bottom) {
-                Image(systemName: Style.folderIcon).resizable().foregroundStyle(tint)
+                Image(systemName: Style.folderIcon).resizable().foregroundStyle(display.tint)
                     .frame(width: Size.width, height: Size.height)
                 RoundedRectangle(cornerRadius: Size.radius).fill(.white)
                     .frame(width: Size.paperWidth, height: Size.paperHeight)
                 RoundedRectangle(cornerRadius: Size.radius)
-                    .fill(tint)
+                    .fill(display.fill)
                     .overlay {
                         RoundedRectangle(cornerRadius: Size.radius)
                             .fill(LinearGradient(colors: [.white.opacity(Size.highlight), .clear],
                                                  startPoint: .top, endPoint: .bottom))
                     }
                     .overlay {
-                        if let symbol = profile?.icon, symbol != .folder {
-                            Image(systemName: symbol.rawValue).foregroundStyle(.white)
+                        if display.hasCustomTint {
+                            RoundedRectangle(cornerRadius: Size.radius)
+                                .strokeBorder(display.mark.opacity(Size.outlineOpacity), lineWidth: Style.rule)
+                        }
+                        if marked {
+                            Image(systemName: display.symbol).foregroundStyle(display.mark)
                                 .font(.system(size: Size.markSize, weight: .medium))
                         }
                     }
@@ -93,9 +99,10 @@ struct FolderTile: View {
     var body: some View {
         let height = mode == .cards ? Style.tileHeight : Style.listHeight
         let detail = Labels.folderDetail(children: children, direct: count)
+        let icon = model.browserIcon(in: shelf, folder: folder)
         Button { model.openFolder(.folder(shelf.id, folder.id)) } label: {
             HStack(spacing: Style.gap) {
-                FolderGlyph(profile: folder.profile, mode: mode).accessibilityHidden(true)
+                FolderGlyph(display: icon, mode: mode).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Style.small) {
                     Text(verbatim: folder.name).font(.system(size: Style.name, weight: .semibold))
                         .lineLimit(Style.single).truncationMode(.middle).foregroundStyle(Ink.primary)
@@ -132,7 +139,7 @@ struct FolderTile: View {
         }
         .contextMenu { FolderActions(model: model, shelf: shelf, folderID: folder.id) }
         .draggable(DocumentTransfer(libraryID: shelf.id, revision: shelf.library.revision, ids: [], folderID: folder.id)) {
-            Label(folder.name, systemImage: Style.folderIcon)
+            Label { Text(verbatim: folder.name) } icon: { BrowserPlaceIcon(display: icon, showDefault: true) }
         }
         .dropDestination(for: DocumentTransfer.self) { items, point in
             model.folderDrop(items, on: shelf, target: folder, y: point.y, height: height)

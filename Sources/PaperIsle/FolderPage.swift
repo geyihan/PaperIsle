@@ -226,10 +226,10 @@ struct FolderPage: View {
         let shortcuts = model.local.shortcutEntries(in: shelf, folderID: folder.id)
         let inner = width - Layout.gap - Layout.gap
         let shape = RoundedRectangle(cornerRadius: Layout.corner, style: .continuous)
+        let icon = model.browserIcon(in: shelf, folder: folder, defaultFolder: Layout.folderIcon)
         return VStack(alignment: .leading, spacing: Layout.gap) {
             HStack(spacing: Layout.inline) {
-                Image(systemName: folder.profile?.icon.rawValue ?? Layout.folderIcon)
-                    .foregroundStyle((folder.profile?.color ?? .standard).ink)
+                BrowserPlaceIcon(display: icon, showDefault: true)
                 Text(verbatim: folder.name).font(.headline).lineLimit(Layout.single).truncationMode(.middle)
                 Spacer(minLength: .zero)
                 if shelf.mode.writable {
@@ -296,6 +296,9 @@ struct FolderPage: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: Layout.inline) {
             HStack(spacing: Layout.inline) {
+                let folder = scope.folderID.flatMap { index.byID[$0] }
+                BrowserPlaceIcon(display: model.browserIcon(in: shelf, folder: folder))
+                    .font(.system(size: Layout.title))
                 Text(verbatim: model.scopeTitle).font(.system(size: Layout.title, weight: .semibold))
                     .lineLimit(1).truncationMode(.middle).help(model.scopeTitle)
                 Text(shelf.mode.label).font(.callout).foregroundStyle(Ink.secondary).fixedSize()

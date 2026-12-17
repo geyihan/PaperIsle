@@ -102,13 +102,14 @@ struct LibraryHomeShortcuts: View {
                     if section == .folders {
                         ForEach(links.folders) { folder in
                             let path = index.compactPath(to: folder.id)
+                            let icon = model.browserIcon(in: shelf, folder: folder, defaultFolder: UI.foldersIcon)
                             Button {
                                 shown = nil
                                 let target = Scope.folder(shelf.id, folder.id)
                                 guard model.homeSource(shelf) != nil, model.local.pinned?.contains(target) == true else { return }
                                 model.openFolder(target)
                             } label: {
-                                Label(path, systemImage: folder.profile?.icon.rawValue ?? UI.foldersIcon)
+                                Label { Text(verbatim: path) } icon: { BrowserPlaceIcon(display: icon, showDefault: true) }
                                     .lineLimit(Layout.single).truncationMode(.middle).help(path)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Layout.small)
                                     .contentShape(Rectangle())

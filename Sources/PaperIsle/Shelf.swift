@@ -110,6 +110,7 @@ struct LocalState: Codable {
     var lastSurface: BrowserSurface?
     @FolderHomeFlag var lastFolderHome: Bool? = nil
     var folderViews: FolderViewPreferences?
+    var placeIcons: PlaceIconPreferences?
     var homeSections: LibraryHomePreferences?
     var visits: [RecentVisit]?
     var pinnedDocuments: [EntryKey]?
@@ -129,6 +130,9 @@ struct LocalState: Codable {
         let remaining = mounts.filter { $0.id != shelf.id && $0.path != shelf.library.root.path }
         guard remaining.count < Desktop.maxMounts else { throw Problem("挂载数量已达上限。") }
         let retained = Set(remaining.map(\.id))
+        for previous in mounts where previous.id != shelf.id && !retained.contains(previous.id) {
+            forgetPlaceIcons(library: previous.id)
+        }
         mounts = remaining + [shelf.mount]
         baselines?.removeAll { !retained.contains($0.libraryID) }
         if shelf.mode == .readOnly {

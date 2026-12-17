@@ -108,6 +108,7 @@ extension LocalState {
     mutating func forgetFolderViews(library: UUID) {
         folderViews?.remove(library: library)
         if folderViews?.isEmpty == true { folderViews = nil }
+        forgetPlaceIcons(library: library)
     }
 }
 

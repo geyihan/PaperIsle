@@ -30,6 +30,7 @@ enum Panel: Identifiable {
     case topic(TopicSelection)
     case create
     case folderInfo(Library, LibraryFolder)
+    case placeIcon(PlaceIconTarget)
     case trashFolder(Library, LibraryFolder)
     case jump
     case smart(SmartRule)
@@ -75,6 +76,7 @@ enum Panel: Identifiable {
         case .topic: return TopicUI.panelID
         case .create: return "create"
         case .folderInfo: return "folderInfo"
+        case .placeIcon: return PlaceIconUI.panelID
         case .trashFolder: return "trashFolder"
         case .jump: return "jump"
         case .smart: return "smart"
