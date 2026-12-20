@@ -14,6 +14,7 @@ struct MCPRangeDraft {
     let index: LibraryIndex
     let invalid: Bool
     var mode: Mode
+    var imagePreviews: Bool
     private(set) var roots = Set<UUID>()
     private(set) var included = Set<UUID>()
     private(set) var expanded: Set<Scope>
@@ -23,6 +24,7 @@ struct MCPRangeDraft {
         self.shelf = shelf
         self.previous = previous
         self.index = index ?? LibraryIndex(shelf.library)
+        imagePreviews = previous?.imagePreviews ?? MCPAccess.defaultImagePreviews
         expanded = [.library(shelf.id)]
         guard let selected = previous?.folderIDs else {
             mode = previous == nil ? .off : .all
@@ -84,16 +86,18 @@ struct MCPRangeDraft {
     }
 
     var request: MCPPermission? {
+        let selection: Set<UUID>?
         switch mode {
         case .off:
             return previous == nil ? nil : .revoke(shelf.id)
         case .all:
-            guard previous == nil || previous?.folderIDs != nil else { return nil }
-            return .allow(shelf, replacing: previous)
+            selection = nil
         case .folders:
-            guard !roots.isEmpty, roots != previous?.folderIDs else { return nil }
-            return .allow(shelf, folderIDs: roots, replacing: previous)
+            guard !roots.isEmpty else { return nil }
+            selection = roots
         }
+        if let previous, previous.folderIDs == selection, previous.imagePreviews == imagePreviews { return nil }
+        return .allow(shelf, folderIDs: selection, imagePreviews: imagePreviews, replacing: previous)
     }
 }
 
@@ -105,6 +109,8 @@ struct MCPRangeEditor: View {
         static let off = "关闭后，客户端不能再通过 MCP 读取这个知识库。已接收的内容无法收回。"
         static let all = "允许读取根目录和所有文件夹，包含今后新建、移入的文档。"
         static let folders = "包含子目录和今后新建、移入的文档。根目录中的文档不开放。"
+        static let previews = "允许读取图片预览"
+        static let previewNote = "所有已连接的客户端都可查看授权范围内的配图和图片附件预览，并可能将其发送给模型。关闭并保存后，后续请求只能读取文字。"
         static let limit = "最多选择 \(MCPAccess.maxFolderRoots) 个文件夹，篇数包含子目录。"
         static let missing = "原授权中的文件夹已失效，全库暂停读取。请重新选择范围或撤回授权。"
         static let empty = "还没有可选择的文件夹。"
@@ -153,6 +159,15 @@ struct MCPRangeEditor: View {
                     } else {
                         Text(Layout.limit).font(.callout).foregroundStyle(.secondary)
                     }
+                }
+            }
+            if draft.mode != .off {
+                VStack(alignment: .leading, spacing: Layout.small) {
+                    Toggle(Layout.previews, isOn: $draft.imagePreviews)
+                        .toggleStyle(.checkbox)
+                        .accessibilityHint(Layout.previewNote)
+                    Text(Layout.previewNote).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Divider()

@@ -9,8 +9,9 @@ enum MCPDestination: Equatable, Sendable {
         case movingFolder(UUID)
     }
 
-    case checking, unavailable, notGranted, readable, partialFolder
-    case partialImport(readable: Int, selected: Int)
+    case checking, unavailable, notGranted
+    case readable(imagePreviews: Bool), partialFolder(imagePreviews: Bool)
+    case partialImport(readable: Int, selected: Int, imagePreviews: Bool)
 
     static func preview(in library: Library, folderID: UUID?, placement: Placement = .document,
                         grants: () throws -> [MCPAccess.Grant] = MCPAccess.grants) -> Self {
@@ -19,18 +20,20 @@ enum MCPDestination: Equatable, Sendable {
             _ = try MCPAccess.direct(library.root)
             if let folderID, !library.folders.contains(where: { $0.id == folderID }) { return .unavailable }
             guard let grant = try grants().first(where: { $0.matches(library) }) else { return .notGranted }
+            let full = Self.readable(imagePreviews: grant.imagePreviews)
             switch placement {
             case .document:
-                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: library.folders) else { return .readable }
-                return folderID.map(readable.contains) == true ? .readable : .notGranted
+                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: library.folders) else { return full }
+                return folderID.map(readable.contains) == true ? full : .notGranted
             case .imports(let paths):
                 guard !paths.isEmpty else { return .unavailable }
                 // Existing folders can be reused several levels below the chosen parent.
                 let plan = try Organization.importDestinations(paths, below: folderID, in: library.folders)
-                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: plan.folders) else { return .readable }
+                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: plan.folders) else { return full }
                 let count = plan.targets.compactMap { $0 }.filter(readable.contains).count
-                if count == plan.targets.count { return .readable }
-                return count == 0 ? .notGranted : .partialImport(readable: count, selected: plan.targets.count)
+                if count == plan.targets.count { return full }
+                return count == 0 ? .notGranted : .partialImport(readable: count, selected: plan.targets.count,
+                                                               imagePreviews: grant.imagePreviews)
             case .movingFolder(let id):
                 // An explicit grant follows its folder UUID even when moved outside its old parent.
                 var projected = library.folders
@@ -38,9 +41,9 @@ enum MCPDestination: Equatable, Sendable {
                 guard let index = projected.firstIndex(where: { $0.id == id }),
                       folderID.map(subtree.contains) != true else { return .unavailable }
                 projected[index].parentID = folderID
-                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: projected) else { return .readable }
-                if readable.contains(id) { return .readable }
-                return subtree.isDisjoint(with: readable) ? .notGranted : .partialFolder
+                guard let readable = try MCPAccess.visibleFolders(grant.folderIDs, in: projected) else { return full }
+                if readable.contains(id) { return full }
+                return subtree.isDisjoint(with: readable) ? .notGranted : .partialFolder(imagePreviews: grant.imagePreviews)
             }
         } catch {
             return .unavailable
@@ -52,9 +55,11 @@ enum MCPDestination: Equatable, Sendable {
         case .checking: return "检查 MCP…"
         case .unavailable: return "MCP 无法确认"
         case .notGranted: return "MCP 未授权"
-        case .readable: return "MCP 可读取"
-        case .partialFolder: return "MCP 可读取部分子目录"
-        case .partialImport(let readable, let selected): return "MCP 可读 · \(readable) / \(selected) 份"
+        case .readable(let previews): return previews ? "MCP 可读图文" : "MCP 可读文字"
+        case .partialFolder(let previews): return previews ? "MCP 部分子目录可读图文" : "MCP 部分子目录可读文字"
+        case .partialImport(let readable, let selected, let previews):
+            let visibility = previews ? "MCP 可读图文" : "MCP 可读文字"
+            return "\(visibility) · \(readable) / \(selected) 份"
         }
     }
 
@@ -63,10 +68,17 @@ enum MCPDestination: Equatable, Sendable {
         case .checking: return "正在核对本机 MCP 授权。"
         case .unavailable: return "暂时无法核实目标位置的 MCP 授权。可在「MCP 访问」中检查。"
         case .notGranted: return "按当前授权，MCP 客户端不能读取写入此位置的文档。"
-        case .readable: return "按当前授权，MCP 客户端可读取写入此位置的正文、标签、属性、附件名和可提取的原文。"
-        case .partialFolder: return "部分子目录单独授权，移动后这些目录及其下级仍允许 MCP 读取。"
-        case .partialImport: return "按所选资料的实际目标位置统计，包含保留的子目录。重复内容仍会跳过。"
+        case .readable(let previews):
+            return "MCP 客户端可读取写入此位置的正文、标签、属性、附件名和可提取的原文。" + Self.previewHelp(previews)
+        case .partialFolder(let previews):
+            return "部分子目录单独授权，移动后这些目录及其下级仍允许 MCP 读取。" + Self.previewHelp(previews)
+        case .partialImport(_, _, let previews):
+            return "按所选资料的实际目标位置统计，包含保留的子目录。重复内容仍会跳过。" + Self.previewHelp(previews)
         }
+    }
+
+    private static func previewHelp(_ enabled: Bool) -> String {
+        enabled ? "客户端也可读取授权范围内的图片预览，并可能将其发送给模型。" : "图片预览未授权。"
     }
 
     var symbol: String {
@@ -94,6 +106,7 @@ struct MCPDestinationNotice: View {
         let folder: UUID?
         let placement: MCPDestination.Placement
         let active: Bool
+        let permissionChange: UUID?
     }
 
     let library: Library
@@ -102,16 +115,21 @@ struct MCPDestinationNotice: View {
     var dropTarget = false
     @Environment(\.scenePhase) private var phase
     @UIState private var response: (request: Request, status: MCPDestination)?
+    @UIState private var permissionChange: UUID?
 
     var body: some View {
         let request = Request(library: library.id, root: library.root, revision: library.revision,
-                              folder: folderID, placement: placement, active: phase == .active)
+                              folder: folderID, placement: placement, active: phase == .active,
+                              permissionChange: permissionChange)
         let status = response.flatMap { $0.request == request ? $0.status : nil } ?? .checking
-        let hint = dropTarget ? Hover.detail : status.help
+        let hint = dropTarget ? Hover.detail + status.help : status.help
         Label((dropTarget ? Hover.prefix : "") + status.title, systemImage: status.symbol)
             .font(.caption).fixedSize()
             .foregroundStyle(status == .notGranted || status == .checking ? Ink.secondary : Ink.accent)
             .help(hint).accessibilityHint(hint)
+            .onReceive(NotificationCenter.default.publisher(for: MCPPermission.didChange)) { _ in
+                permissionChange = UUID()
+            }
             .task(id: request) {
                 let job = Task.detached(priority: .userInitiated) { [library, folderID, placement] in
                     MCPDestination.preview(in: library, folderID: folderID, placement: placement)

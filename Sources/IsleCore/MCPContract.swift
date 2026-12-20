@@ -2,7 +2,7 @@
 /// This version describes the tool contract, independently of the macOS bundle.
 package enum MCPContract {
     package static let name = "paperisle-mcp"
-    package static let version = "1.0.0"
+    package static let version = "1.1.0"
     package static let rpc = "2.0"
     package static let modern = "2026-07-28"
     package static let preferredLegacy = "2025-11-25"
@@ -13,6 +13,6 @@ package enum MCPContract {
     package static let catalogTTLMilliseconds = 0
     package static let catalogScope = "private"
     package static let tools: Set<String> = [
-        "list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source"
+        "list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source", "get_image"
     ]
 }

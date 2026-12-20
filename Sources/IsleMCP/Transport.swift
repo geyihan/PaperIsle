@@ -85,7 +85,7 @@ final class Output {
         lock.withLock {
             do {
                 var bytes = try JSONSerialization.data(withJSONObject: response, options: .withoutEscapingSlashes)
-                if bytes.count > ProtocolConfig.maxOutputBytes {
+                if bytes.count > ToolPayload.outputLimit(for: response) {
                     let fallback = RPCError.internalError.response(id: response["id"] ?? NSNull())
                     bytes = try JSONSerialization.data(withJSONObject: fallback)
                 }

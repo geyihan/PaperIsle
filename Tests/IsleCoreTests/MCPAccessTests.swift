@@ -89,6 +89,40 @@ struct MCPAccessTests {
         }
     }
 
+    @Test("图片预览默认关闭，开关改变独立生效，旧授权不能覆盖新选择")
+    func imagePreviews() throws {
+        try isolated { store, root, file in
+            let folder = LibraryFolder(name: "手册")
+            let original = try LibraryStore.create(at: root, name: Fixture.name)
+            let book = try LibraryStore.organize(.create(folder), in: original)
+            let selections: [Set<UUID>?] = [nil, [folder.id]]
+            for roots in selections {
+                try store.allow(book, folderIDs: roots)
+                let text = try #require(try store.grants().first)
+                #expect(!text.imagePreviews)
+                #expect(throws: Problem.self) { try store.allow(book, folderIDs: roots, imagePreviews: true) }
+                try store.allow(book, folderIDs: roots, imagePreviews: true, replacing: text)
+                let images = try #require(try Registry(home: store.home).grants().first)
+                #expect(images.imagePreviews)
+                #expect(images.folderIDs == roots)
+                #expect(images != text)
+                try images.verifyRevision(book.revision)
+                #expect(throws: Problem.self) { try images.verifyRevision(original.revision) }
+                #expect(throws: Problem.self) { try store.allow(book, folderIDs: roots, replacing: text) }
+                #expect(try store.grants() == [images])
+                try store.allow(book, folderIDs: roots, imagePreviews: false, replacing: images)
+                #expect(try store.grants() == [text])
+                let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+                let records = try #require(saved as? [[String: Any]])
+                #expect(records.first?["imagePreviews"] == nil)
+                #expect(throws: Problem.self) {
+                    try store.allow(book, folderIDs: roots, imagePreviews: true, replacing: images)
+                }
+                try store.revoke(id: book.id)
+            }
+        }
+    }
+
     @Test("旧授权原子收窄、改选、恢复整库，过期确认不能扩大权限或恢复已撤回的库")
     func replaceRange() throws {
         try isolated { store, root, file in
@@ -257,6 +291,10 @@ struct MCPAccessTests {
             let base: [String: Any] = ["id": library.id.uuidString, "path": root.path]
             var cases = invalid.map { base.merging(["folderIDs": $0]) { _, next in next } }
             cases.append(base.merging(["folders": [id]]) { _, next in next })
+            let invalidImageFlags: [Any] = [NSNull(), 0, 1, "true", "false", [], ["enabled": true]]
+            for flag in invalidImageFlags {
+                cases.append(base.merging(["imagePreviews": flag]) { _, next in next })
+            }
             for entry in cases {
                 try JSONSerialization.data(withJSONObject: [entry]).write(to: file)
                 try FileManager.default.setAttributes([.posixPermissions: Fixture.permissions], ofItemAtPath: file.path)

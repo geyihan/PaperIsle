@@ -7,6 +7,7 @@ import IsleCore
 struct ToolTests {
     private struct Grant: ToolGrant {
         let id: UUID
+        let imagePreviews = false
         let book: Library?
         private let currentRevision: UUID?
         init(_ book: Library?, id: UUID? = nil, currentRevision: UUID? = nil) {
@@ -18,6 +19,10 @@ struct ToolTests {
         func load() throws -> Library {
             guard let book else { throw Problem("离线库路径不应出现在回执中") }
             return book
+        }
+        func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage? {
+            Issue.record("未授权图片时不应尝试打开原件")
+            throw ToolFailure.unavailable
         }
         func verifyRevision(_ revision: UUID) throws {
             guard currentRevision == revision else { throw Problem("目录已变动，不能发送原结果") }
@@ -52,7 +57,8 @@ struct ToolTests {
 
     @Test("公开工具与参数边界一致，均为只读")
     func declarations() throws {
-        let expected: Set = ["list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source"]
+        let expected: Set = ["list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source", "get_image"]
+        #expect(MCPContract.tools == expected)
         #expect(Set(LibraryTool.allCases.map(\.rawValue)) == expected)
         for tool in LibraryTool.allCases {
             let data = tool.definition
@@ -87,7 +93,12 @@ struct ToolTests {
             (.topic, ["library_id": id, "topic_id": id, "length": 0]),
             (.topic, ["library_id": id, "topic_id": id, "length": ToolLimits.maxLength + 1]),
             (.source, ["library_id": id, "topic_id": id, "source_id": id, "segment": 0]),
-            (.source, ["library_id": id, "topic_id": id, "source_id": id, "segment": Policy.maxSegments + 1])
+            (.source, ["library_id": id, "topic_id": id, "source_id": id, "segment": Policy.maxSegments + 1]),
+            (.image, ["library_id": id, "topic_id": id]),
+            (.image, ["library_id": id, "topic_id": id, "source_id": ""]),
+            (.image, ["library_id": id, "topic_id": id, "source_id": id, "segment": 1]),
+            (.image, ["library_id": id, "topic_id": id, "source_id": id, "path": "outside.png"]),
+            (.image, ["library_id": id, "topic_id": id, "source_id": id, "revision": NSNull()])
         ]
         var reads = 0
         for (tool, args) in invalid {

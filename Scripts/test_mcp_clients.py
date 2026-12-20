@@ -14,8 +14,9 @@ import shutil
 import tempfile
 
 from mcp import Client, StdioServerParameters
-from test_mcp import (AUTH_FILE, LEGACY, MANIFEST, MODERN, PRIVATE_MODE, RESPONSE_BYTES,
-                      SOURCE_TERM, TIMEOUT, TOOLS, TOPIC_TERM, fingerprint)
+from test_mcp import (AUTH_FILE, IMAGE_ACCESS, IMAGE_TOOL, LEGACY, MANIFEST, MODERN, PRIVATE_MODE,
+                      RESPONSE_BYTES, SOURCE_TERM, TIMEOUT, TOOLS, TOPIC_TERM, check_image,
+                      fingerprint, image_request, second_fixture)
 
 MODES = {"legacy": LEGACY, "auto": MODERN}
 SERVER = "paperisle-mcp"
@@ -58,7 +59,7 @@ async def node_client(project, server, env, mode):
         assert code == 0, f"TypeScript client exited with {code}"
 
 
-async def exercise(client, node, root, manifest, expected):
+async def exercise(client, node, root, manifest, gallery, scans, expected):
     assert client.protocol_version == expected and client.server_info.name == SERVER
     catalog = (await client.list_tools()).tools
     assert len(catalog) == len(TOOLS) and {tool.name for tool in catalog} == TOOLS
@@ -70,7 +71,15 @@ async def exercise(client, node, root, manifest, expected):
 
     async def call(name, *, denied=False, **arguments):
         result = await client.call_tool(name, arguments)
-        assert result.is_error is denied and len(result.content) == 1
+        assert result.is_error is denied
+        if name == IMAGE_TOOL and not denied:
+            blocks = [item.model_dump(mode="json", by_alias=True, exclude_none=True) for item in result.content]
+            info = check_image(blocks, arguments)
+            if node:
+                reply = await node({"name": name, "arguments": arguments})
+                assert reply["isError"] is False and check_image(reply["content"], arguments) == info
+            return info
+        assert len(result.content) == 1
         part = result.content[0]
         assert part.type == "text" and part.text and str(root.parent) not in part.text
         if node:
@@ -105,7 +114,13 @@ async def exercise(client, node, root, manifest, expected):
     original = dict(topic, source_id=hit["source_id"], segment=hit["segment"])
     source = await call("get_source", **original)
     assert SOURCE_TERM in source["text"] and source["locator"] == hit["locator"]
+    gallery_entry = {"id": scans["id"], "path": str(gallery), IMAGE_ACCESS: True}
+    grant.write_text(json.dumps([gallery_entry]), encoding="utf-8")
+    scan = await call("get_topic", library_id=scans["id"], topic_id=scans["documents"][0]["id"])
+    image = image_request(scan, enabled=True)
+    await call(IMAGE_TOOL, **image)
     grant.unlink()
+    await call(IMAGE_TOOL, **image, denied=True)
     await call("get_source", **original, denied=True)
     await call("get_topic", **topic, denied=True)
     assert (await call("search_knowledge", query=SOURCE_TERM))["total"] == 0
@@ -122,14 +137,17 @@ async def run(server, demo, project):
         shutil.copytree(demo, root, symlinks=True)
         before = fingerprint(root)
         manifest = json.loads((root / MANIFEST).read_bytes())
+        gallery = home / "同 ID 扫描库"
+        scans = second_fixture(gallery, manifest["documents"][0]["id"])
+        images_before = fingerprint(gallery)
         env = {"PAPERISLE_HOME": str(home), "HOME": str(home), "TMPDIR": str(home), "PATH": os.environ["PATH"]}
         params = StdioServerParameters(command=str(server), cwd=home, env=env)
         for mode, expected in MODES.items():
             async with node_client(project, server, env, mode) as node:
                 async with Client(params, mode=mode, read_timeout_seconds=TIMEOUT) as client:
-                    await exercise(client, node, root, manifest, expected)
-            assert fingerprint(root) == before
-            print(f"{expected} OK · {len(TOOLS)} read-only tools, pagination, source locator, "
+                    await exercise(client, node, root, manifest, gallery, scans, expected)
+            assert fingerprint(root) == before and fingerprint(gallery) == images_before
+            print(f"{expected} OK · {len(TOOLS)} read-only tools, pagination, source locator, image preview, "
                   "live revocation, clean shutdown, unchanged files")
 
 

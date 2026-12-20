@@ -124,14 +124,16 @@ struct MCPConnection: Sendable {
 }
 
 enum MCPPermission {
-    case allow(Shelf, folderIDs: Set<UUID>? = nil, replacing: MCPAccess.Grant? = nil)
+    case allow(Shelf, folderIDs: Set<UUID>? = nil, imagePreviews: Bool = MCPAccess.defaultImagePreviews,
+               replacing: MCPAccess.Grant? = nil)
     case revoke(UUID), revokeAll
 
     static let stale = Problem("知识库已变化，刷新后再检查授权。")
     static let busy = Problem("正在处理其他操作，请稍后重试。")
+    static let didChange = Notification.Name(Policy.subsystem + ".mcpPermissionDidChange")
 
     func validate(shelves: [Shelf]) throws {
-        if case .allow(let selected, let roots, let previous) = self {
+        if case .allow(let selected, let roots, _, let previous) = self {
             guard selected.mode != .example, previous?.matches(selected.library) != false, shelves.contains(where: {
                 $0.id == selected.id && $0.library.revision == selected.library.revision &&
                     $0.library.root == selected.library.root && $0.mode == selected.mode
@@ -142,8 +144,8 @@ enum MCPPermission {
 
     func apply() throws {
         switch self {
-        case .allow(let shelf, let roots, let previous):
-            try MCPAccess.allow(shelf.library, folderIDs: roots, replacing: previous)
+        case .allow(let shelf, let roots, let previews, let previous):
+            try MCPAccess.allow(shelf.library, folderIDs: roots, imagePreviews: previews, replacing: previous)
         case .revoke(let id): try MCPAccess.revoke(id: id)
         case .revokeAll: try MCPAccess.revokeAll()
         }
@@ -183,5 +185,6 @@ extension Workspace {
         inProgress = true
         defer { inProgress = false }
         try await Task.detached(priority: .userInitiated) { try action.apply() }.value
+        NotificationCenter.default.post(name: MCPPermission.didChange, object: nil)
     }
 }

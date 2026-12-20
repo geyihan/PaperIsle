@@ -90,6 +90,7 @@ enum ToolFailure: String, Error {
     case range = "位置超出材料范围，请重新读取文档或目录信息。"
     case changed = "授权已改变，请重新发起查询。"
     case revision = "知识库版本已变化，请重新检索后使用新的 revision。"
+    case imageDisabled = "此库未授权图片预览。可在纸屿「MCP 访问 → 知识库授权 → 修改范围」开启「允许读取图片预览」。"
     case oversized = "输出过长，请缩小范围后重试。"
     case cancelled = "已取消查询。"
     case timeout = "查询超时。跨库查询可通过 library_id 限定知识库后重试。"
@@ -98,6 +99,7 @@ enum ToolFailure: String, Error {
 enum LibraryTool: String, CaseIterable {
     case libraries = "list_libraries", folders = "list_folders", topics = "list_topics"
     case search = "search_knowledge", topic = "get_topic", source = "get_source"
+    case image = "get_image"
 
     private enum Hint {
         static let page = "offset 从 0 开始，使用 next_offset 翻页。"
@@ -120,11 +122,14 @@ enum LibraryTool: String, CaseIterable {
             return ("按单个字面短语检索标题、正文、标签、属性、文件名和已提取原文。结果中的 offset 可传给 get_topic 或 get_source。"
                     + Hint.scope + Hint.page, [.query], [.library, .folder, .revision, .offset, .limit])
         case .topic:
-            return ("读取文档正文和来源目录。用 sources 中的 source_id 和段数读取原文。" + Hint.read + Hint.page + Hint.revision,
+            return ("读取文档正文和来源目录。sources 中 image_preview 为 true 时，用该项的 source_id 调用 get_image 查看图片，markdown_path 对应正文图片。文字段用 get_source 读取。" + Hint.read + Hint.page + Hint.revision,
                     [.library, .topic], [.revision, .offset, .length])
         case .source:
-            return ("按来源和 segment 读取已提取原文及定位符。segment 从 1 开始。无文字段时不可读取。" + Hint.read + Hint.page + Hint.revision,
+            return ("按来源和 segment 读取已提取原文及定位符。segment 从 1 开始。图片请用 get_image。" + Hint.read + Hint.page + Hint.revision,
                     [.library, .topic, .source, .segment], [.revision, .offset, .length])
+        case .image:
+            return ("读取一张已授权的正文配图或图片附件，返回图片预览和尺寸。使用 get_topic 的 sources 中 image_preview 为 true 的 source_id，无需文字段号。动画只读首帧。" + Hint.revision,
+                    [.library, .topic, .source], [.revision])
         }
     }
 

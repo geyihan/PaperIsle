@@ -55,6 +55,37 @@ package enum LibraryStore {
         }
     }
 
+    package struct AuthorizedImage {
+        package let revision: UUID
+        package let name: String
+        package let bytes: Data
+    }
+
+    /// Resolve a single manifest-owned attachment under the same lock as its
+    /// document. Never resolve a URL supplied by Markdown or the MCP client.
+    /// Only a stale caller revision returns nil. All other failures throw.
+    package static func loadAuthorizedImage(_ grant: MCPAccess.Grant, document: UUID, source: UUID,
+                                            revision: UUID?) throws -> AuthorizedImage? {
+        try logged(.loadImage) {
+            guard grant.imagePreviews else { throw Format.invalid }
+            try Task.checkCancellation()
+            let folder = try LibraryFiles(publication: grant.url)
+            var (_, manifest) = try Snapshot.openManifest(folder, expecting: nil)
+            try manifest.restrictForReading(grant)
+            if let revision, revision != manifest.revision { return nil }
+            guard let page = manifest.documents.first(where: { $0.id == document }),
+                  let original = page.sources.first(where: { $0.id == source }),
+                  NoteImage.isImage(original.name) else { throw Format.invalid }
+            // Also validates the displayed Markdown and .assets files in hierarchical libraries.
+            _ = try page.body(in: folder.read(page.path, limit: Policy.maxRecord))
+            try Task.checkCancellation()
+            let bytes = try folder.read(original.path, limit: Policy.maxBytes)
+            guard Format.sha(bytes) == original.digest else { throw Format.changed }
+            try folder.verifyDirectories()
+            return AuthorizedImage(revision: manifest.revision, name: original.name, bytes: bytes)
+        }
+    }
+
     /// Moving a document out of a subtree changes the manifest without changing the grant.
     /// Re-open just the manifest before replying, never re-extracting the attachments.
     static func verifyAuthorized(_ grant: MCPAccess.Grant, revision: UUID) throws {
@@ -602,7 +633,7 @@ package enum LibraryStore {
     static let batchTooLarge = Problem("单次导入文件合计超过 \(Policy.maxBatchBytes / Policy.mebibyte) MiB，请分批导入。")
 
     private enum Operation: String {
-        case create, upgradeLayout, load, save, remove, restore, export, sourceURL, organize, importFiles
+        case create, upgradeLayout, load, loadImage, save, remove, restore, export, sourceURL, organize, importFiles
         case recoveryInfo, removeFolder, restoreFolder, replaceDocument, usage
         case planPublication, publish, inspectBackupSource
     }

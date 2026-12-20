@@ -26,7 +26,10 @@ struct MCPPanel: View {
         static let configure = "设置范围…", edit = "修改范围…", revoke = "撤回授权…"
         static let invalid = "文件夹已失效 · 暂停读取", inactive = "未授权"
         static let allowAll = "允许整库只读访问", allowFolders = "允许读取所选文件夹"
-        static let allowNote = "包含子目录、今后新建或移入的文档、标签、属性、附件名和可提取的原文。已接收的内容无法收回。"
+        static let allowNote = "范围包含子目录、今后新建或移入的文档、标签、属性、附件名和可提取的原文。客户端已收到的内容无法收回。"
+        static let previewsOn = "允许读取文字和图片预览。客户端可能将图片发送给模型，不提供原图文件。"
+        static let previewsOff = "只允许读取文字，图片预览关闭。"
+        static let images = "文字和图片预览", textOnly = "仅文字"
         static let noPrivate = "不提供草稿、历史、私人摘录、OCR 缓存或附件文件本身。"
         static let failed = "暂时无法读取授权。可刷新重试，或撤回全部授权。"
         static let unavailable = "无法检测服务，已保留当前授权。"
@@ -83,15 +86,15 @@ struct MCPPanel: View {
             get: { pending != nil }, set: { if !$0 { pending = nil } }
         ), titleVisibility: .visible, presenting: pending) { action in
             switch action {
-            case .allow(_, let roots, _):
+            case .allow(_, let roots, _, _):
                 Button(roots == nil ? Layout.allowAll : Layout.allowFolders) { apply(action) }
             case .revoke: Button("撤回授权", role: .destructive) { apply(action) }
             case .revokeAll: Button("撤回全部授权", role: .destructive) { apply(action) }
             }
             Button("取消", role: .cancel) {}
         } message: { action in
-            if case .allow = action {
-                Text(Layout.allowNote)
+            if case .allow(_, _, let previews, _) = action {
+                Text((previews ? Layout.previewsOn : Layout.previewsOff) + Layout.allowNote)
             } else {
                 Text("文档和原件保持不变。客户端已经收到的内容无法收回。")
             }
@@ -156,7 +159,7 @@ struct MCPPanel: View {
 
     private var prompt: String {
         switch pending {
-        case .allow(let shelf, let roots, _):
+        case .allow(let shelf, let roots, _, _):
             if let roots { return "允许 MCP 客户端读取「\(shelf.displayName)」中选定的 \(roots.count) 个文件夹？" }
             return "允许 MCP 客户端读取整个「\(shelf.displayName)」？"
         case .revoke: return "撤回该库的 MCP 访问权限？"
@@ -189,7 +192,7 @@ struct MCPPanel: View {
                     }
                     ForEach(list.detached) { grant in
                         row(name: grant.url.lastPathComponent, path: grant.url.path,
-                            detail: "未连接或库已改变", granted: true, missing: true) {
+                            detail: "未连接或库已改变 · " + contentLabel(grant), granted: true, missing: true) {
                             pending = .revoke(grant.id)
                         }
                     }
@@ -201,12 +204,15 @@ struct MCPPanel: View {
         .overlay(RoundedRectangle(cornerRadius: Layout.radius).stroke(Ink.edge))
     }
 
+    private func contentLabel(_ grant: MCPAccess.Grant) -> String {
+        grant.imagePreviews ? Layout.images : Layout.textOnly
+    }
+
     private func detail(_ shelf: Shelf, grant: MCPAccess.Grant?, invalid: Bool) -> String {
         let prefix = "\(shelf.mode.label) · 全库 \(shelf.library.documents.count) 篇 · "
         guard let grant else { return prefix + Layout.inactive }
-        if invalid { return prefix + Layout.invalid }
-        guard let roots = grant.folderIDs else { return prefix + MCPRangeDraft.Mode.all.rawValue }
-        return prefix + "已选 \(roots.count) 个文件夹"
+        let scope = grant.folderIDs.map { "已选 \($0.count) 个文件夹" } ?? MCPRangeDraft.Mode.all.rawValue
+        return prefix + (invalid ? Layout.invalid : scope) + " · " + contentLabel(grant)
     }
 
     private func row(name: String, path: String, detail: String, granted: Bool,

@@ -1,33 +1,42 @@
 """Black-box MCP checks in a temporary PAPERISLE_HOME using the bundled guide."""
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import select
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import time
 import uuid
+import zlib
 
 RPC = "2.0"
 LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 MODERN_META = {VERSION_KEY: MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+HELPER_VERSION = "1.1.0"
 CATALOG_TTL_MS, CATALOG_SCOPE = 0, "private"
 PARSE_ERROR, INVALID_REQUEST, INVALID_PARAMS, UNSUPPORTED = -32700, -32600, -32602, -32022
 TIMEOUT = 15
 LINE_BYTES = 64 * 1024
-RESPONSE_BYTES = 128 * 1024
+TEXT_FRAME_BYTES = 128 * 1024
+IMAGE_BYTES = 768 * 1024
+RESPONSE_BYTES = TEXT_FRAME_BYTES + ((IMAGE_BYTES + 2) // 3) * 4
 MAX_QUERY = 120
 AUTH_FILE = "mcp-access.json"
 FOLDER_IDS = "folderIDs"
+IMAGE_ACCESS = "imagePreviews"
 PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
 MANIFEST = "paperisle.json"
-TOOLS = {"list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source"}
+IMAGE_TOOL = "get_image"
+TOOLS = {"list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source", IMAGE_TOOL}
 DEMO_CHECKS = json.loads((Path(__file__).resolve().parents[1] / "Config" / "DemoChecks.json").read_text(encoding="utf-8"))
 if (not isinstance(DEMO_CHECKS, dict) or set(DEMO_CHECKS) != {"title", "source", "body", "attribute", "filename"}
         or not all(isinstance(term, str) and term.strip() == term and 0 < len(term) <= MAX_QUERY
@@ -37,8 +46,15 @@ TOPIC_TERM = DEMO_CHECKS["title"]
 SOURCE_TERM = DEMO_CHECKS["source"]
 SCAN_SCHEMA = 5
 PRIVATE_TERM = "仅见于第二个库"
-PRIVATE_BODY = "甲𠮷e\u0301乙\n" + PRIVATE_TERM
 SCAN_NAME = "无文字层.pdf"
+IMAGE_NAME = "示意图.png"
+IMAGE_SIZE = (384, 256)
+IMAGE_SEED = 582
+RGB_BYTES = 3
+PRIVATE_METADATA = b"paperisle-test-private-metadata"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SIGNATURES = {"image/png": PNG_SIGNATURE, "image/jpeg": b"\xff\xd8\xff"}
+DECODER = "/usr/bin/sips"
 
 
 def uid():
@@ -55,6 +71,59 @@ def fingerprint(root):
         checksum = hashlib.sha256(item.read_bytes()).digest() if item.is_file() else None
         result[item.relative_to(root)] = (info.st_mode, info.st_mtime_ns, checksum)
     return result
+
+
+def sample_png():
+    """A generated RGB fixture with a marker that must not survive preview encoding."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    width, height = IMAGE_SIZE
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # Low-compressibility pixels exercise replies that exceed the old text-only frame limit.
+    pixels = random.Random(IMAGE_SEED)
+    rows = b"".join(b"\x00" + pixels.randbytes(width * RGB_BYTES) for _ in range(height))
+    return (PNG_SIGNATURE + chunk(b"IHDR", header) + chunk(b"tEXt", b"Comment\0" + PRIVATE_METADATA)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+SAMPLE_PNG = sample_png()
+IMAGE_DIGEST = hashlib.sha256(SAMPLE_PNG).hexdigest()
+PRIVATE_BODY = f"甲𠮷e\u0301乙\n{PRIVATE_TERM}\n\n![示意图](../Sources/{IMAGE_DIGEST}.png)"
+
+
+def image_request(note, *, enabled):
+    """Discover the image only through the public source list, as a client would."""
+    scan, picture = note["sources"]
+    assert scan["name"] == SCAN_NAME and "image_preview" not in scan
+    assert picture["name"] == IMAGE_NAME and picture["segments"] == 0 and picture["image_preview"] is enabled
+    assert note["image_count"] == 1 and picture["markdown_path"] == f"../Sources/{IMAGE_DIGEST}.png"
+    assert picture["markdown_path"] in note["text"]
+    return {key: note[key] for key in ("library_id", "topic_id", "revision")} | {"source_id": picture["source_id"]}
+
+
+def check_image(content, arguments):
+    """Require an actual decodable MCP image, not a text URL or the source file bytes."""
+    description, preview = content
+    assert description["type"] == "text" and preview["type"] == "image"
+    info = json.loads(description["text"])
+    assert all(info[key] == value for key, value in arguments.items())
+    assert info["name"] == IMAGE_NAME and info["link"] == (
+        f"paperisle://document/{info['library_id']}/{info['topic_id']}")
+    assert (info["width"], info["height"]) == IMAGE_SIZE
+    mime = preview["mimeType"]
+    assert mime in SIGNATURES and mime == info["mime_type"]
+    raw = base64.b64decode(preview["data"], validate=True)
+    assert raw.startswith(SIGNATURES[mime]) and len(raw) <= IMAGE_BYTES
+    assert PRIVATE_METADATA not in raw and PRIVATE_METADATA.decode() not in description["text"]
+    with tempfile.TemporaryDirectory(prefix="isle-preview-") as temp:
+        source, decoded = Path(temp) / "preview", Path(temp) / "decoded.png"
+        source.write_bytes(raw)
+        subprocess.run([DECODER, "-s", "format", "png", source, "--out", decoded],
+                       check=True, capture_output=True, timeout=TIMEOUT)
+        image = decoded.read_bytes()
+        assert image.startswith(PNG_SIGNATURE) and struct.unpack_from(">II", image, 16) == IMAGE_SIZE
+    return info
 
 
 class Client:
@@ -89,6 +158,8 @@ class Client:
         assert len(data) <= RESPONSE_BYTES, "oversize JSON reply"
         response = json.loads(data)
         assert response["jsonrpc"] == RPC
+        if len(data) > TEXT_FRAME_BYTES:
+            assert any(block.get("type") == "image" for block in response["result"]["content"])
         assert str(self.home) not in json.dumps(response, ensure_ascii=False).replace(r"\/", "/")
         return response
 
@@ -109,8 +180,10 @@ class Client:
         if modern:
             payload["_meta"] = MODERN_META
         response = self.request("tools/call", payload)
-        assert response["isError"] is denied, response
+        assert response["isError"] is denied, f"unexpected error state for {name}"
         content = response["content"]
+        if name == IMAGE_TOOL and not denied:
+            return check_image(content, args)
         assert len(content) == 1 and content[0]["type"] == "text"
         text = content[0]["text"]
         if denied:
@@ -154,6 +227,7 @@ def protocol(client):
     init = client.request("initialize", {"protocolVersion": LEGACY, "capabilities": {},
                                          "clientInfo": {"name": "PaperIsleUI", "version": "test"}})
     assert init["protocolVersion"] == LEGACY and "tools" in init["capabilities"]
+    assert init["serverInfo"]["version"] == HELPER_VERSION
     client.request("tools/list", error=INVALID_REQUEST)
     client.send(json.dumps({"jsonrpc": RPC, "method": "notifications/initialized"}).encode())
     listed = client.request("tools/list")["tools"]
@@ -161,6 +235,10 @@ def protocol(client):
     for tool in listed:
         assert tool["annotations"]["readOnlyHint"] and not tool["annotations"]["destructiveHint"]
         assert tool["inputSchema"]["additionalProperties"] is False
+        if tool["name"] == IMAGE_TOOL:
+            schema = tool["inputSchema"]
+            assert set(schema["required"]) == {"library_id", "topic_id", "source_id"}
+            assert set(schema["properties"]) == set(schema["required"]) | {"revision"}
     client.request("tools/call", {"name": "write_file"}, INVALID_PARAMS)
     client.request("tools/call", {"name": "get_topic", "arguments": []}, INVALID_PARAMS)
     client.request("tools/list", [], INVALID_PARAMS)
@@ -199,12 +277,15 @@ def second_fixture(root, shared_id):
     pdf = blank_pdf()
     digest = hashlib.sha256(pdf).hexdigest()
     (root / "Sources" / f"{digest}.pdf").write_bytes(pdf)
+    (root / "Sources" / f"{IMAGE_DIGEST}.png").write_bytes(SAMPLE_PNG)
     title, version = "扫描档案", uid()
-    md = f"# {title}\n\n{PRIVATE_BODY}\n\n### 来源 1 · [{SCAN_NAME}](../Sources/{digest}.pdf)\n\n".encode()
+    md = (f"# {title}\n\n{PRIVATE_BODY}\n\n### 来源 1 · [{SCAN_NAME}](../Sources/{digest}.pdf)\n\n"
+          f"\n### 来源 2 · [{IMAGE_NAME}](../Sources/{IMAGE_DIGEST}.png)\n\n").encode()
     (root / "Wiki" / f"{title}-{version}.md").write_bytes(md)
     doc = dict(id=shared_id, title=title, version=version, bodyBytes=len(PRIVATE_BODY.encode()),
                folderID=child["id"], digest=hashlib.sha256(md).hexdigest(), modified=0,
-               sources=[dict(id=uid(), name=SCAN_NAME, digest=digest, imageOnlyPDF=True)])
+               sources=[dict(id=uid(), name=SCAN_NAME, digest=digest, imageOnlyPDF=True),
+                        dict(id=uid(), name=IMAGE_NAME, digest=IMAGE_DIGEST)])
     manifest = dict(schema=SCAN_SCHEMA, id=uid(), revision=uid(), name="扫描资料",
                     documents=[doc], folders=[parent, child, {"id": uid(), "name": "空目录"}])
     (root / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
@@ -269,9 +350,11 @@ def nested_checks(client, manifest):
     scope = {**library, "folder_id": parent["id"]}
     listing = client.invoke("list_topics", scope)
     assert listing["total"] == 1 and listing["items"][0]["folder_id"] == child["id"]
+    assert listing["items"][0]["image_count"] == 1
     assert client.invoke("list_topics", {**library, "folder_id": empty["id"]})["total"] == 0
     search = client.invoke("search_knowledge", {**scope, "query": PRIVATE_TERM})
     hit = search["items"][0]
+    assert hit["image_count"] == 1
     assert hit["folder_path"] == [parent["name"], child["name"]]
     topic = {**library, "topic_id": hit["topic_id"]}
     first = client.invoke("get_topic", {**topic, "length": 3})
@@ -280,6 +363,47 @@ def nested_checks(client, manifest):
     scan = first["sources"][0]
     assert scan["name"] == SCAN_NAME and scan["segments"] == 0
     client.invoke("get_source", {**topic, "source_id": scan["source_id"], "segment": 1}, denied=True)
+
+
+def image_checks(client, grant, entry, alternate, scans):
+    """The same helper must observe changes in image access without restarting."""
+    parent, child, empty = scans["folders"]
+    topic = {"library_id": scans["id"], "topic_id": scans["documents"][0]["id"]}
+    original = client.invoke("get_topic", topic)
+    image = image_request(original, enabled=False)
+    client.invoke(IMAGE_TOOL, image, denied=True)
+
+    allowed = {**alternate, IMAGE_ACCESS: True}
+    grant([allowed, {**entry, IMAGE_ACCESS: True}])
+    enabled = client.invoke("get_topic", topic)
+    assert enabled["text"] == original["text"] == PRIVATE_BODY
+    assert image_request(enabled, enabled=True) == image
+    client.invoke(IMAGE_TOOL, image)
+    client.invoke("get_source", {**image, "segment": 1}, denied=True)
+    for invalid in ({"topic_id": uid()}, {"source_id": original["sources"][0]["source_id"]},
+                    {"source_id": uid()}, {"source_id": "../Sources/" + IMAGE_NAME}, {"revision": uid()},
+                    {"path": MANIFEST}, {"segment": 1}):
+        client.invoke(IMAGE_TOOL, {**image, **invalid}, denied=True)
+    client.invoke(IMAGE_TOOL, topic, denied=True)
+    without_revision = {key: value for key, value in image.items() if key != "revision"}
+    client.invoke(IMAGE_TOOL, {**without_revision, "library_id": entry["id"]}, denied=True)
+
+    # A grant to the parent must include the child. A narrower grant must deny old IDs.
+    grant([{**allowed, FOLDER_IDS: [parent["id"]]}])
+    client.invoke(IMAGE_TOOL, image, modern=True)
+    grant([{**allowed, FOLDER_IDS: [empty["id"]]}])
+    assert client.invoke(IMAGE_TOOL, image, denied=True) == client.invoke(
+        IMAGE_TOOL, {**image, "topic_id": uid()}, denied=True)
+    grant([{**allowed, FOLDER_IDS: [child["id"]]}])
+    assert client.invoke(IMAGE_TOOL, without_revision)["revision"] == image["revision"]
+    grant([{**alternate, FOLDER_IDS: [child["id"]]}])
+    assert image_request(client.invoke("get_topic", topic), enabled=False) == image
+    client.invoke(IMAGE_TOOL, image, denied=True)
+    grant([])
+    client.invoke(IMAGE_TOOL, image, denied=True)
+    for invalid in (None, 1, "true"):
+        grant([{**alternate, IMAGE_ACCESS: invalid}])
+        client.invoke("list_libraries", denied=True)
 
 
 def folder_checks(client, grant, entry, manifest, topic, original, alternate, scans):
@@ -388,6 +512,7 @@ def verify(client, fixture, home):
     assert client.invoke("list_libraries")["total"] == 2
     results = client.invoke("list_topics")["items"]
     assert {item["library_id"] for item in results if item["topic_id"] == first_id} == {entry["id"], alternate["id"]}
+    image_checks(client, grant, entry, alternate, scans)
     folder_checks(client, grant, entry, manifest, topic, original, alternate, scans)
     grant([alternate])
     client.invoke("get_topic", {"library_id": entry["id"], "topic_id": first_id}, denied=True)
@@ -451,7 +576,7 @@ def main():
         finally:
             client.close()
         print(f"MCP stdio OK · {client.frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
-              "folder grants, scope changes, nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
+              "image preview, folder grants, scope changes, nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
               "identity and unchanged libraries")
 
 

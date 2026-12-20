@@ -55,7 +55,7 @@ package enum AttachmentFormat {
         try Task.checkCancellation()
         do {
             if let type = imageTypes[suffix] {
-                try verifyImage(bytes, type: type)
+                _ = try verifyImage(bytes, type: type)
                 return []
             }
             guard let office = OfficeFormat(rawValue: suffix) else { throw LibraryFormat.invalid }
@@ -76,7 +76,16 @@ package enum AttachmentFormat {
         static let invalid = Problem("图片损坏、扩展名与内容不符或像素数量超过上限。")
     }
 
-    private static func verifyImage(_ data: Data, type: UTType) throws {
+    /// Preview renderers must use the same file type, frame and pixel limits as import.
+    package static func verifiedImage(_ data: Data, name: String) throws -> CGImageSource {
+        try Task.checkCancellation()
+        try LibraryFormat.validateName(name, file: true)
+        guard !data.isEmpty, data.count <= Policy.maxBytes,
+              let type = imageTypes[(name as NSString).pathExtension.lowercased()] else { throw ImagePolicy.invalid }
+        return try verifyImage(data, type: type)
+    }
+
+    private static func verifyImage(_ data: Data, type: UTType) throws -> CGImageSource {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let detected = CGImageSourceGetType(source), detected as String == type.identifier,
               CGImageSourceGetStatus(source) == .statusComplete else { throw ImagePolicy.invalid }
@@ -100,5 +109,6 @@ package enum AttachmentFormat {
         ]
         guard CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil,
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { throw ImagePolicy.invalid }
+        return source
     }
 }

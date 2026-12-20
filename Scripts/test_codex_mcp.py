@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import time
 
-from test_mcp import AUTH_FILE, FOLDER_IDS, MANIFEST, PRIVATE_MODE, SOURCE_TERM, TOOLS, fingerprint
+from test_mcp import (AUTH_FILE, FOLDER_IDS, IMAGE_ACCESS, IMAGE_TOOL, MANIFEST, PRIVATE_MODE, SOURCE_TERM, TOOLS,
+                      check_image, fingerprint, image_request, second_fixture)
 
 SERVER = "paperisle"
 DEADLINE = 30
@@ -74,9 +75,13 @@ class Codex:
             result = self.rpc("mcpServer/tool/call", {"threadId": key, "server": SERVER,
                                                       "tool": tool, "arguments": arguments})
             if denied:
-                assert result.get("isError") and SOURCE_TERM not in result["content"][0]["text"]
+                assert result.get("isError") and len(result["content"]) == 1
+                assert SOURCE_TERM not in result["content"][0]["text"]
                 return
             assert not result.get("isError"), result
+            if tool == IMAGE_TOOL:
+                return check_image(result["content"], arguments)
+            assert len(result["content"]) == 1
             return json.loads(result["content"][0]["text"])
 
         assert call("list_libraries")["total"] == 0
@@ -109,9 +114,22 @@ class Codex:
         grant.write_text(json.dumps([{**entry, FOLDER_IDS: [branch]}]), encoding="utf-8")
         assert call("list_libraries")["items"][0]["folder_count"] == 1
         assert call("get_topic", **topic) == note
+        gallery = app_home / "同 ID 扫描库"
+        scans = second_fixture(gallery, topic["topic_id"])
+        before = fingerprint(gallery)
+        image_entry = {"id": scans["id"], "path": str(gallery), FOLDER_IDS: [scans["folders"][0]["id"]]}
+        scan = {"library_id": scans["id"], "topic_id": topic["topic_id"]}
+        grant.write_text(json.dumps([image_entry]), encoding="utf-8")
+        image = image_request(call("get_topic", **scan), enabled=False)
+        call(IMAGE_TOOL, **image, denied=True)
+        grant.write_text(json.dumps([{**image_entry, IMAGE_ACCESS: True}]), encoding="utf-8")
+        assert image_request(call("get_topic", **scan), enabled=True) == image
+        call(IMAGE_TOOL, **image)
         grant.unlink()
+        call(IMAGE_TOOL, **image, denied=True)
+        assert fingerprint(gallery) == before
         assert call("search_knowledge", query=SOURCE_TERM)["total"] == 0
-        print("Codex MCP calls OK · default denial, discovery, citation, folder scope changes, old IDs, revocation")
+        print("Codex MCP calls OK · default denial, discovery, citation, image preview, folder scope changes, old IDs, revocation")
 
     def close(self):
         self.proc.stdin.close()

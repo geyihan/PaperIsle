@@ -7,6 +7,7 @@ package enum MCPAccess {
     package static let filename = "mcp-access.json"
     package static let maxLibraries = 32
     package static let maxFolderRoots = 256
+    package static let defaultImagePreviews = false
     static let maxBytes = 256 * 1024
 
     private enum Mode {
@@ -79,6 +80,7 @@ package enum MCPAccess {
         package let id: UUID
         private let path: String
         package let folderIDs: Set<UUID>?
+        package let imagePreviews: Bool
         package var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
         // A fixed CodingKeys enum would silently discard unknown keys, including misspelled scopes.
@@ -89,13 +91,15 @@ package enum MCPAccess {
             init?(intValue: Int) { return nil }
             static let id = Field(stringValue: "id"), path = Field(stringValue: "path")
             static let folderIDs = Field(stringValue: "folderIDs")
-            static let allowed: Set<Self> = [.id, .path, .folderIDs]
+            static let imagePreviews = Field(stringValue: "imagePreviews")
+            static let allowed: Set<Self> = [.id, .path, .folderIDs, .imagePreviews]
         }
 
-        fileprivate init(id: UUID, root: URL, folderIDs: Set<UUID>?) throws {
+        fileprivate init(id: UUID, root: URL, folderIDs: Set<UUID>?, imagePreviews: Bool) throws {
             if let folderIDs, folderIDs.isEmpty || folderIDs.count > maxFolderRoots { throw Mode.selection }
             self.id = id
             self.folderIDs = folderIDs
+            self.imagePreviews = imagePreviews
             _ = try direct(root)
             path = root.path
         }
@@ -122,7 +126,10 @@ package enum MCPAccess {
                 guard ids.count == raw.count else { throw Mode.invalid }
                 roots = ids
             }
-            try self.init(id: id, root: root, folderIDs: roots)
+            // An existing grant covers text only. Reject explicit null and non-Boolean values.
+            let previews = fields.contains(.imagePreviews)
+                ? try fields.decode(Bool.self, forKey: .imagePreviews) : defaultImagePreviews
+            try self.init(id: id, root: root, folderIDs: roots, imagePreviews: previews)
         }
 
         package func encode(to encoder: Encoder) throws {
@@ -132,6 +139,7 @@ package enum MCPAccess {
             if let folderIDs {
                 try fields.encode(folderIDs.map(\.uuidString).sorted(), forKey: .folderIDs)
             }
+            if imagePreviews { try fields.encode(imagePreviews, forKey: .imagePreviews) }
         }
 
         package func matches(_ library: Library) -> Bool {
@@ -144,7 +152,7 @@ package enum MCPAccess {
         }
 
         package func verifyRevision(_ revision: UUID) throws {
-            guard folderIDs != nil else { return }
+            guard folderIDs != nil || imagePreviews else { return }
             try LibraryStore.verifyAuthorized(self, revision: revision)
         }
     }
@@ -165,8 +173,9 @@ package enum MCPAccess {
     }
 
     package static func grants() throws -> [Grant] { try registry().grants() }
-    package static func allow(_ library: Library, folderIDs: Set<UUID>? = nil, replacing previous: Grant? = nil) throws {
-        try registry().allow(library, folderIDs: folderIDs, replacing: previous)
+    package static func allow(_ library: Library, folderIDs: Set<UUID>? = nil,
+                              imagePreviews: Bool = defaultImagePreviews, replacing previous: Grant? = nil) throws {
+        try registry().allow(library, folderIDs: folderIDs, imagePreviews: imagePreviews, replacing: previous)
     }
     package static func revoke(id: UUID) throws { try registry().revoke(id: id) }
     package static func revokeAll() throws { try registry().revokeAll() }
@@ -201,8 +210,9 @@ package enum MCPAccess {
 
         func grants() throws -> [Grant] { try perform(.read) }
 
-        func allow(_ library: Library, folderIDs: Set<UUID>? = nil, replacing previous: Grant? = nil) throws {
-            let entry = try Grant(id: library.id, root: library.root, folderIDs: folderIDs)
+        func allow(_ library: Library, folderIDs: Set<UUID>? = nil,
+                   imagePreviews: Bool = defaultImagePreviews, replacing previous: Grant? = nil) throws {
+            let entry = try Grant(id: library.id, root: library.root, folderIDs: folderIDs, imagePreviews: imagePreviews)
             if let previous, !previous.matches(library) { throw Mode.conflict }
             // Check the preview and the selected files before taking the short registry lock.
             _ = try LibraryStore.loadAuthorized(entry, preview: library)

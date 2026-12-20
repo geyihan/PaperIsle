@@ -9,6 +9,8 @@ enum ToolResult {
     static let revision = ToolField.revision.rawValue, offset = ToolField.offset.rawValue
     static let name = "name", count = "count", title = "title", path = "folder_path", tags = "tags", link = "link"
     static let folderCount = "folder_count", topicCount = "topic_count", sourceCount = "source_count"
+    static let imageCount = "image_count", imagePreview = "image_preview", markdownPath = "markdown_path"
+    static let width = "width", height = "height", mime = "mime_type"
     static let truncated = "folder_path_truncated", attributes = "attributes", omitted = "attributes_omitted"
     static let sources = "sources", segments = "segments", locator = "locator", text = "text"
     static let items = "items", total = "total", unavailable = "unavailable_libraries", next = "next_offset"
@@ -26,6 +28,28 @@ enum ToolResult {
 
     static func sourceDetails(_ original: Source) -> Object {
         [source: original.id.uuidString, name: original.name, segments: original.segments.count]
+    }
+
+    static func directory(_ doc: Document, imagePreviews: Bool) -> [Object] {
+        let references = NoteImage.referenced(in: doc.body)
+        return doc.sources.map { original in
+            var item = sourceDetails(original)
+            if NoteImage.isImage(original.name) {
+                item[imagePreview] = imagePreviews
+                if let path = NoteImage.path(for: original), references.contains(path) {
+                    item[markdownPath] = path
+                }
+            }
+            return item
+        }
+    }
+
+    static func imageDetails(_ preview: ImagePreview, original: LibraryStore.AuthorizedImage,
+                             book: UUID, document: UUID, attachment: UUID) throws -> Data {
+        try encode([library: book.uuidString, topic: document.uuidString, source: attachment.uuidString,
+                    revision: original.revision.uuidString, name: original.name,
+                    link: Policy.documentLink(library: book, document: document),
+                    width: preview.width, height: preview.height, mime: preview.mimeType])
     }
 }
 
@@ -140,10 +164,12 @@ struct ToolBook {
             Key.path: Array(path.reversed()), Key.sourceCount: doc.sources.count
         ]
         if current != nil { item[Key.truncated] = true }
+        let images = doc.sources.count { NoteImage.isImage($0.name) }
+        if images > 0 { item[Key.imageCount] = images }
         return item
     }
 
-    func detail(_ args: ToolArguments, tool: LibraryTool) throws -> Data {
+    func detail(_ args: ToolArguments, tool: LibraryTool, imagePreviews: Bool) throws -> Data {
         guard let doc = book.documents.first(where: { $0.id == args.id(.topic) }) else {
             throw ToolFailure.unavailable
         }
@@ -151,7 +177,7 @@ struct ToolBook {
         let text: String
         if tool == .topic {
             text = doc.body
-            item[Key.sources] = doc.sources.map(Key.sourceDetails)
+            item[Key.sources] = Key.directory(doc, imagePreviews: imagePreviews)
             item[Key.attributes] = doc.attributes
         } else {
             guard let source = doc.sources.first(where: { $0.id == args.id(.source) }) else {

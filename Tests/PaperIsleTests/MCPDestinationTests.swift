@@ -9,6 +9,7 @@ struct MCPDestinationTests {
         let id: UUID
         let path: String
         let folderIDs: [UUID]?
+        let imagePreviews: Bool?
     }
 
     private enum Sample {
@@ -34,8 +35,9 @@ struct MCPDestinationTests {
                           documents: [], folders: [child, section, personal, shared])
     }
 
-    private func grant(_ roots: [UUID]? = nil, path: String? = nil, id: UUID? = nil) throws -> MCPAccess.Grant {
-        let input = Record(id: id ?? library.id, path: path ?? library.root.path, folderIDs: roots)
+    private func grant(_ roots: [UUID]? = nil, path: String? = nil, id: UUID? = nil,
+                       imagePreviews: Bool? = nil) throws -> MCPAccess.Grant {
+        let input = Record(id: id ?? library.id, path: path ?? library.root.path, folderIDs: roots, imagePreviews: imagePreviews)
         return try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONEncoder().encode(input))
     }
 
@@ -47,10 +49,26 @@ struct MCPDestinationTests {
     func documents() {
         #expect(preview(nil) == .notGranted)
         #expect(preview(section.id) == .notGranted)
-        #expect(preview(shared.id) == .readable)
-        #expect(preview(child.id) == .readable)
+        #expect(preview(shared.id) == .readable(imagePreviews: false))
+        #expect(preview(child.id) == .readable(imagePreviews: false))
         #expect(preview(personal.id) == .notGranted)
         #expect(preview(UUID()) == .unavailable)
+    }
+
+    @Test("图文提示仅出现在实际可读位置，局部导入和独立授权子目录保留提示")
+    func images() throws {
+        let allowed = try grant([shared.id], imagePreviews: true)
+        func status(_ folder: UUID?, _ placement: MCPDestination.Placement = .document) -> MCPDestination {
+            MCPDestination.preview(in: library, folderID: folder, placement: placement) { [allowed] }
+        }
+        #expect(status(child.id) == .readable(imagePreviews: true))
+        #expect(status(child.id).title != preview(child.id).title)
+        #expect(status(personal.id) == .notGranted)
+        #expect(status(personal.id, .movingFolder(section.id)) == .partialFolder(imagePreviews: true))
+        let paths = [[section.name, shared.name], [personal.name]]
+        #expect(status(nil, .imports(paths)) == .partialImport(readable: 1, selected: paths.count, imagePreviews: true))
+        let all = try grant(imagePreviews: true)
+        #expect(MCPDestination.preview(in: library, folderID: nil) { [all] } == .readable(imagePreviews: true))
     }
 
     @Test("按库和路径匹配，整库兼容，授权缺失与损坏显示不同状态")
@@ -59,7 +77,7 @@ struct MCPDestinationTests {
         let foreign = try grant(path: otherPath)
         let replaced = try grant(id: UUID())
         let stale = try grant([shared.id, UUID()])
-        #expect(MCPDestination.preview(in: library, folderID: nil) { [try grant()] } == .readable)
+        #expect(MCPDestination.preview(in: library, folderID: nil) { [try grant()] } == .readable(imagePreviews: false))
         #expect(MCPDestination.preview(in: library, folderID: child.id) { [] } == .notGranted)
         #expect(MCPDestination.preview(in: library, folderID: nil) { [foreign, replaced] } == .notGranted)
         #expect(MCPDestination.preview(in: library, folderID: child.id) { [stale] } == .unavailable)
@@ -70,9 +88,9 @@ struct MCPDestinationTests {
     func imports() {
         let path = [section.name, Sample.folded, Sample.nested]
         let mixed = [path, path, [personal.name], []]
-        #expect(preview(nil, .imports(mixed)) == .partialImport(readable: 2, selected: mixed.count))
-        #expect(preview(section.id, .imports([[Sample.folded, Sample.nested]])) == .readable)
-        #expect(preview(shared.id, .imports([[Sample.nested], []])) == .readable)
+        #expect(preview(nil, .imports(mixed)) == .partialImport(readable: 2, selected: mixed.count, imagePreviews: false))
+        #expect(preview(section.id, .imports([[Sample.folded, Sample.nested]])) == .readable(imagePreviews: false))
+        #expect(preview(shared.id, .imports([[Sample.nested], []])) == .readable(imagePreviews: false))
         #expect(preview(personal.id, .imports([[shared.name]])) == .notGranted)
         #expect(preview(nil, .imports([])) == .unavailable)
         #expect(preview(nil, .imports([[Sample.invalid]])) == .unavailable)
@@ -83,12 +101,12 @@ struct MCPDestinationTests {
     @Test("移动时区分继承授权、独立授权和局部授权，预览不改现有目录")
     func moves() {
         #expect(preview(nil, .movingFolder(child.id)) == .notGranted)
-        #expect(preview(personal.id, .movingFolder(shared.id)) == .readable)
-        #expect(preview(shared.id, .movingFolder(personal.id)) == .readable)
-        #expect(preview(personal.id, .movingFolder(section.id)) == .partialFolder)
+        #expect(preview(personal.id, .movingFolder(shared.id)) == .readable(imagePreviews: false))
+        #expect(preview(shared.id, .movingFolder(personal.id)) == .readable(imagePreviews: false))
+        #expect(preview(personal.id, .movingFolder(section.id)) == .partialFolder(imagePreviews: false))
         #expect(preview(child.id, .movingFolder(shared.id)) == .unavailable)
         #expect(preview(nil, .movingFolder(UUID())) == .unavailable)
-        #expect(preview(child.id) == .readable)
+        #expect(preview(child.id) == .readable(imagePreviews: false))
         #expect(preview(personal.id) == .notGranted)
     }
 
@@ -109,11 +127,11 @@ struct MCPDestinationTests {
         for file in files { try Data(file.url.lastPathComponent.utf8).write(to: file.url) }
         let status = MCPDestination.preview(in: target, folderID: section.id,
                                             placement: .imports(files.map(\.folders))) { [permission] }
-        #expect(status == .partialImport(readable: 1, selected: files.count))
+        #expect(status == .partialImport(readable: 1, selected: files.count, imagePreviews: false))
         let imported = try LibraryStore.importFiles(files, into: target, folderID: section.id)
         #expect(try permission.load().documents.map(\.title) == [Sample.child])
         let batch = Set(imported.documents.map(\.id))
-        #expect(MCPDestination.preview(in: imported, folderID: shared.id) { [permission] } == .readable)
+        #expect(MCPDestination.preview(in: imported, folderID: shared.id) { [permission] } == .readable(imagePreviews: false))
         let moved = try LibraryStore.organize(.moveDocuments(batch, shared.id), in: imported)
         #expect(try Set(permission.load().documents.map(\.id)) == batch)
         #expect(MCPDestination.preview(in: moved, folderID: nil) { [permission] } == .notGranted)

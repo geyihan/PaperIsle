@@ -168,7 +168,7 @@ struct MCPProbeTests {
         }
     }
 
-    @Test("核验旧版握手、身份及六个只读工具，拒绝提前返回清单")
+    @Test("核验旧版握手、身份及完整只读工具清单，拒绝提前返回清单")
     func legacyValidation() throws {
         for bad in try [
             handshake(["protocolVersion": MCPContract.modern]), handshake(["capabilities": JSON()]),

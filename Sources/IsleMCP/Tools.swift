@@ -6,11 +6,54 @@ import OSLog
 /// replacement and revocation during a call without ever reading the user's registry.
 protocol ToolGrant: Equatable {
     var id: UUID { get }
+    var imagePreviews: Bool { get }
     func load() throws -> Library
+    func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage?
     func verifyRevision(_ revision: UUID) throws
 }
 
-extension MCPAccess.Grant: ToolGrant {}
+extension MCPAccess.Grant: ToolGrant {
+    func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage? {
+        try LibraryStore.loadAuthorizedImage(self, document: document, source: source, revision: revision)
+    }
+}
+
+/// Keep the text allowance independent of the optional binary content.
+struct ToolPayload {
+    private enum Key {
+        static let content = "content", isError = "isError", type = "type"
+        static let text = "text", image = "image", data = "data", mime = "mimeType"
+    }
+
+    let result: Object
+    let byteCount: Int
+
+    init(_ json: Data, image: ImagePreview? = nil) throws {
+        guard json.count <= Policy.maxReply else { throw ToolFailure.oversized }
+        var blocks = [Self.text(String(decoding: json, as: UTF8.self))]
+        if let image {
+            guard !image.bytes.isEmpty, image.bytes.count <= ImagePreview.maxBytes else { throw ToolFailure.oversized }
+            blocks.append([Key.type: Key.image, Key.data: image.bytes.base64EncodedString(), Key.mime: image.mimeType])
+        }
+        result = [Key.content: blocks, Key.isError: false]
+        byteCount = json.count + (image?.bytes.count ?? .zero)
+    }
+
+    private static func text(_ value: String) -> Object {
+        [Key.type: Key.text, Key.text: value]
+    }
+
+    static func error(_ failure: ToolFailure) -> Object {
+        [Key.content: [text(failure.rawValue)], Key.isError: true]
+    }
+
+    static func outputLimit(for response: Object) -> Int {
+        guard let result = response["result"] as? Object,
+              let blocks = result[Key.content] as? [Object],
+              blocks.last?[Key.type] as? String == Key.image else { return ProtocolConfig.maxOutputBytes }
+        return ProtocolConfig.maxImageOutputBytes
+    }
+}
 
 extension LibraryTool {
     func call(_ values: Object) throws -> Object {
@@ -25,33 +68,43 @@ extension LibraryTool {
             let args = try ToolArguments(values, tool: self)
             try Task.checkCancellation()
             let approved = try grants()
-            let bytes = try execute(args, grants: approved)
-            guard bytes.count <= Policy.maxReply else { throw ToolFailure.oversized }
-            // A long search must not disclose a stale reply after revocation.
+            let payload = try execute(args, grants: approved)
+            // Recheck after the last expensive step, including image conversion and base64.
             try Task.checkCancellation()
             guard try approved == grants() else { throw ToolFailure.changed }
-            log.info("MCP complete \(trace, privacy: .public) bytes=\(bytes.count, privacy: .public)")
-            return Self.reply(String(decoding: bytes, as: UTF8.self), isError: false)
+            log.info("MCP complete \(trace, privacy: .public) bytes=\(payload.byteCount, privacy: .public)")
+            return payload.result
         } catch is CancellationError {
             log.info("MCP cancelled \(trace, privacy: .public)")
-            return Self.reply(ToolFailure.cancelled.rawValue, isError: true)
+            return ToolPayload.error(.cancelled)
         } catch {
             let failure: ToolFailure
             if case RPCError.params = error { failure = .params }
             else { failure = (error as? ToolFailure) ?? .unavailable }
             log.error("MCP failed \(trace, privacy: .public) \(failure.rawValue, privacy: .public)")
-            return Self.reply(failure.rawValue, isError: true)
+            return ToolPayload.error(failure)
         }
     }
 
-    private static func reply(_ text: String, isError: Bool) -> Object {
-        ["content": [["type": "text", "text": text]], "isError": isError]
-    }
-
-    private func execute<Grant: ToolGrant>(_ args: ToolArguments, grants: [Grant]) throws -> Data {
+    private func execute<Grant: ToolGrant>(_ args: ToolArguments, grants: [Grant]) throws -> ToolPayload {
         let requested = args.id(.library)
         let selected = grants.filter { requested == nil || $0.id == requested }
         guard requested == nil || selected.count == 1 else { throw ToolFailure.unavailable }
+        if self == .image {
+            guard let grant = selected.first, let document = args.id(.topic),
+                  let source = args.id(.source) else { throw ToolFailure.unavailable }
+            guard grant.imagePreviews else { throw ToolFailure.imageDisabled }
+            guard let original = try grant.loadImage(document: document, source: source,
+                                                    revision: args.id(.revision)) else { throw ToolFailure.revision }
+            try Task.checkCancellation()
+            let preview = try ImagePreview.make(original.bytes, name: original.name)
+            let metadata = try ToolResult.imageDetails(preview, original: original, book: grant.id,
+                                                       document: document, attachment: source)
+            let payload = try ToolPayload(metadata, image: preview)
+            try Task.checkCancellation()
+            try grant.verifyRevision(original.revision)
+            return payload
+        }
         if self == .topic || self == .source {
             guard let grant = selected.first else { throw ToolFailure.unavailable }
             let book = try grant.load()
@@ -59,10 +112,10 @@ extension LibraryTool {
                 throw ToolFailure.unavailable
             }
             try Self.checkRevision(args, book)
-            let bytes = try ToolBook(book).detail(args, tool: self)
+            let bytes = try ToolBook(book).detail(args, tool: self, imagePreviews: grant.imagePreviews)
             try Task.checkCancellation()
             try grant.verifyRevision(book.revision)
-            return bytes
+            return try ToolPayload(bytes)
         }
 
         let deadline = ContinuousClock.now + ToolLimits.searchDuration
@@ -115,7 +168,7 @@ extension LibraryTool {
             try autoreleasepool { try grant.verifyRevision(revision) }
             guard ContinuousClock.now < deadline else { throw ToolFailure.timeout }
         }
-        return bytes
+        return try ToolPayload(bytes)
     }
 
     private static func checkRevision(_ args: ToolArguments, _ book: Library) throws {

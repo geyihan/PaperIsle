@@ -25,9 +25,10 @@ struct MCPRangeTests {
             return Shelf(library: library, mode: .local)
         }
 
-        func grant(_ roots: [UUID]? = nil) throws -> MCPAccess.Grant {
+        func grant(_ roots: [UUID]? = nil, imagePreviews: Bool = false) throws -> MCPAccess.Grant {
             var object: [String: Any] = ["id": shelf.id.uuidString, "path": shelf.library.root.path]
             if let roots { object["folderIDs"] = roots.map(\.uuidString) }
+            if imagePreviews { object["imagePreviews"] = imagePreviews }
             return try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONSerialization.data(withJSONObject: object))
         }
     }
@@ -37,6 +38,7 @@ struct MCPRangeTests {
         let example = Sample()
         var draft = MCPRangeDraft(shelf: example.shelf, previous: nil)
         #expect(draft.mode == .off)
+        #expect(!draft.imagePreviews)
         #expect(draft.request == nil)
         draft.mode = .folders
         #expect(draft.request == nil)
@@ -74,7 +76,7 @@ struct MCPRangeTests {
         draft.mode = .folders
         #expect(draft.request == nil)
         draft.select(example.child.id, enabled: true)
-        guard case .allow(let selected, let roots, let previous) = draft.request else {
+        guard case .allow(let selected, let roots, false, let previous) = draft.request else {
             Issue.record("未生成指定文件夹授权")
             return
         }
@@ -86,7 +88,7 @@ struct MCPRangeTests {
         #expect(draft.rows.contains { $0.id == example.child.id })
         #expect(draft.request == nil)
         draft.mode = .all
-        guard case .allow(_, nil, let existing) = draft.request else {
+        guard case .allow(_, nil, false, let existing) = draft.request else {
             Issue.record("未生成整库授权")
             return
         }
@@ -98,6 +100,44 @@ struct MCPRangeTests {
         }
         #expect(id == example.shelf.id)
         try #require(draft.request).validate(shelves: [])
+    }
+
+    @Test("整库和文件夹可单独开启、撤回图片预览，保留原授权用于并发检查")
+    func imagePermission() throws {
+        let sample = Sample()
+        let selections: [[UUID]?] = [nil, [sample.parent.id]]
+        for selection in selections {
+            let original = try sample.grant(selection)
+            var draft = MCPRangeDraft(shelf: sample.shelf, previous: original)
+            #expect(!draft.imagePreviews)
+            draft.imagePreviews = true
+            guard case .allow(_, let allowed, true, let previous) = draft.request else {
+                Issue.record("未生成图片预览授权")
+                return
+            }
+            #expect(allowed == original.folderIDs)
+            #expect(previous == original)
+            try #require(draft.request).validate(shelves: [sample.shelf])
+            draft.imagePreviews = false
+            #expect(draft.request == nil)
+
+            let withImages = try sample.grant(selection, imagePreviews: true)
+            draft = MCPRangeDraft(shelf: sample.shelf, previous: withImages)
+            #expect(draft.imagePreviews)
+            #expect(draft.request == nil)
+            draft.imagePreviews = false
+            guard case .allow(_, let retained, false, let active) = draft.request else {
+                Issue.record("未生成仅文字授权")
+                return
+            }
+            #expect(retained == original.folderIDs)
+            #expect(active == withImages)
+            draft.mode = .off
+            guard case .revoke = draft.request else {
+                Issue.record("关闭访问必须撤回全部权限")
+                return
+            }
+        }
     }
 
     @Test("缺失任一授权目录即暂停，不自动恢复剩余范围，过期或异库的请求被拒绝")
