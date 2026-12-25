@@ -1,0 +1,10 @@
+{
+  "identifier": "local.paperisle.mac",
+  "application": "纸屿",
+  "executable": "PaperIsle",
+  "helper": "paperisle-mcp",
+  "scheme": "paperisle",
+  "urlSuffix": "document",
+  "typeSuffixes": ["library-documents", "plan-schedule", "editor-tab"],
+  "developerTeam": null
+}

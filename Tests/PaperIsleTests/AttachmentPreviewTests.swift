@@ -3,6 +3,7 @@ import Testing
 import ImageIO
 import UniformTypeIdentifiers
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 struct AttachmentPreviewTests {

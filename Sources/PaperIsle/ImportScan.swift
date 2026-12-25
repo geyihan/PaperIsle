@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
 
 /// A preview contains names, relative paths and sizes. It never retains the extracted text.
@@ -158,9 +159,11 @@ enum ImportScan {
         }
 
         private func exclusion(_ fd: Int32, _ url: URL) -> Skip? {
-            var marker = stat()
-            if fstatat(fd, Policy.manifest, &marker, AT_SYMLINK_NOFOLLOW) == 0 { return .managed }
-            guard errno == ENOENT else { return .unreadable }
+            switch LibraryLocation.marker(in: fd) {
+            case .present: return .managed
+            case .unreadable: return .unreadable
+            case .absent: break
+            }
             if Limits.packages.contains(url.pathExtension.lowercased()) { return .package }
             guard let flags = try? url.resourceValues(forKeys: [.isPackageKey]) else { return .unreadable }
             return flags.isPackage == true ? .package : nil

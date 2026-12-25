@@ -1,7 +1,6 @@
 """Prepare local release notes, publish via Git and gh, or verify an existing release."""
 import argparse
 from enum import Enum
-import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -9,14 +8,12 @@ import re
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "Config"
-DIST = ROOT / "dist"
-VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-LIMIT = 1024 * 1024
-TIMEOUT = 300
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bundle import (CONFIG, DEVELOPER, DIST, INSTALL_DIR, ROOT, TIMEOUT, Product,
+                    read, require, sha256, verify_image)
+from distribution import candidate, workspace
+
 HOST = "github.com"
-INSTALL_DIR = Path("/Applications")
 MCP_SERVER = "paperisle"
 GIT_REMOTE = "origin"
 WRITE_ROLES = {"ADMIN", "MAINTAIN", "WRITE"}
@@ -24,17 +21,6 @@ WRITE_ROLES = {"ADMIN", "MAINTAIN", "WRITE"}
 
 class ReleaseVisibility(str, Enum):
     PUBLIC = "PUBLIC"
-
-
-def require(valid, reason):
-    if not valid:
-        raise ValueError(reason)
-
-
-def read(path):
-    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= LIMIT,
-            f"缺少文件或输入超限 {path.name}")
-    return path.read_bytes()
 
 
 def run(*args, content=None):
@@ -64,39 +50,30 @@ def mcp_asset(path, bundle, helper, generate):
     require(json.loads(read(path)) == expected, "MCP 配置包含非标准路径或多余字段")
 
 
-def sha256(path):
-    checksum = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(LIMIT), b""):
-            checksum.update(block)
-    return checksum.hexdigest()
-
-
-def prepare(*, generate=True):
+def prepare(*, generate=True, preview=None, publishing=False):
     cfg = json.loads(read(CONFIG / "Release.json"))
-    info = plistlib.loads(read(CONFIG / "Info.plist"))
+    product = Product()
+    info = product.info
     repo, branch = cfg["repository"], cfg["branch"]
     version, name, exe = info["CFBundleShortVersionString"], info["CFBundleName"], info["CFBundleExecutable"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+", repo) and
             re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", branch), "仓库或分支配置无效")
     require(cfg.get("visibility") == ReleaseVisibility.PUBLIC, "发布配置必须指定公开仓库")
-    require(re.fullmatch(VERSION, version) and re.fullmatch(r"[1-9][0-9]*", info["CFBundleVersion"])
-            and all(re.fullmatch(r"[\w-]+", x) for x in (name, exe, cfg["architecture"], info["PaperIsleMCPExecutable"]))
-            and cfg["versionPrefix"] == "v", "版本或应用元数据异常")
+    require(cfg["versionPrefix"] == "v", "版本前缀异常")
     tag = cfg["versionPrefix"] + version
     notes = section(read(ROOT / "CHANGELOG.md").decode(), version, cfg["sections"])
-    bundle = DIST / version / (name + ".app")
-    prefix = f"{exe}-{version}"
-    disk = DIST / f"{prefix}-{cfg['architecture']}.dmg"
-    json_path = DIST / f"{prefix}-MCP.json"
-    require(disk.is_file() and not disk.is_symlink() and disk.stat().st_size > 0, "缺少版本镜像")
-    require(read(bundle / "Contents/Info.plist") == read(CONFIG / "Info.plist"), "构建信息不一致")
-    run("codesign", "--verify", "--strict", "--deep", str(bundle))
-    run("hdiutil", "verify", "-quiet", str(disk))
+    require(preview is None or not publishing, "候选目录仅供预览")
+    base = DIST if preview is None else workspace(preview)
+    require(not base.is_symlink(), "分发目录不能为链接")
+    bundle, disk = candidate(product, base)
+    json_path = base / f"{exe}-{version}-MCP.json"
+    mode = verify_image(bundle, disk, product, rehearse=True)
+    require(not publishing or product.team is None or mode == DEVELOPER, "禁止降级发布临时签名")
     mcp_asset(json_path, bundle, info["PaperIsleMCPExecutable"], generate)
-    distribution = cfg["distribution"].format(minimum=info["LSMinimumSystemVersion"])
+    template = cfg["notarized"] if mode == DEVELOPER else cfg
+    distribution = template["distribution"].format(minimum=info["LSMinimumSystemVersion"])
     notes += f"\n\n{distribution}\n\n{disk.name} SHA-256 \x60{sha256(disk)}\x60"
-    first_launch = cfg.get("firstLaunch")
+    first_launch = template.get("firstLaunch")
     require(isinstance(first_launch, list) and first_launch
             and all(isinstance(part, str) and part.strip() for part in first_launch),
             "首次打开说明为空或格式无效")
@@ -157,13 +134,14 @@ def publish(cfg, tag, title, notes, files):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--candidate", help="只在隔离目录预览分发说明与 MCP 配置")
     action.add_argument("--publish", action="store_true", help="推送已提交的版本，在指定公开仓库创建 Release 并核对附件")
     action.add_argument("--verify", action="store_true", help="只读核对已经发布的版本、标签和附件")
     options = parser.parse_args()
     try:
-        prepared = prepare(generate=not options.verify)
+        prepared = prepare(generate=not options.verify, preview=options.candidate, publishing=options.publish)
         if options.publish:
             publish(*prepared)
         elif options.verify:

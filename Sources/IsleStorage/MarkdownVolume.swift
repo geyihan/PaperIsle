@@ -1,0 +1,215 @@
+import Foundation
+import IsleCore
+
+/// A manifest is a transient adapter for the existing validation, snapshot,
+/// export and search contracts. It is never serialized into the user's folder.
+final class MarkdownVolume {
+    typealias Rule = MarkdownPolicy
+    typealias Format = LibraryFormat
+    let disk: MarkdownDisk
+    let inventory: MarkdownDisk.Inventory
+    let proof: String
+    let marker: Rule.Marker
+    var manifest: Format.Manifest
+    private(set) var canonical: [String: Data] = [:]
+    private(set) var paths: [UUID: String] = [:]
+    private(set) var headers: [UUID: MarkdownHeader] = [:]
+    private(set) var pending: [UUID: String] = [:]
+    private(set) var directories: [String: UUID] = [:]
+    private(set) var records: [UUID: Rule.Record] = [:]
+    private(set) var pictures: [String: String] = [:]
+    private(set) var missing = Set<UUID>()
+    private(set) var inferred = [UUID: Set<String>]()
+    var staged: [String: Data] = [:]
+
+    private static func tree(_ inventory: MarkdownDisk.Inventory, id: UUID) throws
+        -> (folders: [String: UUID], unbound: [UUID: String], proof: String) {
+        var folders = [String: UUID](), pending = [UUID: String]()
+        var seen = Set([id])
+        var signatures = [id.uuidString]
+        for path in inventory.folders.keys.sorted() {
+            guard let resource = inventory.folders[path] else { throw Rule.invalid }
+            signatures += [path, resource]
+            if path == Rule.root || path == Format.wiki { continue }
+            let key: UUID
+            if let bytes = inventory.files[path + Rule.separator + Rule.anchor] {
+                guard let raw = String(data: bytes, encoding: .utf8),
+                      let value = UUID(uuidString: raw), raw == value.uuidString else { throw Rule.invalid }
+                key = value
+            } else {
+                key = try Rule.identifier([id.uuidString, path, resource])
+                pending[key] = path
+            }
+            guard seen.insert(key).inserted else { throw Rule.duplicate }
+            signatures.append(key.uuidString)
+            folders[path] = key
+        }
+        return (folders, pending, Format.sha(try JSONEncoder().encode(signatures)))
+    }
+
+    private static func rows(_ directories: [String: UUID]) throws -> [LibraryFolder] {
+        try directories.map { path, id in
+            let parent = (path as NSString).deletingLastPathComponent
+            guard parent == Format.wiki || directories[parent] != nil else { throw Rule.invalid }
+            return LibraryFolder(id: id, name: (path as NSString).lastPathComponent, parentID: directories[parent])
+        }
+    }
+
+    init(disk: MarkdownDisk, marker: Rule.Marker, grant: MCPAccess.Grant? = nil) throws {
+        self.disk = disk
+        self.marker = marker
+        var allowed: Set<String>?
+        if let grant {
+            guard grant.id == marker.id, let expected = grant.directoryProof else { throw Rule.staleGrant }
+            let preliminary = try Self.tree(disk.inventory(anchorsOnly: true), id: marker.id)
+            guard preliminary.proof == expected, preliminary.unbound.isEmpty else { throw Rule.staleGrant }
+            if let ids = try MCPAccess.visibleFolders(grant.folderIDs, in: Self.rows(preliminary.folders)) {
+                allowed = Set(preliminary.folders.compactMap { ids.contains($0.value) ? $0.key : nil })
+            }
+        }
+        let scan = try disk.inventory(allowedFolders: allowed)
+        guard let bytes = scan.files[Policy.manifest], bytes == (try Rule.encoded(marker)),
+              marker.schema == Rule.schema else { throw Rule.invalid }
+        let tree = try Self.tree(scan, id: marker.id)
+        if let grant, tree.proof != grant.directoryProof { throw Rule.staleGrant }
+        inventory = scan
+        proof = tree.proof
+        directories = tree.folders
+        pending = tree.unbound
+        var fingerprints = [tree.proof]
+        for path in scan.files.keys.sorted() {
+            guard let bytes = scan.files[path] else { throw Rule.invalid }
+            fingerprints += [path, Format.sha(bytes)]
+            // The editor uses the disk timestamp as part of its document
+            // snapshot. An identical-byte atomic replacement also invalidates it.
+            if let date = scan.modified[path] {
+                fingerprints.append(String(date.timeIntervalSinceReferenceDate.bitPattern))
+            }
+        }
+        manifest = Format.Manifest(schema: Policy.hierarchicalSchema, id: marker.id, name: marker.name,
+                                   revision: try Rule.identifier(fingerprints), documents: [], folders: [])
+        try rebuild(restricted: allowed != nil)
+        guard grant == nil || pending.isEmpty else { throw Rule.unconfirmed }
+    }
+
+    private func rebuild(restricted: Bool) throws {
+        for (path, bytes) in inventory.files where path.hasPrefix(Rule.metadata + Rule.separator) {
+            guard let id = Rule.recordID((path as NSString).lastPathComponent),
+                  let record = try? JSONDecoder().decode(Rule.Record.self, from: bytes),
+                  try Rule.encoded(record) == bytes, !record.empty else { throw Rule.invalid }
+            records[id] = record
+        }
+        var rows = try Self.rows(directories)
+        for i in rows.indices {
+            if let record = records[rows[i].id] {
+                guard record.sources == nil, record.owner == nil, record.position == nil,
+                      record.attributes == nil, record.references == nil, record.slot == nil,
+                      record.displayTitle == nil, record.stem == nil else { throw Rule.invalid }
+                if let order = record.order, !(0..<MarkdownDisk.Rule.folders).contains(order) { throw Rule.invalid }
+                rows[i].profile = record.profile
+            }
+        }
+        manifest.folders = rows.sorted {
+            let left = records[$0.id]?.order ?? Int.max, right = records[$1.id]?.order ?? Int.max
+            return left != right ? left < right : $0.id.uuidString < $1.id.uuidString
+        }
+        var seen = Set(directories.values)
+        seen.insert(marker.id)
+        var files = [(String, UUID, String, UUID?, MarkdownHeader)]()
+        for path in inventory.modified.keys.sorted() {
+            try Task.checkCancellation()
+            guard let bytes = inventory.files[path], let text = String(data: bytes, encoding: .utf8) else { throw Rule.invalid }
+            let header = try MarkdownHeader(text)
+            let folder = directories[(path as NSString).deletingLastPathComponent]
+            let id: UUID
+            if let stable = header.id {
+                id = stable
+            } else {
+                // Candidates never inherit an old ID, even at the exact old path.
+                id = try Rule.identifier([marker.id.uuidString, path, Format.sha(bytes)])
+                pending[id] = path
+            }
+            guard seen.insert(id).inserted else { throw Rule.duplicate }
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let record = records[id]
+            guard record?.order == nil, record?.profile == nil,
+                  record?.references?.count ?? 0 <= Policy.maxReferences,
+                  record?.sources?.count ?? 0 <= Policy.maxFiles else { throw Rule.invalid }
+            if restricted, let record, record.owner != folder { throw Rule.staleGrant }
+            let title = record?.stem == stem ? record?.displayTitle ?? stem : stem
+            try Format.validateName(title)
+            paths[id] = path
+            headers[id] = header
+            files.append((path, id, title, folder, header))
+        }
+        // Build a lookup once per scan. External editors can add a Wiki link
+        // without rewriting any sidecar. A manual or dangling ID wins over a
+        // title match, including when a different file reuses the old title.
+        var targets = [String: [UUID]]()
+        for (_, id, title, _, _) in files where pending[id] == nil {
+            targets[Organization.key(title), default: []].append(id)
+        }
+        var slots = [String: WikiSlot]()
+        var total = 0
+        for (path, id, title, folder, header) in files {
+            try Task.checkCancellation()
+            guard let modified = inventory.modified[path] else { throw Rule.invalid }
+            let record = records[id] ?? Rule.Record()
+            var sources = [Source]()
+            for item in record.sources ?? [] {
+                try item.validate()
+                sources.append(Source(id: item.id, name: item.name, digest: item.digest, segments: []))
+            }
+            let parts = (path as NSString).deletingLastPathComponent.components(separatedBy: Rule.separator)
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let slot = record.slot ?? WikiSlot(ordinal: WikiLayout.ordinals.lowerBound)
+            try slot.validate()
+            let entry = WikiLayout.Entry(folder: Array(parts.dropFirst()), stem: stem, slot: slot)
+            let body = try decodeImages(header.body, entry: entry, originals: record.sources ?? [])
+            var links = [String: UUID]()
+            let names = try WikiLinks.counts(in: body).keys
+            for name in names {
+                if let prior = record.references?[name] {
+                    links[name] = prior
+                } else if !restricted, let matches = targets[Organization.key(name)], matches.count == 1,
+                          let target = matches.first, id != target {
+                    links[name] = target
+                    inferred[id, default: []].insert(name)
+                }
+            }
+            let document = Document(id: id, title: title, body: body, modified: modified,
+                                    sources: sources, folderID: folder, tags: header.tags,
+                                    attributes: record.attributes ?? [:], references: links,
+                                    position: record.position)
+            try NoteImage.requireSources(in: document)
+            let bytes = try Format.Page.markdown(document)
+            total += bytes.count
+            guard total <= Policy.maxLibrary else { throw WikiLayout.tooLarge }
+            var page = Format.Page(document, markdown: bytes, version: id)
+            page.sources = record.sources ?? []
+            guard canonical.updateValue(bytes, forKey: page.path) == nil else { throw Rule.duplicate }
+            manifest.documents.append(page)
+            if let slot = record.slot { slots[id.uuidString] = slot }
+        }
+        manifest.wikiSlots = slots.isEmpty ? nil : slots
+        try manifest.validate()
+        let ids = Set(paths.keys)
+        missing = Set(manifest.documents.flatMap { Array(($0.references ?? [:]).values) }).subtracting(ids)
+    }
+
+    private func decodeImages(_ body: String, entry: WikiLayout.Entry,
+                              originals: [Format.Original]) throws -> String {
+        var owned = [String: Format.Original]()
+        for source in originals where NoteImage.isImage(source.name) {
+            owned[try entry.imageLink(source)] = source
+        }
+        return try NoteImage.rewriting(body, matches: { owned[$0] != nil }) { link in
+            guard let item = owned[link] else { throw Rule.invalid }
+            let path = entry.images + Rule.separator + entry.imageName(item)
+            let bytes = try disk.read(path, limit: Policy.maxBytes)
+            guard Format.sha(bytes) == item.digest else { throw Rule.conflict }
+            pictures[path] = item.digest
+            return "../" + item.path
+        }
+    }
+}

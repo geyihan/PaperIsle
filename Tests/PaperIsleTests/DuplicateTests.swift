@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 struct DuplicateTests {

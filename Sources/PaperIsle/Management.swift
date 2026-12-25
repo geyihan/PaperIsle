@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 struct FolderSheet: View {
     let library: Library?
@@ -9,6 +10,7 @@ struct FolderSheet: View {
     @UIState private var selection: Set<UUID>
     @UIState private var full: Bool
     @UIState private var legacy = false
+    @UIState private var markdownNative = false
     @EnvironmentObject private var workspace: Workspace
     @Environment(\.dismiss) private var dismiss
     @UIState private var name = ""
@@ -91,7 +93,8 @@ struct FolderSheet: View {
                 TextField("知识库名称", text: $name)
                 Text("在所选位置创建同名文件夹。这个文件夹可以整库分享。")
                     .foregroundStyle(.secondary)
-                Text(LibraryLayoutPrompt.saveHint)
+                Toggle(LibraryLayoutPrompt.nativeOption, isOn: $markdownNative)
+                Text(markdownNative ? LibraryLayoutPrompt.nativeHint : LibraryLayoutPrompt.saveHint)
                     .font(.callout).foregroundStyle(.secondary)
                 Button(FolderOpeningUI.open) { workspace.browseDirectory() }
                     .buttonStyle(.link).help(FolderOpeningUI.picker)
@@ -146,7 +149,7 @@ struct FolderSheet: View {
                         NSWorkspace.shared.activateFileViewerSelecting([copy.root])
                         workspace.notify("已导出 \(copy.folders.count) 个文件夹、\(copy.documents.count) 篇文档及原件")
                     } else {
-                        try await workspace.addLibrary(url: target, create: folder)
+                        try await workspace.addLibrary(url: target, create: folder, markdownNative: markdownNative)
                     }
                 } catch { problem = error.localizedDescription }
             }
@@ -186,7 +189,7 @@ struct Preferences: View {
             HStack {
                 if page == .general {
                     Button("挂载文件夹…") {
-                        guard let url = FilePanels.directory("选择已有纸屿知识库", action: "只读挂载") else { return }
+                        guard let url = FilePanels.directory(FolderOpeningUI.mountPicker, action: FolderOpeningUI.mountAction) else { return }
                         Task { do { try await workspace.addLibrary(url: url) } catch { self.error = error.localizedDescription } }
                     }
                 } else {

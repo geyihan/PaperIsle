@@ -1,0 +1,83 @@
+import Foundation
+import Observation
+import IsleCore
+
+/// Tab order and selection are a single snapshot. Every tab shares the same
+/// draft queue with reload and organization, even while a write is suspended.
+@MainActor @Observable
+final class WorkspaceEditors {
+    var tabState = EditorTabState()
+    var recentlyClosed = ClosedEditors()
+    var closingEditor: EditorSession?
+    var leavingEditors = false
+    var batchTarget: EditorSession?
+    var showsWritingSidebar = false
+
+    func permitsSave(_ editor: EditorSession) -> Bool {
+        (batchTarget ?? tabState.active) === editor && tabState.editor(for: editor.key) === editor
+    }
+    var reference: ReferenceTarget?
+    let referenceFocus = ReferenceFocus()
+    let referenceHistory = ReadingHistory(transient: true)
+    var drafts: DraftStore?
+    let draftWrites = DraftWriteQueue()
+
+    func checkSources(in shelves: [Shelf]) {
+        for tab in tabState.tabs where tab.existing && !tab.isReadOnly && !tab.closing {
+            tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
+        }
+    }
+
+    func replaceDraft(_ prior: DraftRecord?, with next: DraftRecord?, afterCommit: Bool = false) async throws {
+        await draftWrites.acquire()
+        defer { draftWrites.release() }
+        guard let store = drafts else { throw DraftPolicy.unavailable }
+        guard let id = prior?.id ?? next?.id, next == nil || id == next?.id else { throw DraftPolicy.stale }
+        let actual = store.items.first { $0.id == id }
+        guard actual == prior else { throw DraftPolicy.stale }
+        // Swift string equality alone can equate different UTF-8 source bytes.
+        if let actual, let prior, !actual.body.utf8.elementsEqual(prior.body.utf8) { throw DraftPolicy.stale }
+        drafts = try await Task.detached(priority: .utility) {
+            if let next { return try store.saving(next, replacingCommitted: afterCommit ? prior : nil) }
+            return try store.removing(id)
+        }.value
+    }
+}
+
+extension Workspace {
+    var drafts: DraftStore? { editors.drafts }
+    var reference: ReferenceTarget? {
+        get { editors.reference }
+        set { editors.reference = newValue }
+    }
+    var referenceFocus: ReferenceFocus { editors.referenceFocus }
+    var referenceHistory: ReadingHistory { editors.referenceHistory }
+    var closingEditor: EditorSession? {
+        get { editors.closingEditor }
+        set { editors.closingEditor = newValue }
+    }
+    var leavingEditors: Bool {
+        get { editors.leavingEditors }
+        set { editors.leavingEditors = newValue }
+    }
+    var recentlyClosed: ClosedEditors {
+        get { editors.recentlyClosed }
+        set { editors.recentlyClosed = newValue }
+    }
+    var tabState: EditorTabState {
+        get { editors.tabState }
+        set {
+            let previous = editors.tabState
+            editors.tabState = newValue
+            if newValue.selection != nil { selection.search.cancelAutoOpen() }
+            if reference != nil { reconcileReference(previous: previous) }
+            if let key = newValue.firstVisit(after: previous), containsDocument(key) {
+                update { $0.recordVisit(key) }
+            }
+        }
+    }
+
+    func replaceDraft(_ prior: DraftRecord?, with next: DraftRecord?, afterCommit: Bool = false) async throws {
+        try await editors.replaceDraft(prior, with: next, afterCommit: afterCommit)
+    }
+}

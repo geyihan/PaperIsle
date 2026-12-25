@@ -2,12 +2,27 @@
 
 同一份纸屿应用可供多个本机 MCP 客户端按需启动。每个客户端通过标准输入输出（stdio）连接自己的子进程，可浏览目录、检索资料、读取正文、原件文字和单独授权的图片预览，按纸屿链接跳回文档。无需安装 Codex、启动主窗口或另配后台服务。服务本身不请求模型，客户端可能把返回内容发送给模型。
 
+## 客户端独立授权
+
+**版本边界**　纸屿 0.61.0 随附助手 2.0.0，按客户端分别授权。0.60.0 的助手 1.1.0 在同一数据目录内共用授权。两个版本的工具名相同，授权表不同。历史截图中的部分按钮与新版有差异。
+
+1. 在「MCP 访问… → 连接客户端」中选择预设，每个客户端使用不同名称。点「新建并复制」并确认。新客户端没有资料权限。「检测标准路径」只核对标准安装位置的助手版本、握手和工具清单，调试包不会替换该位置。
+2. 将专属 JSON 或 TOML 合并到**个人配置**的 `paperisle` 项，保留其他服务。复制后 60 秒或纸屿正常退出时，若剪贴板仍是该次复制，纸屿会清空它。异常退出和第三方剪贴板历史不在保证范围内。公开模板和命令都不含凭据，只能用于连接检测和发现工具。
+3. 重启客户端里的助手。进入「知识库授权」，选中对应客户端，再给它指定文件夹或整库权限。图片预览按客户端、按库单独开启。此时调用 `list_libraries` 可核对可读库，凭据有效但未授权时会返回空列表。缺少、失效或格式错误的凭据会返回工具错误。
+4. 在「访问记录」按客户端筛选，点刷新读取本机最近 200 次工具判断。记录时间、事件标识、客户端标识、工具和结果，不存查询、文档、路径、图片或凭据。未验证的调用归为「未验证客户端」。已允许表示工具通过了当时的检查，之后撤权、取消或写出失败仍会阻止交付。记录不可写时不返回资料。
+
+**旧授权迁移**　先停止所有旧助手。新版只把旧授权列为待确认，旧进程在读取旧文件时仍可能使用共享权限。首次变更授权表后，旧版不能读取新表。先选定目标客户端，再点目标库旁的「转入旧授权…」，核对库路径、目录全路径和图片权限，确认后只转入一次。范围失效时需重新设置。其他客户端分别授权。「清除旧授权…」只丢弃尚未转入的记录。切回旧版前需先撤回全部，再按旧版的共享规则重新授权。知识库本身不迁移。
+
+**实验性 Markdown 库**　新授权还要核对本机目录身份。助手先验证根目录、`Wiki` 和全部受管子目录的路径、隐藏标识及本机文件系统身份，再按原范围读取正文，交付前复核授权与内容版本。复制标识、同名重建、替换祖先目录都不能沿用旧授权。普通正文修改不改变目录身份，但会使相应的在途读取过期。当前校验覆盖整个目录树，范围外的兄弟目录增删或改名也可能暂停该库读取。核对变动、确认缺失的标识后，撤回该库原授权再重新授权。换发凭据、修改图片选项、沿用同路径旧格式授权均不能重新绑定目录。[验证范围](Checks.md#阶段-05-的-markdown-库与身份)
+
+**凭据和撤权**　助手只从启动环境的 `PAPERISLE_MCP_TOKEN` 取得凭据。纸屿用系统随机源生成 32 字节凭据，以 64 位小写十六进制传递，授权表只保存其文本的 SHA-256 摘要。专属配置包含明文，不能粘贴到项目、终端命令、聊天或共享设置。拿到同一凭据的进程拥有相同权限，客户端自报名称不参与判断。凭据丢失或泄露时，在「连接客户端」选择原客户端并「换发并复制」，原凭据立即失效，授权范围保留。「移除客户端…」同时删除该客户端的凭据和授权。「撤回全部…」删除全部客户端登记和待确认记录，已交付的内容无法收回。
+
 ## 读取笔记里的图片
 
-**适用版本**　纸屿 0.60.0 起提供图片预览。随附的 MCP 服务版本为 1.1.0，工具清单中可看到 `get_image`。旧版只支持文字。升级后先重启客户端里的服务，再开启预览。
+**适用版本**　纸屿 0.60.0 起提供图片预览。该发布版随附的 MCP 服务版本为 1.1.0，工具清单中可看到 `get_image`。旧版只支持文字。升级后先重启客户端里的服务，再开启预览。
 
-1. 在「知识库 → MCP 访问… → 知识库授权」找到目标库，点「设置范围…」或「修改范围…」，选择文件夹或整库，勾选「允许读取图片预览」并保存。新授权和原有授权默认都不传图。范围列表中的「仅文字」和「文字和图片预览」显示实际权限。
-2. 升级服务后重启客户端里的纸屿 MCP 服务，刷新工具清单。若客户端配置固定了允许的工具名称，例如 Copilot 的 `tools` 或 `--tools`，还需加入 `get_image`。已运行的旧服务无法识别含图片权限的新授权表，会暂停整张表的读取。使用新版服务或在新版界面关闭全部图片预览后可恢复。
+1. 在「知识库 → MCP 访问… → 知识库授权」找到目标库，点「设置范围…」或「修改范围…」，选择文件夹或整库，勾选「允许读取图片预览」并保存。新授权默认不传图。0.61.0 转入旧授权时保留原图片选项。范围列表中的「仅文字」和「文字和图片预览」显示实际权限。
+2. 升级服务后重启客户端里的纸屿 MCP 服务，刷新工具清单。若客户端配置固定了允许的工具名称，例如 Copilot 的 `tools` 或 `--tools`，还需加入 `get_image`。已运行的旧服务无法识别含图片权限的新授权表，会暂停整张表的读取。跨版本时按上方版本边界处理授权表。
 3. 在支持看图的客户端中，可使用这样的请求「读取《路线说明》的正文，逐张查看配图，说明图中路线与正文的差异，标出对应图片名和笔记链接。」只需要文字时，读取正文不会自动传图。
 
 下图来自隔离示例库的 `get_image` 实际响应。测试把授权界面截图保存为笔记配图，再通过 MCP 取回，得到 1,552 × 1,072 像素的 PNG。示例中的两个目录共 12 篇，开关图片权限不改变可读篇数。
@@ -24,24 +39,26 @@
 
 **预览范围**　支持已保存到知识库、属于该文档的正文配图和图片附件，包括 PNG、JPEG、HEIC、GIF、TIFF 和 WebP。每次返回一张静态预览。动画或多页图片取首帧，按方向旋转，透明区域铺白。长边不超过 1,600 像素，单张最多 768 KiB。优先使用 PNG，超限时尝试 JPEG 并逐级缩小，细小文字可能失真。不会打开 Markdown 外链或本机路径，不提取 PDF、Office 内嵌图，不读取私人 OCR 缓存，也不上传、改写或删除原件。
 
-**隐私边界**　同一数据目录的所有客户端共用这个开关。预览重新绘制，不沿用原件的 GPS 和拍摄注释。图中可见的姓名、截图内容和文件名仍可能被客户端发送给模型。关闭开关后文字权限保留，无法收回已发出的图片。
+**隐私边界**　0.60.0 在同一数据目录共用此开关，0.61.0 为每个客户端单独设置。预览重新绘制，不沿用原件的 GPS 和拍摄注释。图中可见的姓名、截图内容和文件名仍可能被客户端发送给模型。关闭开关后文字权限保留，无法收回已发出的图片。
 
 ## 发给同事
 
-把 [Apple Silicon 安装镜像](https://github.com/geyihan/PaperIsle/releases/download/v0.60.0/PaperIsle-0.60.0-arm64.dmg) 发给同事，每台 Mac 都将 `纸屿.app` 放入系统「应用程序」目录并保留原名。纸屿 0.14.0 起，所有客户端统一使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。即使从下载目录或磁盘镜像启动纸屿，复制的配置仍指向这个位置。不同安装位置和改名副本无法直接使用该配置。
+把 [Apple Silicon 安装镜像](https://github.com/geyihan/PaperIsle/releases/download/v0.61.0/PaperIsle-0.61.0-arm64.dmg) 发给同事，每台 Mac 都将 `纸屿.app` 放入系统「应用程序」目录并保留原名。纸屿 0.14.0 起，所有客户端统一使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。即使从下载目录或磁盘镜像启动纸屿，复制的配置仍指向这个位置。不同安装位置和改名副本无法直接使用该配置。
 
-对应客户端的配置可以一起分发。使用 `mcpServers` 的客户端可取[通用 JSON](https://github.com/geyihan/PaperIsle/releases/download/v0.60.0/PaperIsle-0.60.0-MCP.json)。VS Code、Zed、OpenCode 等使用不同的配置结构，在面板中选择对应预设。命令和配置均不含发送人的数据目录、CLI 绝对路径、知识库或授权。共享资料仍需单独分发知识库，由同事在自己的 Mac 上挂载并授权。
+只有不含凭据的公开模板可以一起分发。使用 `mcpServers` 的客户端可取[通用 JSON](https://github.com/geyihan/PaperIsle/releases/download/v0.61.0/PaperIsle-0.61.0-MCP.json)。VS Code、Zed、OpenCode 等使用不同的配置结构，在面板中选择对应预设。公开命令和模板不含发送人的数据目录、CLI 绝对路径、知识库或授权。共享资料仍需单独分发知识库，由同事在自己的 Mac 上挂载并授权。
 
-**从旧版升级**时，若 `paperisle` 已使用上述标准路径、未设置自定义环境或固定工具名单，原配置可以继续用。旧配置中若含用户名、版本目录或 `PAPERISLE_HOME`，用新版对应的服务项替换，保留其他服务。纸屿不会自动改写客户端文件。从 0.29.0 之前的版本升级后，重启客户端中的纸屿 MCP 服务，或退出并重新打开客户端。旧服务不能识别文件夹授权，一旦授权表包含新格式，旧服务就会停止读取整张授权表。已保存的整库授权在新版中继续有效，升级不会自动收窄。
+**升级至 0.61.0**　即使旧命令已使用标准路径，仍需按[客户端独立授权](#客户端独立授权)生成个人配置并确认授权。仅改动个人配置中的 `paperisle` 项，保留其他服务。纸屿不会自动改写客户端文件。
 
 ![标准 MCP 配置](Images/MCP-standard.png)
 
 ## 接入与撤回
 
-1. 将[纸屿应用](https://github.com/geyihan/PaperIsle/releases/tag/v0.60.0) 安装到 `/Applications/纸屿.app` 后打开。个人目录下的 `~/Applications` 与系统目录不同。
+先按[客户端独立授权](#客户端独立授权)核对版本和旧授权。
+
+1. 将[纸屿应用](https://github.com/geyihan/PaperIsle/releases/tag/v0.61.0) 安装到 `/Applications/纸屿.app` 后打开。个人目录下的 `~/Applications` 与系统目录不同。
 2. 打开「知识库 → MCP 访问…」或「设置 → MCP 访问…」。在「连接客户端」中搜索名称、`IDE` 或 `CLI`。「检测标准路径」会验证标准位置的程序、两种握手和工具清单，共用 5 秒预算。检测不会读取知识库，也无法确认其他软件是否已注册。
-3. 选择一种方式接入。终端命令需在本机运行一次，JSON 或 TOML 需合并到该客户端相应配置，已有同名项时仅更新 `paperisle`。复制按钮不会写入客户端文件。支持表单的客户端可直接复制程序路径。未列出的软件使用“通用 MCP”。
-4. 在“知识库授权”里找到目标库，点「设置范围…」或「修改范围…」，选择[只读范围](#文件夹级只读授权)并确认。默认无授权，未授权时客户端仍能发现服务支持的全部工具。
+3. 如需读取资料，选择客户端预设，使用「新建并复制」生成专属配置。只将对应的 `paperisle` 项合并到个人配置，重启服务。仅复制公开模板、命令或路径只能发现工具。
+4. 在「知识库授权」中选择对应客户端后找到目标库，点「设置范围…」或「修改范围…」，选择[只读范围](#文件夹级只读授权)并确认。默认无授权，未授权时客户端仍能发现服务支持的全部工具。
 5. 客户端加载配置后，可先让它“使用纸屿列出已授权的知识库”，再让它“在已授权的库里查找一篇读书笔记，列出标题、路径和文档链接，并标明原文位置”。检索内容取决于已授权资料。软件内置的[纸屿使用示例](../Examples/DemoLibrary.json)只供阅读，不在 MCP 授权列表中。联测脚本会另建临时副本。
 
 [Codex 标准命令](Images/MCP-standard-codex.png) · [离线库撤回示例](Images/MCP-detached.png)
@@ -56,7 +73,7 @@
 | --- | --- |
 | 不允许访问 | 该库不出现在工具结果中。已有授权可单独撤回 |
 | 指定文件夹 | 只读勾选的实体文件夹、全部后代及其中的文档。每库最多勾选 256 个，继承权限的目录不占名额。根目录文档不开放 |
-| 整库只读 | 包含根目录文档、全部文件夹及未来新增的内容。旧版整库授权沿用此规则 |
+| 整库只读 | 包含根目录文档、全部文件夹及未来新增的内容。0.61.0 仅在确认转入后沿用旧授权 |
 
 ![在 19 篇文档中选择两个文件夹，含子目录共 12 篇](Images/MCP-scope.png)
 
@@ -67,7 +84,7 @@
 - [日报转笔记](Images/MCP-note.png)、编辑笔记与批量移动时显示「MCP 可读文字」「MCP 可读图文」「MCP 未授权」或「MCP 无法确认」。未能核实时仍可保存，实际读取取决于请求时的授权。拖放悬停提示目的位置，移动文件夹弹窗会同时考虑单独授权的子目录。
 - [批量导入](Images/MCP-import.png)与访达同步按每份资料的目标位置计算。保留层级时会匹配已有子目录。「MCP 可读图文 · 1 / 2 份」表示所选两份中一份的目标在授权范围内。重复资料仍按原规则跳过。合并为专题时按单一保存位置判断。
 
-**同一 macOS 用户、同一纸屿数据目录下的客户端共用授权。** 选择客户端预设只切换接入方式。可读文档包括标题、标签、属性、正文、附件名和可提取的原文，可能包含 Office 隐藏表格。文件夹授权不自动脱敏，手动写进可读正文的摘要、私人链接和标题也会随正文返回。
+**保存位置提示汇总所有客户端。** 显示可读表示至少有一个客户端可以读取。不同位置可能对应不同客户端，具体范围以「知识库授权」中所选客户端为准。 选择客户端预设只切换接入方式。可读文档包括标题、标签、属性、正文、附件名和可提取的原文，可能包含 Office 隐藏表格。文件夹授权不自动脱敏，手动写进可读正文的摘要、私人链接和标题也会随正文返回。
 
 - “撤回授权…”可单独撤回，未连接的库仍可操作。“撤回全部…”清除本机记录。移除挂载先撤回该库授权，再保存挂载设置。若设置保存失败，已撤回的授权不会恢复。仅退出主应用或临时断开磁盘不会撤回。
 - 只读工具在执行前和产生结果后复查授权。撤回后原会话下次调用也受限，已交给客户端的资料无法收回。从某个客户端移除 `paperisle` 只影响该客户端的注册。停用全部资料访问使用纸屿的“撤回全部…”。
@@ -75,7 +92,7 @@
 
 ## 客户端配置
 
-服务程序位于 `纸屿.app/Contents/Helpers/paperisle-mcp`。本机进程不开放端口，不需要 URL 或令牌。仅接受 HTTP、SSE 或仅在远程主机、容器和云端启动工具的环境，无法直接使用本机程序路径。项目配置仅适用于已按标准路径安装纸屿的 Mac。
+服务程序位于 `纸屿.app/Contents/Helpers/paperisle-mcp`。本机进程不开放端口。助手 2.0.0 的资料读取必须提供专属配置，公开命令和项目配置只用于发现工具。仅接受 HTTP、SSE 或仅在远程主机、容器和云端启动工具的环境，无法直接使用本机程序路径。项目配置仅适用于已按标准路径安装纸屿的 Mac。
 
 | 面板中的预设 | 配置位置和差异 |
 | --- | --- |
@@ -87,14 +104,14 @@
 | [Windsurf](https://developers.cloudflare.com/agents/model-context-protocol/guides/test-remote-mcp-server/) | 从 MCP 设置打开 `mcp_config.json`，合并 `mcpServers` |
 | [Zed](https://zed.dev/docs/ai/mcp) | `settings.json` 使用 `context_servers` |
 | [Cline](https://docs.cline.bot/mcp/mcp-overview)、[Kiro](https://kiro.dev/docs/mcp/configuration/) | 使用 `mcpServers`。Cline 可从扩展设置打开 JSON，CLI 使用 `~/.cline/data/settings/cline_mcp_settings.json`。Kiro 使用 `~/.kiro/settings/mcp.json` |
-| [Claude Code](https://code.claude.com/docs/en/mcp) | 命令注册到个人配置，`--transport stdio` 后接服务名和 `--` 分隔的程序路径。项目配置可合并到 `.mcp.json` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | 命令注册到个人配置，`--transport stdio` 后接服务名和 `--` 分隔的程序路径。项目 `.mcp.json` 仅可放公开模板 |
 | [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | 个人配置 `~/.gemini/settings.json`，可用命令注册或合并 `mcpServers`。服务名后直接传程序路径 |
-| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `opencode.json` 中的 `mcp.paperisle`，`type` 为 `local`，`command` 为单元素数组，不传入个人环境变量。也可用命令，实际位置由客户端版本决定 |
-| [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) | `codex mcp add` 或合并 `[mcp_servers.paperisle]` 至 `$CODEX_HOME/config.toml`，默认 `~/.codex/config.toml`。命令使用 `codex` 短名称，配置文件只需填写标准服务路径 |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `opencode.json` 中的 `mcp.paperisle`，`type` 为 `local`，`command` 为单元素数组，专属配置使用 `environment` 传递凭据 |
+| [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) | `codex mcp add` 或合并 `[mcp_servers.paperisle]` 至 `$CODEX_HOME/config.toml`，默认 `~/.codex/config.toml`。命令使用 `codex` 短名称，专属配置另含 `[mcp_servers.paperisle.env]` |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) | 命令显式传 `--tools`，JSON 使用 `mcpServers`、`type: local` 和同一份工具名单。与 VS Code 的 Copilot 配置可能共用文件，同名项仅保留一份 |
 | [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/)、[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) | 合并 `mcpServers`。Qwen 使用 `~/.qwen/settings.json`，Claude Desktop 从“设置 → 开发者 → 编辑配置”进入 |
 
-下方是「通用 MCP」完整配置。
+下方是「通用 MCP」无凭据模板。
 
 ```json
 {
@@ -109,7 +126,7 @@
 
 `paperisle` 是服务名，`command` 是可执行文件的绝对路径，`args` 为空表示无需附加参数。表单的路径栏按原样填写，终端命令中的引号只用于保护参数边界。生成器分别处理 JSON、TOML 和终端的路径转义，支持空格、中文、引号与反斜杠。工具清单来自[同一份服务契约](../Sources/IsleCore/MCPContract.swift)，限制客户端可见的工具名称，资料读取权限仍由纸屿控制。
 
-服务默认读取当前用户的 `~/Library/Application Support/PaperIsle/mcp-access.json`。配置生成器不传递自定义环境。客户端自己设置了 `PAPERISLE_HOME` 时，授权目录可能和纸屿不同。终端命令使用客户端的短名称，例如 `codex`。终端找不到命令时可用同一预设中的 TOML 或 JSON。
+服务默认读取当前用户的 `~/Library/Application Support/PaperIsle/mcp-access.json`。专属配置只在服务环境中传递凭据。JSON 预设使用 `env`，OpenCode 使用 `environment`。客户端自己设置了 `PAPERISLE_HOME` 时，授权目录可能和纸屿不同。终端命令使用客户端的短名称，例如 `codex`。终端找不到命令时可用同一预设中的 TOML 或 JSON。
 
 ## 工具契约
 
@@ -132,15 +149,17 @@
 
 ## 校验和故障
 
-[本机授权表](../Sources/IsleCore/MCPAccess.swift)最多 32 库、256 KiB，按库 UUID 与绝对路径绑定。旧记录只有 `id` 和 `path`，指定目录时增加非空的 `folderIDs` 数组。显式允许图片预览时保存布尔字段 `imagePreviews`，关闭时省略。空值、重复、非法标识和未知字段会使授权表校验失败。授权写入采用独占目录锁、同目录临时文件和原子改名。授权文件要求当前用户所有、单硬链接、权限 0600，应用数据目录须是本地卷、当前用户所有且不可由组或其他用户写入。缺失时默认拒绝，损坏时停止读取。清空授权可删除损坏的普通授权文件，异常链接不会被跟随。
+[本机授权表](../Sources/IsleStorage/MCPAccess.swift)总计最多 256 KiB。0.61.0 [客户端登记](../Sources/IsleStorage/MCPClients.swift)采用 `schema=2`，`pending` 只供迁移，`clients` 最多 32 项。每项保存客户端 ID、名称、摘要、授权修订号和最多 32 个库。每库按 UUID 与绝对路径绑定。整库明确标记 `scope=whole`，指定目录必须同时提供 `scope=folders` 和非空的 `folderIDs`。显式允许图片预览时保存布尔字段 `imagePreviews`，关闭时省略。空值、重复、非法标识和未知字段会使授权表校验失败。授权写入采用独占目录锁、同目录临时文件和原子改名。授权文件要求当前用户所有、单硬链接、权限 0600，应用数据目录须是本地卷、当前用户所有且不可由组或其他用户写入。缺失时默认拒绝，损坏时停止读取。清空授权可删除损坏的普通授权文件，异常链接不会被跟随。
 
-[库读取](../Sources/IsleCore/LibraryStore.swift)先锁定库目录，核对清单身份，再从完整目录树推导可读范围，只打开和校验范围内的 Markdown 和原件。图片按库、文档和来源三项标识定位，只校验目标文档及其配图和指定原件，核对摘要后才进行[预览转换](../Sources/IsleMCP/ImagePreview.swift)。返回前再次核对受限库修订与本机授权，启用图片预览的整库授权也会核对修订。跨库请求逐库释放快照。这样主应用关闭后仍可使用，也不会查询包含未授权内容的桌面索引。代价是反复读取大型库较慢。列表和搜索的时间预算为 12 秒，在库和文档等处理边界检查，单次系统文件读取可能延迟退出。跨库请求过慢时可缩小到指定库。
+[库读取](../Sources/IsleStorage/LibraryStore.swift)先锁定库目录，核对清单身份，再从完整目录树推导可读范围，只打开和校验范围内的 Markdown 和原件。图片按库、文档和来源三项标识定位，只校验目标文档及其配图和指定原件，核对摘要后才进行[预览转换](../Sources/IsleMCP/ImagePreview.swift)。返回前再次核对受限库修订与本机授权，启用图片预览的整库授权也会核对修订。跨库请求逐库释放快照。这样主应用关闭后仍可使用，也不会查询包含未授权内容的桌面索引。代价是反复读取大型库较慢。列表和搜索的时间预算为 12 秒，在库和文档等处理边界检查，单次系统文件读取可能延迟退出。跨库请求过慢时可缩小到指定库。
 
 [服务](../Sources/IsleMCP/Server.swift)兼容 [2026-07-28 逐请求版本声明](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)和 2025-11-25 等旧版初始化握手。现代服务发现与工具列表按[协议结构](https://modelcontextprotocol.io/specification/2026-07-28/schema)标明私有缓存和零有效期。[传输](../Sources/IsleMCP/Transport.swift)使用[换行分隔的 UTF-8 JSON-RPC](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)，请求行上限 64 KiB，嵌套深度上限 48，普通响应上限 128 KiB。带图片块的响应另有最多 1 MiB 的 Base64 预算，文字 JSON 上限不变。同一进程最多 16 个处理中或排队的工具请求。按请求 ID 取消，取消后不回传该次结果。标准输出只写协议帧。
 
-无法连接时，“检测标准路径”区分程序启动失败、超时和清单不匹配。能发现工具但看不到文档时，授权面板和 `unavailable_libraries` 可区分未授权与库不可用。系统日志子系统是 `local.paperisle.mac`，分类 `mcp-probe`、`mcp-access` 和 `mcp` 分别记录探针、授权和调用事件，不输出查询、原文或授权路径。
+无法连接时，“检测标准路径”区分程序启动失败、超时和清单不匹配。能发现工具但读不到文档时，先核对助手版本、专属配置和本机访问记录，再查看所选客户端范围。授权面板和 `unavailable_libraries` 可区分未授权与库不可用。系统日志子系统是 `local.paperisle.mac`，分类 `mcp-probe`、`mcp-access` 和 `mcp` 分别记录探针、授权和调用事件，不输出查询、原文或授权路径。
 
 ## 联测与验收
+
+**阶段 02 · 调试包**　助手 2.0.0 在临时目录完成 305 帧进程联测，涵盖 7 个工具、错误凭据、两种协议、客户端隔离、未转入的旧授权、缺损的目录范围、撤权和审计失败。库文件和原件指纹保持不变。另以隔离的 Codex CLI 0.180.0-alpha.5.1 实测环境转发和专属 TOML，覆盖检索、引文、图片权限与撤权。VS Code 1.151.1 只验证了公开模板的注册和回读，随后由独立进程用临时凭据复放 305 帧。没有在日常客户端配置或真实知识库上操作。其他客户端预设尚未逐一实测。
 
 服务 1.1.0 已通过 153 帧进程检查。全量复测 215 组、1,570 项通过，含 12 张同名配图按正文引用逐张读回。隔离 Codex CLI、Python SDK 2.3.0 与 TypeScript SDK 2.5.0 均能发现七个工具、读取和解码图片，撤权后同一会话读取失败。协议脚本对比测试库指纹，使用合成图片检查原始注释未随预览返回。[文档配图测试](../Tests/IsleMCPTests/ImageToolTests.swift)覆盖旧布局、分层布局、同图跨文档隔离和移出范围。[预览测试](../Tests/IsleMCPTests/ImagePreviewTests.swift)覆盖方向、透明底、首帧、降档和损坏输入。联测未把图片发给远端模型。
 
@@ -161,10 +180,11 @@
 | GitHub Copilot CLI 1.0.125 | 注册、回读 `type`、路径、空参数、自定义目录、六项工具名单，并在服务清单中找到本地条目 | 该命令只报告注册，没有提供连接状态 |
 | 其余预设 | 18 个入口共 26 份输出均核对字段、层级、参数顺序、路径与转义 | 未在其他客户端逐一实机调用。客户端版本、信任策略、组织策略都可能影响加载 |
 
-[进程联测](../Scripts/test_mcp.py)、[CLI 联测](../Scripts/test_other_cli_mcp.py)、[VS Code 联测](../Scripts/test_vscode_mcp.py)、[Codex 联测](../Scripts/test_codex_mcp.py)和 [SDK 联测](../Scripts/test_mcp_clients.py)的两个位置参数依次是服务可执行文件和示例库目录。脚本复制示例，测试结束时核对指纹。以下命令在工程根目录执行，指向当前发布构建的应用副本，保留系统安装和客户端配置。按已安装的客户端选择对应命令。
+[进程联测](../Scripts/test_mcp.py)、[CLI 联测](../Scripts/test_other_cli_mcp.py)、[VS Code 联测](../Scripts/test_vscode_mcp.py)、[Codex 联测](../Scripts/test_codex_mcp.py)和 [SDK 联测](../Scripts/test_mcp_clients.py)的两个位置参数依次是服务可执行文件和示例库目录。脚本复制示例，测试结束时核对指纹。以下命令在工程根目录执行，指向当前源码生成的调试包，保留系统安装和客户端配置。助手 2.0.0 的测试会使用临时凭据或无凭据的公开模板，不适用于 0.60.0 的助手。按已安装的客户端选择对应命令。
 
 ```sh
-app='dist/0.60.0/纸屿.app/Contents'
+Scripts/package.sh debug
+app='.build/纸屿-debug.app/Contents'
 helper="$app/Helpers/paperisle-mcp"
 demo="$app/Resources/ExampleLibrary"
 Scripts/test.sh
@@ -178,7 +198,7 @@ python3 -B Scripts/test_mcp_clients.py "$helper" "$demo" --node-project "$NODE_P
 ```
 
 - `-B` 禁止写 Python 字节码。CLI 联测的四项路径参数至少保留一项。仅使用测试目录作为工作区，禁用外连，Claude Code 和 Gemini CLI 仅在临时配置中信任新建的空目录。OpenCode 1.19.6 无法识别 `--global`，命令模板未添加该选项。
-- VS Code 脚本可另传 `--configuration` 加上面板导出的编辑器 JSON 文件路径，仅允许指定随包服务、stdio 和空参数，替换成测试数据目录后注册，避免使用日常授权。
+- VS Code 脚本可另传 `--configuration` 加上面板导出的无凭据编辑器 JSON 文件路径，仅允许指定随包服务、stdio 和空参数，替换成测试数据目录后注册，避免使用日常授权。
 - SDK 脚本需在已装 `mcp==2.3.0` 的 Python 环境执行。`NODE_PROJECT` 指向安装了 `@modelcontextprotocol/client@2.5.0` 的 Node 项目根目录，配套 [TypeScript SDK 调用入口](../Scripts/test_mcp_client.mjs)使用该依赖。省略 `--node-project` 仅运行 Python。应用和服务的日常运行均无需这两套 SDK。
 - “检测标准路径”通过、客户端却未列出工具时，检查是否在当前机器启动、读取了对应层级的配置、允许启动本地程序、工作区受信任。编辑器的 `servers` 和 Copilot 的 `mcpServers` 不可直接互换。命令不可用时可用面板中的配置文件或手动参数。
-- 版本、测试日志和镜像摘要见[开发记录](Development.md)和[构建记录](../README.md#构建与验收记录)。
+- 版本、测试日志和镜像摘要见[开发记录](Development.md)和[构建记录](VersionHistory.md#构建与验收记录)。

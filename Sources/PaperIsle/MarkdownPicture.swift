@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import IsleCore
+import IsleStorage
 
 /// A small, document-local set of verified thumbnails. Never use a Markdown
 /// destination to fetch data. The manifest and explicit pasted bytes are the
@@ -83,6 +84,7 @@ struct MarkdownPicture {
     private typealias Layout = PictureLayout
     let range: NSRange
     let image: NSImage
+    let displayWidth: Int?
 
     init?(range: NSRange, text: NSString, pictures: PictureSet) {
         guard range.location >= .zero, range.length > .zero, NSMaxRange(range) <= text.length,
@@ -93,6 +95,7 @@ struct MarkdownPicture {
         guard end > range.location else { return nil }
         self.range = NSRange(location: range.location, length: min(end, NSMaxRange(range)) - range.location)
         self.image = image
+        displayWidth = NoteImage.displayWidth(in: text.substring(with: range))
     }
 
     func intersects(_ selection: NSRange) -> Bool {
@@ -100,8 +103,13 @@ struct MarkdownPicture {
             selection.location > range.location && selection.location < NSMaxRange(range)
     }
 
-    private func fitted(width: CGFloat) -> NSSize {
+    func fitted(width: CGFloat) -> NSSize {
         let size = image.size
+        if let displayWidth {
+            let target = min(CGFloat(displayWidth), width, Layout.width)
+            let factor = min(Layout.height / size.height, target / size.width)
+            return NSSize(width: size.width * factor, height: size.height * factor)
+        }
         let factor = min(1, Layout.height / size.height, min(Layout.width, width) / size.width)
         return NSSize(width: size.width * factor, height: size.height * factor)
     }

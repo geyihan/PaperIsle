@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 @Suite("选择知识库文件夹的连接权限")

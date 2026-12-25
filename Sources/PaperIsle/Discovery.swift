@@ -155,9 +155,7 @@ extension Workspace {
     func applySearch(_ raw: String, in target: Scope, filter: LibraryFilter) throws {
         _ = try AdvancedQuery(raw)
         try validateSearchScope(target)
-        setScope(target)
-        filters = filter
-        query = raw.clean
+        setScope(target, filter: filter, text: raw.clean)
         panel = nil
     }
 

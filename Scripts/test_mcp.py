@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import random
+import secrets
 import select
 import shutil
 import stat
@@ -21,7 +22,7 @@ LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 MODERN_META = {VERSION_KEY: MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
-HELPER_VERSION = "1.1.0"
+HELPER_VERSION = "2.0.0"
 CATALOG_TTL_MS, CATALOG_SCOPE = 0, "private"
 PARSE_ERROR, INVALID_REQUEST, INVALID_PARAMS, UNSUPPORTED = -32700, -32600, -32602, -32022
 TIMEOUT = 15
@@ -31,6 +32,13 @@ IMAGE_BYTES = 768 * 1024
 RESPONSE_BYTES = TEXT_FRAME_BYTES + ((IMAGE_BYTES + 2) // 3) * 4
 MAX_QUERY = 120
 AUTH_FILE = "mcp-access.json"
+AUTH_SCHEMA = 2
+TOKEN_KEY = "PAPERISLE_MCP_TOKEN"
+TOKEN_BYTES = 32
+TEST_NAME = "测试端"
+AUDIT_FILE = Path("MCPAudit") / "events.json"
+AUDIT_FIELDS = {"id", "date", "tool", "outcome"}
+AUDIT_MAX_EVENTS = 200
 FOLDER_IDS = "folderIDs"
 IMAGE_ACCESS = "imagePreviews"
 PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
@@ -59,6 +67,34 @@ DECODER = "/usr/bin/sips"
 
 def uid():
     return str(uuid.uuid4()).upper()
+
+
+def scoped(entries):
+    return [dict(item, scope="folders" if FOLDER_IDS in item else "whole") for item in entries]
+
+
+class TestIdentity:
+    """One synthetic credential per process profile. Never use the caller's token."""
+    def __init__(self, name=TEST_NAME):
+        self.name = name
+        self.id = uid()
+        self.token = secrets.token_hex(TOKEN_BYTES)
+
+    def record(self, grants):
+        digest = hashlib.sha256(self.token.encode("utf-8")).hexdigest()
+        return dict(id=self.id, name=self.name, digest=digest, revision=uid(), grants=scoped(grants))
+
+
+def replace_registry(home, value):
+    # Model desktop publication, including replacement when only scope changes.
+    with tempfile.NamedTemporaryFile(dir=home, delete=False, mode="w", encoding="utf-8") as output:
+        json.dump(value, output)
+        os.fchmod(output.fileno(), PRIVATE_MODE)
+    os.replace(output.name, home / AUTH_FILE)
+
+
+def authorize(home, *records, pending=()):
+    replace_registry(home, dict(schema=AUTH_SCHEMA, pending=scoped(pending), clients=records))
 
 
 def fingerprint(root):
@@ -127,10 +163,15 @@ def check_image(content, arguments):
 
 
 class Client:
-    def __init__(self, server, home):
+    def __init__(self, server, home, token):
+        self.server = server
         self.home = home
+        env = {"PAPERISLE_HOME": str(home), "HOME": str(home), "TMPDIR": str(home), "PATH": os.defpath}
+        if token is not None:
+            env[TOKEN_KEY] = token
+        self._token = token
         self.proc = subprocess.Popen(
-            [server], env={**os.environ, "PAPERISLE_HOME": str(home), "HOME": str(home)}, cwd=home,
+            [server], env=env, cwd=home,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
         )
         self.seq = 0
@@ -156,6 +197,8 @@ class Client:
             assert len(self.pending) <= RESPONSE_BYTES or b"\n" in self.pending, "oversize JSON reply"
         data, _, self.pending = self.pending.partition(b"\n")
         assert len(data) <= RESPONSE_BYTES, "oversize JSON reply"
+        if self._token:
+            assert self._token.encode() not in data, "credential leaked into RPC response"
         response = json.loads(data)
         assert response["jsonrpc"] == RPC
         if len(data) > TEXT_FRAME_BYTES:
@@ -170,9 +213,9 @@ class Client:
         response = self.receive()
         assert response["id"] == self.seq
         if error is not None:
-            assert response["error"]["code"] == error, response
+            assert response["error"]["code"] == error, "unexpected protocol error"
             return response["error"]
-        assert "result" in response and "error" not in response, response
+        assert "result" in response and "error" not in response, "missing protocol result"
         return response["result"]
 
     def invoke(self, name, args=None, *, denied=False, modern=False):
@@ -224,8 +267,22 @@ def protocol(client):
         assert type(result["ttlMs"]) is int and result["ttlMs"] == CATALOG_TTL_MS
         assert result["cacheScope"] == CATALOG_SCOPE
     assert not client.invoke("list_libraries", modern=True)["items"]
+    initialize(client)
+    client.request("tools/call", {"name": "write_file"}, INVALID_PARAMS)
+    client.request("tools/call", {"name": "get_topic", "arguments": []}, INVALID_PARAMS)
+    client.request("tools/list", [], INVALID_PARAMS)
+    client.request("tools/list", {"cursor": "unknown"}, INVALID_PARAMS)
+    for query in (None, True, 1, {}, [], " ", "a\x00b", "字" * (MAX_QUERY + 1)):
+        client.invoke("search_knowledge", {"query": query}, denied=True)
+    for bad in ({"offset": -1}, {"limit": 0}, {"limit": True}, {"offset": 1.5}, {"limit": "1"},
+                {"limit": 1.0}, {"offset": 2 ** 64},
+                {"path": "/tmp"}, {"library_id": "../x"}, {"folder_id": uid()}, {"revision": uid()}):
+        client.invoke("search_knowledge", {"query": "x", **bad}, denied=True)
+
+
+def initialize(client, name="PaperIsleUI"):
     init = client.request("initialize", {"protocolVersion": LEGACY, "capabilities": {},
-                                         "clientInfo": {"name": "PaperIsleUI", "version": "test"}})
+                                         "clientInfo": {"name": name, "version": "test"}})
     assert init["protocolVersion"] == LEGACY and "tools" in init["capabilities"]
     assert init["serverInfo"]["version"] == HELPER_VERSION
     client.request("tools/list", error=INVALID_REQUEST)
@@ -239,16 +296,6 @@ def protocol(client):
             schema = tool["inputSchema"]
             assert set(schema["required"]) == {"library_id", "topic_id", "source_id"}
             assert set(schema["properties"]) == set(schema["required"]) | {"revision"}
-    client.request("tools/call", {"name": "write_file"}, INVALID_PARAMS)
-    client.request("tools/call", {"name": "get_topic", "arguments": []}, INVALID_PARAMS)
-    client.request("tools/list", [], INVALID_PARAMS)
-    client.request("tools/list", {"cursor": "unknown"}, INVALID_PARAMS)
-    for query in (None, True, 1, {}, [], " ", "a\x00b", "字" * (MAX_QUERY + 1)):
-        client.invoke("search_knowledge", {"query": query}, denied=True)
-    for bad in ({"offset": -1}, {"limit": 0}, {"limit": True}, {"offset": 1.5}, {"limit": "1"},
-                {"limit": 1.0}, {"offset": 2 ** 64},
-                {"path": "/tmp"}, {"library_id": "../x"}, {"folder_id": uid()}, {"revision": uid()}):
-        client.invoke("search_knowledge", {"query": "x", **bad}, denied=True)
 
 
 def blank_pdf():
@@ -484,12 +531,107 @@ def movement_checks(client, grant, entry, scans, path):
     client.invoke("get_topic", topic, denied=True)
 
 
-def verify(client, fixture, home):
+def audit_checks(home, identity, other, private_values):
+    path = home / AUDIT_FILE
+    assert stat.S_IMODE(path.stat().st_mode) == PRIVATE_MODE
+    events = json.loads(path.read_bytes())
+    assert isinstance(events, list) and 0 < len(events) <= AUDIT_MAX_EVENTS
+    assert all(set(item) in (AUDIT_FIELDS, AUDIT_FIELDS | {"clientID"}) for item in events)
+    assert all(item["tool"] in TOOLS for item in events)
+    assert {item.get("clientID") for item in events if item["outcome"] == "allowed"} == {identity.id, other.id}
+    assert any(item["outcome"] == "denied" and item.get("clientID") is None for item in events)
+    raw = json.dumps(events, ensure_ascii=False)
+    assert all(value not in raw for value in private_values), "unexpected sensitive field in audit"
+    assert all(item.token not in raw and item.name not in raw for item in (identity, other))
+
+
+def isolation_checks(client, identity, entry, alternate, topic, original, scans):
+    """Untrusted clientInfo and protocol negotiation cannot select a different grant."""
+    server, home = client.server, client.home
+    first = identity.record([entry])
+    other = TestIdentity("另一个测试端")
+    second = other.record([{**alternate, IMAGE_ACCESS: True}])
+    scan = {"library_id": alternate["id"], "topic_id": topic["topic_id"]}
+    image = {**scan, "source_id": scans["documents"][0]["sources"][1]["id"]}
+    library = {"library_id": entry["id"]}
+    calls = {
+        "list_libraries": {}, "list_topics": library, "list_folders": library,
+        "get_topic": topic, "search_knowledge": {"query": SOURCE_TERM},
+        "get_source": original, IMAGE_TOOL: image,
+    }
+    assert set(calls) == TOOLS
+    frames = 0
+    authorize(home, first, second)
+    # No inheritance of the harness environment, no fallback to the first record.
+    for invalid in (None, "", identity.token[:-1], identity.token + "0",
+                    "G" + identity.token[1:], secrets.token_hex(TOKEN_BYTES)):
+        untrusted = Client(server, home, invalid)
+        try:
+            untrusted.request("ping")
+            untrusted.request("server/discover", {"_meta": MODERN_META})
+            assert {t["name"] for t in untrusted.request("tools/list", {"_meta": MODERN_META})["tools"]} == TOOLS
+            for modern in (True, False):
+                if not modern:
+                    initialize(untrusted, identity.name)
+                for name, arguments in calls.items():
+                    result = untrusted.invoke(name, arguments, denied=True, modern=modern)
+                    assert all(value not in result for value in (entry["id"], alternate["id"], topic["topic_id"]))
+        finally:
+            untrusted.close()
+        frames += untrusted.frames
+
+    # A reported name matching the first profile must leave the second profile isolated.
+    peer = Client(server, home, other.token)
+    try:
+        assert peer.invoke("get_topic", scan, modern=True)["text"] == PRIVATE_BODY
+        initialize(peer, identity.name)
+        assert [r["library_id"] for r in client.invoke("list_libraries")["items"]] == [entry["id"]]
+        assert [r["library_id"] for r in peer.invoke("list_libraries")["items"]] == [alternate["id"]]
+        peer.invoke("get_topic", topic, denied=True)
+        peer.invoke("get_source", original, modern=True, denied=True)
+        client.invoke("get_topic", scan, denied=True)
+        client.invoke(IMAGE_TOOL, image, modern=True, denied=True)
+        # Same library and document, but different image privileges.
+        authorize(home, identity.record([entry, alternate]), second)
+        assert client.invoke("get_topic", scan)["text"] == PRIVATE_BODY
+        client.invoke(IMAGE_TOOL, image, denied=True)
+        peer.invoke(IMAGE_TOOL, image)
+        authorize(home, identity.record([entry]))
+        peer.invoke(IMAGE_TOOL, image, denied=True)
+        peer.invoke("list_libraries", modern=True, denied=True)
+        assert client.invoke("get_topic", topic)["text"]
+    finally:
+        peer.close()
+    frames += peer.frames
+    audit_checks(home, identity, other, (entry["path"], alternate["path"], entry["id"], topic["topic_id"],
+                                        PRIVATE_TERM, SOURCE_TERM, first["digest"], second["digest"]))
+    # A writable or unreadable audit file must not quietly disable auditing.
+    audit = home / AUDIT_FILE
+    audit.chmod(PRIVATE_MODE | stat.S_IRGRP)
+    try:
+        client.invoke("get_topic", topic, denied=True)
+    finally:
+        audit.chmod(PRIVATE_MODE)
+    assert client.invoke("get_topic", topic)["text"]
+    # Truncating a v2 grant must not silently restore whole-library access.
+    for damaged in (entry, dict(entry, scope="folders"), dict(entry, scope="unknown")):
+        authorize(home, dict(first, grants=[damaged]))
+        client.invoke("get_topic", topic, denied=True)
+    # Old shared records and unconfirmed migration candidates do not grant anything.
+    replace_registry(home, [entry])
+    client.invoke("list_libraries", modern=True, denied=True)
+    client.invoke("get_topic", topic, denied=True)
+    authorize(home, identity.record([]), pending=[entry])
+    assert client.invoke("list_libraries")["items"] == []
+    client.invoke("get_topic", topic, denied=True)
+    return frames
+
+
+def verify(client, fixture, home, identity):
     registry = home / AUTH_FILE
 
     def grant(entries):
-        registry.write_text(json.dumps(entries), encoding="utf-8")
-        registry.chmod(PRIVATE_MODE)
+        authorize(home, identity.record(entries))
 
     manifest_path = fixture / MANIFEST
     manifest = json.loads(manifest_path.read_bytes())
@@ -499,6 +641,7 @@ def verify(client, fixture, home):
     before = {root: fingerprint(root) for root in (fixture, second)}
     entry = {"id": manifest["id"], "path": str(fixture)}
     alternate = {"id": scans["id"], "path": str(second)}
+    grant([])
     protocol(client)
     assert client.invoke("list_libraries")["items"] == []
     client.invoke("list_topics", {"library_id": manifest["id"]}, denied=True)
@@ -507,6 +650,7 @@ def verify(client, fixture, home):
     other_topic = {"library_id": scans["id"], "topic_id": first_id}
     client.invoke("get_topic", other_topic, denied=True)
     assert client.invoke("search_knowledge", {"query": PRIVATE_TERM})["total"] == 0
+    additional_frames = isolation_checks(client, identity, entry, alternate, topic, original, scans)
     grant([entry, alternate])
     nested_checks(client, scans)
     assert client.invoke("list_libraries")["total"] == 2
@@ -547,6 +691,7 @@ def verify(client, fixture, home):
     client.invoke("get_topic", topic, denied=True)
     grant([entry, entry])
     client.invoke("list_libraries", denied=True)
+    return client.frames + additional_frames
 
 
 def main():
@@ -570,12 +715,14 @@ def main():
         if not manifest.is_file():
             raise ValueError("Expected a local example library with a regular manifest")
         manifest.chmod(PRIVATE_MODE)
-        client = Client(args.server.resolve(strict=True), home)
+        identity = TestIdentity()
+        client = Client(args.server.resolve(strict=True), home, identity.token)
         try:
-            verify(client, fixture, home)
+            frames = verify(client, fixture, home, identity)
         finally:
             client.close()
-        print(f"MCP stdio OK · {client.frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
+        print(f"MCP stdio OK · {frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
+              "client isolation, token rejection, legacy isolation, "
               "image preview, folder grants, scope changes, nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
               "identity and unchanged libraries")
 

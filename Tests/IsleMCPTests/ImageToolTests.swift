@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import IsleCore
+import IsleStorage
 import Testing
 import UniformTypeIdentifiers
 @testable import IsleMCP
@@ -34,11 +35,11 @@ struct ImageToolTests {
         let image: NoteImage
         let folder: UUID
 
-        func grant(previews: Bool, restricted: Bool = true) throws -> MCPAccess.Grant {
+        func grant(previews: Bool, restricted: Bool = true) throws -> FixtureReader {
             var record: Object = ["id": book.id.uuidString, "path": book.root.path]
             if restricted { record["folderIDs"] = [folder.uuidString] }
             if previews { record["imagePreviews"] = true }
-            return try JSONDecoder().decode(MCPAccess.Grant.self, from: ToolResult.encode(record))
+            return try FixtureReader(grant: JSONDecoder().decode(MCPAccess.Grant.self, from: ToolResult.encode(record)))
         }
 
         func request(_ doc: Document, revision: Bool = true) throws -> Object {

@@ -118,6 +118,37 @@ struct EditorTabState {
         orderVersion = UUID()
     }
 
+    // A clean editor gets a fresh undo stack. Dirty sessions stay mounted
+    // against their old document and are checked by WorkspaceEditors.
+    mutating func refreshMarkdown(from previous: Shelf, to shelf: Shelf, model: Workspace) {
+        guard previous.mount == shelf.mount, previous.library.markdownNative, shelf.library.markdownNative else { return }
+        for index in tabs.indices {
+            let tab = tabs[index]
+            guard tab.key.library == shelf.id, tab.openedRoot == shelf.library.root,
+                  tab.existing, !tab.closing, !tab.pendingInput, !tab.needsDecision,
+                  let document = shelf.library.documents.first(where: { $0.id == tab.key.document }) else { continue }
+            let next: EditorSession
+            if tab.isReadOnly {
+                let entry = Entry(library: shelf.library, mode: shelf.mode, doc: document)
+                guard tab.reading?.resolve(in: [previous]) != nil,
+                      let reader = EditorSession(reading: entry, in: [shelf]) else { continue }
+                next = reader
+            } else {
+                guard shelf.mode.writable, tab.original != document ||
+                        !tab.original.body.utf8.elementsEqual(document.body.utf8) else { continue }
+                next = EditorSession(library: shelf.library, document: document, files: [])
+                next.resumePosition = EditorPosition.capture(tab) ?? tab.resumePosition
+                tab.detach()
+                next.attach(to: model)
+            }
+            tabs[index] = next
+            if pinned.remove(tab.id) != nil { pinned.insert(next.id) }
+            if pendingVisits.remove(tab.id) != nil { pendingVisits.insert(next.id) }
+            if selection == tab.id { selection = next.id }
+            orderVersion = UUID()
+        }
+    }
+
     mutating func remove(_ tab: EditorSession) {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         pendingVisits.remove(tab.id)
@@ -157,7 +188,7 @@ extension Workspace {
     func editor(for key: EntryKey) -> EditorSession? { tabState.editor(for: key) }
 
     var canSwitchEditor: Bool {
-        !inProgress && !leavingEditors && closingEditor == nil &&
+        !inProgress && !leavingEditors && closingEditor == nil && editors.batchTarget == nil &&
             !editorTabs.contains(where: { $0.closing }) && activeEditor?.pendingInput != true &&
             (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
     }

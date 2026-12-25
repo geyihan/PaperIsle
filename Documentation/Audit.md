@@ -19,4 +19,4 @@
 - 不自动删除、重写或尝试拼接不同备份。问题行支持复制相对路径，以便用同一批备份核对正文或原件。损坏的清单或缺失的顶层目录可能导致无法逐项列出异常。
 - 此操作独立于[内容健康检查](Health.md)和[重复资料](Duplicates.md)。孤立文档、空目录和合法图片没有文字，不会仅因这些特征导致文件校验失败。已有索引、用量统计和摘要相同也不能代替重新读取原件。
 
-[校验测试](../Tests/IsleCoreTests/LibraryAuditTests.swift)覆盖共享文件计数、库外链接、正文被修改、原件缺失、格式错误、清单读取期间变化和错误的库标识。运行 `Scripts/test.sh --filter LibraryAuditTests` 只执行该组测试，所有损坏样本都在临时目录生成。
+[校验测试](../Tests/IsleStorageTests/LibraryAuditTests.swift)覆盖共享文件计数、库外链接、正文被修改、原件缺失、格式错误、清单读取期间变化和错误的库标识。运行 `Scripts/test.sh --filter LibraryAuditTests` 只执行该组测试，所有损坏样本都在临时目录生成。

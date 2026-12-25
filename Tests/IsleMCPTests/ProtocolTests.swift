@@ -29,7 +29,7 @@ struct ProtocolTests {
     /// No real tools or local registry participate in these tests.
     private struct Peer {
         var session = Session()
-        var calls = Calls { _ in Issue.record("Unexpected tool invocation") }
+        var calls = Calls { _, _ in Issue.record("Unexpected tool invocation") }
 
         mutating func send(_ method: String, _ params: Object = [:], id: Any? = Wire.ticket) throws -> Object? {
             var input: Object = ["jsonrpc": Config.rpc, "method": method, "params": params]
@@ -180,7 +180,7 @@ struct ProtocolTests {
     @Test("串行执行，队列满时拒绝额外请求及重复标识，完成后可复用标识")
     func queueLimit() async throws {
         let probe = Probe()
-        let calls = Calls(emit: probe.record)
+        let calls = Calls { response, _ in probe.record(response) }
         let first = 0
         let allowed = Array(first..<Config.capacity)
         // Each nested job awaits its parent. This fills the queue deterministically
@@ -206,7 +206,7 @@ struct ProtocolTests {
     @Test("取消正在运行和排队的请求，保留标识同名但类型不同的请求")
     func cancellation() async throws {
         let probe = Probe()
-        let calls = Calls(emit: probe.record)
+        let calls = Calls { response, _ in probe.record(response) }
         let running = 0, waiting = 1, survivor = 2
         try calls.submit(.number(running)) {
             let reply = probe.work(running)

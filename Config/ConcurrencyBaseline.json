@@ -1,0 +1,53 @@
+{
+  "<unknown>": {
+    "cannot form key path that captures non-Sendable type 'KeyPath<AttributeScopes.FoundationAttributes, AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute>'": 1,
+    "cannot form key path that captures non-Sendable type 'KeyPath<AttributeScopes.FoundationAttributes, AttributeScopes.FoundationAttributes.LinkAttribute>'": 1,
+    "cannot form key path that captures non-Sendable type 'KeyPath<AttributeScopes.SwiftUIAttributes, AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute>'": 1
+  },
+  "IsleMCP/Transport.swift": {
+    "passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure": 1
+  },
+  "PaperIsle/CustomerWorkbenchView.swift": {
+    "capture of non-Sendable type 'ProjectLine.Type' in an isolated closure": 2,
+    "capture of non-Sendable type 'TaskLine.Type' in an isolated closure": 2
+  },
+  "PaperIsle/EditorWindowBridge.swift": {
+    "main actor-isolated property 'original' can not be referenced from a nonisolated autoclosure": 1,
+    "main actor-isolated property 'original' can not be referenced from a nonisolated context": 2
+  },
+  "PaperIsle/GanttVisibilitySheet.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (GanttVisibilitySheet.Tab) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/InlineTaskRow.swift": {
+    "static property 'defaultValue' is not concurrency-safe because non-'Sendable' type 'InlineTaskAccess?' may have shared mutable state": 1
+  },
+  "PaperIsle/LibraryBrowser.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (Bool) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/LocalArchiveFile.swift": {
+    "add '@preconcurrency' to suppress 'Sendable'-related warnings from module 'Dispatch'": 1,
+    "static property 'reportChanges' is not concurrency-safe because non-'Sendable' type 'DispatchSource.FileSystemEvent' may have shared mutable state": 1
+  },
+  "PaperIsle/OmniCustomerSheet.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (CustomerSources) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/OmniMissingCleanupSheet.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (String) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/PaperIsleApp.swift": {
+    "sending 'self' risks causing data races": 1
+  },
+  "PaperIsle/PlanOutlineActions.swift": {
+    "static property 'defaultValue' is not concurrency-safe because non-'Sendable' type 'PlanInsertionAction?' may have shared mutable state": 1
+  },
+  "PaperIsle/TopicSheet.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (Bool) -> Void' may introduce data races": 1,
+    "converting non-Sendable function value to '@isolated(any) @Sendable (String) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/WorkDayControls.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (Date) -> Void' may introduce data races": 1
+  },
+  "PaperIsle/WorkWeekControls.swift": {
+    "converting non-Sendable function value to '@isolated(any) @Sendable (Date) -> Void' may introduce data races": 1
+  }
+}

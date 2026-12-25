@@ -2,7 +2,7 @@
 /// This version describes the tool contract, independently of the macOS bundle.
 package enum MCPContract {
     package static let name = "paperisle-mcp"
-    package static let version = "1.1.0"
+    package static let version = "2.0.0"
     package static let rpc = "2.0"
     package static let modern = "2026-07-28"
     package static let preferredLegacy = "2025-11-25"

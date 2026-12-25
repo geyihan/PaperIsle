@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 private enum AuditLayout {
     static let padding: CGFloat = 22

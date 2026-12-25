@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 private enum ImportLayout {
     static let width: CGFloat = 694

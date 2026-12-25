@@ -46,7 +46,7 @@ package enum AttachmentFormat {
 
     /// nil continues into the existing TXT, Markdown and PDF parser.
     /// An empty array is a valid original without extractable text.
-    static func segments(_ bytes: Data, ext: String) throws -> [Segment]? {
+    package static func segments(_ bytes: Data, ext: String) throws -> [Segment]? {
         let suffix = ext.lowercased()
         guard Policy.extensions.contains(suffix), !bytes.isEmpty, bytes.count <= byteLimit(ext: suffix) else {
             throw Problem("资料格式不支持、文件为空或超出单份容量上限。")

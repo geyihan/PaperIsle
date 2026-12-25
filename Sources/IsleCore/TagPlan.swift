@@ -31,7 +31,7 @@ package struct TagPlan: Sendable {
         return label
     }
 
-    init(_ change: LibraryChange, rows: [(UUID, [String])]) throws {
+    package init(_ change: LibraryChange, rows: [(UUID, [String])]) throws {
         let original: String, replacement: String?
         switch change {
         case let .renameTag(old, new):

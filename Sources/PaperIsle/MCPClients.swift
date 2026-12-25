@@ -75,7 +75,7 @@ enum MCPClient: String, CaseIterable, Sendable {
                            .json(.standard), .json(.entry), .manual)
         case .cursor: return Profile(.editor, "~/.cursor/mcp.json")
         case .vscode:
-            return Profile(.editor, "编辑器管理的 mcp.json 或 .vscode/mcp.json。新版 Copilot 选左侧独立项。",
+            return Profile(.editor, "专属配置只放用户级 mcp.json。.vscode/mcp.json 只放无凭据模板。",
                            .json(.vscode), .command(.vscode))
         case .vscodeCopilot: return Profile(.editor, Location.copilot, .json(.copilot))
         case .zcode: return Profile(.editor, "设置 → MCP 服务器 → 新建 MCP 服务器 → JSON → 完整配置")
@@ -86,7 +86,7 @@ enum MCPClient: String, CaseIterable, Sendable {
         case .cline: return Profile(.editor, "打开 Cline 的 MCP 设置 JSON。CLI 使用 ~/.cline/data/settings/cline_mcp_settings.json")
         case .kiro: return Profile(.editor, "Kiro IDE 与 Kiro CLI 共用 ~/.kiro/settings/mcp.json")
         case .claude:
-            return Profile(.terminal, "项目根目录的 .mcp.json。使用个人配置可改选终端命令。",
+            return Profile(.terminal, "项目 .mcp.json 只放无凭据模板。专属配置仅用于个人设置。",
                            .command(.claude), .json(.standard))
         case .gemini:
             return Profile(.terminal, "~/.gemini/settings.json", .command(.gemini), .json(.standard))
@@ -145,6 +145,19 @@ enum MCPRecipe: Hashable, Sendable {
 struct MCPClientSelection: Hashable {
     let client: MCPClient
     let recipe: MCPRecipe
+
+    var privateRecipe: MCPRecipe {
+        switch recipe {
+        case .json, .toml: return recipe
+        case .command, .manual:
+            return client.profile.formats.first {
+                switch $0 {
+                case .json, .toml: return true
+                case .command, .manual: return false
+                }
+            } ?? .json(.standard)
+        }
+    }
 
     init(_ client: MCPClient = .generic, preferred: MCPRecipe? = nil) {
         self.client = client

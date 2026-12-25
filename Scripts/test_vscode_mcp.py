@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_mcp import Client, MANIFEST, PRIVATE_MODE, TIMEOUT, fingerprint, verify
+from test_mcp import Client, MANIFEST, PRIVATE_MODE, TIMEOUT, TestIdentity, fingerprint, verify
 
 
 SERVER = "paperisle"
@@ -84,12 +84,15 @@ def run(code, helper, demo, configuration):
         shutil.copytree(demo, fixture, symlinks=True)
         fingerprint(fixture)
         (fixture / MANIFEST).chmod(PRIVATE_MODE)
-        client = Client(saved["command"], app_home)
+        # The editor registration is a public template. Only the independent
+        # replay process below receives a disposable credential.
+        identity = TestIdentity()
+        client = Client(saved["command"], app_home, identity.token)
         try:
-            verify(client, fixture, app_home)
+            frames = verify(client, fixture, app_home, identity)
         finally:
             client.close()
-        print("Independent stdio replay of editor configuration OK ·", client.frames, "frames")
+        print("Independent stdio replay with disposable credentials OK ·", frames, "frames")
 
 
 if __name__ == "__main__":

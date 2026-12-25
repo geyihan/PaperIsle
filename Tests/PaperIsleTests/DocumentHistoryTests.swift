@@ -2,10 +2,69 @@ import Foundation
 import Darwin
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 struct DocumentHistoryTests {
     private let fs = FileManager.default
+
+    private enum RejectedWrite: Error, Equatable { case conflict }
+    private enum RejectingWriter: DocumentWriting {
+        static func save(_ document: Document, in library: Library, importing files: [URL],
+                         removing removedIDs: Set<UUID>, links: WikiLinks.Resolution,
+                         images: [NoteImage], imagePolicy: ImageMovePolicy) throws -> Library {
+            throw RejectedWrite.conflict
+        }
+    }
+
+    private enum FailedReadback: DocumentWriting {
+        static func save(_ document: Document, in library: Library, importing files: [URL],
+                         removing removedIDs: Set<UUID>, links: WikiLinks.Resolution,
+                         images: [NoteImage], imagePolicy: ImageMovePolicy) throws -> Library {
+            _ = try LibraryStore.save(document, in: library, importing: files, removing: removedIDs,
+                                      links: links, images: images, imagePolicy: imagePolicy)
+            throw RejectedWrite.conflict
+        }
+    }
+
+    @Test func nativeCheckpointSurvivesWhenWriteSucceededButReadbackFailed() throws {
+        try fixture { home, _ in
+            let book = try LibraryStore.createMarkdown(at: home.appending(path: "原生库", directoryHint: .isDirectory), name: "原生库")
+            let initial = Document(title: "练习", body: "第一稿")
+            let current = try LibraryStore.save(initial, in: book)
+            let key = EntryKey(library: current.id, document: initial.id)
+            var edit = try #require(current.documents.first)
+            edit.body = "第二稿"
+            #expect(throws: RejectedWrite.conflict) {
+                try DocumentHistory.save(edit, in: current, at: home, writer: RejectingWriter.self)
+            }
+            #expect(try DocumentHistory.list(key, at: home).records.isEmpty)
+            #expect(throws: RejectedWrite.conflict) {
+                try DocumentHistory.save(edit, in: current, at: home, writer: FailedReadback.self)
+            }
+            let record = try #require(try DocumentHistory.list(key, at: home).records.first)
+            #expect(try DocumentHistory.preview(record, for: key, at: home).body == initial.body)
+            #expect(try LibraryStore.load(at: book.root).documents.first?.body == edit.body)
+        }
+    }
+
+    @Test func rejectedCommitRetiresOnlyItsPendingCheckpoint() throws {
+        try fixture { home, book in
+            var edit = Document(title: "示例", body: "第一稿")
+            let first = try DocumentHistory.save(edit, in: book, at: home)
+            edit.body = "第二稿"
+            let current = try DocumentHistory.save(edit, in: first, at: home)
+            let key = EntryKey(library: current.id, document: edit.id)
+            let before = try DocumentHistory.list(key, at: home).records
+            #expect(before.count == 1)
+            edit.body = "写入失败"
+            #expect(throws: RejectedWrite.conflict) {
+                try DocumentHistory.save(edit, in: current, at: home, writer: RejectingWriter.self)
+            }
+            #expect(try LibraryStore.load(at: book.root).revision == current.revision)
+            #expect(try DocumentHistory.list(key, at: home).records.map(\.id) == before.map(\.id))
+        }
+    }
 
     private func fixture(_ run: (URL, Library) throws -> Void) throws {
         let home = fs.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)

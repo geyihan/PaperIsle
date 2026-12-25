@@ -72,6 +72,57 @@ struct MarkdownTypesetterTests {
         }
     }
 
+    @Test("高亮、数学符号和分隔线只改变显示，进入公式、查找和切换模式恢复源码")
+    func inlineMath() throws {
+        let sum = #"$\sum_{i=1}^n$"#
+        let raw = "中文𠮷 ==重点== $x^2$ \r\n---\r\n\(sum)\r\n末尾"
+        let edit = Editor(raw)
+        #expect(try edit.value(.backgroundColor, "重点") != nil)
+        #expect(try edit.masked("=="))
+        #expect(try edit.masked("--\r\n"))
+        let manager = try #require(edit.view.layoutManager)
+        let previous = manager.glyphIndexForCharacter(at: try edit.range("重点").location)
+        let rule = manager.glyphIndexForCharacter(at: try edit.range("---").location)
+        #expect(manager.lineFragmentRect(forGlyphAt: rule, effectiveRange: nil).minY >
+                manager.lineFragmentRect(forGlyphAt: previous, effectiveRange: nil).minY)
+        // A parsed equation may still fall back to plain source if even one
+        // subscript is missing from the selected font. Check TextKit's output.
+        let start = try edit.range(sum).location
+        let units = Array("∑ᵢ₌₁ⁿ".utf16)
+        var expected = [CGGlyph](repeating: .zero, count: units.count)
+        try #require(CTFontGetGlyphsForCharacters(FormulaGlyph.font, units, &expected, units.count))
+        for (offset, value) in expected.enumerated() {
+            let index = manager.glyphIndexForCharacter(at: start + offset)
+            #expect(manager.glyph(at: index) == value)
+            #expect(!manager.propertyForGlyph(at: index).contains(.null))
+        }
+        let dollar = try edit.range("$x^2$").location
+        let glyph = manager.glyphIndexForCharacter(at: dollar)
+        let rendered = manager.glyph(at: glyph)
+        edit.view.setSelectedRange(NSRange(location: dollar + 2, length: .zero))
+        #expect(manager.glyph(at: manager.glyphIndexForCharacter(at: dollar)) != rendered)
+        edit.end()
+        edit.session.startSearch()
+        #expect(try !edit.masked("=="))
+        #expect(try !edit.masked("--\r\n"))
+        edit.session.endSearch()
+        edit.show(live: false)
+        #expect(try edit.value(.backgroundColor, "重点") == nil)
+        #expect(edit.body.utf8.elementsEqual(raw.utf8))
+        #expect(edit.view.undoManager?.canUndo == false)
+    }
+
+    @Test("选区高亮一次撤销，不改变前后换行、组合字符或未闭合公式")
+    func highlightUndo() throws {
+        let original = "标题\r\ne\u{301}𠮷\r\n$未闭合"
+        let edit = Editor(original)
+        edit.view.setSelectedRange(try edit.range("e\u{301}𠮷"))
+        edit.session.format(.highlight)
+        #expect(edit.body.contains("==e\u{301}𠮷=="))
+        edit.view.performHistory(redo: false)
+        #expect(edit.body.utf8.elementsEqual(original.utf8))
+    }
+
     @Test("原文标记只在排版层折叠，链接无执行属性，强调和标题真实改变字形")
     func typography() throws {
         let edit = Editor()

@@ -4,6 +4,7 @@ import Darwin
 import CryptoKit
 import OSLog
 import IsleCore
+import IsleStorage
 
 /// This database is a disposable projection. Only the portable library can supply results.
 actor LibraryDatabase {
@@ -428,7 +429,7 @@ private final class IndexFile {
               input.user == nil, input.password == nil, input.port == nil, input.query == nil, input.fragment == nil,
               !input.hasDirectoryPath, raw.hasPrefix(Settings.root), raw != Settings.root,
               raw.rangeOfCharacter(from: .controlCharacters) == nil, input.standardizedFileURL.path == raw,
-              input.lastPathComponent != Policy.manifest else { throw IndexFailure.invalidPath }
+              !LibraryLocation.isReservedFile(input) else { throw IndexFailure.invalidPath }
         let canonical = Settings.aliases.contains(where: raw.hasPrefix) ? Settings.prefix + raw : raw
         let file = URL(fileURLWithPath: canonical, isDirectory: false)
         let container = file.deletingLastPathComponent()
@@ -442,8 +443,7 @@ private final class IndexFile {
         directory = container
         name = file.lastPathComponent
         path = canonical
-        var marker = stat()
-        guard fstatat(parent, Policy.manifest, &marker, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+        guard LibraryLocation.marker(in: parent) == .absent else {
             throw IndexFailure.invalidPath
         }
         for suffix in Settings.sidecars {

@@ -7,6 +7,7 @@ enum LiveWritingMetrics {
     static let markerSize: CGFloat = 14, markerGap: CGFloat = 7, bulletSize: CGFloat = 5
     static let checkRadius: CGFloat = 4, edge: CGFloat = 1.25, hitSlop: CGFloat = 2
     static let quoteOpacity: CGFloat = 0.08, codeOpacity: CGFloat = 0.12
+    static let highlightOpacity: CGFloat = 0.38
     static let checkSymbol = "checkmark"
     static let asyncThreshold = 4_096
     static let settle: Duration = .milliseconds(70)
@@ -25,6 +26,7 @@ enum LiveWritingMetrics {
     private(set) var pictures = [MarkdownPicture]()
     private var pictureRequest: PictureRequest?
     private var hidden = IndexSet()
+    private var formulas = [Int: FormulaGlyph]()
     private var folded = Set<Int>()
     private var blocks = [LiveMarkdown.Line]()
     private var pending: Task<Void, Never>?
@@ -95,6 +97,7 @@ enum LiveWritingMetrics {
         guard actions.contains(.editedCharacters), !rendering else { return }
         suspend()
         pictures.removeAll()
+        formulas.removeAll()
         let end = NSMaxRange(changed) - delta
         guard changed.location >= .zero, end >= changed.location, NSMaxRange(changed) <= storage.length else {
             hidden.removeAll()
@@ -137,7 +140,7 @@ enum LiveWritingMetrics {
         var panel = panels.startIndex
         blocks = parsed?.lines.filter {
             switch $0.block {
-            case .bullet, .task, .quote: return $0.range.length > .zero
+            case .bullet, .task, .quote, .rule: return $0.range.length > .zero
             case .code, .fence:
                 while panel < panels.endIndex && NSMaxRange(panels[panel].range) <= $0.range.location {
                     panel += 1
@@ -148,6 +151,7 @@ enum LiveWritingMetrics {
             }
         } ?? []
         hidden = markers(in: view)
+        formulas.removeAll(keepingCapacity: true)
         let style = LiveWritingStyle(theme: view.theme, live: parsed != nil)
         let whole = NSRange(location: .zero, length: storage.length)
         // Only attribute edits. No replaceCharacters, didChangeText or undo
@@ -158,6 +162,15 @@ enum LiveWritingMetrics {
         if let parsed {
             for line in parsed.lines where line.range.length > .zero {
                 style.apply(line, to: storage)
+                if line.block == .rule {
+                    // Keep a blank glyph on the line. An entirely null run is
+                    // associated with the preceding newline by TextKit.
+                    let first = line.range.location
+                    formulas[first] = FormulaGlyph(opening: first, glyph: FormulaGlyph.blank)
+                }
+                for span in line.spans where span.style == .formula {
+                    FormulaGlyph.collect(span, in: storage.string as NSString, into: &formulas)
+                }
             }
             for block in panels { CodeSyntax.apply(block.tokens, to: storage, palette: view.theme.palette) }
             for spacer in parsed.spacers where folded.contains(spacer.range.location) { spacer.collapse(in: storage) }
@@ -188,6 +201,11 @@ enum LiveWritingMetrics {
             return selection.location > range.location && selection.location < NSMaxRange(range)
         }
         for line in plan.lines {
+            if line.block == .rule, !touches(line.range) {
+                for index in line.range.location..<NSMaxRange(line.range) where !isLineBreak(text.character(at: index)) {
+                    result.insert(index)
+                }
+            }
             if let prefix = line.prefix, line.block != .ordered,
                NSMaxRange(prefix) < NSMaxRange(line.range), !touches(prefix),
                !isLineBreak(text.character(at: NSMaxRange(prefix))) {
@@ -299,8 +317,15 @@ enum LiveWritingMetrics {
                        forGlyphRange range: NSRange) -> Int {
         guard !hidden.isEmpty, range.length > .zero else { return .zero }
         var values = Array(UnsafeBufferPointer(start: props, count: range.length))
-        for index in values.indices where hidden.contains(indexes[index]) { values[index].insert(.null) }
-        manager.setGlyphs(glyphs, properties: &values, characterIndexes: indexes, font: font, forGlyphRange: range)
+        var displayed = Array(UnsafeBufferPointer(start: glyphs, count: range.length))
+        for index in values.indices {
+            let position = indexes[index]
+            if let symbol = formulas[position], hidden.contains(symbol.opening) {
+                if let glyph = symbol.glyph { displayed[index] = glyph }
+                else { values[index].insert(.null) }
+            } else if hidden.contains(position) { values[index].insert(.null) }
+        }
+        manager.setGlyphs(&displayed, properties: &values, characterIndexes: indexes, font: font, forGlyphRange: range)
         return range.length
     }
 
@@ -332,6 +357,16 @@ enum LiveWritingMetrics {
             // Leading null glyphs can be attached to the previous line's
             // newline by TextKit. Anchor at the first rendered character.
             var anchor = line.prefix?.location ?? line.range.location
+            if line.block == .rule {
+                guard hit == nil, hidden.contains(anchor) else { continue }
+                let glyph = manager.glyphIndexForCharacter(at: anchor)
+                let fragment = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let inset = container.lineFragmentPadding
+                (palette?.secondary ?? NSColor.separatorColor).setFill()
+                NSRect(x: origin.x + inset, y: origin.y + fragment.midY,
+                       width: max(.zero, fragment.width - inset * 2), height: Metrics.edge).fill()
+                continue
+            }
             while anchor < NSMaxRange(line.range), hidden.contains(anchor) { anchor += 1 }
             guard anchor < NSMaxRange(line.range) else { continue }
             switch line.block {
@@ -453,6 +488,7 @@ enum LiveWritingMetrics {
                 attributes[.foregroundColor] = secondary
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
+        case .rule: attributes[.font] = FormulaGlyph.font
         case .body: break
         }
         if line.block != .body {
@@ -469,6 +505,12 @@ enum LiveWritingMetrics {
                                  range: NSRange(NSMaxRange(span.content)..<NSMaxRange(span.range)))
             let ink: Attributes
             switch span.style {
+            case .highlight:
+                ink = [.backgroundColor: NSColor.systemYellow.withAlphaComponent(Metrics.highlightOpacity)]
+            case .formula:
+                storage.addAttributes([.font: FormulaGlyph.font, .ligature: 0,
+                    .foregroundColor: palette?.emphasis ?? NSColor.labelColor], range: span.range)
+                continue
             case .bold:
                 let strong = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
                 ink = [.font: strong, .foregroundColor: palette?.emphasis ?? NSColor.labelColor]

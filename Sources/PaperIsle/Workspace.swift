@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import IsleCore
+import IsleStorage
 import UniformTypeIdentifiers
 import OSLog
 
@@ -15,6 +16,7 @@ enum Panel: Identifiable {
     case mcp
     case recovery
     case backup(Shelf?)
+    case migration(Library)
     case recognition(OCRScope)
     case capture(Clipping)
     case clippings(EntryKey?)
@@ -61,6 +63,7 @@ enum Panel: Identifiable {
         case .mcp: return "mcp"
         case .recovery: return "recovery"
         case .backup: return "backup"
+        case .migration(let library): return MigrationUI.panel + library.id.uuidString
         case .recognition: return "recognition"
         case .capture: return "capture"
         case .clippings: return "clippings"
@@ -103,33 +106,45 @@ private struct Boot {
     var issues = [String]()
     var corrupt = false
     var updates = [UUID: Int]()
+    var retryMarkdown = Set<UUID>()
     var addedBaselines = false
     var publications: PublicationStore?
     var drafts: DraftStore?
 
-    static func load() throws -> Self {
+    static func load(files: WorkspaceFiles, reader: any LibraryReading.Type = LibraryStore.self,
+                     preserving previous: [Shelf] = []) throws -> Self {
         var result = Boot()
         let fs = FileManager.default
-        try fs.createDirectory(at: Desktop.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        do { result.drafts = try DraftStore.load() }
+        try fs.createDirectory(at: files.home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do { result.drafts = try DraftStore.load(home: files.home) }
         catch { result.issues.append(error.localizedDescription) }
-        do { result.publications = try PublicationStore.load() }
+        do { result.publications = try PublicationStore.load(home: files.home) }
         catch { result.issues.append(error.localizedDescription) }
-        do { result.state = try LocalState.read() } catch {
+        do { result.state = try LocalState.read(from: files.settings) } catch {
             result.corrupt = true
             result.issues.append("本机设置无法读取，原文件已保留。")
         }
         do {
-            let library = fs.fileExists(atPath: Desktop.myLibrary.path)
-                ? try LibraryStore.load(at: Desktop.myLibrary)
-                : try LibraryStore.create(at: Desktop.myLibrary, name: Desktop.myName, hierarchical: true)
+            let library = fs.fileExists(atPath: files.myLibrary.path)
+                ? try reader.load(at: files.myLibrary)
+                : try LibraryStore.create(at: files.myLibrary, name: Desktop.myName, hierarchical: true)
             result.shelves.append(.init(library: library, mode: .local))
         } catch { result.issues.append("\(Desktop.myName) · \(error.localizedDescription)") }
         for mount in result.state.mounts {
+            let last = previous.first { $0.mount == mount && $0.library.markdownNative }
             do {
-                let library = try LibraryStore.load(at: mount.url)
+                var library = try reader.load(at: mount.url)
                 guard library.id == mount.id, !result.shelves.contains(where: { $0.id == mount.id })
                 else { throw Problem("文件夹与原挂载的知识库不一致。") }
+                if let last {
+                    switch MarkdownScanDecision.check(library, against: last.library) {
+                    case .rejected: throw Problem(MarkdownWatchPolicy.replaced)
+                    case .settle:
+                        library = last.library
+                        result.retryMarkdown.insert(mount.id)
+                    case .apply, .unchanged: break
+                    }
+                }
                 result.shelves.append(.init(library: library, mode: mount.mode))
                 if mount.mode == .readOnly {
                     if let baseline = result.state.baselines?.first(where: { $0.libraryID == library.id }) {
@@ -140,12 +155,18 @@ private struct Boot {
                         result.addedBaselines = true
                     }
                 }
-            } catch { result.issues.append("\(mount.url.lastPathComponent) · \(error.localizedDescription)") }
+            } catch {
+                if let last, !result.shelves.contains(where: { $0.id == mount.id }) {
+                    result.shelves.append(last)
+                    result.retryMarkdown.insert(mount.id)
+                }
+                result.issues.append("\(mount.url.lastPathComponent) · \(error.localizedDescription)")
+            }
         }
         if result.state.examples, let example = Bundle.main.resourceURL?.appending(path: Desktop.sampleFolder),
            fs.fileExists(atPath: example.path) {
             do {
-                let library = try LibraryStore.load(at: example)
+                let library = try reader.load(at: example)
                 if !result.shelves.contains(where: { $0.id == library.id }) {
                     result.shelves.append(.init(library: library, mode: .example))
                 }
@@ -157,37 +178,41 @@ private struct Boot {
 
 @MainActor
 final class Workspace: ObservableObject {
+    let editors = WorkspaceEditors()
+    let files: WorkspaceFiles
+    let selection: WorkspaceSelection
+
+    init(files: WorkspaceFiles = Desktop.files) {
+        self.files = files
+        selection = WorkspaceSelection(database: LibraryDatabase(url: files.database))
+        readingHistory = ReadingHistory(file: files.home.appending(path: ReadingPolicy.historyName))
+        clippings = ClippingStore(file: files.home.appending(path: ClippingPolicy.fileName))
+    }
+
+    private(set) lazy var planner = WorkspacePlanner(home: files.home, read: { [weak self] trigger in
+        guard let self else { throw CancellationError() }
+        return try await self.readOmni(trigger)
+    }, canAccess: { [weak self] in self?.omniEnabled == true })
+
     @Published private(set) var shelves: [Shelf] = [] {
         didSet {
             pruneReadOnlyTabs()
-            indexes = indexes.filter { id, _ in shelves.contains { $0.id == id } }
-            for shelf in shelves where reloading || indexes[shelf.id]?.matches(shelf.library) != true {
-                indexes[shelf.id] = LibraryIndex(shelf.library)
-            }
-            folderExpansion.prune(shelves: shelves, indexes: indexes)
-            for tab in editorTabs where tab.existing && !tab.isReadOnly && !tab.closing {
-                tab.checkSource(in: shelves.first(where: { $0.mode.writable && $0.id == tab.key.library })?.library)
-            }
+            selection.synchronize(shelves, reload: reloading)
+            editors.checkSources(in: shelves)
             reconcileReference()
-            refreshIndex()
+            selection.refreshIndex(shelves)
             recognition.synchronize(shelves, reload: reloading)
+            markdownMonitor.synchronize(shelves)
         }
     }
-    private(set) var indexes = [UUID: LibraryIndex]()
-    @Published var folderExpansion = FolderExpansionState()
-    let folderScrollMemory = FolderScrollMemory()
     private var reloading = false
-    private(set) lazy var recognition = OCRService(changed: { [weak self] in
-        guard let self else { return }
-        self.objectWillChange.send()
-        // Changing the local text layer does not modify the library revision.
-        // Refresh any active keyword search without losing a pending Return key.
-        if self.query.clean.isEmpty {
-            guard case .smart = self.scope else { return }
-        }
-        let submit = self.openFirstWhenReady
-        self.search(prefer: self.current)
-        self.openFirstWhenReady = submit
+    lazy var markdownMonitor = MarkdownMonitor(self)
+    // A reader-owned writing sheet can contain edits that are not in any editor tab.
+    weak var writingReader: ReadingSession?
+    @Published private(set) var markdownNotices = [UUID: String]()
+    private var identityHints = [EntryKey: [UUID]]()
+    private(set) lazy var recognition = OCRService(cache: OCRCache(home: files.home), changed: { [weak self] in
+        self?.recognitionDidChange()
     })
     var activeReader: Entry? {
         if let editor = activeEditor { return editor.reading?.resolve(in: shelves) }
@@ -206,99 +231,56 @@ final class Workspace: ObservableObject {
         }
         return .place(scope.libraryID, scope.folderID)
     }
-    private let database = LibraryDatabase(url: Desktop.database)
-    private var indexing: Task<Void, Never>?
-    @Published private(set) var indexStatus: IndexStatus = .working
     @Published private(set) var publications: PublicationStore?
     private var publicationPreview: UUID?
-    @Published private(set) var drafts: DraftStore?
-    @Published var browseTrail = BrowseTrail()
-    @Published var reference: ReferenceTarget?
-    let referenceFocus = ReferenceFocus()
-    let referenceHistory = ReadingHistory(transient: true)
-    @Published var tabState = EditorTabState() {
-        didSet {
-            if reference != nil { reconcileReference(previous: oldValue) }
-            if let key = tabState.firstVisit(after: oldValue), containsDocument(key) {
-                update { $0.recordVisit(key) }
-            }
+    private var changingDrafts: Bool { editors.draftWrites.busy }
+    @Published private(set) var subscriptionCounts = [UUID: Int]()
+    var filters: LibraryFilter {
+        get { selection.filters }
+        set {
+            guard selection.filters != newValue else { return }
+            selection.filters = newValue
+            checked.removeAll()
+            search()
         }
     }
-    @Published var recentlyClosed = ClosedEditors()
-    @Published var closingEditor: EditorSession?
-    @Published var leavingEditors = false
-    private let draftWrites = DraftWriteQueue()
-    private var changingDrafts: Bool { draftWrites.busy }
-    @Published private(set) var subscriptionCounts = [UUID: Int]()
-    @Published private(set) var browsing = false
-    @Published var expanded = Set<Scope>()
-    @Published var checked = Set<EntryKey>()
-    @Published var filters = LibraryFilter() {
-        didSet { if oldValue != filters { checked.removeAll(); search() } }
-    }
-    @Published private(set) var results: [Entry] = []
-    private var folderResultScope: Scope?
     var folderArticles: [Entry] {
-        guard showingHome, folderResultScope == scope, let first = results.first, let shelf = scopedShelf,
+        guard showingHome, selection.folderResultScope == scope, let first = results.first, let shelf = scopedShelf,
               first.library.id == shelf.id, first.library.root == shelf.library.root,
               first.library.revision == shelf.library.revision, first.mode == shelf.mode else { return [] }
         return results
     }
     @Published private(set) var local = LocalState()
-    @Published private(set) var current: EntryKey?
-    @Published private(set) var scope: Scope = .all
-    @Published private(set) var surface = BrowserSurface.directory
-    @Published private(set) var queryIssue: String?
-    @Published private(set) var relevance = true
-    @Published var recentLibraryID: UUID?
-    private var openFirstWhenReady = false
-    private var matches = [EntryKey: SearchHit]()
-    func searchHit(for key: EntryKey) -> SearchHit? { matches[key] }
-
-    @Published var query = "" {
-        didSet {
-            guard query != oldValue else { return }
+    var query: String {
+        get { selection.query }
+        set {
+            guard selection.query != newValue else { return }
+            selection.query = newValue
             checked.removeAll()
-            relevance = true
+            selection.relevance = true
             search(delay: true)
         }
     }
-    let readingHistory = ReadingHistory()
-    let clippings = ClippingStore()
-    lazy var plans = PlanStore()
-    var taskLinks: TaskLinkStore { plans.taskLinks }
-    let omniWrites = OmniWriteback()
-    lazy var omniRefresh = OmniRefreshController(checkpoint: .init(home: Desktop.home)) { [weak self] trigger in
-        guard let self else { throw CancellationError() }
-        return try await self.readOmni(trigger)
-    }
-    var plannerVisible = false { didSet { updateOmniRefresh() } }
-    var editingPlan = false { didSet { updateOmniRefresh() } }
-    lazy var taskTransfer = TaskTransfer(store: taskLinks, destination: OmniFocusBridge(),
-                                        catalog: { [weak self] in self?.plans.catalog }) { [weak self] in
-        self?.omniEnabled == true
-    }
+    let readingHistory: ReadingHistory
+    let clippings: ClippingStore
     let captureSelection = PassthroughSubject<Void, Never>()
     @Published var clippingTarget: ClippingTarget?
     var editingTemplate = false
     @Published var writingClipping = false
     let readingActions = PassthroughSubject<ReadingAction, Never>()
-    @Published private(set) var focus = false
     func preferFocus(_ enabled: Bool) {
-        if !browsing, selected != nil { focus = enabled }
+        if !browsing, selected != nil { selection.focus = enabled }
         if local.lastFocus != enabled { update { $0.lastFocus = enabled } }
     }
     @Published var panel: Panel? { didSet { updateOmniRefresh() } }
     @Published var removal: Entry?
     @Published var errorMessage: String?
     @Published var inProgress = false { didSet { updateOmniRefresh() } }
-    @Published var busySearching = false
     @Published var started = false
     @Published var status: String?
     @Published var requestSearch: UUID?
     private var pending: ReadingDestination?
     private var invalidSettings = false
-    private var finder: Task<Void, Never>?
     private var clearMessage: Task<Void, Never>?
 
     var selected: Entry? { results.first { $0.id == current } }
@@ -337,22 +319,46 @@ final class Workspace: ObservableObject {
     }
 
     func refresh() {
-        guard !inProgress, !leavingEditors, draftWrites.reserve() else { return }
+        guard canSwitchEditor, writingReader?.writing == nil, editors.draftWrites.reserve() else { return }
         inProgress = true
         Task {
-            defer { inProgress = false; draftWrites.release() }
+            defer { inProgress = false; editors.draftWrites.release() }
             do {
-                let boot = try await Task.detached(priority: .userInitiated) { try Boot.load() }.value
+                let mounted = shelves
+                let (boot, hints) = try await Task.detached(priority: .userInitiated) { [files] in
+                    let boot = try Boot.load(files: files, preserving: mounted)
+                    var hints = [EntryKey: [UUID]]()
+                    for shelf in boot.shelves where shelf.mode.writable && !shelf.library.pendingIdentities.isEmpty {
+                        guard let prior = mounted.first(where: { $0.mount == shelf.mount })?.library else { continue }
+                        let proposals = try MarkdownIdentityHints.proposals(prior: prior, current: shelf.library)
+                        for (id, choices) in proposals {
+                            hints[EntryKey(library: shelf.id, document: id)] = choices
+                        }
+                    }
+                    return (boot, hints)
+                }.value
+                let pendingKeys = Set(boot.shelves.flatMap { shelf in
+                    shelf.library.pendingIdentities.keys.map { EntryKey(library: shelf.id, document: $0) }
+                })
+                identityHints = identityHints.filter { pendingKeys.contains($0.key) }
+                identityHints.merge(hints) { _, new in new }
                 let firstLoad = shelves.isEmpty
                 reloading = true
+                for next in boot.shelves where next.library.markdownNative {
+                    if let old = mounted.first(where: { $0.mount == next.mount }),
+                       old.library.revision != next.library.revision {
+                        tabState.refreshMarkdown(from: old, to: next, model: self)
+                    }
+                }
                 shelves = boot.shelves
+                for id in boot.retryMarkdown { markdownMonitor.signal(id) }
                 reloading = false
                 local = boot.state
                 publicationPreview = nil
                 publications = boot.publications
-                drafts = boot.drafts
+                editors.drafts = boot.drafts
                 invalidSettings = boot.corrupt
-                subscriptionCounts = boot.updates
+                subscriptionCounts = boot.updates.merging(subscriptionCounts.filter { boot.retryMarkdown.contains($0.key) }) { _, old in old }
                 if boot.addedBaselines && !invalidSettings { update { _ in } }
                 if firstLoad {
                     if let restored = local.openFolders {
@@ -360,31 +366,31 @@ final class Workspace: ObservableObject {
                     } else if let example = shelves.first(where: { $0.mode == .example }) {
                         expanded.insert(.library(example.id))
                     }
-                    focus = local.prefersFocus
+                    selection.focus = local.prefersFocus
                     if let restored = local.lastBrowse {
-                        scope = restored
-                        surface = local.restoredSurface
-                        browsing = true
-                        focus = false
+                        selection.scope = restored
+                        selection.surface = local.restoredSurface
+                        selection.browsing = true
+                        selection.focus = false
                     } else if local.last == nil {
-                        browsing = true
-                        focus = false
+                        selection.browsing = true
+                        selection.focus = false
                     } else if let last = local.last,
                               let doc = shelves.first(where: { $0.id == last.library })?.library.documents.first(where: { $0.id == last.document }),
                               let folder = doc.folderID {
-                        scope = .folder(last.library, folder)
+                        selection.scope = .folder(last.library, folder)
                     }
                 }
                 if !boot.issues.isEmpty { errorMessage = boot.issues.joined(separator: "\n") }
                 // An active filter must never widen to a parent or every library during a refresh.
                 if !hasConditions {
-                    if case .smart(let id) = scope, local.rules?.contains(where: { $0.id == id }) != true { scope = .all }
+                    if case .smart(let id) = scope, local.rules?.contains(where: { $0.id == id }) != true { selection.scope = .all }
                     if let id = scope.libraryID {
-                        if indexes[id] == nil { scope = .all }
-                        else if let folder = scope.folderID, indexes[id]?.byID[folder] == nil { scope = .library(id) }
+                        if indexes[id] == nil { selection.scope = .all }
+                        else if let folder = scope.folderID, indexes[id]?.byID[folder] == nil { selection.scope = .library(id) }
                     }
                 }
-                if !surface.accepts(scope) { surface = .directory }
+                if !surface.accepts(scope) { selection.surface = .directory }
                 if let recentLibraryID, indexes[recentLibraryID] == nil { self.recentLibraryID = nil }
                 expandPath()
                 checked.removeAll()
@@ -415,41 +421,77 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func markdownNotice(_ value: String?, id: UUID) {
+        guard markdownNotices[id] != value else { return }
+        markdownNotices[id] = value
+        if let value { notify(value) }
+    }
+
+    func canRefreshMarkdown(_ id: UUID) -> Bool {
+        canSwitchEditor && !changingDrafts && panel == nil && writingReader?.writing == nil &&
+            !editorTabs.contains(where: { $0.key.library == id && $0.pendingInput })
+    }
+
+    func applyMarkdown(_ result: MarkdownRefresh, to mount: Mount) {
+        guard let i = shelves.firstIndex(where: { $0.mount == mount }) else { return }
+        let prior = shelves[i], library = result.library
+        let next = Shelf(library: library, mode: mount.mode)
+        guard next.mount == mount, library.markdownNative, prior.library.markdownNative else { return }
+        // No suspension between inspecting the open tabs and publishing their new snapshot.
+        tabState.refreshMarkdown(from: prior, to: next, model: self)
+        identityHints = identityHints.filter { $0.key.library != mount.id || library.pendingIdentities[$0.key.document] != nil }
+        for (id, choices) in result.hints where mount.mode.writable {
+            identityHints[EntryKey(library: mount.id, document: id)] = choices
+        }
+        shelves[i] = next
+        if mount.mode == .readOnly,
+           let baseline = local.baselines?.first(where: { $0.libraryID == mount.id }) {
+            subscriptionCounts[mount.id] = baseline.changeCount(in: library)
+        }
+        if !hasConditions, scope.libraryID == mount.id, let folder = scope.folderID,
+           indexes[mount.id]?.byID[folder] == nil { selection.scope = .library(mount.id) }
+        checked = checked.filter { $0.library != mount.id }
+        search(prefer: current, afterInlineEdit: true)
+        if editorTabs.contains(where: { $0.key.library == mount.id && $0.sourceChanged && $0.needsDecision }) {
+            notify(MarkdownWatchPolicy.changed)
+        }
+        Desktop.log.info("Applied external Markdown snapshot, documents: \(library.documents.count, privacy: .public)")
+    }
+
+    func downloadMarkdown(_ mount: Mount) async {
+        guard !inProgress, shelves.contains(where: { $0.mount == mount && $0.library.markdownNative }) else { return }
+        inProgress = true
+        defer { inProgress = false }
+        do {
+            let requested = try await Task.detached(priority: .userInitiated) {
+                try LibraryStore.requestMarkdownDownload(at: mount.url, expectedID: mount.id)
+            }.value
+            if requested { markdownNotice(MarkdownWatchPolicy.waiting, id: mount.id) }
+            markdownMonitor.signal(mount.id)
+        } catch { report(error) }
+    }
+
     func restoreBrowser(_ page: BrowsePage) {
         guard page.valid(shelves: shelves, indexes: indexes, rules: local.rules ?? []) else { return }
         if activeEditorID != nil { tabState.select(nil) }
         if trailStop == .page(page) { return }
-        checked.removeAll()
-        scope = page.scope
-        surface = page.surface
-        recentLibraryID = page.recent
-        browsing = page.reader == nil
-        focus = page.focus
-        filters = page.filters
-        query = page.query
-        current = page.reader
+        selection.restore(page)
         expandPath()
         search(prefer: page.reader, restoring: page)
     }
 
-    func setScope(_ newValue: Scope, surface next: BrowserSurface = .directory) {
+    func setScope(_ newValue: Scope, surface next: BrowserSurface = .directory,
+                  filter: LibraryFilter = .init(), text: String = "") {
         if activeEditorID != nil { tabState.select(nil) }
-        surface = next.accepts(newValue) ? next : .directory
-        checked.removeAll()
-        focus = false
-        browsing = true
-        scope = newValue
-        filters = LibraryFilter()
+        selection.open(newValue, on: next, filter: filter, text: text)
         expandPath()
-        query = ""
-        current = nil
         search()
     }
 
     // Return may arrive during the debounce window. Only this request may auto-open.
     @discardableResult func submitSearch() -> Bool {
-        guard panel == nil, !query.clean.isEmpty, queryIssue == nil else { return false }
-        if busySearching { openFirstWhenReady = true; return true }
+        guard panel == nil, activeEditorID == nil, !query.clean.isEmpty, queryIssue == nil else { return false }
+        if selection.search.requestSubmit() { return true }
         guard let key = results.first?.id else { return false }
         choose(key)
         return true
@@ -469,7 +511,7 @@ final class Workspace: ObservableObject {
 
     func choose(_ key: EntryKey) {
         guard !busySearching, results.contains(where: { $0.id == key }) else { return }
-        if !browsing, key == current, matches[key]?.term.isEmpty == false {
+        if !browsing, key == current, searchHit(for: key)?.term.isEmpty == false {
             readingActions.send(.searchResult)
             return
         }
@@ -478,10 +520,10 @@ final class Workspace: ObservableObject {
 
     private func selectForReading(_ key: EntryKey) {
         let opened = browsing || current != key
-        if browsing { focus = local.prefersFocus }
-        browsing = false
+        if browsing { selection.focus = local.prefersFocus }
+        selection.browsing = false
         checked.removeAll()
-        current = key
+        selection.current = key
         guard opened else { return }
         update {
             $0.last = key
@@ -531,116 +573,12 @@ final class Workspace: ObservableObject {
 
     private func persist(_ state: LocalState) throws {
         guard !invalidSettings else { throw Problem("本机设置损坏，已暂停更新设置以保护原文件。") }
-        try state.save()
+        try state.save(to: files.settings)
         local = state
-    }
-
-    private func refreshIndex() {
-        let data = shelves
-        indexing?.cancel()
-        indexStatus = .working
-        indexing = Task { [database] in
-            do {
-                try Task.checkCancellation()
-                try await database.sync(data)
-                if !Task.isCancelled { indexStatus = .ready }
-            } catch {
-                guard !Task.isCancelled else { return }
-                Desktop.log.error("Index synchronization failed, using in-memory search")
-                indexStatus = .fallback
-            }
-        }
     }
 
     func reloadFolderOrder(in scope: Scope) {
         if showingHome && self.scope == scope { search() }
-    }
-
-    private func search(prefer: EntryKey? = nil, delay: Bool = false, afterInlineEdit: Bool = false,
-                        restoring page: BrowsePage? = nil) {
-        finder?.cancel()
-        openFirstWhenReady = false
-        let data = shelves, scope = scope, raw = query, key = prefer ?? current
-        let request = FolderBrowseRequest(surface: surface, scope: scope, query: raw, filter: filters, state: local)
-        let state = request.state, filter = request.filter
-        let ranked = relevance
-        queryIssue = nil
-        busySearching = true
-        finder = Task {
-            if delay { try? await Task.sleep(nanoseconds: Desktop.queryDelay) }
-            guard !Task.isCancelled else { return }
-            let parsed: AdvancedQuery
-            do {
-                if !raw.isEmpty || filter != LibraryFilter() { try validateSearchScope(scope) }
-                parsed = try AdvancedQuery(raw)
-            } catch {
-                matches = [:]
-                folderResultScope = nil
-                results = []
-                current = nil
-                checked.removeAll()
-                focus = false
-                browsing = true
-                queryIssue = error.localizedDescription
-                busySearching = false
-                Desktop.log.info("Rejected invalid search conditions")
-                return
-            }
-            // Do not consume Return on a provisional native-only result while
-            // the local recognition cache is still loading or being cleared.
-            if recognition.loading, let worker = recognition.worker {
-                if !parsed.isEmpty { await worker.value }
-                else if case .smart = scope { await worker.value }
-                guard !Task.isCancelled else { return }
-            }
-            let recognized = recognition.index
-            let task = Task.detached(priority: .userInitiated) { [database] in
-                var candidates: Set<EntryKey>?
-                var status: IndexStatus?
-                if let term = parsed.indexTerm {
-                    do {
-                        candidates = try await database.matching(term, in: data)
-                        status = .ready
-                    } catch {
-                        status = .fallback
-                        if !Task.isCancelled { Desktop.log.error("Falling back to in-memory search") }
-                    }
-                }
-                let result = Catalogue.evaluate(shelves: data, state: state, scope: scope, query: parsed,
-                                                filter: filter, candidates: candidates, relevance: ranked, recognized: recognized)
-                return (result, status)
-            }
-            let (result, status) = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
-            guard !Task.isCancelled else { return }
-            if let status { indexStatus = status }
-            matches = result.matches
-            let hits = result.entries
-            if !parsed.isEmpty { Desktop.log.info("Completed search, results: \(hits.count, privacy: .public)") }
-            if request.layered {
-                Desktop.log.info("Loaded immediate folder level, articles: \(hits.count, privacy: .public)")
-            }
-            folderResultScope = request.layered ? scope : nil
-            results = hits
-            checked.formIntersection(hits.map(\.id))
-            let retained = hits.contains(where: { $0.id == key })
-            let lostReader = !retained && key != nil && !browsing && current == key
-            if lostReader && (afterInlineEdit || page?.reader != nil) {
-                // A historical match may now be gone, even though the document
-                // still exists. Never open a different hit as its replacement.
-                browsing = true
-                focus = false
-            }
-            current = retained ? key : hits.first?.id
-            if current == nil { focus = false }
-            busySearching = false
-            if lostReader, let page, let fallback = trailStop {
-                browseTrail.recover(page, with: fallback)
-            }
-            if openFirstWhenReady {
-                openFirstWhenReady = false
-                if panel == nil, browsing, let first = hits.first { choose(first.id) }
-            }
-        }
     }
 
     func openURL(_ url: URL) {
@@ -656,13 +594,9 @@ final class Workspace: ObservableObject {
         guard let doc = shelves.first(where: { $0.id == key.library })?.library.documents.first(where: { $0.id == key.document })
         else { errorMessage = "回链文档暂不可用，请检查相关知识库是否已挂载。"; search(); return }
         if recordVisit { selectForReading(key) }
-        else if browsing { focus = local.prefersFocus }
-        surface = .directory
-        scope = .place(key.library, doc.folderID)
-        browsing = false
-        filters = LibraryFilter()
+        else if browsing { selection.focus = local.prefersFocus }
+        selection.navigate(to: key, folder: doc.folderID)
         expandPath()
-        query = ""
         search(prefer: key)
     }
 
@@ -702,21 +636,21 @@ final class Workspace: ObservableObject {
         if let draft, draft.documentID != document.id { throw DraftPolicy.stale }
         let key = EntryKey(library: library.id, document: document.id)
         if let editor {
-            guard !editor.isReadOnly, activeEditor === editor, editor.key == key else { throw WritingPolicy.stale }
+            guard !editor.isReadOnly, editors.permitsSave(editor), editor.key == key else { throw WritingPolicy.stale }
         } else if self.editor(for: key) != nil { throw TabPolicy.inUse }
         let destination: CommitDestination = editor == nil ? .reader("文档已保存") : .stay
         try await commitDocument(document.id, in: library, destination: destination, finishing: draft,
-                                 imageChange: .save(document, removing: removedIDs)) { policy in
+                                 imageChange: .save(document, removing: removedIDs)) { [home = self.files.home] policy in
             try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs,
-                                     images: images, imagePolicy: policy)
+                                     images: images, imagePolicy: policy, at: home)
         }
     }
 
     func restoreHistory(_ record: DocumentHistory.Record, for entry: Entry) async throws {
         guard editor(for: entry.id) == nil else { throw TabPolicy.inUse }
         guard entry.mode.writable, record.key == entry.id else { throw Problem("文档只读或版本不匹配。") }
-        try await commitDocument(entry.doc.id, in: entry.library, destination: .reader("历史版本已恢复，恢复前的内容已保留")) { _ in
-            try DocumentHistory.restore(record, in: entry.library)
+        try await commitDocument(entry.doc.id, in: entry.library, destination: .reader("历史版本已恢复，恢复前的内容已保留")) { [home = files.home] _ in
+            try DocumentHistory.restore(record, in: entry.library, at: home)
         }
     }
 
@@ -769,6 +703,19 @@ final class Workspace: ObservableObject {
         // Ask before creating a history snapshot or touching the recovery draft.
         let policy = try await imageChange?.decision(in: library) ?? .move
         let value = try await Task.detached(priority: .userInitiated) { try write(policy) }.value
+        if library.markdownNative, case let .save(expected, _) = imageChange {
+            // A competing writer can replace the just-published file before
+            // readback. Never consume the local draft on that result.
+            guard value.markdownNative, value.id == library.id, value.root == library.root,
+                  let stored = value.documents.first(where: { $0.id == expected.id }),
+                  stored.body.utf8.elementsEqual(expected.body.utf8),
+                  stored.title == expected.title.clean, stored.folderID == expected.folderID,
+                  stored.tags == (try Organization.tags(expected.tags)), stored.attributes == expected.attributes
+            else {
+                markdownMonitor.signal(library.id)
+                throw WritingPolicy.stale
+            }
+        }
         // Publishing a revision starts authorization previews that briefly
         // share the same directory lock as the draft archive.
         if let draft {
@@ -819,14 +766,17 @@ final class Workspace: ObservableObject {
         try await addLibrary(url: library.root, expecting: library)
     }
 
-    func addLibrary(url: URL, create name: String? = nil, expecting restored: Library? = nil) async throws {
+    func addLibrary(url: URL, create name: String? = nil, markdownNative: Bool = false, expecting restored: Library? = nil) async throws {
         guard !inProgress else { throw Problem("正在处理其他操作。") }
         guard restored == nil || (name == nil && restored?.root == url) else { throw BackupPlan.stale }
         if name != nil && local.mounts.count >= Desktop.maxMounts { throw Problem("挂载数量已达上限。") }
         inProgress = true
         defer { inProgress = false }
         let library = try await Task.detached(priority: .userInitiated) {
-            if let name { return try LibraryStore.create(at: url, name: name, hierarchical: true) }
+            if let name {
+                if markdownNative { return try LibraryStore.createMarkdown(at: url, name: name) }
+                return try LibraryStore.create(at: url, name: name, hierarchical: true)
+            }
             if restored != nil { try BackupDestination.validateDirectory(url) }
             let value = try LibraryStore.load(at: url)
             if let restored {
@@ -1035,7 +985,7 @@ final class Workspace: ObservableObject {
     }
 
     func mountExisting() {
-        guard let url = FilePanels.directory("选择包含 paperisle.json 的纸屿知识库", action: "只读挂载") else { return }
+        guard let url = FilePanels.directory(FolderOpeningUI.mountPicker, action: FolderOpeningUI.mountAction) else { return }
         Task {
             do { try await addLibrary(url: url) } catch { report(error) }
         }
@@ -1083,8 +1033,8 @@ extension Workspace {
 
     func showDirectory() {
         if activeEditorID != nil { tabState.select(nil) }
-        focus = false
-        browsing = true
+        selection.focus = false
+        selection.browsing = true
         expandPath()
     }
 
@@ -1099,19 +1049,19 @@ extension Workspace {
     }
 
     func orderByRelevance() {
-        relevance = true
+        selection.relevance = true
         search()
     }
 
     func orderBy(_ order: LibraryOrder) {
-        relevance = false
+        selection.relevance = false
         update { $0.order = order }
         search()
     }
 
     func chooseTag(_ tag: String) {
-        focus = false
-        browsing = true
+        selection.focus = false
+        selection.browsing = true
         filters.tag = filters.tag == tag ? nil : tag
     }
 
@@ -1134,6 +1084,60 @@ extension Workspace {
               !results.isEmpty, results.allSatisfy({ $0.library.id == shelf.id && $0.library.revision == shelf.library.revision })
         else { return }
         panel = .selection(shelf.library, Set(results.map(\.doc.id)), scopeTitle)
+    }
+
+    func confirmMarkdownIdentity(_ candidate: UUID, in library: Library) async throws {
+        guard panel == nil, canSwitchEditor, !inProgress,
+              let title = library.pendingIdentities[candidate],
+              let shelf = writable.first(where: { $0.id == library.id }),
+              shelf.library.revision == library.revision, shelf.library.root == library.root else {
+            throw WritingPolicy.organizationUnavailable
+        }
+        inProgress = true
+        defer { inProgress = false }
+        let document = library.documents.contains { $0.id == candidate }
+        let key = EntryKey(library: library.id, document: candidate)
+        let choice = try LibraryLayoutPrompt.confirmIdentity(title, document: document, missing: library.missingReferences,
+                                                            candidates: identityHints[key] ?? [])
+        guard choice.confirmed else { return }
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try LibraryStore.confirmIdentity(candidate, in: library, restoring: choice.previous)
+        }.value
+        guard let target = shelves.firstIndex(where: { $0.id == library.id && $0.library.root == library.root })
+        else { throw WritingPolicy.organizationUnavailable }
+        shelves[target].library = updated
+        search(prefer: current, afterInlineEdit: true)
+        identityHints[key] = nil
+        notify(LibraryLayoutPrompt.identitySaved)
+    }
+
+    func applyMigration(_ plan: LibraryMigration,
+                        progress: @escaping @Sendable (LibraryMigration.Step) -> Void) async throws {
+        let library = plan.library
+        guard case .migration(let selected) = panel, selected.id == library.id, selected.root == library.root,
+              selected.revision == library.revision, canSwitchEditor else { throw MigrationGate.editing }
+        try requireMigrationReady(library)
+        guard editors.draftWrites.reserve() else { throw MigrationGate.editing }
+        inProgress = true
+        defer { inProgress = false; editors.draftWrites.release() }
+        let work = Task.detached(priority: .userInitiated) { [home = files.home] in
+            try plan.run(progress: progress) {
+                try MigrationGate.checkDraftsAndRevoke(library.id, home: home)
+            }
+        }
+        let updated = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+        // Commit won the race with cancellation. Publish the switched library
+        // to its original shelf even if the sheet is already being dismissed.
+        guard let index = shelves.firstIndex(where: { $0.id == library.id && $0.library.root == library.root }) else {
+            throw WritingPolicy.organizationUnavailable
+        }
+        identityHints = identityHints.filter { $0.key.library != library.id }
+        shelves[index].library = updated
+        checked = checked.filter { $0.library != library.id }
+        if scope.libraryID == library.id, let folder = scope.folderID, indexes[library.id]?.byID[folder] == nil {
+            selection.scope = .library(library.id)
+        }
+        search(prefer: current, afterInlineEdit: true)
     }
 
     func upgradeLayout(in library: Library) async throws {
@@ -1174,8 +1178,8 @@ extension Workspace {
         let tabs = editorTabs.filter { !$0.isReadOnly && $0.key.library == library.id }
         for tab in tabs { await tab.pauseOrganization() }
         defer { for tab in tabs { tab.resumeOrganization() } }
-        await draftWrites.acquire()
-        defer { draftWrites.release() }
+        await editors.draftWrites.acquire()
+        defer { editors.draftWrites.release() }
         let snapshots = tabs.map(OrganizationCommit.Editor.init)
         let archive = drafts
         let result = try await Task.detached(priority: .userInitiated) {
@@ -1183,7 +1187,7 @@ extension Workspace {
                                          imagePolicy: policy)
         }.value
         guard let index = shelves.firstIndex(where: { $0.id == library.id }) else { throw Problem("知识库已移除。") }
-        drafts = result.drafts
+        editors.drafts = result.drafts
         for (tab, snapshot) in zip(tabs, snapshots) {
             if let update = result.updates[tab.id] {
                 tab.adoptOrganization(update, snapshot: snapshot, archive: drafts, failed: result.draftFailure)
@@ -1380,7 +1384,7 @@ extension Workspace {
             }
             PublicationPolicy.log.info("Publication succeeded, documents: \(target.documents.count, privacy: .public)")
         } catch {
-            publications = try? PublicationStore.load()
+            publications = try? PublicationStore.load(home: files.home)
             PublicationPolicy.log.error("Publication failed, reloaded local archive")
             throw error
         }
@@ -1394,20 +1398,6 @@ extension Workspace {
 }
 
 extension Workspace {
-    // A writer owns the whole read-check-write cycle. Hand the lock directly
-    // to the next tab so two completed saves cannot reinstall an older store.
-    func replaceDraft(_ prior: DraftRecord?, with next: DraftRecord?, afterCommit: Bool = false) async throws {
-        await draftWrites.acquire()
-        defer { draftWrites.release() }
-        guard let store = drafts else { throw DraftPolicy.unavailable }
-        guard let id = prior?.id ?? next?.id, next == nil || id == next?.id,
-              store.items.first(where: { $0.id == id }) == prior else { throw DraftPolicy.stale }
-        drafts = try await Task.detached(priority: .utility) {
-            if let next { return try store.saving(next, replacingCommitted: afterCommit ? prior : nil) }
-            return try store.removing(id)
-        }.value
-    }
-
     func continueDraft(_ record: DraftRecord, asCopyIn copyID: UUID? = nil) async throws {
         guard case .drafts = panel, !inProgress, !changingDrafts,
               drafts?.items.contains(record) == true else { throw DraftPolicy.stale }

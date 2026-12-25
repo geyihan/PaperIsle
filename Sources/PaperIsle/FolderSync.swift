@@ -3,6 +3,7 @@ import Darwin
 import CryptoKit
 import OSLog
 import IsleCore
+import IsleStorage
 
 /// One-way imports. Confirming a missing file only forgets the corresponding source fingerprint.
 /// The importer never edits a document and never writes to the selected Finder folder.
@@ -84,8 +85,7 @@ enum FolderSync {
                 let fd = Darwin.open(ancestor.path, ImportScan.Limits.directory)
                 guard fd >= 0 else { throw Settings.disconnected }
                 defer { close(fd) }
-                var marker = stat()
-                guard fstatat(fd, Policy.manifest, &marker, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT,
+                guard LibraryLocation.marker(in: fd) == .absent,
                       !ImportScan.Limits.packages.contains(ancestor.pathExtension.lowercased()),
                       try ancestor.resourceValues(forKeys: [.isPackageKey]).isPackage != true else {
                     throw Problem("知识库、应用和文件包不能作为同步来源。")

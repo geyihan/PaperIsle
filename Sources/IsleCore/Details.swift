@@ -26,7 +26,7 @@ package struct FolderProfile: Codable, Hashable, Sendable {
         self.order = order
     }
 
-    func validate() throws {
+    package func validate() throws {
         if let order, !Details.folderRanks.contains(order) { throw LibraryFormat.invalid }
         if !owner.isEmpty { try Details.validate(owner, label: "维护人", limit: Policy.maxName) }
         if !summary.isEmpty { try Details.validate(summary, label: "文件夹简介", limit: Policy.maxFolderSummary) }
@@ -34,10 +34,10 @@ package struct FolderProfile: Codable, Hashable, Sendable {
 }
 
 package enum Details {
-    static let folderRanks = Range(Int.zero...Policy.maxRecord)
-    static let documentRanks = Int.zero..<Policy.maxTopics
+    package static let folderRanks = Range(Int.zero...Policy.maxRecord)
+    package static let documentRanks = Int.zero..<Policy.maxTopics
 
-    static func validate(_ raw: String, label: String, limit: Int) throws {
+    package static func validate(_ raw: String, label: String, limit: Int) throws {
         guard raw.utf8.count <= limit * MemoryLayout<Unicode.Scalar>.size,
               try raw.checked(label, limit: limit) == raw else { throw Problem("\(label)过长或首尾有空格。") }
     }
@@ -52,7 +52,7 @@ package enum Details {
         }
     }
 
-    static func ranks(_ supplied: [UUID], expected: [UUID]) throws -> [UUID: Int] {
+    package static func ranks(_ supplied: [UUID], expected: [UUID]) throws -> [UUID: Int] {
         guard !supplied.isEmpty, supplied.count == expected.count, Set(supplied) == Set(expected)
         else { throw Problem("同级内容已变化，请刷新后重新排序。") }
         return Dictionary(supplied.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
@@ -60,7 +60,7 @@ package enum Details {
 
     /// Reuse an empty slot. If occupied, append without renumbering live siblings
     /// (their positions also participate in draft and subscription fingerprints).
-    static func restoredRank(_ saved: Int, occupied: [Int], in valid: Range<Int>) throws -> Int {
+    package static func restoredRank(_ saved: Int, occupied: [Int], in valid: Range<Int>) throws -> Int {
         guard valid.contains(saved), occupied.allSatisfy(valid.contains) else { throw LibraryFormat.invalid }
         let used = Set(occupied)
         guard used.contains(saved), let last = used.max() else { return saved }
@@ -75,6 +75,11 @@ package enum Details {
 /// Bind the label typed by the author to an immutable document ID, within one library.
 /// An unresolved label never silently points to one of several equally named documents.
 package enum WikiLinks {
+    package enum Change: Hashable, Sendable {
+        case bind(label: String, targetID: UUID)
+        case add(label: String, targetID: UUID)
+    }
+
     package enum Resolution: Sendable {
         case automatic
         /// For a validated status or checkbox change, retain even unresolved labels.
@@ -103,7 +108,7 @@ package enum WikiLinks {
         }
     }
 
-    static func bindings(for document: Document, prior: Document?, in library: [Document]) throws -> [String: UUID] {
+    package static func bindings(for document: Document, prior: Document?, in library: [Document]) throws -> [String: UUID] {
         // A metadata-only save must not remove bindings recorded by older
         // parsers, even if a label is now hidden inside an indented fence.
         var links: [String: UUID] = [:]
@@ -116,7 +121,7 @@ package enum WikiLinks {
             } else if let targets = candidates[Organization.key(name)], targets.count == 1 {
                 links[name] = targets.first?.id
             }
-            guard links.count <= Policy.maxReferences else { throw Syntax.tooMany }
+            guard links.count <= Policy.maxReferences else { throw tooMany }
         }
         return links
     }

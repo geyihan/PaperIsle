@@ -4,6 +4,7 @@ import IsleCore
 enum MarkdownTablePolicy {
     static let maxColumns = 8
     static let maxRows = 30  // Includes the header, excludes the delimiter line.
+    static let maxOutputRows = Policy.maxNote
     static let maxCell = 512
 
     fileprivate static let maxIndent = 3
@@ -43,12 +44,13 @@ struct MarkdownTable: Equatable, Sendable {
         case cells([Field])
     }
 
-    static func parse(_ source: String) throws -> [MarkdownTable] {
+    static func parse(_ source: String, forOutput: Bool = false) throws -> [MarkdownTable] {
         try Task.checkCancellation()
         try MarkdownPolicy.validate(source)
         guard source.contains(Policy.pipe) else { return [] }
         let text = source as NSString
-        var offset = Int.zero, fences = LiveMarkdown.Fences(), scan = Scan()
+        var offset = Int.zero, fences = LiveMarkdown.Fences()
+        var scan = Scan(limit: forOutput ? Policy.maxOutputRows : Policy.maxRows)
         while offset < text.length {
             try Task.checkCancellation()
             var end = offset, contentEnd = offset
@@ -177,9 +179,12 @@ struct MarkdownTable: Equatable, Sendable {
     /// table. A malformed data row rejects the entire consecutive table, never
     /// just its tail. Skip further rows until a genuine block boundary.
     private struct Scan {
+        private let limit: Int
         var tables = [MarkdownTable]()
         private var rows = [[String]](), ranges = [NSRange](), alignments = [Alignment]()
         private var rejected = false
+
+        init(limit: Int) { self.limit = limit }
 
         mutating func consume(_ record: Record, at range: NSRange) {
             if case .boundary = record { finish(); return }
@@ -203,7 +208,7 @@ struct MarkdownTable: Equatable, Sendable {
                 }
                 return
             }
-            guard fields.count == alignments.count, rows.count < Policy.maxRows else {
+            guard fields.count == alignments.count, rows.count < limit else {
                 rejected = true
                 return
             }

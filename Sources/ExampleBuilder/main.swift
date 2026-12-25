@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 
 /// Packaging input only. The app opens the exported library read-only.
 private struct DemoLibrary: Decodable {

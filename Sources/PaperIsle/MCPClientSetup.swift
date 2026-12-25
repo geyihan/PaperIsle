@@ -16,7 +16,7 @@ struct MCPClientSetup: View {
         static let failed = "无法生成标准 MCP 配置。"
         static let clipboard = "无法写入剪贴板。"
         static let note = "合并配置时保留其他服务。复制不会修改客户端设置。"
-        static let manualNote = "程序路径按原样填写，不加引号。参数和环境变量留空。"
+        static let manualNote = "仅检测时按原样填路径，参数和环境变量留空。读取资料需专属配置。"
     }
 
     let connection: MCPConnection
@@ -169,9 +169,9 @@ struct MCPClientSetup: View {
                         copy(connection.helper.path, label: Layout.pathLabel)
                     }
                     Spacer()
-                    Button(selection.recipe.button) {
+                    Button("复制无凭据模板") {
                         copy(value, label: selection.recipe.label)
-                    }.themedPrimary()
+                    }.buttonStyle(.bordered)
                 }
             } else {
                 Text(Layout.failed).foregroundStyle(.red)

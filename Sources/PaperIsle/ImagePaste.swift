@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 import IsleCore
+import IsleStorage
 
 enum ImagePaste {
     static let title = "粘贴图片"

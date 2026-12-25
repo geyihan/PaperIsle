@@ -22,7 +22,7 @@
 
 ## 整理与排序
 
-[组织接口](../Sources/IsleCore/Organization.swift) `LibraryStore.organize(_:in:)` 接收一次 `LibraryChange` 和当前库快照，返回新快照。库名修改只影响库名字段。仅改组织信息会保留文档 ID、来源 ID、正文修改时间和 Markdown 修订号。无变化的操作可返回原快照。
+[组织接口](../Sources/IsleStorage/LibraryStore.swift) `LibraryStore.organize(_:in:)` 接收一次 `LibraryChange` 和当前库快照，返回新快照。库名修改只影响库名字段。仅改组织信息会保留文档 ID、来源 ID、正文修改时间和 Markdown 修订号。无变化的操作可返回原快照。
 
 - 文件夹名最多 80 个字符，不能是单点、双点，不能含斜杠、反斜杠或冒号。文件夹名和标签会去除首尾空白，拒绝空名称、控制字符及超过字符上限四倍的 UTF-8 字节数。同级目录重名和标签去重均忽略大小写及 Unicode 规范等价差异。
 - 同库可拖动文件夹或使用“移动文件夹”。同级文件夹在主列表中相互拖放可调整顺序。文件夹不能移入自身或下级。校验用 ID 表迭代检查父链，已核对的祖先可复用。父节点缺失、ID 冲突、同级重名或环路都会阻止提交，深目录无需逐层递归调用。
@@ -74,12 +74,12 @@
 
 | 测试 | 已验证结果 |
 | --- | --- |
-| [OrganizationTests](../Tests/IsleCoreTests/OrganizationTests.swift) | 导入 2,048 层逻辑目录后继续新建和导入，选集保留完整祖先链，整树移除和恢复成功。2,048 个同级目录可再新增并重开。环路、断链和超清单预算的写入被拒绝 |
+| [OrganizationTests](../Tests/IsleStorageTests/OrganizationTests.swift) | 导入 2,048 层逻辑目录后继续新建和导入，选集保留完整祖先链，整树移除和恢复成功。2,048 个同级目录可再新增并重开。环路、断链和超清单预算的写入被拒绝 |
 | [LibraryOrganizationTests](../Tests/PaperIsleTests/LibraryOrganizationTests.swift) | 在 2,000 层目录中检索、排除自身子树和继续新建。在 1,024 个同级目录下，按路径区分同名目录 |
 | [ImportScanTests](../Tests/PaperIsleTests/ImportScanTests.swift) | 将 40 层访达目录导入第 12 层逻辑目录，重开后得到完整 52 层路径。回指上级的符号链接被跳过 |
 | [LibraryViewsTests](../Tests/PaperIsleTests/LibraryViewsTests.swift) | 验证跨库同 ID、孤立文档、重复边、双向链接、图谱截断和 0 至 48 个节点的标签布局边界 |
 | [DocumentDetailsTests](../Tests/PaperIsleTests/DocumentDetailsTests.swift) 和 [DocumentRelationsTests](../Tests/PaperIsleTests/DocumentRelationsTests.swift) | 覆盖属性非法值、模板追加、链接选择冲突、缺失目标、行内定位和跨库引用隔离 |
 
-可用 `Scripts/test.sh --filter OrganizationTests` 单独复核目录测试。文件夹分享的完整、部分、空树与非法输入用例见 [FolderExportTests](../Tests/IsleCoreTests/FolderExportTests.swift)，过滤名称改为 `FolderExportTests` 即可单独检查。
+可用 `Scripts/test.sh --filter OrganizationTests` 单独复核目录测试。文件夹分享的完整、部分、空树与非法输入用例见 [FolderExportTests](../Tests/IsleStorageTests/FolderExportTests.swift)，过滤名称改为 `FolderExportTests` 即可单独检查。
 
 系统日志子系统为 `local.paperisle.mac`。存储和预检使用 `library` 分类，记录操作、追踪 ID 与完成或失败状态。索引使用 `local-index` 分类，索引异常时可对应查看应用是否已切换到内存检索。

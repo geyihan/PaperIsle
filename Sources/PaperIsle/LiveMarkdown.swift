@@ -5,11 +5,11 @@ import IsleCore
 /// resolve a link. Every exposed boundary is an absolute UTF-16 offset.
 struct LiveMarkdown: Sendable {
     enum Block: Equatable, Sendable {
-        case body, heading(Int), quote, bullet, ordered, task(Bool), fence, code
+        case body, heading(Int), quote, bullet, ordered, task(Bool), fence, code, rule
     }
 
     enum Style: Equatable, Sendable {
-        case bold, italic, code, strike, link
+        case bold, italic, code, strike, link, highlight, formula
     }
 
     struct Span: Equatable, Sendable {
@@ -30,8 +30,10 @@ struct LiveMarkdown: Sendable {
         static let numberEnds: Set<Character> = [".", ")"]
         static let escape: Character = "\\", tick: Character = "\u{60}"
         static let star: Character = "*", underscore: Character = "_", tilde: Character = "~"
+        static let equal: Character = "=", dollar: Character = "$"
+        static let horizontal: Set<Character> = [star, underscore, "-"]
         static let image: Character = "!", destination: Character = "(", end: Character = ")"
-        static let markers: Set<Character> = [star, underscore, tilde, tick, ChecklistSyntax.opening]
+        static let markers: Set<Character> = [star, underscore, tilde, tick, equal, dollar, ChecklistSyntax.opening]
         static let single = 1, double = 2, triple = 3
         // Restrict styling, never the text. Pathological unmatched runs must
         // not grow an unbounded stack or hide the rest of a long paragraph.
@@ -157,10 +159,24 @@ struct LiveMarkdown: Sendable {
         return body.startIndex == line.startIndex ? nil : body
     }
 
+    static func isRule(_ line: Substring) -> Bool {
+        guard let first = line.first, Syntax.horizontal.contains(first) else { return false }
+        // The bold toolbar inserts an empty pair at the caret. It must stay
+        // editable as emphasis when focus temporarily leaves that line.
+        if first == Syntax.star && line == MarkdownFormat.bold.rawValue + MarkdownFormat.bold.rawValue { return false }
+        var count = Int.zero
+        for c in line {
+            if c == first { count += 1 }
+            else if !ChecklistSyntax.spaces.contains(c) { return false }
+        }
+        return count >= Syntax.triple
+    }
+
     private static func classify(_ line: Substring, quoted: Substring?) -> (Block, Substring) {
         typealias Check = ChecklistSyntax
         guard let first = line.first else { return (.body, line) }
         if let quoted { return (.quote, quoted) }
+        if isRule(line) { return (.rule, line[line.endIndex...]) }
         if first == ReadingPolicy.headingPrefix {
             if let heading = Paragraph.heading(String(line)) {
                 return (.heading(heading.depth), line.dropFirst(heading.depth).drop(while: \.isWhitespace))
@@ -235,6 +251,7 @@ private extension LiveMarkdown {
         /// parentheses once too, so repeated incomplete links never rescan a suffix.
         private mutating func indexPairs() throws {
             var previous = [Int: Int](), parentheses = [Int]()
+            var dollars = [Int: Int]()
             var index = Int.zero
             while index < characters.count {
                 try Task.checkCancellation()
@@ -245,6 +262,13 @@ private extension LiveMarkdown {
                 case Syntax.tick:
                     let width = run(at: index)
                     if let left = previous.updateValue(index, forKey: width) { pairs[left] = index }
+                    index += width
+                    continue
+                case Syntax.dollar:
+                    let width = run(at: index)
+                    if width <= Syntax.double, let left = dollars.updateValue(index, forKey: width) {
+                        pairs[left] = index
+                    }
                     index += width
                     continue
                 case Syntax.destination: parentheses.append(index)
@@ -276,7 +300,20 @@ private extension LiveMarkdown {
                     index += 1
                 case ChecklistSyntax.closing:
                     index = closeLabel(at: index)
-                case Syntax.star, Syntax.underscore, Syntax.tilde:
+                case Syntax.dollar:
+                    let width = run(at: index)
+                    let first = index + width
+                    guard let close = pairs[index], first < close,
+                          !characters[first].isWhitespace, !characters[close - Syntax.single].isWhitespace,
+                          close + width == characters.count || !characters[close + width].isNumber,
+                          let formula = span(.formula, index, first, close, close + width),
+                          FormulaText.render(String(characters[first..<close])) != nil else {
+                        index = first
+                        continue
+                    }
+                    spans.append(formula)
+                    index = close + width
+                case Syntax.star, Syntax.underscore, Syntax.tilde, Syntax.equal:
                     let width = run(at: index)
                     emphasis(at: index, symbol: symbol, width: width)
                     index += width
@@ -333,7 +370,8 @@ private extension LiveMarkdown {
         }
 
         private mutating func emphasis(at index: Int, symbol: Character, width: Int) {
-            guard width <= Syntax.triple, symbol != Syntax.tilde || width == Syntax.double else { return }
+            guard width <= Syntax.triple,
+                  (symbol != Syntax.tilde && symbol != Syntax.equal) || width == Syntax.double else { return }
             let end = index + width
             let left = index > .zero ? characters[index - 1] : nil
             let right = end < characters.count ? characters[end] : nil
@@ -367,7 +405,8 @@ private extension LiveMarkdown {
                 open(.italic, at: cursor, width: Syntax.single)
                 open(.bold, at: cursor + Syntax.single, width: Syntax.double)
             } else {
-                let style: Style = symbol == Syntax.tilde ? .strike : count == Syntax.double ? .bold : .italic
+                let style: Style = symbol == Syntax.equal ? .highlight :
+                    symbol == Syntax.tilde ? .strike : count == Syntax.double ? .bold : .italic
                 open(style, at: cursor, width: count)
             }
         }

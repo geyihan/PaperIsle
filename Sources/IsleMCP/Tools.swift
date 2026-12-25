@@ -1,22 +1,7 @@
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
-
-/// The process uses MCPAccess.Grant exclusively. A separate input lets tests simulate
-/// replacement and revocation during a call without ever reading the user's registry.
-protocol ToolGrant: Equatable {
-    var id: UUID { get }
-    var imagePreviews: Bool { get }
-    func load() throws -> Library
-    func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage?
-    func verifyRevision(_ revision: UUID) throws
-}
-
-extension MCPAccess.Grant: ToolGrant {
-    func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage? {
-        try LibraryStore.loadAuthorizedImage(self, document: document, source: source, revision: revision)
-    }
-}
 
 /// Keep the text allowance independent of the optional binary content.
 struct ToolPayload {
@@ -56,11 +41,24 @@ struct ToolPayload {
 }
 
 extension LibraryTool {
-    func call(_ values: Object) throws -> Object {
-        call(values, grants: MCPAccess.grants)
+    func serve(_ values: Object, access: MCPAccess.Request) -> Object {
+        var result = call(values, grants: access.readers)
+        // Empty grant sets have no readers to carry the registry generation.
+        do { try access.validate() }
+        catch { result = ToolPayload.error(.changed) }
+        let failed = result["isError"] as? Bool != false
+        let outcome: MCPAudit.Outcome = Task.isCancelled ? .cancelled : (failed ? .failed : .allowed)
+        do {
+            try MCPAudit.record(clientID: access.clientID, tool: rawValue, outcome: outcome)
+        } catch {
+            ProtocolConfig.logger.error("MCP audit unavailable")
+            return ToolPayload.error(.audit)
+        }
+        // Output checks again after audit I/O and serialization.
+        return result
     }
 
-    func call<Grant: ToolGrant>(_ values: Object, grants: () throws -> [Grant]) -> Object {
+    func call<Grant: AuthorizedLibraryReader>(_ values: Object, grants: () throws -> [Grant]) -> Object {
         let trace = UUID().uuidString
         let log = ProtocolConfig.logger
         log.info("MCP start \(self.rawValue, privacy: .public) \(trace, privacy: .public)")
@@ -86,7 +84,7 @@ extension LibraryTool {
         }
     }
 
-    private func execute<Grant: ToolGrant>(_ args: ToolArguments, grants: [Grant]) throws -> ToolPayload {
+    private func execute<Grant: AuthorizedLibraryReader>(_ args: ToolArguments, grants: [Grant]) throws -> ToolPayload {
         let requested = args.id(.library)
         let selected = grants.filter { requested == nil || $0.id == requested }
         guard requested == nil || selected.count == 1 else { throw ToolFailure.unavailable }

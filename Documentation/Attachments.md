@@ -34,6 +34,6 @@
 
 ## 验证
 
-- [附件测试](../Tests/IsleCoreTests/AttachmentTests.swift)覆盖压缩与未压缩 DOCX、错误扩展名、损坏内容、非法 ZIP 条目、宏标记、无效 XML、Excel 共享字符串与缓存值、幻灯片顺序、图像格式验证、导出重开、移除与共享原件引用。
+- [附件测试](../Tests/IsleStorageTests/AttachmentTests.swift)覆盖压缩与未压缩 DOCX、错误扩展名、损坏内容、非法 ZIP 条目、宏标记、无效 XML、Excel 共享字符串与缓存值、幻灯片顺序、图像格式验证、导出重开、移除与共享原件引用。
 - [预览测试](../Tests/PaperIsleTests/AttachmentPreviewTests.swift)覆盖无文字预览入口、按文字定位工作表行、预检跳过伪装图片、临时预览权限与释放，以及原件被替换时拒绝继续。
 - 在临时目录用 macOS `textutil` 从两段中文生成 DOCX，导入后重开原库，查询“部署检查”命中原文。另用 python-docx、openpyxl、python-pptx 生成标准测试文件并与 PNG 一起批量导入。原件文字“灰度演练”“应用交付组”“预算评审”分别命中对应文档。预览临时副本与输入字节一致。实际在窗口打开 PNG 快速查看。未覆盖所有第三方 Office 排版。

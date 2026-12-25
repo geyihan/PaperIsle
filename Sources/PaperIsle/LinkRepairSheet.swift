@@ -1,6 +1,7 @@
 import SwiftUI
 import OSLog
 import IsleCore
+import IsleStorage
 
 private enum LinkRepairLayout {
     static let width: CGFloat = 778

@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 struct RecoveryCopy: Identifiable, Sendable {
     let id: UUID

@@ -4,7 +4,7 @@
 
 ## 预览与确认
 
-[LibraryStore.planPublication](../Sources/IsleCore/LibraryStore.swift) 只在检查期间持有共享锁，不创建目录和文件。返回的 [PublicationPlan](../Sources/IsleCore/Publication.swift) 不持有文件描述符。
+[LibraryStore.planPublication](../Sources/IsleStorage/LibraryStore.swift) 只在检查期间持有共享锁，不创建目录和文件。返回的 [PublicationPlan](../Sources/IsleStorage/Publication.swift) 不持有文件描述符。
 
 | 输入或结果 | 含义 |
 | --- | --- |
@@ -20,7 +20,7 @@
 ## 提交边界
 
 1. `LibraryStore.publish` 重检两端目录的设备号、目录编号、清单摘要、版本、引用文件和内容校验值。首次确认时目标必须仍为空。目录被换掉、断开、已占用或不支持目录锁时停止。来源有变化时必须重新预览。
-2. [LibraryFiles](../Sources/IsleCore/LibraryFiles.swift) 对目标加排他锁。旧清单中内容相同的文件直接复用，新增文件先完整写入并同步，再以排他改名落盘。散落文件与新增路径同名时拒绝提交，即使它们的内容完全相同。
+2. [LibraryFiles](../Sources/IsleStorage/LibraryFiles.swift) 对目标加排他锁。旧清单中内容相同的文件直接复用，新增文件先完整写入并同步，再以排他改名落盘。散落文件与新增路径同名时拒绝提交，即使它们的内容完全相同。
 3. 复查来源、目标文件和原有清单，最后用改名提交新清单。提交前发生普通错误时回滚本次暂存文件，旧清单继续可读。提交后仅尝试清除旧清单独有且摘要仍匹配的文件。失败时记录警告，不撤销已发布版本。日志包含操作标识、数量和错误码，不含正文、标题和路径。
 4. 目标不保留历史快照。文档移出所选分支、移除原件或删除文档都会影响下一次确认后的共享内容。订阅者在刷新后看到新版本。源库保持原样。
 

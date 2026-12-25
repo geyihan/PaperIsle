@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import OSLog
 import IsleCore
+import IsleStorage
 
 enum DuplicateKind: String, CaseIterable, Sendable {
     case body = "相同正文"

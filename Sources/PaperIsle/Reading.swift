@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 struct Paragraph: Identifiable, Equatable {
     enum Role { case heading, body, code }

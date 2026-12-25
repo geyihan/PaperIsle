@@ -97,6 +97,9 @@ struct MarkdownControls<Details: View>: View {
                 Button("一级标题") { session.format(.title) }
                 Button("二级标题") { session.format(.section) }
                 Button("三级标题") { session.format(.subsection) }
+                Divider()
+                Button("高亮文字") { session.format(.highlight) }
+                Button("行内公式") { session.format(.formula) }
                 if compact {
                     Divider()
                     Button("撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
@@ -186,6 +189,7 @@ struct MarkdownControls<Details: View>: View {
 
 @MainActor final class MarkdownTextView: NSTextView {
     let typography = MarkdownTypesetter()
+    let inlineTable = MarkdownInlineTable()
     var pictures = PictureSet.empty
     let selectionTools = WritingSelectionTools()
     let wiki = MarkdownWikiOverlay()
@@ -206,6 +210,29 @@ struct MarkdownControls<Details: View>: View {
     override func paste(_ sender: Any?) {
         if let session = delegate as? MarkdownSession, session.pasteImage(from: .general) { return }
         super.paste(sender)
+    }
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        PictureEditing.dragTypes + super.acceptableDragTypes
+    }
+
+    override func dragOperation(for dragInfo: NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+        let standard = super.dragOperation(for: dragInfo, type: type)
+        guard PictureEditing.accepts(dragInfo.draggingPasteboard) else { return standard }
+        guard isEditable, !hasMarkedText(), !updatingMark, !inlineTable.active,
+              dragInfo.draggingSourceOperationMask.contains(.copy) else { return [] }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let board = sender.draggingPasteboard
+        guard PictureEditing.accepts(board) else { return super.performDragOperation(sender) }
+        defer { cleanUpAfterDragOperation() }
+        guard let session = delegate as? MarkdownSession, !session.hasPendingInput,
+              sender.draggingSourceOperationMask.contains(.copy) else { return false }
+        let point = convert(sender.draggingLocation, from: nil)
+        let insertion = characterIndexForInsertion(at: point)
+        return session.pasteImage(from: board, at: insertion)
     }
 
     override func resignFirstResponder() -> Bool {
@@ -242,7 +269,7 @@ struct MarkdownControls<Details: View>: View {
     }
 
     func performHistory(redo: Bool) {
-        guard isEditable, !hasMarkedText(), !updatingMark else { return }
+        guard isEditable, !hasMarkedText(), !updatingMark, inlineTable.finish() else { return }
         wiki.dismiss()
         window?.makeFirstResponder(self)
         breakUndoCoalescing()
@@ -279,7 +306,17 @@ struct MarkdownControls<Details: View>: View {
         _ = MarkdownPicture.draw(typography.pictures, in: self, dirty: dirtyRect)
     }
 
+    override func layout() {
+        super.layout()
+        inlineTable.layout(in: self)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        pictureMenu(for: event) ?? inlineTable.menu(for: event, in: self) ?? super.menu(for: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        guard inlineTable.finish() else { return }
         if isEditable, !hasMarkedText(), let hit = MarkdownPicture.draw(typography.pictures, in: self,
              dirty: visibleRect, hit: convert(event.locationInWindow, from: nil)) {
             window?.makeFirstResponder(self)
@@ -289,10 +326,9 @@ struct MarkdownControls<Details: View>: View {
         selectionTools.dismiss()
         wiki.dismiss()
         if isEditable, typography.live, event.clickCount == 1,
-           let session = delegate as? MarkdownSession,
            let hit = MarkdownGrid.draw(typography.grids, in: self, dirty: visibleRect, theme: theme,
                                        hit: convert(event.locationInWindow, from: nil)) {
-            session.openTable(at: hit)
+            inlineTable.begin(hit, in: self)
             return
         }
         if isEditable, typography.live, event.clickCount == 1,
@@ -451,7 +487,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     weak var view: MarkdownTextView? {
         didSet { if view !== oldValue { writingRevision = UUID() } }
     }
-    private var writingRevision = UUID()
+    private(set) var writingRevision = UUID()
     private var binding: Binding<String>?
     private var requestedTheme: DocumentTheme = .standard
     private var requestedLive = false
@@ -472,7 +508,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     @Published var replacement = ""
 
     var hasPendingInput: Bool {
-        composing || view?.updatingMark == true || view?.hasMarkedText() == true
+        composing || view?.updatingMark == true || view?.hasMarkedText() == true || view?.inlineTable.active == true
     }
 
     var count: Int { lookup?.hits.count ?? 0 }
@@ -581,7 +617,7 @@ struct MarkdownCanvas: NSViewRepresentable {
         }
     }
 
-    private var writingTarget: MarkdownTextView? {
+    var writingTarget: MarkdownTextView? {
         guard let view, let binding, view.isEditable, view.delegate === self,
               !view.hasMarkedText(), !view.updatingMark,
               view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return nil }
@@ -594,7 +630,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     @discardableResult
-    func pasteImage(from board: NSPasteboard) -> Bool {
+    func pasteImage(from board: NSPasteboard, at insertion: Int? = nil) -> Bool {
         guard ImagePaste.accepts(board) else { return false }
         do {
             guard let view = writingTarget, view.selectedRanges.count == ImagePaste.single,
@@ -612,16 +648,32 @@ struct MarkdownCanvas: NSViewRepresentable {
                 else { throw NoteImage.tooMany }
                 path = image.path
             }
-            let edit = try ImagePaste.edit(path: path, in: view.string, selection: view.selectedRange())
+            let selection = insertion.map { NSRange(location: $0, length: .zero) } ?? view.selectedRange()
+            let edit = try ImagePaste.edit(path: path, in: view.string, selection: selection)
             if stored == nil { try editor.rememberPaste(candidate) }
-            try apply(edit, label: ImagePaste.title)
+            try apply(edit, label: insertion == nil ? ImagePaste.title : PictureEditing.drop)
             issue = nil
             MarkdownLayout.log.info("Inserted local image, bytes: \(candidate.bytes.count, privacy: .public)")
         } catch {
             issue = error.localizedDescription
             MarkdownLayout.log.warning("Image paste rejected")
+            return insertion == nil
         }
         return true
+    }
+
+    func resizePicture(_ request: PictureEditing.Request) {
+        do {
+            guard let view = writingTarget, !hasPendingInput,
+                  let picture = view.typography.pictures.first(where: { $0.range == request.range }),
+                  picture.displayWidth != request.width else { return }
+            try apply(request.edit(in: view.string, revision: writingRevision), label: PictureEditing.resize)
+            issue = nil
+            MarkdownLayout.log.info("Updated inline picture width")
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.warning("Picture resize rejected")
+        }
     }
 
     func wikiSource() -> MarkdownWiki? {
@@ -735,29 +787,37 @@ struct MarkdownCanvas: NSViewRepresentable {
         let replacing = request.table
         if let change = try draft.edit(in: request.source, selection: replacing?.range ?? request.selection,
                                        replacing: replacing) {
-            // The post-edit caret sits beyond the grid. Revealing it after
-            // editing a header would scroll a tall table out of view.
-            let scroll = replacing == nil ? nil : view.enclosingScrollView
-            let origin = scroll?.contentView.bounds.origin
-            try apply(change, label: replacing == nil ? TableEditorPolicy.insert : TableEditorPolicy.update,
-                      focus: false, revealSelection: replacing == nil)
-            if let scroll, let origin {
-                // After the text mutation TextKit still has the replacement's
-                // temporary height. Settle the grid before restoring the clip.
-                if let container = view.textContainer, view.typography.plan != nil {
-                    view.layoutManager?.ensureLayout(for: container)
-                }
-                let clip = scroll.contentView
-                let y = max(.zero, min(origin.y, view.bounds.height - clip.bounds.height))
-                let target = NSPoint(x: origin.x, y: y)
-                if clip.bounds.origin != target {
-                    clip.scroll(to: target)
-                    scroll.reflectScrolledClipView(clip)
-                }
-            }
+            try applyTableChange(change, replacing: replacing != nil, in: view)
             MarkdownLayout.log.info("Applied Markdown table rows: \(draft.rows.count, privacy: .public), columns: \(draft.alignments.count, privacy: .public)")
         }
         table = nil
+    }
+
+    func reportInlineTable(_ problem: Error?) {
+        issue = problem?.localizedDescription
+    }
+
+    func applyTableChange(_ change: MarkdownEdit, replacing: Bool, in view: MarkdownTextView) throws {
+        // The post-edit caret sits beyond the grid. Revealing it after
+        // editing a header would scroll a tall table out of view.
+        let scroll = replacing ? view.enclosingScrollView : nil
+        let origin = scroll?.contentView.bounds.origin
+        try apply(change, label: replacing ? TableEditorPolicy.update : TableEditorPolicy.insert,
+                  focus: false, revealSelection: !replacing)
+        if let scroll, let origin {
+            // After the text mutation TextKit still has the replacement's
+            // temporary height. Settle the grid before restoring the clip.
+            if let container = view.textContainer, view.typography.plan != nil {
+                view.layoutManager?.ensureLayout(for: container)
+            }
+            let clip = scroll.contentView
+            let y = max(.zero, min(origin.y, view.bounds.height - clip.bounds.height))
+            let target = NSPoint(x: origin.x, y: y)
+            if clip.bounds.origin != target {
+                clip.scroll(to: target)
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
     }
 
     func continueLine(_ action: MarkdownContinuation.Action = .newline) -> Bool {
@@ -833,7 +893,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func format(_ item: MarkdownFormat) {
-        guard let view, view.isEditable else { return }
+        guard let view, view.isEditable, view.inlineTable.finish() else { return }
         do {
             guard view.selectedRanges.count == 1 else { throw MarkdownPolicy.stale }
             let change = try item.edit(in: view.string, selection: view.selectedRange())
@@ -861,7 +921,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     func startSearch() {
-        guard let view else { return }
+        guard let view, view.inlineTable.finish() else { return }
         view.wiki.dismiss()
         (view.enclosingScrollView as? MarkdownScrollView)?.cancelRestore()
         view.selectionTools.dismiss()

@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 @MainActor

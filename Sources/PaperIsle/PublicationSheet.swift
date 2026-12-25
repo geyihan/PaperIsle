@@ -1,6 +1,7 @@
 import SwiftUI
 import OSLog
 import IsleCore
+import IsleStorage
 
 struct PublicationSheet: View {
     private enum Layout {

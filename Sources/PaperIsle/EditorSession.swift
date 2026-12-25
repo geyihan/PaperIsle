@@ -81,7 +81,8 @@ struct EditorInput: Equatable, Sendable {
         return try copy.draft(id: UUID(), library: library, original: Document(title: "", body: ""), existing: false)
     }
 
-    func draft(id: UUID, library: Library, original: Document, existing: Bool, updated: Date = Date()) throws -> DraftRecord {
+    func draft(id: UUID, library: Library, original: Document, existing: Bool, updated: Date = Date(),
+               checkpoint: DraftRecord.Checkpoint = .current) throws -> DraftRecord {
         guard library.id == libraryID else { throw WritingPolicy.stale }
         var imported = files.map(\.lastPathComponent)
         var removed = original.sources.filter { removedIDs.contains($0.id) }.map(\.name)
@@ -90,7 +91,8 @@ struct EditorInput: Equatable, Sendable {
         removed += pendingRemovals.filter { !removed.contains($0) }
         return try DraftRecord(id: id, library: library, original: original, existing: existing, folderID: folderID,
                                title: title, body: body, tags: tags, attributes: attributes,
-                               fileNames: imported, removedNames: removed, pasted: pasted, updated: updated)
+                               fileNames: imported, removedNames: removed, pasted: pasted, updated: updated,
+                               checkpoint: checkpoint)
     }
 }
 
@@ -205,7 +207,7 @@ final class EditorSession: ObservableObject, Identifiable {
 
     var attachmentCount: Int { input.files.count + input.pasted.count + original.sources.count - input.removedIDs.count }
     var available: Int { Policy.maxFiles - attachmentCount }
-    private var hasEdits: Bool {
+    var hasEdits: Bool {
         guard !isReadOnly else { return false }
         if resumed || asCopy { return true }
         if !existing {
@@ -223,7 +225,16 @@ final class EditorSession: ObservableObject, Identifiable {
     private var checkpointIsCurrent: Bool {
         storedInput == input && storedInput?.body.utf8.elementsEqual(input.body.utf8) == true
     }
-    var canKeep: Bool { hasEdits && (!sourceChanged || checkpointIsCurrent) }
+    private var conflictTarget: Library? {
+        guard let library = workspace?.writable.first(where: { $0.id == input.libraryID })?.library,
+              library.markdownNative, acceptsCommandTarget(library),
+              !existing || (library.id == initial.libraryID && library.root == openedRoot)
+        else { return nil }
+        if sourceChanged { return library }
+        if let folder = input.folderID, !library.folders.contains(where: { $0.id == folder }) { return library }
+        return nil
+    }
+    var canKeep: Bool { hasEdits && (!sourceChanged || checkpointIsCurrent || conflictTarget != nil) }
     var ready: Bool {
         !isReadOnly && !sourceChanged && !input.title.clean.isEmpty && input.title.clean.count <= Policy.maxName &&
         input.body.count <= Policy.maxNote && (!input.body.clean.isEmpty || attachmentCount > 0) &&
@@ -248,7 +259,12 @@ final class EditorSession: ObservableObject, Identifiable {
         let current = library?.documents.first(where: { $0.id == original.id })
         let changed = library?.id != initial.libraryID || library?.root != openedRoot ||
             current != original || current?.body.utf8.elementsEqual(original.body.utf8) != true
-        if sourceChanged != changed { sourceChanged = changed }
+        if sourceChanged != changed {
+            sourceChanged = changed
+            if changed, hasEdits, conflictTarget != nil, !checkpointIsCurrent, !organizing {
+                schedule(immediate: true)
+            }
+        }
     }
 
     private func destination(_ state: EditorInput, in model: Workspace) throws -> Library {
@@ -263,7 +279,7 @@ final class EditorSession: ObservableObject, Identifiable {
         return library
     }
 
-    private func schedule() {
+    private func schedule(immediate: Bool = false) {
         draftStatus = WritingPolicy.waiting
         let prior = operation
         prior?.cancel()
@@ -272,7 +288,7 @@ final class EditorSession: ObservableObject, Identifiable {
             // starting the next mutation so an old autosave cannot resurrect a draft.
             await prior?.value
             do {
-                try await Task.sleep(for: WritingPolicy.debounce)
+                if !immediate { try await Task.sleep(for: WritingPolicy.debounce) }
                 try Task.checkCancellation()
                 guard let self else { return }
                 try await self.autosave()
@@ -306,10 +322,12 @@ final class EditorSession: ObservableObject, Identifiable {
         let snapshot = input
         if hasEdits {
             if !checkpointIsCurrent {
-                let library = try destination(snapshot, in: workspace)
+                let conflict = conflictTarget
+                let library = try conflict ?? destination(snapshot, in: workspace)
                 let key = id, document = original, editing = existing
                 let record = try await Task.detached(priority: .utility) {
-                    try snapshot.draft(id: key, library: library, original: document, existing: editing)
+                    try snapshot.draft(id: key, library: library, original: document, existing: editing,
+                                       checkpoint: conflict == nil ? .current : .externalConflict)
                 }.value
                 try await workspace.replaceDraft(lastRecord, with: record, afterCommit: retainedAfterCommit)
                 retainedAfterCommit = false
@@ -480,7 +498,9 @@ final class EditorSession: ObservableObject, Identifiable {
     @discardableResult
     func finish(_ action: Action, dismiss: Bool? = nil) async -> Bool {
         guard !isReadOnly, let workspace, !closing, !workspace.inProgress, !workspace.leavingEditors,
+              workspace.editors.batchTarget == nil || (workspace.editors.batchTarget === self && action == .save),
               workspace.editorTabs.contains(where: { $0 === self }) else { return false }
+        guard markdown?.view?.inlineTable.finish() != false else { return false }
         guard !pendingInput else {
             error = MarkdownPolicy.composition.localizedDescription
             return false

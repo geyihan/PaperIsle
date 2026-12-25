@@ -25,6 +25,11 @@ struct EditorTabBar: View {
 
     var body: some View {
         HStack(spacing: Style.gap) {
+            if model.activeEditorID != nil {
+                IconButton(WritingSidebarStyle.symbol, WritingSidebarStyle.toggle, active: model.editors.showsWritingSidebar) {
+                    if model.canSwitchEditor { model.editors.showsWritingSidebar.toggle() }
+                }
+            }
             Button { model.activateEditor(nil) } label: {
                 Label(Style.library, systemImage: Style.libraryIcon)
                     .font(.body.weight(.medium)).fixedSize().padding(.horizontal, Style.inset)
@@ -57,6 +62,7 @@ struct EditorTabBar: View {
                     reveal = nil
                 }
             }
+            SaveAllButton(model: model)
             IconButton(Workbench.quickSymbol, Style.search) { model.panel = .quickOpen }
             IconButton(Style.addIcon, Style.add) { model.newDocument() }
             IconButton(Style.listIcon, Style.list, active: showingTabs) { showingTabs.toggle() }
@@ -66,7 +72,7 @@ struct EditorTabBar: View {
         .frame(height: Style.height)
         .background(Ink.chrome)
         .overlay(alignment: .bottom) { Rectangle().fill(Ink.edge).frame(height: Style.rule) }
-        .disabled(model.inProgress || model.leavingEditors)
+        .disabled(model.inProgress || model.leavingEditors || model.editors.batchTarget != nil)
     }
 }
 
@@ -195,6 +201,23 @@ struct EditorStack: View {
     @ObservedObject var model: Workspace
 
     var body: some View {
+        GeometryReader { proxy in
+            let width = WritingSidebarStyle.width
+            let visible = model.editors.showsWritingSidebar && model.activeEditorID != nil
+            let reserved = visible && proxy.size.width >= width + ReferencePolicy.leftMinimum ? width : .zero
+            ZStack(alignment: .leading) {
+                editors
+                    .environment(\.compactMainPane, proxy.size.width - reserved < ReferencePolicy.compactBelow)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.leading, reserved)
+                if visible, let active = model.activeEditor {
+                    WritingSidebar(model: model, active: active).frame(width: width)
+                }
+            }.disabled(model.editors.batchTarget != nil)
+        }
+    }
+
+    private var editors: some View {
         ZStack {
             ForEach(model.editorTabs) { session in
                 let active = model.activeEditorID == session.id

@@ -101,7 +101,7 @@ struct DraftStore: Sendable {
     }
 
     func prepareOrganization(from before: Library, to after: Library,
-                             updates: [UUID: OrganizationCommit.Update]) throws -> Publication? {
+                             updates: [UUID: OrganizationCommit.Update], rewritten: Set<UUID>) throws -> Publication? {
         guard before.id == after.id, before.root == after.root else { throw DraftPolicy.changed }
         var changed = false
         let records = try items.map { record -> DraftRecord in
@@ -120,7 +120,8 @@ struct DraftStore: Sendable {
                                               updated: record.updated)
             }
             let raw = EditorInput(library: before, original: original, files: [], recovered: record, asCopy: false)
-            let next = try OrganizationCommit.reconcile(raw, original: original, current: current, in: after)
+            let next = try OrganizationCommit.reconcile(raw, original: original, current: current,
+                                                        in: after, rewritten: rewritten)
             return try DraftRecord(id: record.id, library: after, original: current, existing: true,
                                    folderID: next.folderID, title: record.title, body: record.body, tags: next.tags,
                                    attributes: record.attributes, fileNames: record.fileNames,

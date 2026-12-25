@@ -85,6 +85,8 @@ struct ToolArguments {
 }
 
 enum ToolFailure: String, Error {
+    case credentials = "客户端未授权或凭据已失效。请在纸屿「MCP 访问」中生成专属配置并重新连接。"
+    case audit = "无法确认本机访问记录，已停止返回知识库内容。"
     case params = "参数缺失、超出范围或格式无效。folder_id 和 revision 需要同时指定 library_id。请对照 tools/list 重试。"
     case unavailable = "未获授权、知识库不可用或找不到记录。请通过纸屿检查授权并重新查询。"
     case range = "位置超出材料范围，请重新读取文档或目录信息。"

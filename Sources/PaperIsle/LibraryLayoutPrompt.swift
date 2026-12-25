@@ -1,8 +1,62 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 import OSLog
 
 enum LibraryLayoutPrompt {
+    static let nativeOption = "以 Markdown 文件为准（实验性）"
+    static let nativeHint = "新笔记会写入文档标识和标签，文件夹会创建隐藏标识。外部编辑后自动刷新，新增文件需确认身份。仅新版纸屿支持，请勿在两台设备同时写入。"
+    static let identityMenu = "确认外部文件身份"
+    static let identitySaved = "已确认身份并刷新知识库"
+    static let unresolved = "有手工关联失去目标，未按同名文件自动重连"
+
+    private enum Identity {
+        static let create = "写入新标识"
+        static let restore = "恢复原标识"
+        static let placeholder = "原文档 UUID"
+        static let folder = "将在此目录写入新的隐藏标识。目录授权需重新确认。"
+        static let article = "写入新标识会把它视为独立文档。仅在确认是原文档时填写旧标识，原有历史和关联可能随之恢复。"
+        static let missing = "库中缺失的关联目标"
+        static let matches = "下拉列表中的候选来自刷新前同位置或正文相同的文档，仅供核对。"
+        static let invalid = Problem("原文档标识须为完整的 UUID。")
+        static let previewCount = 4
+        static let height: CGFloat = 24
+        static let separator = "\n"
+    }
+
+    @MainActor static func confirmIdentity(_ path: String, document: Bool, missing: Set<UUID>, candidates: [UUID]) throws
+        -> (confirmed: Bool, previous: UUID?) {
+        let alert = NSAlert()
+        alert.messageText = identityMenu
+        var lines = [path, document ? Identity.article : Identity.folder]
+        let field = NSComboBox(frame: NSRect(x: 0, y: 0, width: Dialog.width, height: Identity.height))
+        if document {
+            field.placeholderString = Identity.placeholder
+            if !candidates.isEmpty {
+                field.addItems(withObjectValues: candidates.map(\.uuidString))
+                lines.append(Identity.matches)
+            }
+            alert.accessoryView = field
+            if !missing.isEmpty {
+                lines.append(Identity.missing)
+                lines += missing.map(\.uuidString).sorted().prefix(Identity.previewCount)
+            }
+        }
+        alert.informativeText = lines.joined(separator: Identity.separator)
+        alert.addButton(withTitle: Identity.create)
+        alert.addButton(withTitle: Dialog.cancel).keyEquivalent = Dialog.escape
+        if document { alert.addButton(withTitle: Identity.restore) }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            guard field.stringValue.clean.isEmpty else { throw Identity.invalid }
+            return (true, nil)
+        case .alertThirdButtonReturn where document:
+            guard let id = UUID(uuidString: field.stringValue.clean) else { throw Identity.invalid }
+            return (true, id)
+        default: return (false, nil)
+        }
+    }
+
     static let upgrade = "按目录整理磁盘文件"
     static let upgradeMenu = upgrade + "…"
     static let upgraded = "已按知识库目录整理 Markdown 和配图"

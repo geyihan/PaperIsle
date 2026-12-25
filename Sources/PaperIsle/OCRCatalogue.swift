@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 
 extension Source {
     var supportsRecognition: Bool { attachmentKind == .pdf || attachmentKind == .image }

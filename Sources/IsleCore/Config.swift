@@ -11,19 +11,13 @@ package enum Policy {
     package static let displayName = "纸屿"
     package static let subsystem = "local.paperisle.mac"
     package static let logger = Logger(subsystem: subsystem, category: "library")
-    package static let schema = 1
-    package static let organizationSchema = 2
-    package static let enrichedSchema = 3
     package static let maxAttributes = 24, maxAttributeName = 32, maxAttributeValue = 180
     package static let maxFolderSummary = 480, maxReferences = 250
     package static let maxFolderName = 80
     package static let maxTags = 24, maxTagName = 30, maxBatchFiles = 200
-    package static let manifest = "paperisle.json", originals = "Sources"
+    package static let originals = "Sources"
     package static let maxFiles = 12, maxBytes = 24 * 1024 * 1024, maxPages = 300
     package static let maxText = 450_000, maxSegments = 8_000, maxRecord = 2 * 1024 * 1024
-    package static let attachmentSchema = 4
-    package static let scanSchema = 5
-    package static let hierarchicalSchema = 6
     package static let mebibyte = 1024 * 1024
     package static let maxManifest = 16 * mebibyte
     package static let maxLibrary = 512 * mebibyte, maxTopics = 5_000

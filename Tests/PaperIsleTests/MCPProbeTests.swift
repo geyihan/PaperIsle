@@ -173,6 +173,7 @@ struct MCPProbeTests {
         for bad in try [
             handshake(["protocolVersion": MCPContract.modern]), handshake(["capabilities": JSON()]),
             handshake(["serverInfo": ["name": "other", "version": MCPContract.version]]),
+            handshake(["serverInfo": ["name": MCPContract.name, "version": "1.1.0"]]),
             legacyCatalog(), handshake() + legacyCatalog(), handshake().dropLast()
         ] {
             #expect(throws: Problem.self) { try MCPProbe.validateHandshake(bad) }

@@ -1,4 +1,4 @@
-"""Compare real Python and optional TypeScript MCP clients using one disposable grant.
+"""Compare Python and optional TypeScript MCP clients using separate disposable grants.
 
 Requires Python 3.11+ with mcp 2.3.0. --node-project points to a separate directory
 with @modelcontextprotocol/client 2.5.0 in node_modules. No runtime installation.
@@ -14,8 +14,8 @@ import shutil
 import tempfile
 
 from mcp import Client, StdioServerParameters
-from test_mcp import (AUTH_FILE, IMAGE_ACCESS, IMAGE_TOOL, LEGACY, MANIFEST, MODERN, PRIVATE_MODE,
-                      RESPONSE_BYTES, SOURCE_TERM, TIMEOUT, TOOLS, TOPIC_TERM, check_image,
+from test_mcp import (IMAGE_ACCESS, IMAGE_TOOL, LEGACY, MANIFEST, MODERN, TOKEN_KEY, TestIdentity,
+                      RESPONSE_BYTES, SOURCE_TERM, TIMEOUT, TOOLS, TOPIC_TERM, authorize, check_image,
                       fingerprint, image_request, second_fixture)
 
 MODES = {"legacy": LEGACY, "auto": MODERN}
@@ -59,7 +59,7 @@ async def node_client(project, server, env, mode):
         assert code == 0, f"TypeScript client exited with {code}"
 
 
-async def exercise(client, node, root, manifest, gallery, scans, expected):
+async def exercise(client, node, root, manifest, gallery, scans, expected, grant):
     assert client.protocol_version == expected and client.server_info.name == SERVER
     catalog = (await client.list_tools()).tools
     assert len(catalog) == len(TOOLS) and {tool.name for tool in catalog} == TOOLS
@@ -93,9 +93,7 @@ async def exercise(client, node, root, manifest, gallery, scans, expected):
     book = manifest["id"]
     assert (await call("list_libraries"))["items"] == []
     await call("list_topics", library_id=book, denied=True)
-    grant = root.parent / AUTH_FILE
-    grant.write_text(json.dumps([{"id": book, "path": str(root)}]), encoding="utf-8")
-    grant.chmod(PRIVATE_MODE)
+    grant([{"id": book, "path": str(root)}])
     assert (await call("list_libraries"))["items"][0]["library_id"] == book
     folders = await call("list_folders", library_id=book)
     roots = {f["id"] for f in manifest.get("folders", []) if not f.get("parentID")}
@@ -115,11 +113,11 @@ async def exercise(client, node, root, manifest, gallery, scans, expected):
     source = await call("get_source", **original)
     assert SOURCE_TERM in source["text"] and source["locator"] == hit["locator"]
     gallery_entry = {"id": scans["id"], "path": str(gallery), IMAGE_ACCESS: True}
-    grant.write_text(json.dumps([gallery_entry]), encoding="utf-8")
+    grant([gallery_entry])
     scan = await call("get_topic", library_id=scans["id"], topic_id=scans["documents"][0]["id"])
     image = image_request(scan, enabled=True)
     await call(IMAGE_TOOL, **image)
-    grant.unlink()
+    grant([])
     await call(IMAGE_TOOL, **image, denied=True)
     await call("get_source", **original, denied=True)
     await call("get_topic", **topic, denied=True)
@@ -141,11 +139,21 @@ async def run(server, demo, project):
         scans = second_fixture(gallery, manifest["documents"][0]["id"])
         images_before = fingerprint(gallery)
         env = {"PAPERISLE_HOME": str(home), "HOME": str(home), "TMPDIR": str(home), "PATH": os.environ["PATH"]}
-        params = StdioServerParameters(command=str(server), cwd=home, env=env)
         for mode, expected in MODES.items():
-            async with node_client(project, server, env, mode) as node:
+            python_id = TestIdentity("Python SDK")
+            node_id = TestIdentity("TypeScript SDK")
+
+            def grant(entries):
+                records = [python_id.record(entries)]
+                if project:
+                    records.append(node_id.record(entries))
+                authorize(home, *records)
+
+            grant([])
+            params = StdioServerParameters(command=str(server), cwd=home, env={**env, TOKEN_KEY: python_id.token})
+            async with node_client(project, server, {**env, TOKEN_KEY: node_id.token}, mode) as node:
                 async with Client(params, mode=mode, read_timeout_seconds=TIMEOUT) as client:
-                    await exercise(client, node, root, manifest, gallery, scans, expected)
+                    await exercise(client, node, root, manifest, gallery, scans, expected, grant)
             assert fingerprint(root) == before and fingerprint(gallery) == images_before
             print(f"{expected} OK · {len(TOOLS)} read-only tools, pagination, source locator, image preview, "
                   "live revocation, clean shutdown, unchanged files")

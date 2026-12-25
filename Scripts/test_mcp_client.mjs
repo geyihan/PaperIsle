@@ -6,11 +6,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 const [command, mode] = process.argv.slice(1);
 const home = process.env.PAPERISLE_HOME;
-if (!home || home !== process.env.HOME || !command || !["auto", "legacy"].includes(mode)) {
+const token = process.env.PAPERISLE_MCP_TOKEN;
+if (!home || home !== process.env.HOME || !command || !["auto", "legacy"].includes(mode) ||
+    !token || !/^[0-9a-f]{64}$/.test(token)) {
     throw new Error("Run through the isolated SDK harness");
 }
 const transport = new StdioClientTransport({ command, args: [], cwd: home,
-    env: { HOME: home, PAPERISLE_HOME: home } });
+    env: { HOME: home, PAPERISLE_HOME: home, PAPERISLE_MCP_TOKEN: token } });
 const client = new Client({ name: "paperisle-sdk-test", version: "1.0.0" },
     { versionNegotiation: { mode } });
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");

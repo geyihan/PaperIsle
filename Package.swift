@@ -8,13 +8,15 @@ let package = Package(
         .executable(name: "paperisle-mcp", targets: ["IsleMCP"])
     ],
     targets: [
-        .target(name: "IsleCore"),
-        .executableTarget(name: "PaperIsle", dependencies: ["IsleCore"]),
-        .executableTarget(name: "IsleMCP", dependencies: ["IsleCore"]),
-        .executableTarget(name: "ExampleBuilder", dependencies: ["IsleCore"]),
+        .target(name: "IsleCore", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "IsleStorage", dependencies: ["IsleCore"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .executableTarget(name: "PaperIsle", dependencies: ["IsleCore", "IsleStorage"]),
+        .executableTarget(name: "IsleMCP", dependencies: ["IsleCore", "IsleStorage"]),
+        .executableTarget(name: "ExampleBuilder", dependencies: ["IsleCore", "IsleStorage"]),
         .testTarget(name: "IsleCoreTests", dependencies: ["IsleCore"]),
-        .testTarget(name: "IsleMCPTests", dependencies: ["IsleMCP", "IsleCore"]),
-        .testTarget(name: "PaperIsleTests", dependencies: ["PaperIsle", "IsleCore"])
+        .testTarget(name: "IsleStorageTests", dependencies: ["IsleStorage", "IsleCore"]),
+        .testTarget(name: "IsleMCPTests", dependencies: ["IsleMCP", "IsleCore", "IsleStorage"]),
+        .testTarget(name: "PaperIsleTests", dependencies: ["PaperIsle", "IsleCore", "IsleStorage"])
     ],
     swiftLanguageModes: [.v5]
 )

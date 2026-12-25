@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 @Suite("笔记、导入和移动前的 MCP 可见范围")
@@ -43,6 +44,63 @@ struct MCPDestinationTests {
 
     private func preview(_ folder: UUID?, _ placement: MCPDestination.Placement = .document) -> MCPDestination {
         MCPDestination.preview(in: library, folderID: folder, placement: placement) { [try grant([shared.id])] }
+    }
+
+    private func combined(_ records: [MCPAccess.Grant], at folder: UUID?,
+                          _ placement: MCPDestination.Placement = .document) -> MCPDestination {
+        MCPDestination.preview(in: library, folderID: folder, placement: placement) { records }
+    }
+
+    @Test("合并多客户端时按实际目标判断图文权限，结果不依赖授权顺序")
+    func overlappingScopes() throws {
+        let text = try grant()
+        let pictures = try grant([shared.id], imagePreviews: true)
+        let otherLibrary = try grant(id: UUID(), imagePreviews: true)
+        for clients in [[text, pictures, otherLibrary], [otherLibrary, pictures, text]] {
+            #expect(combined(clients, at: nil) == .readable(imagePreviews: false))
+            #expect(combined(clients, at: personal.id) == .readable(imagePreviews: false))
+            #expect(combined(clients, at: child.id) == .readable(imagePreviews: true))
+        }
+    }
+
+    @Test("导入按每份输入计数，重叠授权不重复，互补范围合并可覆盖全部")
+    func clientImportUnion() throws {
+        let first = try grant([section.id])
+        let overlap = try grant([shared.id])
+        let pictures = try grant([personal.id], imagePreviews: true)
+        let path = [section.name, Sample.folded, Sample.nested]
+        let mixed = [path, path, [personal.name], []]
+        let clients = [first, overlap, pictures]
+        #expect(combined(clients, at: nil, .imports(mixed)) ==
+                .partialImport(readable: 3, selected: mixed.count, imagePreviews: true))
+        #expect(combined(clients, at: nil, .imports([path, []])) ==
+                .partialImport(readable: 1, selected: 2, imagePreviews: false))
+        #expect(combined(clients, at: nil, .imports([path, [personal.name]])) == .readable(imagePreviews: true))
+    }
+
+    @Test("某个客户端范围失效时整条授权失效，其他有效客户端仍参与预览")
+    func suspendedScope() throws {
+        let stale = try grant([shared.id, personal.id, UUID()], imagePreviews: true)
+        let valid = try grant([shared.id])
+        let paths = [[section.name, shared.name], [personal.name]]
+        for clients in [[stale, valid], [valid, stale]] {
+            #expect(combined(clients, at: child.id) == .readable(imagePreviews: false))
+            #expect(combined(clients, at: nil, .imports(paths)) ==
+                    .partialImport(readable: 1, selected: paths.count, imagePreviews: false))
+            #expect(combined(clients, at: personal.id) == .unavailable)
+        }
+    }
+
+    @Test("移动目录后按新层级核对所有客户端，子目录的图片权限仅在仍可达时计入")
+    func clientMoveUnion() throws {
+        let parentText = try grant([personal.id])
+        let explicitImage = try grant([child.id], imagePreviews: true)
+        let inheritedImage = try grant([section.id], imagePreviews: true)
+        let move = MCPDestination.Placement.movingFolder(shared.id)
+        #expect(combined([parentText, explicitImage], at: personal.id, move) == .readable(imagePreviews: true))
+        #expect(combined([parentText, inheritedImage], at: personal.id, move) == .readable(imagePreviews: false))
+        #expect(combined([parentText, explicitImage], at: nil, move) == .partialFolder(imagePreviews: true))
+        #expect(combined([parentText, inheritedImage], at: nil, move) == .notGranted)
     }
 
     @Test("默认根目录、日报和上级不在范围内，授权根和后代均可读取")

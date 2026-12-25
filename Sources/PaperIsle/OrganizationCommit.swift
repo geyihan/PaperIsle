@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
 
 /// Capture values on the main actor. Merging, hashing and both file operations
@@ -38,10 +39,19 @@ struct OrganizationCommit: Sendable {
                       drafts: DraftStore?, imagePolicy: ImageMovePolicy = .move) throws -> Self {
         var updates = [UUID: Update]()
         var publication: DraftStore.Publication?
-        let updated = try LibraryStore.organize(change, in: library, imagePolicy: imagePolicy) { proposed in
-            // Folder renaming and reordering never invalidate a document or
-            // a target folder. They need no access to the local draft file.
-            guard proposed.folders.count < library.folders.count || proposed.documents != library.documents else { return }
+        var preview: Library?
+        let relocated: Set<UUID>
+        switch change {
+        case .rename(let folder, _), .moveFolder(let folder, _):
+            relocated = library.markdownNative ? library.documentIDs(in: folder) : []
+        default:
+            relocated = []
+        }
+        func prepare(_ proposed: Library, rewritten: Set<UUID> = []) throws {
+            // A folder-only change can still replace Markdown files on disk.
+            // Its per-document timestamps are available only after the write.
+            guard !relocated.isEmpty || proposed.folders.count < library.folders.count ||
+                    proposed.documents != library.documents else { return }
             // An empty archive loads successfully. A missing store means that
             // the targets of closed drafts could not be checked.
             guard let drafts else { throw DraftPolicy.unavailable }
@@ -53,17 +63,41 @@ struct OrganizationCommit: Sendable {
                 guard editor.existing,
                       let old = library.documents.first(where: { $0.id == editor.original.id }),
                       let current = proposed.documents.first(where: { $0.id == old.id }),
-                      old != current else { continue }
+                      old != current || relocated.contains(old.id) else { continue }
                 guard editor.root == library.root, old == editor.original,
                       old.body.utf8.elementsEqual(editor.original.body.utf8) else { throw WritingPolicy.organizationConflict }
                 if let prior = editor.prior {
                     guard let stored = drafts.items.first(where: { $0.id == editor.id }),
                           stored == prior, stored.body.utf8.elementsEqual(prior.body.utf8) else { throw DraftPolicy.stale }
                 }
-                let merged = try reconcile(editor.input, original: editor.original, current: current, in: proposed)
+                let merged = try reconcile(editor.input, original: editor.original, current: current,
+                                           in: proposed, rewritten: rewritten)
                 updates[editor.id] = Update(document: current, input: merged, prior: editor.prior)
             }
-            publication = try drafts.prepareOrganization(from: library, to: proposed, updates: updates)
+            publication = try drafts.prepareOrganization(from: library, to: proposed, updates: updates, rewritten: rewritten)
+        }
+        let updated = try LibraryStore.organize(change, in: library, imagePolicy: imagePolicy) { proposed in
+            if library.markdownNative { preview = proposed }
+            try prepare(proposed)
+        }
+        do {
+            if let preview {
+                let ids = Set(editors.filter { $0.existing && $0.input.libraryID == library.id }.map(\.original.id))
+                    .union((drafts?.items ?? []).filter { $0.existing && $0.libraryID == library.id }.map(\.documentID))
+                let rewritten = try verifiedRewrites(ids, relocated: relocated, from: library,
+                                                     preview: preview, committed: updated)
+                if !rewritten.isEmpty {
+                    updates.removeAll()
+                    publication = nil
+                    try prepare(updated, rewritten: rewritten)
+                    DraftPolicy.log.info("Rechecked Markdown draft timestamps: \(rewritten.count, privacy: .public)")
+                }
+            }
+        } catch {
+            // No draft has been published. Keep the original tab inputs too:
+            // a simultaneous external edit must never become their new base.
+            DraftPolicy.log.error("Markdown organization changed during draft reconciliation")
+            return Self(library: updated, drafts: drafts, updates: [:], draftFailure: true)
         }
         do {
             let archive = try publication?.publish() ?? drafts
@@ -77,9 +111,41 @@ struct OrganizationCommit: Sendable {
         }
     }
 
+    /// A Markdown commit rescans in filename order. Compare by stable ID and
+    /// permit only a new timestamp at a path or header that we just changed.
+    static func verifiedRewrites(_ ids: Set<UUID>, relocated: Set<UUID>, from before: Library,
+                                 preview: Library, committed: Library) throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        guard before.markdownNative, preview.markdownNative, committed.markdownNative,
+              before.id == preview.id, before.id == committed.id,
+              before.root == preview.root, before.root == committed.root,
+              preview.folders == committed.folders, committed.pendingIdentities.isEmpty else {
+            throw WritingPolicy.organizationConflict
+        }
+        var changed = Set<UUID>()
+        for old in before.documents where ids.contains(old.id) {
+            guard var expected = preview.documents.first(where: { $0.id == old.id }),
+                  let stored = committed.documents.first(where: { $0.id == old.id }) else {
+                throw WritingPolicy.organizationConflict
+            }
+            if expected.modified != stored.modified {
+                guard old.tags != expected.tags || old.folderID != expected.folderID || relocated.contains(old.id)
+                else { throw WritingPolicy.organizationConflict }
+                expected.modified = stored.modified
+                changed.insert(old.id)
+            }
+            guard expected == stored,
+                  LibraryBaseline.digest(expected, path: nil) == LibraryBaseline.digest(stored, path: nil)
+            else { throw WritingPolicy.organizationConflict }
+        }
+        return changed
+    }
+
     static func reconcile(_ input: EditorInput, original: Document, current: Document,
-                          in library: Library) throws -> EditorInput {
-        do { return try EditorOrganization.merge(original: original, current: current, input: input, in: library) }
+                          in library: Library, rewritten: Set<UUID>) throws -> EditorInput {
+        var base = original
+        if rewritten.contains(base.id) { base.modified = current.modified }
+        do { return try EditorOrganization.merge(original: base, current: current, input: input, in: library) }
         catch {
             DraftPolicy.log.error("Organization rejected conflicting editor or draft metadata")
             throw WritingPolicy.organizationConflict

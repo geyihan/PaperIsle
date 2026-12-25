@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 import OSLog
 
 enum FolderOpeningUI {
@@ -7,11 +8,14 @@ enum FolderOpeningUI {
     static let open = "打开知识库文件夹…"
     static let importFolder = "导入文件夹…"
     static let picker = "选择已有纸屿知识库的根文件夹（可在 iCloud 云盘中），或选择普通资料文件夹预览导入。"
+    static let mountPicker = "选择要只读挂载的纸屿知识库根文件夹。"
+    static let mountAction = "只读挂载"
     static let choose = "选择文件夹"
     static let review = "打开已有知识库"
     static let checking = "正在识别文件夹并核对知识库内容…"
     static let failed = "暂时无法打开文件夹"
     static let retry = "重新检查"
+    static let download = "下载所需文件并检查"
     static let cancel = "取消"
     static let cloud = "iCloud 云盘"
     static let separator = " / "
@@ -120,6 +124,7 @@ struct FolderOpeningSheet: View {
     @Environment(\.dismiss) private var dismiss
     @UIState private var phase: Phase = .checking
     @UIState private var request = UUID()
+    @UIState private var download = false
     @UIState private var running = false
 
     private enum Phase {
@@ -151,7 +156,8 @@ struct FolderOpeningSheet: View {
                         Spacer()
                         Button(UI.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                         if case .failure = phase {
-                            Button(UI.retry) { phase = .checking; request = UUID() }.keyboardShortcut(.defaultAction)
+                            Button(UI.download) { restart(download: true) }
+                            Button(UI.retry) { restart(download: false) }.keyboardShortcut(.defaultAction)
                         } else if case let .library(preview, choice) = phase {
                             if case .existing = choice {
                                 Button(UI.show) { submit(preview, action: .show) }.keyboardShortcut(.defaultAction)
@@ -198,10 +204,18 @@ struct FolderOpeningSheet: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func restart(download: Bool) {
+        self.download = download
+        phase = .checking
+        request = UUID()
+    }
+
     private func inspect() async {
         guard case .checking = phase else { return }
-        let url = root
-        let job = Task.detached(priority: .userInitiated) { try LibraryOpening.inspect(url) }
+        let url = root, allowDownload = download
+        let job = Task.detached(priority: .userInitiated) {
+            try LibraryOpening.inspect(url, download: allowDownload)
+        }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
             try Task.checkCancellation()

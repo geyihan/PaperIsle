@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 
 /// All presets point to the same stdio helper. Rendering never edits client files.
 struct MCPConnection: Sendable {
@@ -21,6 +22,7 @@ struct MCPConnection: Sendable {
         static let root = "mcpServers", editor = "servers", zed = "context_servers", openCode = "mcp"
         static let name = "name", command = "command", args = "args", type = "type"
         static let tools = "tools"
+        static let env = "env", environment = "environment"
     }
 
     let helper: URL
@@ -73,16 +75,33 @@ struct MCPConnection: Sendable {
         return server
     }
 
-    private func object(_ layout: MCPRecipe.JSONLayout) -> [String: Any] {
+    private func object(_ layout: MCPRecipe.JSONLayout, token: String? = nil) -> [String: Any] {
+        var item = definition(layout)
+        if let token {
+            item[layout == .openCode ? Key.environment : Key.env] = [MCPAccess.tokenEnvironment: token]
+        }
         let root: String
         switch layout {
-        case .entry: return definition(layout)
+        case .entry: return item
         case .standard, .copilot, .copilotCLI: root = Key.root
         case .vscode: root = Key.editor
         case .zed: root = Key.zed
         case .openCode: root = Key.openCode
         }
-        return [root: [Config.server: definition(layout)]]
+        return [root: [Config.server: item]]
+    }
+
+    /// Never embed secrets in a registration command. Terminal profiles
+    /// have a matching JSON/TOML recipe for their private settings file.
+    func privateConfiguration(_ selection: MCPClientSelection, token: String) throws -> String {
+        guard MCPAccess.Key(token) != nil else { throw Config.invalid }
+        switch selection.privateRecipe {
+        case .json(let layout): return try Self.json(object(layout, token: token), pretty: true)
+        case .toml:
+            let header = "[\(Config.tomlSection).\(Config.server).\(Key.env)]"
+            return try configuration(.toml) + "\n\n" + header + "\n\(MCPAccess.tokenEnvironment) = \(Self.toml(token))"
+        case .command, .manual: throw Config.invalid
+        }
     }
 
     private func command(_ cli: MCPRecipe.CLI) throws -> String {
@@ -142,11 +161,15 @@ enum MCPPermission {
         }
     }
 
-    func apply() throws {
+    func apply(to client: MCPAccess.Client?, migrating pending: MCPAccess.Grant?) throws {
         switch self {
         case .allow(let shelf, let roots, let previews, let previous):
-            try MCPAccess.allow(shelf.library, folderIDs: roots, imagePreviews: previews, replacing: previous)
-        case .revoke(let id): try MCPAccess.revoke(id: id)
+            guard let client else { throw Self.stale }
+            try MCPAccess.registry().allow(shelf.library, for: client, folderIDs: roots,
+                                           imagePreviews: previews, replacing: previous, migrating: pending)
+        case .revoke(let id):
+            guard let client else { throw Self.stale }
+            try MCPAccess.registry().revoke(id: id, for: client)
         case .revokeAll: try MCPAccess.revokeAll()
         }
     }
@@ -179,12 +202,15 @@ struct MCPInventory {
 }
 
 extension Workspace {
-    func changePermission(_ action: MCPPermission) async throws {
+    func changePermission(_ action: MCPPermission, for client: MCPAccess.Client?,
+                          migrating pending: MCPAccess.Grant? = nil) async throws {
         guard !inProgress, !writingActive else { throw MCPPermission.busy }
         try action.validate(shelves: shelves)
         inProgress = true
         defer { inProgress = false }
-        try await Task.detached(priority: .userInitiated) { try action.apply() }.value
+        try await Task.detached(priority: .userInitiated) {
+            try action.apply(to: client, migrating: pending)
+        }.value
         NotificationCenter.default.post(name: MCPPermission.didChange, object: nil)
     }
 }

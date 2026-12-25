@@ -37,6 +37,26 @@ struct MarkdownGrid {
         return selection.location > range.location && selection.location < NSMaxRange(range)
     }
 
+    // A field lives in the text view, so it scrolls with its source line.
+    // Recompute from TextKit whenever reflow moves the grid.
+    @MainActor func rect(for cell: MarkdownCell, in view: NSTextView) -> NSRect? {
+        guard table.rows.indices.contains(cell.row), table.alignments.indices.contains(cell.column) else { return nil }
+        let index = cell.row == .zero ? cell.row : cell.row + Metrics.delimiter
+        guard table.lineRanges.indices.contains(index), let manager = view.layoutManager,
+              let container = view.textContainer, let storage = view.textStorage,
+              NSMaxRange(range) <= storage.length else { return nil }
+        let row = absolute(table.lineRanges[index])
+        guard row.location < storage.length else { return nil }
+        let glyph = manager.glyphIndexForCharacter(at: row.location)
+        let fragment = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let origin = view.textContainerOrigin
+        let padding = container.lineFragmentPadding
+        let width = (container.size.width - padding * 2) / CGFloat(table.alignments.count)
+        guard width.isFinite, width > .zero else { return nil }
+        return NSRect(x: origin.x + padding + CGFloat(cell.column) * width, y: origin.y + fragment.minY,
+                      width: width, height: fragment.height)
+    }
+
     /// Keep a real line for the delimiter to preserve search and selection.
     /// Its one-point height becomes the rule immediately beneath the header.
     @MainActor func arrange(in text: NSMutableAttributedString, size: CGFloat = Metrics.pointSize) {
@@ -236,7 +256,7 @@ struct MarkdownPreviewBlock: Identifiable {
     let table: MarkdownTable?
     let paragraph: Paragraph?
 
-    static func parse(_ source: String) -> [Self] {
+    static func parse(_ source: String, forOutput: Bool = false) -> [Self] {
         var result = [Self]()
         let body = source as NSString
         var cursor = Int.zero
@@ -247,8 +267,7 @@ struct MarkdownPreviewBlock: Identifiable {
                 // Imported notes can have adjacent image lines with no blank
                 // separator. Split only this preview, never the reader's text
                 // (which carries search and clipping anchors) or a code block.
-                guard paragraph.role == .body, paragraph.text.contains(NoteImage.prefix),
-                      paragraph.text.contains(ReadingPolicy.separator) else {
+                guard paragraph.role == .body, paragraph.text.contains(ReadingPolicy.separator) else {
                     result.append(Self(id: result.count, table: nil, paragraph: paragraph))
                     continue
                 }
@@ -260,7 +279,8 @@ struct MarkdownPreviewBlock: Identifiable {
                     result.append(Self(id: result.count, table: nil,
                                        paragraph: Paragraph(id: result.count, text: part, role: .body)))
                 }
-                for index in lines.indices where NoteImage.destination(lines[index]) != nil {
+                for index in lines.indices where NoteImage.destination(lines[index]) != nil
+                    || LiveMarkdown.isRule(lines[index].drop(while: WikiLinks.indentation.contains)) {
                     append(start..<index)
                     start = lines.index(after: index)
                     append(index..<start)
@@ -268,7 +288,7 @@ struct MarkdownPreviewBlock: Identifiable {
                 append(start..<lines.endIndex)
             }
         }
-        for table in (try? MarkdownTable.parse(source)) ?? [] {
+        for table in (try? MarkdownTable.parse(source, forOutput: forOutput)) ?? [] {
             prose(until: table.range.location)
             result.append(Self(id: result.count, table: table, paragraph: nil))
             cursor = NSMaxRange(table.range)

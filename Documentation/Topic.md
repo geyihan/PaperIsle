@@ -61,4 +61,4 @@
 
 - 发送前、收到结果后和每次输出前均重新核对挂载方式、知识库修订、目录和所选文件。库被卸载、修订变化、正文或原件校验失败时，本次操作停止。刷新后重新选择可重新建立预览。修改未选文档导致整库修订变化时也会触发保护。
 - 需要本机安装且能运行的 Codex CLI。`PAPERISLE_CODEX` 可指定可信可执行文件的绝对路径。缺少程序、参数不兼容、未登录、超时或输出无效时，纸屿保留原文，允许调整后重试。等待上限 120 秒，返回文件上限 32 KiB。不会为兼容旧版 CLI 自动放宽工具限制。
-- 使用 `Scripts/test.sh` 运行回归测试。[输入测试](../Tests/PaperIsleTests/TopicPreviewTests.swift)检查取段和隐私字段，[输出测试](../Tests/PaperIsleTests/TopicReportTests.swift)检查引用范围和链接，[进程测试](../Tests/PaperIsleTests/TopicRunnerTests.swift)用临时程序核对输入、取消和异常文件，[会话测试](../Tests/PaperIsleTests/TopicSessionTests.swift)检查变更、重试与保存，[选读测试](../Tests/IsleCoreTests/SelectionReadTests.swift)区分选中和未选中的损坏原件。以上测试不调用远端模型。
+- 使用 `Scripts/test.sh` 运行回归测试。[输入测试](../Tests/PaperIsleTests/TopicPreviewTests.swift)检查取段和隐私字段，[输出测试](../Tests/PaperIsleTests/TopicReportTests.swift)检查引用范围和链接，[进程测试](../Tests/PaperIsleTests/TopicRunnerTests.swift)用临时程序核对输入、取消和异常文件，[会话测试](../Tests/PaperIsleTests/TopicSessionTests.swift)检查变更、重试与保存，[选读测试](../Tests/IsleStorageTests/SelectionReadTests.swift)区分选中和未选中的损坏原件。以上测试不调用远端模型。

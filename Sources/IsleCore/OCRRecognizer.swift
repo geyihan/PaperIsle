@@ -88,22 +88,22 @@ package enum OCRRecognizer {
         init(_ bytes: Data, source: Source) throws {
             try Task.checkCancellation()
             guard !bytes.isEmpty, bytes.count <= Policy.maxBytes else { throw Limits.invalid }
-            let item = LibraryFormat.Original(source)
-            try item.validate()
-            guard LibraryFormat.sha(bytes) == item.digest else { throw LibraryFormat.changed }
-            switch AttachmentFormat.kind(ext: item.ext) {
+            try LibraryFormat.validateOriginal(name: source.name, digest: source.digest)
+            let ext = (source.name as NSString).pathExtension.lowercased()
+            guard LibraryFormat.sha(bytes) == source.digest else { throw LibraryFormat.changed }
+            switch AttachmentFormat.kind(ext: ext) {
             case .pdf:
                 let document = try LibraryFormat.pdfDocument(bytes)
                 guard !document.isEncrypted else { throw Limits.encrypted }
                 self = .pdf(document)
             case .image:
                 // Reuse import checks for type, encoded size, frames and total pixels.
-                _ = try AttachmentFormat.segments(bytes, ext: item.ext)
+                _ = try AttachmentFormat.segments(bytes, ext: ext)
                 let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
                 guard let image = CGImageSourceCreateWithData(bytes as CFData, options as CFDictionary) else {
                     throw Limits.invalid
                 }
-                let count = AttachmentFormat.imageTypes[item.ext] == .tiff ? CGImageSourceGetCount(image) : Limits.singleFrame
+                let count = AttachmentFormat.imageTypes[ext] == .tiff ? CGImageSourceGetCount(image) : Limits.singleFrame
                 guard (Limits.firstPage...Policy.maxPages).contains(count) else { throw Limits.invalid }
                 self = .image(image, count)
             default: throw Limits.invalid

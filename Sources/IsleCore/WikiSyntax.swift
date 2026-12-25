@@ -11,7 +11,18 @@ extension WikiLinks {
         static let fenceLength = 3
         static let paragraphBreaks = 2
         static let fallbackEnding = "\n"
-        static let tooMany = Problem("单篇文档关联过多。")
+    }
+
+    package static let tooMany = Problem("单篇文档关联过多。")
+
+    /// Add just the missing line breaks. Never trim the original text or
+    /// convert line endings. Mixed files follow the final existing ending.
+    package static func appending(_ label: String, to body: String) -> String {
+        let link = Syntax.opening + label + Syntax.closing
+        guard !body.isEmpty else { return link }
+        let ending = body.last(where: \.isNewline).map(String.init) ?? Syntax.fallbackEnding
+        let trailing = body.suffix(Syntax.paragraphBreaks).reversed().prefix(while: \.isNewline).count
+        return body + String(repeating: ending, count: Syntax.paragraphBreaks - trailing) + link
     }
 
     package static let indentation = Syntax.spaces

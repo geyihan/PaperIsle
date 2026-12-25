@@ -18,9 +18,9 @@
 
 ## 版本
 
-[清单校验](../Sources/IsleCore/LibraryFormat.swift)给整份无可读文字的 PDF 原件加上可选标记 `imageOnlyPDF: true`。有文字层的 PDF 和其他类型的原件省略这个字段。它表示保存时原件没有可直接提取的文字，与 OCR 是否运行、是否识别出内容无关。同一份原件被多篇文档引用时，标记必须一致。加载和独立校验会复核原件实际文字层，篡改或剥离标记不能绕过版本检查。
+[清单校验](../Sources/IsleStorage/LibraryFormat.swift)给整份无可读文字的 PDF 原件加上可选标记 `imageOnlyPDF: true`。有文字层的 PDF 和其他类型的原件省略这个字段。它表示保存时原件没有可直接提取的文字，与 OCR 是否运行、是否识别出内容无关。同一份原件被多篇文档引用时，标记必须一致。加载和独立校验会复核原件实际文字层，篡改或剥离标记不能绕过版本检查。
 
-- 旧版纸屿要求 PDF 中至少有一页可读文字。首次保存整份无可读文字的 PDF 时，[写入逻辑](../Sources/IsleCore/Organization.swift)把清单升级到格式 5，需 0.9.3 或更高版本打开。保留目录、文档和库标识。删除该原件后仍保持格式 5，避免悄然降级。
+- 旧版纸屿要求 PDF 中至少有一页可读文字。首次保存整份无可读文字的 PDF 时，[写入逻辑](../Sources/IsleStorage/ManifestOrganization.swift)把清单升级到格式 5，需 0.9.3 或更高版本打开。保留目录、文档和库标识。删除该原件后仍保持格式 5，避免悄然降级。
 - 仅打开旧库、读取混合 PDF 或运行本机识别均不触发升级。普通 PDF 和混合 PDF 在没有其他新特性时仍能用格式 1，图片和 Office 文件继续按原有格式 4 保存。
 - 整库备份和恢复保持库清单版本，备份外层记录格式不变。独立选集按实际包含的文件与元数据计算所需版本。旧版兼容导出遇到整份无可读文字的 PDF 会在写入前中止，以免产生打不开的副本。没有该类原件时仍执行原有类型和容量检查。
 - 格式标记只增加极少的元数据，不改变按内容摘要生成的原件相对路径。其代价是含此类原件的库需要新版客户端。导入前强制 OCR 会把耗时、识别偏差和系统识别能力引入保存流程，当前把保存和识别分开。
@@ -29,4 +29,4 @@
 
 单份 PDF 最多 24 MiB、300 页。读取时核对文件头、加密状态、页数、页码和页面矩形。已提取文本仍受单份 450,000 字、2 MiB、8,000 段等上限约束。识别或渲染单页时还检查页面边长在 1 至 14,400 点之间、原点绝对值不超过 14,400 点，旋转角为 90 度的整数倍。超出渲染范围的已有文字页仍能读取文字。页间检查取消状态，批量提交遇到错误会保留旧清单。
 
-`Scripts/test.sh --filter 'ScanPDFTests|ScanSummaryTests|pdfPageReferenceAndEmptyScan'` 运行[扫描件存储测试](../Tests/IsleCoreTests/ScanPDFTests.swift)、[摘要边界测试](../Tests/PaperIsleTests/ScanSummaryTests.swift)和[原页码回归](../Tests/IsleCoreTests/LibraryTests.swift)。测试在临时目录生成图像页、空白页、混合 PDF、加密文件和超限样本，检查读取、独立校验、摘要、原件预览字节、回收站、备份恢复、兼容副本、共享副本、重复引用与伪造标记。
+`Scripts/test.sh --filter 'ScanPDFTests|ScanSummaryTests|pdfPageReferenceAndEmptyScan'` 运行[扫描件存储测试](../Tests/IsleStorageTests/ScanPDFTests.swift)、[摘要边界测试](../Tests/PaperIsleTests/ScanSummaryTests.swift)和[原页码回归](../Tests/IsleStorageTests/LibraryTests.swift)。测试在临时目录生成图像页、空白页、混合 PDF、加密文件和超限样本，检查读取、独立校验、摘要、原件预览字节、回收站、备份恢复、兼容副本、共享副本、重复引用与伪造标记。

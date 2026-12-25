@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 struct PublicationStoreTests {

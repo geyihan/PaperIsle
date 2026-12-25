@@ -1,11 +1,25 @@
 import Foundation
 import Testing
 import IsleCore
+@testable import IsleStorage
 @testable import IsleMCP
+
+// The process uses generation-bound readers. Only isolated tests supply
+// unbound records for substituting arbitrary grant changes mid-request.
+struct FixtureReader: AuthorizedLibraryReader {
+    let grant: MCPAccess.Grant
+    var id: UUID { grant.id }
+    var imagePreviews: Bool { grant.imagePreviews }
+    func load() throws -> Library { try grant.load() }
+    func verifyRevision(_ revision: UUID) throws { try grant.verifyRevision(revision) }
+    func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> AuthorizedImage? {
+        try LibraryStore.loadAuthorizedImage(grant, document: document, source: source, revision: revision)
+    }
+}
 
 @Suite("纸屿 MCP 只读工具")
 struct ToolTests {
-    private struct Grant: ToolGrant {
+    private struct Grant: AuthorizedLibraryReader {
         let id: UUID
         let imagePreviews = false
         let book: Library?
@@ -20,7 +34,7 @@ struct ToolTests {
             guard let book else { throw Problem("离线库路径不应出现在回执中") }
             return book
         }
-        func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> LibraryStore.AuthorizedImage? {
+        func loadImage(document: UUID, source: UUID, revision: UUID?) throws -> AuthorizedImage? {
             Issue.record("未授权图片时不应尝试打开原件")
             throw ToolFailure.unavailable
         }
@@ -174,6 +188,83 @@ struct ToolTests {
         #expect(single["total"] as? Int == 1)
     }
 
+    @Test("正文生成后撤销并重新授予相同范围，旧回执不得带出正文")
+    func replacedRegistryDuringReply() throws {
+        let fs = FileManager.default
+        let home = fs.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try fs.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fs.removeItem(at: home) }
+        let registry = MCPAccess.Registry(home: home)
+        let book = try LibraryStore.create(at: home.appending(path: "示例库"), name: "示例库")
+        let doc = Document(title: "示例", body: "只允许新请求读取的正文")
+        let saved = try LibraryStore.save(doc, in: book)
+        let issued = try registry.issue(name: "测试客户端")
+        let key = try #require(MCPAccess.Key(issued.token))
+        func client() throws -> MCPAccess.Client {
+            try #require(try registry.catalog().clients.first { $0.id == issued.client.id })
+        }
+        try registry.allow(saved, for: client())
+        let admitted = try registry.authorize(key)
+        let query: Object = ["library_id": saved.id.uuidString, "topic_id": doc.id.uuidString]
+        var reads = 0
+        let denied = LibraryTool.topic.call(query) {
+            reads += 1
+            if reads == 2 {
+                try registry.revoke(id: saved.id, for: client())
+                try registry.allow(saved, for: client())
+            }
+            return try registry.authorize(key).readers()
+        }
+        #expect(reads == 2)
+        #expect(try text(denied, error: true) == ToolFailure.changed.rawValue)
+        #expect(throws: Problem.self) { try admitted.validate() }
+        let next = try registry.authorize(key)
+        let allowed = LibraryTool.topic.call(query, grants: next.readers)
+        #expect(try text(allowed, error: false).contains(doc.body))
+        // This payload was already produced. Revocation before the first byte
+        // must replace the full frame, including any image content.
+        let response: Object = ["result": allowed]
+        let check = Output.Check(access: next, denied: ["result": ToolPayload.error(.changed)])
+        let visible = try Output.frame(response, check: check)
+        #expect(String(decoding: visible, as: UTF8.self).contains(doc.body))
+        try registry.remove(client())
+        let withheld = try Output.frame(response, check: check)
+        #expect(!String(decoding: withheld, as: UTF8.self).contains(doc.body))
+        let decoded = try #require(try JSONSerialization.jsonObject(with: withheld) as? Object)
+        let payload = try #require(decoded["result"] as? Object)
+        #expect(try text(payload, error: true) == ToolFailure.changed.rawValue)
+    }
+
+    @Test("同库分客户端读取，已知其他客户端的文档标识不能越过授权目录")
+    func independentClientRequests() throws {
+        let fs = FileManager.default
+        let home = fs.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try fs.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fs.removeItem(at: home) }
+        let registry = MCPAccess.Registry(home: home)
+        let left = LibraryFolder(name: "左侧"), right = LibraryFolder(name: "右侧")
+        var library = try LibraryStore.create(at: home.appending(path: "资料"), name: "资料")
+        for folder in [left, right] { library = try LibraryStore.organize(.create(folder), in: library) }
+        let a = Document(title: "甲文", body: "甲方可见内容", folderID: left.id)
+        let b = Document(title: "乙文", body: "乙方可见内容", folderID: right.id)
+        for doc in [a, b] { library = try LibraryStore.save(doc, in: library) }
+        func register(_ folder: LibraryFolder) throws -> MCPAccess.Request {
+            let issued = try registry.issue(name: folder.name)
+            try registry.allow(library, for: issued.client, folderIDs: [folder.id])
+            return try registry.authorize(MCPAccess.Key(issued.token))
+        }
+        let first = try register(left), second = try register(right)
+        for (request, own, other) in [(first, a, b), (second, b, a)] {
+            let listing = LibraryTool.topics.call([:], grants: request.readers)
+            let summary = try text(listing, error: false)
+            #expect(summary.contains(own.title))
+            #expect(!summary.contains(other.title))
+            let query: Object = ["library_id": library.id.uuidString, "topic_id": other.id.uuidString]
+            let denied = LibraryTool.topic.call(query, grants: request.readers)
+            #expect(try text(denied, error: true) == ToolFailure.unavailable.rawValue)
+        }
+    }
+
     @Test("同一知识库收窄授权必须丢弃旧结果，同名和同内容原件不可跨文档寻址")
     func scopeReplacement() throws {
         let files = FileManager.default
@@ -199,8 +290,8 @@ struct ToolTests {
         let full: Object = ["id": library.id.uuidString, "path": root.path]
         var restricted = full
         restricted["folderIDs"] = [folder.id.uuidString]
-        let old = try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONSerialization.data(withJSONObject: full))
-        let new = try JSONDecoder().decode(MCPAccess.Grant.self, from: JSONSerialization.data(withJSONObject: restricted))
+        let old = try FixtureReader(grant: JSONDecoder().decode(MCPAccess.Grant.self, from: ToolResult.encode(full)))
+        let new = try FixtureReader(grant: JSONDecoder().decode(MCPAccess.Grant.self, from: ToolResult.encode(restricted)))
         var reads = 0
         let topic: Object = ["library_id": library.id.uuidString, "topic_id": report.id.uuidString]
         let discarded = LibraryTool.topic.call(topic) {

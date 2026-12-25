@@ -28,7 +28,7 @@
 
 ## 格式和验证顺序
 
-[外层记录](../Sources/IsleCore/LibraryBackupRecord.swift)使用固定结构的 JSON，大小上限 16 KiB。外层 `record` 是以下字段的对象，`checksum` 是规范化编码后该对象的 SHA-256。校验还要求原始字节符合规范编码，手动排版、额外字段和重复键均会使记录失效。
+[外层记录](../Sources/IsleStorage/LibraryBackupRecord.swift)使用固定结构的 JSON，大小上限 16 KiB。外层 `record` 是以下字段的对象，`checksum` 是规范化编码后该对象的 SHA-256。校验还要求原始字节符合规范编码，手动排版、额外字段和重复键均会使记录失效。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -38,11 +38,11 @@
 | `timestamp` | 创建记录时距 Unix 纪元的毫秒数，显示时转换为本机时间 |
 | `manifestDigest` | 内层 `Library/paperisle.json` 实际字节的 SHA-256。内层清单继续校验每篇正文和原件 |
 
-[预览](../Sources/PaperIsle/BackupPlan.swift)先核对挂载、版本、目录、文档和原件。创建时还绑定预览时源清单的摘要。恢复时再次比对外层记录和内层清单，拒绝预览后被替换的另一份备份。[存储层](../Sources/IsleCore/LibraryStore.swift)只按清单复制已校验文件，复用原库的目录、文件格式与容量限制。当前单库最多 5,000 篇文档、清单 16 MiB、正文与原件合计 512 MiB。手工压缩过的清单重新编码后若超限会停止写入。
+[预览](../Sources/PaperIsle/BackupPlan.swift)先核对挂载、版本、目录、文档和原件。创建时还绑定预览时源清单的摘要。恢复时再次比对外层记录和内层清单，拒绝预览后被替换的另一份备份。[存储层](../Sources/IsleStorage/LibraryStore.swift)只按清单复制已校验文件，复用原库的目录、文件格式与容量限制。当前单库最多 5,000 篇文档、清单 16 MiB、正文与原件合计 512 MiB。手工压缩过的清单重新编码后若超限会停止写入。
 
-[位置与空间](../Sources/IsleCore/BackupDestination.swift)检查独立于内容校验。面板中的正文和原件大小是实际引用的字节数，分层库另外显示 Markdown 和配图的大小，预检计入这些文件和整理时需要的暂存空间。最少空间另计清单上限、备份记录上限、每个文件一块分配单元的余量和额外 8 MiB。分配单元按目标文件系统统计，最小按 4 KiB。这样能覆盖重新编码和大量小文件的开销，小库显示的最低空间会明显大于正文容量。磁盘可用量是检查当时的数值，写入前会复查，其他进程仍可能占用空间。
+[位置与空间](../Sources/IsleStorage/BackupDestination.swift)检查独立于内容校验。面板中的正文和原件大小是实际引用的字节数，分层库另外显示 Markdown 和配图的大小，预检计入这些文件和整理时需要的暂存空间。最少空间另计清单上限、备份记录上限、每个文件一块分配单元的余量和额外 8 MiB。分配单元按目标文件系统统计，最小按 4 KiB。这样能覆盖重新编码和大量小文件的开销，小库显示的最低空间会明显大于正文容量。磁盘可用量是检查当时的数值，写入前会复查，其他进程仍可能占用空间。
 
-[创建与恢复](../Sources/IsleCore/LibraryBackup.swift)在目标父目录下使用独立、隐藏的暂存目录，完成后重新加载并校验。提交前核对目录身份、目标占用和取消状态，通过同卷独占改名让完整目录一次出现。取消或普通写入错误只清理本次操作拥有的暂存目录。强制结束进程可能留下 `.paperisle-backup-` 开头的隐藏目录，里面可能有部分明文，不进入本机备份菜单。完成改名后的取消不会撤销已经生成的目录。故障日志按阶段记录随机追踪号和错误码，不记录正文或文件路径。
+[创建与恢复](../Sources/IsleStorage/LibraryBackup.swift)在目标父目录下使用独立、隐藏的暂存目录，完成后重新加载并校验。提交前核对目录身份、目标占用和取消状态，通过同卷独占改名让完整目录一次出现。取消或普通写入错误只清理本次操作拥有的暂存目录。强制结束进程可能留下 `.paperisle-backup-` 开头的隐藏目录，里面可能有部分明文，不进入本机备份菜单。完成改名后的取消不会撤销已经生成的目录。故障日志按阶段记录随机追踪号和错误码，不记录正文或文件路径。
 
 ## 异常与验收
 
@@ -53,4 +53,4 @@
 | 挂载、源清单、备份或目标父目录在预览后发生变化 | 拒绝沿用旧计划。刷新重新校验后生成新计划 |
 | 只读打开前新库变化或挂载失败 | 不把另一份数据误挂为本次恢复结果。保留已完成的新库和访达入口 |
 
-`Scripts/test.sh --filter Backup` 选取备份相关测试。`Scripts/test.sh` 同时覆盖已有导入、分享、历史、检索、挂载和设置。回归范围包括[存储与损坏](../Tests/IsleCoreTests/LibraryBackupTests.swift)、[目录与空间](../Tests/IsleCoreTests/BackupDestinationTests.swift)、[预览与提交](../Tests/PaperIsleTests/BackupPlanTests.swift)及[差异分类](../Tests/PaperIsleTests/BackupComparisonTests.swift)。实测数据和未覆盖项目见[开发记录](Development.md)。
+`Scripts/test.sh --filter Backup` 选取备份相关测试。`Scripts/test.sh` 同时覆盖已有导入、分享、历史、检索、挂载和设置。回归范围包括[存储与损坏](../Tests/IsleStorageTests/LibraryBackupTests.swift)、[目录与空间](../Tests/IsleStorageTests/BackupDestinationTests.swift)、[预览与提交](../Tests/PaperIsleTests/BackupPlanTests.swift)及[差异分类](../Tests/PaperIsleTests/BackupComparisonTests.swift)。实测数据和未覆盖项目见[开发记录](Development.md)。

@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
 
 enum TopicPolicy {
@@ -61,10 +62,10 @@ struct TopicSelection: Sendable {
 
     /// Reopen under the library's read lock, including the original file checks.
     /// Call off the main actor before sending and before using a result.
-    func verifyOnDisk() throws {
+    func verifyOnDisk(reader: any LibraryReading.Type = LibraryStore.self) throws {
         try Task.checkCancellation()
         do {
-            let current = try LibraryStore.loadSelection(at: shelf.library.root, ids: Set(documents.map(\.id)))
+            let current = try reader.loadSelection(at: shelf.library.root, ids: Set(documents.map(\.id)))
             try validate(shelves: [Shelf(library: current, mode: shelf.mode)])
         } catch {
             try Task.checkCancellation()

@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 enum Workbench {
     static let quickKey: KeyEquivalent = "p"
@@ -244,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspace?.extensions.background != true
     }
     func applicationWillTerminate(_ notification: Notification) {
+        MCPPrivateClipboard.shared.clear()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         workspace?.omniRefresh.stop()
         workspace?.finishReading()
@@ -407,6 +409,7 @@ struct RootView: View {
         case .saveSearch: SaveSearchSheet(model: model)
         case .recovery: RecoverySheet()
         case .backup(let shelf): BackupSheet(model: model, shelf: shelf)
+        case .migration(let library): MigrationSheet(model: model, library: library)
         case .recognition(let scope): OCRSheet(model: model, scope: scope)
         case .placeIcon(let target): PlaceIconSheet(model: model, target: target)
         case let .folderInfo(library, folder): FolderProfileSheet(library: library, folder: folder)

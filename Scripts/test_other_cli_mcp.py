@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_mcp import AUTH_FILE, MANIFEST, PRIVATE_MODE, TIMEOUT, TOOLS, fingerprint
+from test_mcp import MANIFEST, PRIVATE_MODE, TIMEOUT, TOOLS, fingerprint
 
 NAME = "paperisle"
 HOME_KEY = "PAPERISLE_HOME"
@@ -166,8 +166,8 @@ def main():
         library = desktop / "手册"
         shutil.copytree(args.example_library, library, symlinks=True)
         before = fingerprint(library)
-        book = json.loads((library / MANIFEST).read_bytes())
-        save(desktop / AUTH_FILE, [{"id": book["id"], "path": str(library)}])
+        # Registration and discovery operate on public templates. Never install
+        # a credential or give these throwaway profiles access to data.
         for key, path in enabled.items():
             Client(key, path.resolve(strict=True), root / key).verify(helper, desktop)
             assert fingerprint(library) == before, f"{key} modified the test library"

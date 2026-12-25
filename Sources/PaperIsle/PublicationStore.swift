@@ -3,6 +3,7 @@ import Darwin
 import CryptoKit
 import OSLog
 import IsleCore
+import IsleStorage
 
 enum PublicationPolicy: LocalArchivePolicy {
     static let file = "publications.json"
@@ -97,11 +98,11 @@ struct PublicationRecord: Codable, Equatable, Identifiable, Sendable {
         try prior?.validate()
     }
 
-    /// After an interruption only the two recorded states can be accepted. The core
+    /// After an interruption only the two recorded states can be accepted. The storage layer
     /// verifies the exact digest, identity and every referenced file under its lock.
     func observedVersion() throws -> Version? {
         guard pending else { return version }
-        if prior == nil, !FileManager.default.fileExists(atPath: destination.appending(path: Policy.manifest).path) {
+        if prior == nil, LibraryLocation.manifestIsMissing(at: destination) {
             return nil
         }
         let current = try LibraryStore.load(at: destination)

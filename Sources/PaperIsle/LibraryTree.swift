@@ -14,6 +14,16 @@ struct FolderActions: View {
             .disabled(model.inProgress)
         Button("文档看板…") { model.panel = .board(shelf, folderID) }
             .disabled(model.inProgress)
+        if library.markdownNative && folderID == nil {
+            if let issue = model.markdownNotices[library.id] {
+                Label(issue, systemImage: "exclamationmark.triangle")
+            }
+            Button(MarkdownWatchPolicy.retryNow) { model.markdownMonitor.signal(library.id) }
+                .disabled(model.inProgress)
+            Button(MarkdownWatchPolicy.download) {
+                Task { await model.downloadMarkdown(shelf.mount) }
+            }.disabled(model.inProgress)
+        }
         if let folderID, let folder = model.indexes[shelf.id]?.byID[folderID] {
             let key = Scope.folder(shelf.id, folderID)
             Button(model.local.pinned?.contains(key) == true ? "取消置顶" : "置顶到侧栏") { model.togglePin(key) }
@@ -35,6 +45,26 @@ struct FolderActions: View {
                 Button("移动文件夹…") { model.panel = .organize(library, .moveFolder(folderID)) }
             } else {
                 Button("重命名知识库…") { model.panel = .organize(library, .renameLibrary) }
+                Button(library.markdownNative ? MigrationUI.rollbackMenu : MigrationUI.migrateMenu) {
+                    model.panel = .migration(library)
+                }
+                .disabled(!model.canSwitchEditor)
+                if !library.pendingIdentities.isEmpty {
+                    Menu(LibraryLayoutPrompt.identityMenu) {
+                        ForEach(library.pendingIdentities.keys.sorted { library.pendingIdentities[$0, default: ""] < library.pendingIdentities[$1, default: ""] }, id: \.self) { id in
+                            Button(library.pendingIdentities[id, default: ""]) {
+                                Task {
+                                    do { try await model.confirmMarkdownIdentity(id, in: library) }
+                                    catch { model.report(error) }
+                                }
+                            }
+                        }
+                    }
+                    .disabled(!model.canSwitchEditor || model.inProgress)
+                }
+                if !library.missingReferences.isEmpty {
+                    Label(LibraryLayoutPrompt.unresolved, systemImage: "exclamationmark.triangle")
+                }
                 if !library.hierarchical {
                     Button(LibraryLayoutPrompt.upgradeMenu) {
                         Task {

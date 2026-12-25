@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
 
 private typealias Limits = OCRCachePolicy

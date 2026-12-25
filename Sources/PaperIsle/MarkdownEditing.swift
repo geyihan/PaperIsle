@@ -84,13 +84,14 @@ enum MarkdownFormat: String, CaseIterable {
     case title = "# ", section = "## ", subsection = "### "
     case bold = "**", italic = "_", strike = "~~", code = "\u{60}"
     case quote = "> ", list = "- ", task = "- [ ] "
+    case highlight = "==", formula = "$"
 
     func edit(in text: String, selection: NSRange) throws -> MarkdownEdit {
         try MarkdownPolicy.validate(text)
         try MarkdownPolicy.check(selection, in: text)
         let result: MarkdownEdit
         switch self {
-        case .bold, .italic, .strike, .code: result = try inline(text, selection)
+        case .bold, .italic, .strike, .code, .highlight, .formula: result = try inline(text, selection)
         case .task: result = try taskEdit(text, selection)
         case .title, .section, .subsection, .quote, .list: result = try block(text, selection)
         }

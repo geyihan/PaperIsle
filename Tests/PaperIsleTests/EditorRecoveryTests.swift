@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IsleCore
+import IsleStorage
 import Testing
 @testable import PaperIsle
 

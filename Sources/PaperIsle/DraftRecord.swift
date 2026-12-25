@@ -6,6 +6,7 @@ import IsleCore
 /// Snapshot of typed fields only. The two fingerprints are comparisons, never
 /// file locations or authorization to fetch, remove, or overwrite an original.
 struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
+    enum Checkpoint { case current, externalConflict }
     let id: UUID
     let libraryID: UUID
     let libraryName: String
@@ -27,7 +28,8 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
 
     init(id: UUID, library: Library, original: Document, existing: Bool, folderID: UUID?,
          title: String, body: String, tags: String, attributes: [AttributeDraft],
-         fileNames: [String], removedNames: [String], pasted: [NoteImage] = [], updated: Date = Date()) throws {
+         fileNames: [String], removedNames: [String], pasted: [NoteImage] = [], updated: Date = Date(),
+         checkpoint: Checkpoint = .current) throws {
         self.id = id
         libraryID = library.id
         libraryName = library.name
@@ -46,7 +48,10 @@ struct DraftRecord: Codable, Identifiable, Equatable, Sendable {
         location = pathDigest
         originalDigest = existing ? LibraryBaseline.digest(original, path: nil) : nil
         try validate()
-        guard matches(library) else { throw DraftPolicy.changed }
+        // A conflict can be archived under its old fingerprint, never rebased
+        // onto the new file. Both restore paths still require matches(_:).
+        guard matches(library) || (checkpoint == .externalConflict && library.markdownNative)
+        else { throw DraftPolicy.changed }
     }
 
     /// Preserve raw in-progress text, including empty fields, duplicate names,

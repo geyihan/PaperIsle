@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 @Suite("MCP 只读范围编辑")

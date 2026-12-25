@@ -3,7 +3,7 @@ import Darwin
 import IsleCore
 import UniformTypeIdentifiers
 
-/// User-chosen, standalone Markdown files. Reports and clippings share the same
+/// User-chosen, standalone files. Reports, clippings and writing output share the same
 /// protected directories and never replace a file selected in the save panel.
 enum MarkdownExport {
     case clippings, report
@@ -13,7 +13,7 @@ enum MarkdownExport {
         static let invalid = Problem("导出文件名、格式或内容无效。")
         static let protected = Problem("请保存在纸屿知识库和本机数据目录之外。")
         static let occupied = Problem("同名文件已存在，请更换文件名。")
-        static let failed = Problem("无法保存 Markdown，请检查目录权限和剩余空间。")
+        static let failed = Problem("无法保存导出文件，请检查目录权限和剩余空间。")
         static let message = "另存为独立 Markdown 文件。请选择尚未使用的文件名。"
         static let create = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
         static let permissions = mode_t(S_IRUSR | S_IWUSR)
@@ -40,6 +40,17 @@ enum MarkdownExport {
     }
 
     func write(_ contents: String, to destination: URL, excluding protected: [URL]) throws {
+        guard contents.utf8.count <= limit, !contents.clean.isEmpty else { throw Config.invalid }
+        try Self.create(Data(contents.utf8), suffix: Config.suffix, to: destination, excluding: protected)
+    }
+
+    static func write(_ data: Data, as type: UTType, to destination: URL, excluding protected: [URL]) throws {
+        guard (type == .html || type == .pdf), let suffix = type.preferredFilenameExtension,
+              !data.isEmpty, data.count <= Policy.maxBatchBytes else { throw Config.invalid }
+        try create(data, suffix: suffix, to: destination, excluding: protected)
+    }
+
+    private static func create(_ data: Data, suffix: String, to destination: URL, excluding protected: [URL]) throws {
         typealias Limits = ImportScan.Limits
         let name = destination.lastPathComponent
         guard destination.isFileURL, destination.baseURL == nil,
@@ -51,8 +62,7 @@ enum MarkdownExport {
               !destination.pathComponents.contains(Limits.dot), !destination.pathComponents.contains(Limits.parent),
               !name.hasPrefix(Limits.dot), name.utf8.count <= Int(NAME_MAX),
               !destination.deletingPathExtension().lastPathComponent.clean.isEmpty,
-              destination.pathExtension.lowercased() == Config.suffix,
-              contents.utf8.count <= limit, !contents.clean.isEmpty else { throw Config.invalid }
+              destination.pathExtension.lowercased() == suffix else { throw Config.invalid }
         let parent = destination.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
         // Foundation presents /private/var as /var, a system alias rejected by O_NOFOLLOW_ANY.
         let alias = parent.pathComponents.dropFirst().first.map(Limits.privateAliases.contains) ?? false
@@ -91,7 +101,7 @@ enum MarkdownExport {
             if !committed && ownsTemporary() { unlinkat(directory, temporary, 0) }
             close(fd)
         }
-        try handle.write(contentsOf: Data(contents.utf8))
+        try handle.write(contentsOf: data)
         try handle.synchronize()
         guard sameDirectory(), ownsTemporary() else { throw Config.failed }
         guard renameatx_np(directory, temporary, directory, name, UInt32(RENAME_EXCL)) == 0 else {

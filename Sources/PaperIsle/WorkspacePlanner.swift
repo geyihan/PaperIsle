@@ -1,0 +1,64 @@
+import Foundation
+import Observation
+
+/// Window visibility is separate from the lifetime of the background reader.
+/// Creating a workspace (or inspecting its refresh policy) must not load the plan archive.
+@MainActor @Observable
+final class WorkspacePlanner {
+    var visible = false
+    var editing = false
+
+    private let home: URL
+    private let read: OmniRefreshController.Read
+    private let canAccess: @MainActor () -> Bool
+    let omniWrites = OmniWriteback()
+    @ObservationIgnored private(set) lazy var plans = PlanStore(home: home)
+    var taskLinks: TaskLinkStore { plans.taskLinks }
+    @ObservationIgnored private(set) lazy var omniRefresh = OmniRefreshController(
+        checkpoint: .init(home: home), read: read
+    )
+    @ObservationIgnored private(set) lazy var taskTransfer = TaskTransfer(
+        store: taskLinks, destination: OmniFocusBridge(),
+        catalog: { [weak self] in self?.plans.catalog }, canAccess: canAccess
+    )
+
+    init(home: URL, read: @escaping OmniRefreshController.Read, canAccess: @escaping @MainActor () -> Bool) {
+        self.home = home
+        self.read = read
+        self.canAccess = canAccess
+    }
+
+    func foreground(applicationActive: Bool) -> Bool {
+        visible && applicationActive
+    }
+
+    func blocked(panel: Panel?, inProgress: Bool) -> Bool {
+        if case .taskLinks = panel { return true }
+        if case .planner(let seed, _) = panel, seed != nil, !visible { return true }
+        return inProgress || editing || omniWrites.busy
+    }
+}
+
+extension Workspace {
+    var plans: PlanStore { planner.plans }
+    var taskLinks: TaskLinkStore { planner.taskLinks }
+    var omniWrites: OmniWriteback { planner.omniWrites }
+    var omniRefresh: OmniRefreshController { planner.omniRefresh }
+    var taskTransfer: TaskTransfer { planner.taskTransfer }
+
+    var plannerVisible: Bool {
+        get { planner.visible }
+        set {
+            planner.visible = newValue
+            updateOmniRefresh()
+        }
+    }
+
+    var editingPlan: Bool {
+        get { planner.editing }
+        set {
+            planner.editing = newValue
+            updateOmniRefresh()
+        }
+    }
+}

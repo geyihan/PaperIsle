@@ -1,19 +1,29 @@
 import SwiftUI
 import IsleCore
 
+/// A single base directory for the workspace's local stores. Tests can boot
+/// real shelves without overriding process-wide preferences or opening user data.
+struct WorkspaceFiles: Sendable {
+    let home: URL
+    var myLibrary: URL { home.appending(path: "Library", directoryHint: .isDirectory) }
+    var settings: URL { home.appending(path: "desktop.json") }
+    var database: URL { home.appending(path: "Catalogue.sqlite") }
+}
+
 enum Desktop {
     static let homeOverride = Policy.homeOverride
     static let home = ProcessInfo.processInfo.environment[homeOverride].flatMap {
         $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil
     } ?? URL.applicationSupportDirectory.appending(path: Policy.app, directoryHint: .isDirectory)
-    static let myLibrary = home.appending(path: "Library", directoryHint: .isDirectory)
-    static let settings = home.appending(path: "desktop.json")
+    static let files = WorkspaceFiles(home: home)
+    static let myLibrary = files.myLibrary
+    static let settings = files.settings
     static let backups = home.appending(path: "Recovery", directoryHint: .isDirectory)
     static let sampleFolder = "ExampleLibrary"
     static let showSample = "显示示例知识库"
     static let organizationNotice = "目录和标签需 0.4 以上版本。超过 8 层或 500 个目录时需用纸屿 0.5。"
     static let enrichedNotice = "保存简介、手动顺序、属性或关联后，原库需用纸屿 0.5 或更高版本打开。"
-    static let database = home.appending(path: "Catalogue.sqlite")
+    static let database = files.database
     static let myName = "我的笔记"
     static let scheme = Policy.linkScheme
     static let host = Policy.linkHost

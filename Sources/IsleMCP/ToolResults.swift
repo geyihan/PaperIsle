@@ -44,7 +44,7 @@ enum ToolResult {
         }
     }
 
-    static func imageDetails(_ preview: ImagePreview, original: LibraryStore.AuthorizedImage,
+    static func imageDetails(_ preview: ImagePreview, original: AuthorizedImage,
                              book: UUID, document: UUID, attachment: UUID) throws -> Data {
         try encode([library: book.uuidString, topic: document.uuidString, source: attachment.uuidString,
                     revision: original.revision.uuidString, name: original.name,

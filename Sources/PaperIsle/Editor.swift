@@ -196,9 +196,13 @@ struct EditorPane: View {
             }
             Spacer()
             if !focused {
-                Picker("视图", selection: $markdown.mode) {
+                Picker("视图", selection: Binding(get: { markdown.mode }, set: { value in
+                    guard markdown.view?.inlineTable.finish() != false, !markdown.hasPendingInput else { return }
+                    markdown.mode = value
+                })) {
                     ForEach(WritingMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.labelsHidden().pickerStyle(.segmented).fixedSize().help(WritingLayout.modeHint)
+                WritingOutputMenu(session: session, library: target)
                 DocumentThemeMenu(model: workspace)
                 IconButton(WritingLayout.outlineSymbol,
                            WritingLayout.outlineHint, active: showingOutline && mode != .preview) {
@@ -336,7 +340,9 @@ struct EditorPane: View {
     private var problem: String? {
         if !session.error.isEmpty { return session.error }
         if !session.draftIssue.isEmpty { return "\(WritingPolicy.notStaged) · \(session.draftIssue)" }
-        if session.sourceChanged { return WritingPolicy.stale.message }
+        if session.sourceChanged {
+            return target?.markdownNative == true ? MarkdownWatchPolicy.conflict : WritingPolicy.stale.message
+        }
         if let issue = AttributeDraft.issue(session.input.attributes) { return "打开“属性”修正。\(issue)" }
         if session.input.title.clean.count > Policy.maxName { return "标题最多 \(Policy.maxName) 个字符。" }
         if target == nil { return WritingPolicy.stale.message }
@@ -478,7 +484,9 @@ struct WritingPreview: View {
                     } else if let block = section.paragraph {
                         if block.role == .body, let path = NoteImage.destination(block.text), let image = pictures.images[path] {
                             Image(nsImage: image).resizable().scaledToFit()
-                                .frame(maxWidth: min(PictureLayout.width, image.size.width), maxHeight: PictureLayout.height)
+                                .frame(maxWidth: min(PictureLayout.width,
+                                    NoteImage.displayWidth(in: block.text).map { CGFloat($0) } ?? image.size.width),
+                                       maxHeight: PictureLayout.height)
                                 .accessibilityLabel(NoteImage.label)
                         } else { prose(block, palette: palette) }
                     }
@@ -502,14 +510,16 @@ struct WritingPreview: View {
     @ViewBuilder private func prose(_ block: Paragraph, palette: DocumentPalette?) -> some View {
         if block.role == .code {
             WritingCodePreview(block: block, palette: palette)
+        } else if LiveMarkdown.isRule(block.text[...]) {
+            Divider()
         } else if let palette {
             ThemedWritingBlock(block: block, palette: palette, serif: serif)
         } else if let quoted = block.blockQuote {
-            Text(quoted.styled).foregroundStyle(Ink.secondary)
+            Text(quoted.writingText).foregroundStyle(Ink.secondary)
                 .padding(.leading, WritingLayout.gap)
                 .overlay(alignment: .leading) { Divider() }
         } else {
-            Text(block.styled)
+            Text(block.writingText)
                 .font(block.role == .heading ? WritingLayout.headingFont : .system(size: WritingLayout.pointSize))
                 .lineSpacing(WritingLayout.lineSpacing)
                 .frame(maxWidth: .infinity, alignment: .leading)

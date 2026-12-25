@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 import OSLog
 
 /// Do not coerce booleans, doubles or overflowing JSON numbers to protocol integers.
@@ -43,11 +44,11 @@ final class Calls: @unchecked Sendable {
     private let pending = DispatchGroup()
     private var active: [RequestID: Task<Void, Never>] = [:]
     private var tail: Task<Void, Never>?
-    private let emit: (Object) -> Void
+    private let emit: (Object, Output.Check?) -> Void
 
-    init(emit: @escaping (Object) -> Void) { self.emit = emit }
+    init(emit: @escaping (Object, Output.Check?) -> Void) { self.emit = emit }
 
-    func submit(_ key: RequestID, run: @escaping () -> Object) throws {
+    func submit(_ key: RequestID, check: Output.Check? = nil, run: @escaping () -> Object) throws {
         try lock.withLock {
             guard active[key] == nil else { throw RPCError.request }
             guard active.count < ProtocolConfig.capacity else { throw RPCError.busy }
@@ -56,10 +57,11 @@ final class Calls: @unchecked Sendable {
                 defer { pending.leave() }
                 await prior?.value
                 let response = Task.isCancelled ? nil : autoreleasepool(invoking: run)
+                // Keep the request cancellable while the output rechecks its files.
+                if !Task.isCancelled, let response { emit(response, check) }
                 lock.withLock {
                     active[key] = nil
                     if active.isEmpty { tail = nil }
-                    if !Task.isCancelled, let response { emit(response) }
                 }
             }
             active[key] = worker
@@ -81,15 +83,35 @@ final class Calls: @unchecked Sendable {
 
 final class Output {
     private let lock = NSLock()
-    func send(_ response: Object) {
+    struct Check {
+        let access: MCPAccess.Request
+        let denied: Object
+    }
+
+    // Recheck the contributing libraries and client after image serialization.
+    // Never hold the registry lock across I/O.
+    static func frame(_ response: Object, check: Check?) throws -> Data {
+        var bytes = try JSONSerialization.data(withJSONObject: response, options: .withoutEscapingSlashes)
+        if bytes.count > ToolPayload.outputLimit(for: response) {
+            let fallback = RPCError.internalError.response(id: response["id"] ?? NSNull())
+            bytes = try JSONSerialization.data(withJSONObject: fallback)
+        }
+        if let check {
+            do { try check.access.validateForDelivery() }
+            catch {
+                ProtocolConfig.logger.notice("MCP permission changed before delivery")
+                bytes = try JSONSerialization.data(withJSONObject: check.denied)
+            }
+        }
+        bytes.append(LineBuffer.delimiter)
+        return bytes
+    }
+
+    func send(_ response: Object, check: Check? = nil) {
         lock.withLock {
             do {
-                var bytes = try JSONSerialization.data(withJSONObject: response, options: .withoutEscapingSlashes)
-                if bytes.count > ToolPayload.outputLimit(for: response) {
-                    let fallback = RPCError.internalError.response(id: response["id"] ?? NSNull())
-                    bytes = try JSONSerialization.data(withJSONObject: fallback)
-                }
-                bytes.append(LineBuffer.delimiter)
+                let bytes = try Self.frame(response, check: check)
+                guard !Task.isCancelled else { return }
                 try FileHandle.standardOutput.write(contentsOf: bytes)
             } catch {
                 ProtocolConfig.logger.error("MCP output unavailable")
@@ -105,7 +127,8 @@ enum StdioServer {
         signal(SIGPIPE, SIG_IGN)
         let output = Output()
         let calls = Calls(emit: output.send)
-        var session = Session()
+        let key = MCPAccess.Key(ProcessInfo.processInfo.environment[MCPAccess.tokenEnvironment])
+        var session = Session(key: key)
         var line = LineBuffer()
         var chunk = [UInt8](repeating: .zero, count: ProtocolConfig.chunkBytes)
         defer { calls.drain() }

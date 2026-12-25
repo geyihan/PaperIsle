@@ -42,4 +42,4 @@
 
 ## 验证
 
-`Scripts/test.sh --filter 'OCR|ScanPDF|ScanSummary'` 选取引擎、记录、缓存、扫描 PDF 和搜索等专项用例。`Scripts/test.sh` 运行全套回归。测试在临时目录生成双语图片、混合 PDF、重复引用、损坏文件和取消场景。版本验证结果见[开发记录](Development.md)与[构建记录](../README.md#构建与验收记录)。
+`Scripts/test.sh --filter 'OCR|ScanPDF|ScanSummary'` 选取引擎、记录、缓存、扫描 PDF 和搜索等专项用例。`Scripts/test.sh` 运行全套回归。测试在临时目录生成双语图片、混合 PDF、重复引用、损坏文件和取消场景。版本验证结果见[开发记录](Development.md)与[构建记录](VersionHistory.md#构建与验收记录)。

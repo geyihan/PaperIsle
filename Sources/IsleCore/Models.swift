@@ -1,23 +1,5 @@
 import Foundation
 
-package struct LibraryUsage: Sendable {
-    package struct Original: Identifiable, Sendable {
-        package let id: UUID
-        package let name: String
-        package let bytes: Int
-        package let document: UUID
-        package internal(set) var references = 0
-    }
-    package let schema: Int
-    package let manifestBytes: Int
-    package internal(set) var markdownBytes = 0
-    package internal(set) var originalBytes = 0
-    package internal(set) var wikiBytes = 0
-    var wikiFileCount = 0
-    package internal(set) var originals: [Original] = []
-    package var contentBytes: Int { markdownBytes + originalBytes }
-}
-
 package struct Library: Identifiable, Sendable {
     package let id: UUID
     package let name: String
@@ -26,9 +8,16 @@ package struct Library: Identifiable, Sendable {
     package let documents: [Document]
     package let folders: [LibraryFolder]
     package let hierarchical: Bool
+    package let markdownNative: Bool
+    package let pendingIdentities: [UUID: String]
+    package let missingReferences: Set<UUID>
 
     package init(id: UUID, name: String, revision: UUID, root: URL, documents: [Document], folders: [LibraryFolder] = [],
-                 hierarchical: Bool = false) {
+                 hierarchical: Bool = false, markdownNative: Bool = false,
+                 pendingIdentities: [UUID: String] = [:], missingReferences: Set<UUID> = []) {
+        self.markdownNative = markdownNative
+        self.pendingIdentities = pendingIdentities
+        self.missingReferences = missingReferences
         self.hierarchical = hierarchical
         self.id = id
         self.name = name

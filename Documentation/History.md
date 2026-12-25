@@ -35,4 +35,4 @@
 - 保存前获取当前文档的历史目录锁。符号链接、锁冲突、目录权限不足、磁盘写入失败、快照校验失败或原库修订已变都会阻止覆盖当前版本。目录异常超过扫描预算时暂停保存。单条记录最多 8 KiB，常规扫描最多处理每篇 80 个可见条目。读取列表跳过损坏记录并报告数量，预览时再检查完整内容。
 - 先保留旧快照，再提交原库清单。提交失败时尝试清理本次新生成的记录，进程被强制结束可能留下重复或不完整的快照。清理旧快照失败不会回滚已经发布的编辑。日志分类 `document-history` 以同一操作编号关联开始、成功和失败，不打印标题和正文。
 - [单元测试](../Tests/PaperIsleTests/DocumentHistoryTests.swift) 在临时目录运行，覆盖恢复后再次恢复、丢失原件、位置及顺序保留、跨库隔离、损坏与外部改动、版本淘汰、锁冲突、重复行和长文对比。运行 `Scripts/test.sh --filter DocumentHistoryTests` 可单独复核。
-- [存储入口](../Sources/PaperIsle/DocumentHistory.swift) 管理版本记录与留存，[对比逻辑](../Sources/PaperIsle/DocumentHistoryComparison.swift) 计算内容差异，[版本窗口](../Sources/PaperIsle/DocumentHistorySheet.swift) 完成查看与恢复确认。原库重写由 [LibraryStore](../Sources/IsleCore/LibraryStore.swift) 统一校验。
+- [存储入口](../Sources/PaperIsle/DocumentHistory.swift) 管理版本记录与留存，[对比逻辑](../Sources/PaperIsle/DocumentHistoryComparison.swift) 计算内容差异，[版本窗口](../Sources/PaperIsle/DocumentHistorySheet.swift) 完成查看与恢复确认。原库重写由 [LibraryStore](../Sources/IsleStorage/LibraryStore.swift) 统一校验。

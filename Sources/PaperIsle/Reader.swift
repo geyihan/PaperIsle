@@ -158,31 +158,44 @@ struct Reader: View {
     private var readingSurface: some View {
         let actions = tabID == nil && model.focus && model.appearance.style == .plain && session.page.sourceID == nil
         let page = session.page.id
-        return ReadingText(session: session, format: .init(size: model.local.size, serif: model.serif,
-                        focus: model.focus, dark: colorScheme == .dark, style: model.appearance.style,
-                        hasActions: actions, theme: model.appearance.documentTheme),
-                        action: follow, capture: capture, createTask: model.omniEnabled ? createTask : nil,
-                        planSelection: addToPlan, writing: appleWritingEnabled ? openWriting : nil,
-                        articleActions: actions ? PaperArticleActions(model: model, entry: entry) : nil)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottomTrailing) {
-                    if let range = session.selectedText {
-                        HStack(spacing: MistLayout.gap) {
-                            if appleWritingEnabled {
-                                Button { openWriting(page: page, range: range) } label: {
-                                    Label(AppleWritingUI.title, systemImage: AppleWritingUI.symbol)
-                                        .padding(.horizontal, SelectionLayout.horizontal)
-                                        .padding(.vertical, SelectionLayout.vertical)
-                                }.mistCapsule()
-                            }
-                            Button { capture(range) } label: {
-                                Label("摘录　⇧⌘H", systemImage: "highlighter")
-                                    .padding(.horizontal, SelectionLayout.horizontal)
-                                    .padding(.vertical, SelectionLayout.vertical)
-                            }.mistCapsule()
-                        }.buttonStyle(.plain).foregroundStyle(Ink.accent).padding(MistLayout.toolbarInset)
-                    }
+        let format = ReadingFormat(size: model.local.size, serif: model.serif,
+                                   focus: model.focus, dark: colorScheme == .dark, style: model.appearance.style,
+                                   hasActions: actions, theme: model.appearance.documentTheme)
+        var text = ReadingText(session: session, format: format,
+                               action: { follow($0) }, capture: { capture($0) },
+                               planSelection: { addToPlan($0) },
+                               articleActions: actions ? PaperArticleActions(model: model, entry: entry) : nil)
+        if model.omniEnabled {
+            text.createTask = { createTask($0) }
+        }
+        if appleWritingEnabled {
+            text.writing = { openWriting(page: $0, range: $1) }
+        }
+        return text
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottomTrailing) {
+                selectionActions(page: page)
+            }
+    }
+
+    @ViewBuilder
+    private func selectionActions(page: UUID) -> some View {
+        if let range = session.selectedText {
+            HStack(spacing: MistLayout.gap) {
+                if appleWritingEnabled {
+                    Button { openWriting(page: page, range: range) } label: {
+                        Label(AppleWritingUI.title, systemImage: AppleWritingUI.symbol)
+                            .padding(.horizontal, SelectionLayout.horizontal)
+                            .padding(.vertical, SelectionLayout.vertical)
+                    }.mistCapsule()
                 }
+                Button { capture(range) } label: {
+                    Label("摘录　⇧⌘H", systemImage: "highlighter")
+                        .padding(.horizontal, SelectionLayout.horizontal)
+                        .padding(.vertical, SelectionLayout.vertical)
+                }.mistCapsule()
+            }.buttonStyle(.plain).foregroundStyle(Ink.accent).padding(MistLayout.toolbarInset)
+        }
     }
 
     private struct MarkRequest: Equatable {
@@ -196,11 +209,12 @@ struct Reader: View {
     }
 
     private func openWriting(page: UUID, range: NSRange) {
-        guard appleWritingEnabled, session.writing == nil else { return }
+        guard appleWritingEnabled, !model.inProgress, session.writing == nil else { return }
         guard let selection = writingSelection(page: page, range: range) else {
             model.notify(AppleWritingUI.stale.message)
             return
         }
+        model.writingReader = session
         session.writing = selection
     }
 

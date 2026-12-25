@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 struct LibraryUsageSheet: View {
     private enum Layout {

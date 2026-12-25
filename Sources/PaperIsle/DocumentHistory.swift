@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import OSLog
 import IsleCore
+import IsleStorage
 
 /// Every archive is a self-contained one-document library. The original identity lives only in
 /// the private record. Archive filenames and all three directory names are generated locally.
@@ -10,7 +11,6 @@ enum DocumentHistory {
     enum PolicyValues {
         static let directory = "History"
         static let record = "version.json"
-        static let wiki = "Wiki"
         static let schema = 1
         static let retained = 20
         static let scanLimit = 4 * retained
@@ -62,10 +62,10 @@ enum DocumentHistory {
     static func save(_ document: Document, in library: Library, importing files: [URL] = [],
                      removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic,
                      images: [NoteImage] = [], imagePolicy: ImageMovePolicy = .move,
-                     at home: URL = Desktop.home) throws -> Library {
+                     at home: URL = Desktop.home, writer: any DocumentWriting.Type = LibraryStore.self) throws -> Library {
         func write() throws -> Library {
-            try LibraryStore.save(document, in: library, importing: files, removing: removedIDs,
-                                  links: links, images: images, imagePolicy: imagePolicy)
+            try writer.save(document, in: library, importing: files, removing: removedIDs,
+                            links: links, images: images, imagePolicy: imagePolicy)
         }
         guard let original = library.documents.first(where: { $0.id == document.id }) else { return try write() }
         return try change(original, in: library, at: home) { _ in try write() }
@@ -99,7 +99,19 @@ enum DocumentHistory {
             var keep = false
             defer { if !keep { directory.retire(snapshot) } }
             try Task.checkCancellation()
-            let result = try write(directory)
+            let result: Library
+            do {
+                result = try write(directory)
+            } catch {
+                // A native writer can fail on readback after replacing the file.
+                // Retire the checkpoint only if we can confirm the prior revision.
+                if library.markdownNative {
+                    let disk = try? LibraryStore.load(at: library.root)
+                    keep = disk?.markdownNative != true || disk?.id != library.id || disk?.revision != library.revision
+                    PolicyValues.log.info("History verification after failure \(trace, privacy: .public), kept \(keep)")
+                }
+                throw error
+            }
             keep = result.revision != library.revision
             if keep {
                 for item in prior.records.dropFirst(PolicyValues.retained - 1) {
@@ -147,8 +159,7 @@ private final class HistoryDirectory {
         guard fd >= 0 else { throw Settings.inaccessible }
         defer { if fd >= 0 { close(fd) } }
         for component in [Settings.directory, key.library.uuidString, key.document.uuidString] {
-            var marker = stat()
-            guard fstatat(fd, Policy.manifest, &marker, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+            guard LibraryLocation.marker(in: fd) == .absent else {
                 throw Settings.inaccessible
             }
             if writing, mkdirat(fd, component, Mode.permissions) != 0, errno != EEXIST { throw Settings.inaccessible }
@@ -163,8 +174,7 @@ private final class HistoryDirectory {
                 throw Settings.inaccessible
             }
         }
-        var marker = stat()
-        guard fstatat(fd, Policy.manifest, &marker, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+        guard LibraryLocation.marker(in: fd) == .absent else {
             throw Settings.inaccessible
         }
         let flags = writing ? LOCK_EX : LOCK_SH
@@ -198,8 +208,7 @@ private final class HistoryDirectory {
     }
 
     private func checksum(_ id: UUID) throws -> Data {
-        let manifest = try data(id, Policy.manifest, limit: Policy.maxManifest)
-        return Data(SHA256.hash(data: manifest))
+        try LibraryLocation.archiveChecksum { try data(id, $0, limit: $1) }
     }
 
     private func record(_ id: UUID) throws -> Record {
@@ -285,10 +294,7 @@ private final class HistoryDirectory {
     private func removeIfOwned(_ url: URL, archive: Library) {
         do {
             let fs = FileManager.default
-            let allowed: Set<String> = [Settings.record, Policy.manifest, Settings.wiki, Policy.originals]
-            guard Set(try fs.contentsOfDirectory(atPath: url.path)).isSubset(of: allowed),
-                  try fs.contentsOfDirectory(atPath: url.appending(path: Settings.wiki).path).count == 1,
-                  try fs.contentsOfDirectory(atPath: url.appending(path: Policy.originals).path).count == archive.documents.first?.sources.count
+            guard try LibraryLocation.matchesArchive(at: url, library: archive, record: Settings.record)
             else { throw Settings.invalid }
             try fs.removeItem(at: url)
         } catch { Settings.log.warning("History cleanup skipped for unexpected archive content") }

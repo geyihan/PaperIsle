@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 
 /// Immutable document identities and bounded location hints for a single library revision.
 struct LinkRepairDirectory: Sendable {

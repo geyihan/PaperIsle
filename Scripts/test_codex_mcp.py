@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 import time
 
-from test_mcp import (AUTH_FILE, FOLDER_IDS, IMAGE_ACCESS, IMAGE_TOOL, MANIFEST, PRIVATE_MODE, SOURCE_TERM, TOOLS,
-                      check_image, fingerprint, image_request, second_fixture)
+from test_mcp import (FOLDER_IDS, IMAGE_ACCESS, IMAGE_TOOL, MANIFEST, SOURCE_TERM, TOKEN_KEY, TOOLS,
+                      TestIdentity, authorize, check_image, fingerprint, image_request, second_fixture)
 
 SERVER = "paperisle"
 DEADLINE = 30
@@ -18,12 +18,18 @@ MAX_FRAME = 4 * 1024 * 1024
 CHUNK = 65536
 HOME_KEY = "PAPERISLE_HOME"
 CODEX_HOME = "CODEX_HOME"
+TOKEN_FORWARDING = f'mcp_servers.{SERVER}.env_vars=["{TOKEN_KEY}"]'
 
 
 class Codex:
-    def __init__(self, options, cli):
-        self.proc = subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     bufsize=0, **options)
+    def __init__(self, options, cli, identity):
+        # Forward only the variable name on argv. Its disposable value via env
+        # never enters a CLI argument or a persistent client configuration.
+        self.identity = identity
+        env = {**options["env"], TOKEN_KEY: identity.token}
+        self.proc = subprocess.Popen([cli, "-c", TOKEN_FORWARDING, "app-server"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     bufsize=0, **{**options, "env": env})
         self.buffer = bytearray()
         self.seq = 0
 
@@ -56,7 +62,7 @@ class Codex:
             if "method" in reply:
                 assert "id" not in reply, "Unexpected interactive request"
                 continue
-            assert reply.get("id") == self.seq and "result" in reply, reply.get("error")
+            assert reply.get("id") == self.seq and "result" in reply, "Codex RPC failed"
             return reply["result"]
 
     def check(self, app_home, root):
@@ -68,7 +74,7 @@ class Codex:
         key = thread["thread"]["id"]
         status = self.rpc("mcpServerStatus/list", {"threadId": key, "serverName": SERVER})["data"]
         assert len(status) == 1, "Codex did not discover the isolated registration"
-        assert status[0]["name"] == SERVER and set(status[0]["tools"]) == TOOLS, status[0].get("toolsError")
+        assert status[0]["name"] == SERVER and set(status[0]["tools"]) == TOOLS, "Missing tools"
         print("Codex discovered", len(TOOLS), "tools")
 
         def call(tool, *, denied=False, **arguments):
@@ -78,19 +84,20 @@ class Codex:
                 assert result.get("isError") and len(result["content"]) == 1
                 assert SOURCE_TERM not in result["content"][0]["text"]
                 return
-            assert not result.get("isError"), result
+            assert not result.get("isError"), "Unexpected tool error"
             if tool == IMAGE_TOOL:
                 return check_image(result["content"], arguments)
             assert len(result["content"]) == 1
             return json.loads(result["content"][0]["text"])
 
+        def grant(entries):
+            authorize(app_home, self.identity.record(entries))
+
         assert call("list_libraries")["total"] == 0
-        grant = app_home / AUTH_FILE
         manifest = json.loads((root / MANIFEST).read_bytes())
         book = manifest["id"]
         entry = {"id": book, "path": str(root)}
-        grant.write_text(json.dumps([entry]), encoding="utf-8")
-        grant.chmod(PRIVATE_MODE)
+        grant([entry])
         assert call("list_libraries")["items"][0]["library_id"] == book
         roots = {f["id"] for f in manifest.get("folders", []) if not f.get("parentID")}
         folders = call("list_folders", library_id=book)
@@ -106,12 +113,12 @@ class Codex:
         branch = hit["folder_id"]
         other = sorted(roots - {branch})
         assert branch in roots and other
-        grant.write_text(json.dumps([{**entry, FOLDER_IDS: other}]), encoding="utf-8")
+        grant([{**entry, FOLDER_IDS: other}])
         assert call("search_knowledge", query=SOURCE_TERM)["total"] == 0
         assert {row["folder_id"] for row in call("list_folders", library_id=book)["items"]} == set(other)
         call("get_topic", **topic, denied=True)
         call("get_source", **topic, source_id=hit["source_id"], segment=hit["segment"], denied=True)
-        grant.write_text(json.dumps([{**entry, FOLDER_IDS: [branch]}]), encoding="utf-8")
+        grant([{**entry, FOLDER_IDS: [branch]}])
         assert call("list_libraries")["items"][0]["folder_count"] == 1
         assert call("get_topic", **topic) == note
         gallery = app_home / "同 ID 扫描库"
@@ -119,16 +126,18 @@ class Codex:
         before = fingerprint(gallery)
         image_entry = {"id": scans["id"], "path": str(gallery), FOLDER_IDS: [scans["folders"][0]["id"]]}
         scan = {"library_id": scans["id"], "topic_id": topic["topic_id"]}
-        grant.write_text(json.dumps([image_entry]), encoding="utf-8")
+        grant([image_entry])
         image = image_request(call("get_topic", **scan), enabled=False)
         call(IMAGE_TOOL, **image, denied=True)
-        grant.write_text(json.dumps([{**image_entry, IMAGE_ACCESS: True}]), encoding="utf-8")
+        grant([{**image_entry, IMAGE_ACCESS: True}])
         assert image_request(call("get_topic", **scan), enabled=True) == image
         call(IMAGE_TOOL, **image)
-        grant.unlink()
+        grant([])
         call(IMAGE_TOOL, **image, denied=True)
         assert fingerprint(gallery) == before
         assert call("search_knowledge", query=SOURCE_TERM)["total"] == 0
+        authorize(app_home)
+        call("list_libraries", denied=True)
         print("Codex MCP calls OK · default denial, discovery, citation, image preview, folder scope changes, old IDs, revocation")
 
     def close(self):
@@ -159,7 +168,9 @@ def run(cli, helper, demo):
         subprocess.run([cli, "--version"], check=True, timeout=DEADLINE, **options)
         subprocess.run([cli, "mcp", "add", SERVER, "--env", f"{HOME_KEY}={desktop}", "--", helper],
                        check=True, timeout=DEADLINE, **options)
-        client = Codex(options, cli)
+        identity = TestIdentity()
+        authorize(desktop, identity.record([]))
+        client = Codex(options, cli, identity)
         try:
             client.check(desktop, root)
         finally:

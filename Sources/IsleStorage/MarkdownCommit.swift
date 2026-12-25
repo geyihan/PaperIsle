@@ -1,0 +1,135 @@
+import Darwin
+import Foundation
+import IsleCore
+
+extension MarkdownVolume {
+    /// The read-only migration preview and the native writer render the same
+    /// relative paths. A preview counts each file and releases its bytes at once.
+    static func project(_ next: Format.Manifest, layout: WikiLayout, previous: MarkdownVolume? = nil,
+                        pageData: (String) throws -> Data?, original: (String, Int) throws -> Data,
+                        emit: (Data, String) throws -> Void) throws {
+        let old = Dictionary(uniqueKeysWithValues: (previous?.manifest.documents ?? []).map { ($0.id, $0) })
+        var paths = Set<String>()
+        var total = 0
+        func put(_ bytes: Data, _ path: String) throws {
+            guard paths.insert(path).inserted else { throw Rule.duplicate }
+            total += bytes.count
+            guard total <= Policy.maxLibrary else { throw WikiLayout.tooLarge }
+            try emit(bytes, path)
+        }
+        try put(Rule.encoded(Rule.Marker(id: next.id, name: next.name)), Policy.manifest)
+        let index = try Organization.Tree(next.hierarchy)
+        guard index.folders.count <= MarkdownDisk.Rule.folders else { throw MarkdownDisk.Rule.limit }
+        for (order, row) in next.hierarchy.enumerated() {
+            var parts = [row.name]
+            var parent = row.parentID
+            while let id = parent, let node = index.byID[id] {
+                parts.append(node.name)
+                parent = node.parentID
+            }
+            guard parts.count <= MarkdownDisk.Rule.depth,
+                  !row.name.lowercased().hasSuffix(WikiLayout.assets),
+                  !row.name.lowercased().hasSuffix(MarkdownDisk.Rule.placeholder) else { throw Rule.unsupported }
+            let path = try WikiLayout.directory(parts.reversed())
+            try put(Data(row.id.uuidString.utf8), path + Rule.separator + Rule.anchor)
+            try put(Rule.encoded(Rule.Record(profile: row.profile, order: order)), Rule.record(row.id))
+        }
+
+        var keys = Set<String>()
+        for page in next.documents {
+            try Task.checkCancellation()
+            guard let entry = layout.entries[page.id], let bytes = try pageData(page.path)
+            else { throw Rule.invalid }
+            let header = try previous?.headers[page.id] ?? MarkdownHeader(page.recoveryHeader ?? "")
+            let path: String
+            if let prior = old[page.id], let original = previous?.paths[page.id],
+               prior.title == page.title, prior.folderID == page.folderID,
+               (original as NSString).deletingLastPathComponent == (entry.markdownPath as NSString).deletingLastPathComponent {
+                path = original
+            } else {
+                path = entry.markdownPath
+            }
+            guard keys.insert(Organization.key(path)).inserted else { throw Rule.duplicate }
+            let body = try page.body(in: bytes)
+            var rendered = body
+            if !body.isEmpty {
+                // The native writer applies the original header below. Never
+                // render a recovery header into the editable body as well.
+                var content = page
+                content.recoveryHeader = nil
+                let result = try entry.render(content, bytes: bytes) { try original($0, Policy.maxRecord) }
+                guard let visible = String(data: result.markdown, encoding: .utf8) else { throw Rule.invalid }
+                rendered = visible
+                for (destination, image) in result.pictures {
+                    let data = try original(image.path, Policy.maxBytes)
+                    guard Format.sha(data) == image.digest else { throw Rule.conflict }
+                    try put(data, destination)
+                }
+            }
+            let text = try header.render(id: page.id, tags: page.tags ?? [], body: rendered)
+            let check = try MarkdownHeader(text)
+            guard check.id == page.id, check.tags == (page.tags ?? []), check.body.utf8.elementsEqual(rendered.utf8)
+            else { throw Rule.invalid }
+            try put(Data(text.utf8), path)
+            var record = Rule.Record(sources: page.sources.isEmpty ? nil : page.sources,
+                                     attributes: page.attributes, references: page.references, position: page.position,
+                                     slot: next.wikiSlots?[page.id.uuidString])
+            if let derived = previous?.inferred[page.id], old[page.id]?.path == page.path {
+                record.references = page.references?.filter { !derived.contains($0.key) }
+                if record.references?.isEmpty == true { record.references = nil }
+            }
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if page.title != stem {
+                record.displayTitle = page.title
+                record.stem = stem
+            }
+            if !record.empty {
+                record.owner = page.folderID
+                try put(Rule.encoded(record), Rule.record(page.id))
+            }
+        }
+    }
+
+    /// Prepare every output before touching user-visible files. Reuse the
+    /// swap/verify/rollback transaction, including for removed identities.
+    func publish(_ next: Format.Manifest, rootFD: Int32, verifyRoot: () throws -> Void) throws {
+        guard pending.isEmpty else { throw Rule.unconfirmed }
+        let layout = try WikiLayout(next)
+        var output = [String: Data]()
+        try Self.project(next, layout: layout, previous: self,
+                         pageData: { staged[$0] ?? canonical[$0] },
+                         original: { try disk.read($0, limit: $1) }) { data, path in
+            output[path] = data
+        }
+
+        let transaction = try WikiFileTransaction(rootFD: rootFD, native: true)
+        for path in layout.folders { try transaction.ensureDirectory(path) }
+        var previous = inventory.files.mapValues(Format.sha)
+        previous.merge(pictures) { current, _ in current }
+        // An externally removed note may still have metadata. Preserve it for
+        // a later explicit reattachment, never give it to a same-name file.
+        let existingDirectories = Set(directories.values)
+        for id in records.keys where paths[id] == nil && !existingDirectories.contains(id) {
+            let path = Rule.record(id)
+            guard output[path] == nil else { throw Rule.duplicate }
+            previous[path] = nil
+        }
+        for (path, data) in output.sorted(by: { $0.key < $1.key }) {
+            let before = previous.removeValue(forKey: path)
+            if let before, before == Format.sha(data) {
+                try transaction.preserve(path, digest: before)
+            } else {
+                try transaction.write(data, to: path, replacing: before)
+            }
+        }
+        for (path, digest) in previous {
+            try transaction.withdraw(path, digest: digest)
+        }
+        try transaction.verify()
+        try verifyRoot()
+        try Task.checkCancellation()
+        let images = Set(pictures.keys.map { ($0 as NSString).deletingLastPathComponent })
+        transaction.finish(removing: [:], directories: Set(directories.keys).subtracting(layout.folders).union(images))
+        Policy.logger.info("Markdown commit verified, documents: \(next.documents.count, privacy: .public)")
+    }
+}

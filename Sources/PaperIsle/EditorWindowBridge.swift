@@ -108,7 +108,8 @@ struct EditorWindowBridge: NSViewRepresentable {
                 if !event.isARepeat { model.closeEditor() }
             case TabPolicy.saveKey:
                 guard let session = model.activeEditor else { return false }
-                if !event.isARepeat && session.ready && model.canSwitchEditor {
+                if !event.isARepeat && !model.inProgress && model.editors.batchTarget == nil &&
+                    session.markdown?.view?.inlineTable.finish() != false && session.ready && model.canSwitchEditor {
                     Task { await session.finish(.save) }
                 } else { NSSound.beep() }
             default: return false

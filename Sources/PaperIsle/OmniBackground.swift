@@ -4,13 +4,11 @@ import IsleCore
 
 extension Workspace {
     private var omniBlocked: Bool {
-        if case .taskLinks = panel { return true }
-        if case .planner(let seed, _) = panel, seed != nil, !plannerVisible { return true }
-        return inProgress || editingPlan || omniWrites.busy
+        planner.blocked(panel: panel, inProgress: inProgress)
     }
 
     func updateOmniRefresh() {
-        let foreground = plannerVisible && NSApp?.isActive == true
+        let foreground = planner.foreground(applicationActive: NSApp?.isActive == true)
         omniRefresh.configure(extensions, foreground: foreground, blocked: omniBlocked)
     }
 
@@ -20,8 +18,8 @@ extension Workspace {
         func checkAccess() throws {
             guard !omniBlocked else { throw CancellationError() }
             if trigger == .automatic {
-                guard (extensions.background || (plannerVisible && NSApp?.isActive == true)),
-                      (try? LocalState.read().extensions?.sameOmniSettings(as: extensions)) == true else {
+                guard (extensions.background || planner.foreground(applicationActive: NSApp?.isActive == true)),
+                      (try? LocalState.read(from: files.settings).extensions?.sameOmniSettings(as: extensions)) == true else {
                     throw ExtensionPreferences.unavailable
                 }
             }

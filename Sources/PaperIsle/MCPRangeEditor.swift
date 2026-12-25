@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 /// A draft is tied to the exact shelf and grant shown when the editor opened.
 /// Only explicit roots are persisted. A child included by its parent must stop

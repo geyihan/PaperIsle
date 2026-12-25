@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import IsleStorage
 
 struct DirectoryLine: View {
     @ObservedObject var model: Workspace

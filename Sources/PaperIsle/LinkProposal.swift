@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleStorage
 
 /// Repair keeps the source fixed. Connect keeps the target fixed and asks for a source.
 struct LinkRequest: Identifiable {

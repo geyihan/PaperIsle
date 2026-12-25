@@ -10,7 +10,7 @@ struct ThemedWritingBlock: View {
     private static let points = WritingLayout.pointSize
 
     static func inline(_ paragraph: Paragraph, palette: DocumentPalette) -> AttributedString {
-        var text = paragraph.styled
+        var text = paragraph.writingText
         guard paragraph.role == .body else { return text }
         for run in text.runs {
             guard let intent = run.inlinePresentationIntent else { continue }
@@ -87,6 +87,35 @@ struct ThemedWritingBlock: View {
 
     private var gradient: LinearGradient {
         LinearGradient(colors: palette.gradient.map { Color(nsColor: $0) }, startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+extension Paragraph {
+    /// Keep the reader's indexed text and clipping coordinates independent
+    /// from the editor preview. Only display markup that the editor recognizes.
+    var writingText: AttributedString {
+        guard role != .code, text.contains(MarkdownFormat.formula.rawValue)
+                || text.contains(MarkdownFormat.highlight.rawValue) else { return styled }
+        var result = AttributedString()
+        var specialized = false
+        HTMLText.runs(text) { value, style in
+            var run = AttributedString(value)
+            switch style {
+            case .highlight:
+                run.swiftUI.backgroundColor = Color(nsColor: .systemYellow).opacity(LiveWritingMetrics.highlightOpacity)
+                specialized = true
+            case .formula:
+                run.inlinePresentationIntent = .emphasized
+                specialized = true
+            case .code: run.inlinePresentationIntent = .code
+            case .strike: run.inlinePresentationIntent = .strikethrough
+            case .bold: run.inlinePresentationIntent = .stronglyEmphasized
+            case .italic: run.inlinePresentationIntent = .emphasized
+            case .link, .none: break
+            }
+            result.append(run)
+        }
+        return specialized ? result : styled
     }
 }
 

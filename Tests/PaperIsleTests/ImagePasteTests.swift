@@ -3,6 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 @MainActor
@@ -103,6 +104,36 @@ struct ImagePasteTests {
             let clean = try recovered.input.independentDraft(in: lib)
             #expect(clean.pasted == [image] && clean.fileNames.isEmpty)
         }
+    }
+
+    @Test("拖入按 UTF-16 落点插入，拒绝路径文本、混合文件、失效菜单和非法宽度")
+    func dropAndResize() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString(Sample.file, forType: .string)
+        #expect(!PictureEditing.accepts(board))
+        board.clearContents()
+        board.setData(try pixels(), forType: .png)
+        #expect(PictureEditing.accepts(board))
+        let image = try #require(try ImagePaste.read(board))
+        let before = "𠮷\r\n这里", after = "原文"
+        let source = before + after
+        let position = NSRange(location: before.utf16.count, length: .zero)
+        let inserted = try ImagePaste.edit(path: image.path, in: source, selection: position).applying(to: source)
+        #expect(inserted.hasPrefix(before) && inserted.hasSuffix(after))
+        let range = (inserted as NSString).range(of: image.markdown)
+        let revision = UUID()
+        let request = PictureEditing.Request(revision: revision, range: range, width: 320)
+        let result = try request.edit(in: inserted, revision: revision).applying(to: inserted)
+        #expect(result.contains(#" "width=320")"#))
+        #expect(throws: Problem.self) { try request.edit(in: inserted, revision: UUID()) }
+        for invalid in [0, -1, NoteImage.widthRange.upperBound + 1, Int.max] {
+            #expect(throws: Problem.self) { try NoteImage.resizing(image.markdown, to: invalid) }
+        }
+        #expect(throws: Problem.self) { try NoteImage.resizing("![alt](https://example.invalid/test.png)", to: 320) }
+        board.clearContents()
+        board.writeObjects([NSURL(fileURLWithPath: "/a.png"), NSURL(fileURLWithPath: "/b.png")])
+        #expect(!PictureEditing.accepts(board))
     }
 
     @Test("只渲染当前文章持有的图片，代码示例保持为源码")

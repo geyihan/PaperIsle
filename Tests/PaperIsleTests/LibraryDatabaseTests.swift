@@ -3,6 +3,7 @@ import Darwin
 import SQLite3
 import Testing
 import IsleCore
+import IsleStorage
 @testable import PaperIsle
 
 struct LibraryDatabaseTests {

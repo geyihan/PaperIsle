@@ -1,5 +1,6 @@
 import AppKit
 import IsleCore
+import IsleStorage
 import OSLog
 
 enum PortableMarkdownUI {
