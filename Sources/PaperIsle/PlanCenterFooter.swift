@@ -1,0 +1,222 @@
+import AppKit
+import SwiftUI
+import IsleCore
+import OSLog
+
+extension PlanCenter {
+    private var reportPage: PlanProjection? {
+        guard !importing, store.issue == nil, rendered == request, let result,
+              result.stats.hasReportRows else { return nil }
+        return result
+    }
+
+    private var cancellationVisibility: Binding<Bool> {
+        Binding(get: { filter.showCancelled }, set: { visible in
+            clearFeedback()
+            filter.showCancelled = visible
+            PlanArchivePolicy.log.info("Calendar cancellation visibility changed, visible \(visible, privacy: .public)")
+        })
+    }
+
+    private var cancellationAction: String? {
+        guard store.issue == nil, filter.scope != .review, rendered == request, let result else { return nil }
+        if filter.showCancelled { return Layout.hideCancelled }
+        guard result.hiddenCancelled > .zero else { return nil }
+        return Layout.revealCancelled(result.hiddenCancelled)
+    }
+
+    var workloadButton: some View {
+        Button(action: showWorkload) {
+            if viewingCalendar && compact && model.omniEnabled {
+                Image(systemName: WorkloadUI.symbol)
+            } else {
+                Label(WorkloadUI.entry, systemImage: WorkloadUI.symbol)
+            }
+        }
+        .fixedSize().accessibilityLabel(WorkloadUI.entry)
+        .help(viewingProjects ? WorkloadUI.customerHelp : WorkloadUI.entryHelp)
+        .disabled(importing || writes.busy || store.issue != nil)
+    }
+
+    private func showWorkload() {
+        perform {
+            guard !importing, !writes.busy, dialog == nil else { throw OmniWritePolicy.busy }
+            let selection: PlanFilter
+            if viewingProjects {
+                guard let projectEntry else { throw OmniFolderIndex.unavailable }
+                let customer = OmniCustomerScope(folderID: projectEntry, sources: projectSources)
+                selection = PlanFilter(customer: customer)
+            } else {
+                guard viewingCalendar else { throw PlanArchivePolicy.stale }
+                selection = filter
+            }
+            dialog = .workload(try WorkloadInput(store: store, filter: selection, omniEnabled: model.omniEnabled))
+        }
+    }
+
+    private var reportButton: some View {
+        Button {
+            guard let snapshot = reportPage else { return }
+            clearFeedback()
+            dialog = .report(snapshot, request, group)
+        } label: {
+            Label(Layout.report, systemImage: Layout.reportIcon)
+        }
+        .fixedSize()
+        .disabled(reportPage == nil)
+        .help(reportPage == nil ? Layout.emptyReport : Layout.reportHint)
+    }
+
+    private var workReportButtons: some View {
+        let ready = store.catalog != nil && store.lastSync != nil
+        return Group {
+            Button { showWorkDay(todayFilter) } label: {
+                Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
+            }.help(ready && !sync.requiresRefresh ? WorkDayUI.entryHelp : WorkDayInput.unavailable.message)
+            Button { showWorkWeek(todayFilter) } label: {
+                Label(WorkWeekUI.entry, systemImage: WorkWeekUI.symbol)
+            }.help(ready && !sync.requiresRefresh ? WorkWeekUI.entryHelp : WorkWeekInput.unavailable.message)
+        }
+        .fixedSize()
+        .disabled(!ready || importing || writes.busy || sync.requiresRefresh || store.issue != nil)
+    }
+
+    var footer: some View {
+        HStack(spacing: MistLayout.interval) {
+            if model.omniEnabled && !viewingProjects {
+                Button { showProjects(activeCustomer?.folderID) } label: {
+                    Label(Layout.projects, systemImage: Layout.projectIcon)
+                }.fixedSize().disabled(importing || store.issue != nil).help(Layout.projectTitle)
+            }
+            if model.omniEnabled && viewingCalendar {
+                Button { clearFeedback(); section = .today } label: {
+                    Label(OmniTodayUI.shortTitle, systemImage: OmniTodayUI.icon)
+                }.fixedSize().disabled(importing || store.issue != nil).help(OmniTodayUI.hint)
+            }
+            if completing {
+                ProgressView().controlSize(.small)
+                Text(OmniCompletionAccess.saving)
+            } else if importing {
+                ProgressView().controlSize(.small)
+                Text("正在读取 OmniFocus…")
+                Button("取消读取") {
+                    sync.cancel()
+                    feedback = "已取消读取，保留上次计划。" + (sync.paused ? Layout.refreshPaused : "")
+                }
+            } else if let problem {
+                Text(problem).foregroundStyle(.red).lineLimit(2).help(problem)
+            } else if let error = sync.failure {
+                Text(error).foregroundStyle(.red).lineLimit(2).help(error)
+            } else if let feedback {
+                Text(feedback).foregroundStyle(Ink.accent).help(feedback)
+            } else if sync.paused {
+                Text(Layout.refreshPaused)
+            } else if viewingProjects {
+                Text(Layout.projectHint)
+            } else if viewingGantt {
+                Text(GanttUI.hint).help(GanttUI.progressHint)
+            } else if viewingToday {
+                let includesInbox = todayFilter.folderID == nil && store.preferences.workScope.includedFolders.isEmpty
+                Text(includesInbox ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
+            } else if filter.scope == .review {
+                Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
+            } else if let action = cancellationAction {
+                Button(action) { cancellationVisibility.wrappedValue.toggle() }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent).help(Layout.cancellationHelp)
+                if !compact && !model.omniEnabled { Text(Layout.compactHint) }
+            } else if filter.scope == .unscheduled {
+                Text("没有计划日的任务 · 点标题排期，截止日期单独保留")
+            } else if store.items.allSatisfy(\.missing) {
+                Text(Layout.empty)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Text(Layout.calendarHint).fixedSize()
+                    Text(Layout.compactHint).fixedSize()
+                    Image(systemName: WorkloadUI.details).help(Layout.calendarHint).accessibilityLabel(Layout.calendarHint)
+                }
+            }
+            Spacer(minLength: .zero)
+            if workUndo?.version == store.generation {
+                Button(action: restoreWork) {
+                    ViewThatFits(in: .horizontal) {
+                        Label(Layout.Work.undo, systemImage: Layout.Work.undoIcon).fixedSize()
+                        Image(systemName: Layout.Work.undoIcon)
+                    }
+                }
+                .accessibilityLabel(Layout.Work.undo).help(Layout.Work.undo)
+                .disabled(importing || writes.busy || store.issue != nil)
+            }
+            if viewingToday { workReportButtons }
+            if model.omniEnabled {
+                Button { dialog = .syncDetails } label: {
+                    if let date = store.lastSync, !compact, !importing, !viewingCalendar || size.width > Layout.base.width {
+                        Label(OmniSyncUI.shortTitle + OmniSyncUI.separator + date.formatted(TaskPanelLayout.date),
+                              systemImage: OmniSyncUI.symbol)
+                    } else {
+                        Label(OmniSyncUI.shortTitle, systemImage: OmniSyncUI.symbol)
+                    }
+                }
+                .buttonStyle(.plain).fixedSize().foregroundStyle(Ink.accent)
+                .accessibilityLabel(OmniSyncUI.title)
+                .help(OmniSyncUI.entryHint)
+            }
+            if viewingCalendar {
+                workloadButton
+                if filter.customer == nil {
+                    Button {
+                        clearFeedback()
+                        dialog = .week(filter.scope == .unscheduled ? Date.now : filter.focus)
+                    } label: { Label(Layout.weekCenter, systemImage: Layout.weekSymbol) }
+                    .fixedSize().help(Layout.weekHelp).disabled(importing || store.issue != nil)
+                }
+                if compact && model.omniEnabled {
+                    reportButton.labelStyle(.iconOnly)
+                } else { reportButton }
+            }
+            if model.omniEnabled {
+                Button { confirmSync = true } label: {
+                    Label(store.lastSync == nil ? Layout.read : Layout.refresh,
+                          systemImage: model.extensions.refresh == .manual || sync.paused
+                            ? "arrow.triangle.2.circlepath" : Layout.automaticSymbol)
+                }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
+            }
+            Menu {
+                if viewingCalendar || (viewingProjects && projectEntry != nil) {
+                    Button(WorkloadUI.entry, action: showWorkload)
+                        .disabled(importing || writes.busy || store.issue != nil)
+                }
+                Button(Layout.Work.title, action: manageWork)
+                    .disabled(writes.busy || store.issue != nil)
+                if workUndo?.version == store.generation {
+                    Button(Layout.Work.undo, action: restoreWork)
+                        .disabled(writes.busy || store.issue != nil)
+                }
+                Divider()
+                if (viewingGantt || (viewingCalendar && filter.scope != .review)) && filter.customer?.sources != .all {
+                    Toggle(PlanCreationUI.showOrigins, isOn: $showOrigins)
+                }
+                if viewingCalendar && filter.scope != .review {
+                    Toggle(Layout.showCancelled, isOn: cancellationVisibility)
+                        .help(Layout.cancellationHelp).disabled(store.issue != nil)
+                    Divider()
+                }
+                if model.omniEnabled {
+                    Button(OmniSyncUI.title) { dialog = .syncDetails }
+                    if !viewingProjects && !viewingGantt {
+                        Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
+                            .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
+                            .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
+                    }
+                }
+                Button(OmniSyncUI.reload) { clearFeedback(); store.reload() }
+                if model.omniEnabled {
+                    Button("清除 OmniFocus 计划副本…", role: .destructive) { confirmClear = true }
+                        .disabled(store.lastSync == nil || store.issue != nil)
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("计划数据管理").disabled(importing)
+        }.font(.callout).foregroundStyle(Ink.secondary).lineLimit(1)
+            .padding(.horizontal, Layout.margin).frame(height: Layout.footer).background(plain ? Ink.sheet : Ink.paper)
+    }
+}

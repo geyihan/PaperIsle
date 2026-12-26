@@ -7,10 +7,8 @@ struct WeekTimeGridView: View {
     let days: [PlanDay]
     let today: Date
     let allItems: [PlanItem]
-    let catalog: OmniCatalog?
-    let dependencies: [PlanDependency]
+    let snapshots: [Date: DayTimelineSnapshot]
     let settings: PlanCapacitySettings
-    let busy: [CalendarBusySpan]
     let dayCapacities: [Date: DayCapacitySummary]
     let dragAccess: GanttMove.Access
     let storeGeneration: UUID
@@ -21,6 +19,8 @@ struct WeekTimeGridView: View {
     let focus: (PlanItem) -> Void
     let createAt: (Date, PlanClock?) -> Void
     let commitBlock: (DayTimelineTimeProposal) -> Void
+
+    var fixedNow: Date?
 
     @AppStorage("PaperIsle.week.fiveDayMode") private var fiveDayPreferred = false
     @UIState private var untimedExpanded = false
@@ -38,13 +38,6 @@ struct WeekTimeGridView: View {
 
     var body: some View {
         let visibleDays = displayedDays
-        let snapshots = Dictionary(uniqueKeysWithValues: visibleDays.map { day in
-            (day.date, DayTimelineLayout.build(
-                date: day.date, items: day.items, allItems: allItems,
-                catalog: catalog, dependencies: dependencies,
-                settings: settings, busy: busy, calendar: calendar
-            ))
-        })
         let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
 
         VStack(spacing: .zero) {
@@ -96,6 +89,14 @@ struct WeekTimeGridView: View {
         }
     }
 
+    private func capacityLabel(_ summary: DayCapacitySummary) -> some View {
+        Text(summary.compactLabel)
+            .font(.caption2.monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(PlannerLayout.periodScale)
+            .foregroundStyle(summary.isOverloaded ? Layout.amber : Ink.secondary)
+    }
+
     private func gridHeader(_ visibleDays: [PlanDay]) -> some View {
         HStack(spacing: .zero) {
             Group {
@@ -123,12 +124,9 @@ struct WeekTimeGridView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(isToday ? Ink.accent : Ink.primary)
                             Spacer(minLength: 0)
-                            if let cap {
-                                Text(cap.compactLabel)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(cap.isOverloaded ? Layout.amber : Ink.secondary)
-                            }
+                            if !narrow, let cap { capacityLabel(cap) }
                         }
+                        if narrow, let cap { capacityLabel(cap) }
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 6)
@@ -137,6 +135,8 @@ struct WeekTimeGridView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(day.date.formatted(Desktop.dateFormat)))
+                .accessibilityValue(Text(cap?.tooltip ?? PlanCalendarLayout.valueMissing))
                 .overlay(alignment: .leading) { Rectangle().fill(Ink.edge).frame(width: MistLayout.separator) }
             }
         }
@@ -258,6 +258,7 @@ struct WeekTimeGridView: View {
                             .offset(x: x, y: y)
                     }
                 }
+                TimelineNowIndicator(day: day.date, hourHeight: hourHeight, fixedDate: fixedNow)
             }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { location in
@@ -319,6 +320,8 @@ struct WeekTimeGridView: View {
             }
         }
         .help("\(item.title) · \(block.timeRangeLabel)")
+        .modifier(TimelineBlockControls(block: block, day: day, version: storeGeneration, editable: canEdit,
+                                        edit: edit, commit: commitBlock))
 
         if canEdit {
             card.draggable(PlanDragPayload(

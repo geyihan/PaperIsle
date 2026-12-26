@@ -10,12 +10,15 @@ struct WorkloadSheet: View {
         let id: UUID
         let settings: PlanCapacitySettings
         let clock: UUID
+        let calendarEnabled: Bool
+        let calendarReadable: Bool
         let zone: TimeZone
     }
     private struct Result: Sendable {
         let input: Request
         let scope: WorkloadScope
         let page: WorkloadAnalysis
+        let calendarStatus: CalendarBusyFeed.Status
     }
 
     @ObservedObject var store: PlanStore
@@ -25,6 +28,7 @@ struct WorkloadSheet: View {
     @Environment(\.dismiss) private var dismiss
     @UIState private var settings: PlanCapacitySettings
     @UIState private var selection = WorkloadSelection()
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var clock = UUID()
     @UIState private var rendered: Result?
     @UIState private var error: (request: Request, message: String)?
@@ -41,7 +45,8 @@ struct WorkloadSheet: View {
     }
 
     private var request: Request {
-        Request(id: input.id, settings: settings, clock: clock, zone: .current)
+        Request(id: input.id, settings: settings, clock: clock, calendarEnabled: includeCalendar,
+                calendarReadable: includeCalendar && CalendarBusyFeed.readable, zone: .current)
     }
     private var invalid: Bool { stale || store.issue != nil || store.generation != input.version }
     private var compact: Bool { size.height < UI.compactHeight }
@@ -51,6 +56,10 @@ struct WorkloadSheet: View {
         let value = !invalid && rendered?.input == key ? rendered : nil
         VStack(spacing: .zero) {
             header(value?.scope.label)
+            if let warning = value?.calendarStatus.warning {
+                Label(warning, systemImage: CalendarBusyFeed.warningIcon)
+                    .font(.caption).foregroundStyle(PlanCalendarLayout.amber)
+            }
             Divider()
             Group {
                 if invalid {
@@ -200,9 +209,10 @@ struct WorkloadSheet: View {
             guard let end = calendar.date(byAdding: .day, value: PlanPolicy.weekDays, to: start) else {
                 throw PlanPolicy.invalid
             }
-            let spans = CalendarBusyFeed.read(DateInterval(start: start, end: end))
-            let page = try WorkloadAnalysis(scope: scope, now: now, settings: key.settings, busy: spans)
-            return Result(input: key, scope: scope, page: page)
+            let feed = key.calendarEnabled ? CalendarBusyFeed.query(DateInterval(start: start, end: end))
+                                           : .init(status: .off)
+            let page = try WorkloadAnalysis(scope: scope, now: now, settings: key.settings, busy: feed.spans)
+            return Result(input: key, scope: scope, page: page, calendarStatus: feed.status)
         }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await job.value },

@@ -23,6 +23,7 @@ enum WeekBacklogModel {
         preferences: PlanPreferences,
         planFilter: PlanFilter,
         dependencies: [PlanDependency] = [],
+        timeIndex: PlanTimeIndex? = nil,
         calendar: Calendar = PlanPolicy.calendar
     ) throws -> [PlanItem] {
         try Task.checkCancellation()
@@ -44,8 +45,9 @@ enum WeekBacklogModel {
         let todayStart = calendar.startOfDay(for: today)
         let weekDayStart = calendar.startOfDay(for: weekStart)
         let soonEnd = calendar.date(byAdding: .day, value: soonDays, to: todayStart) ?? todayStart
-        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
-        let blockedByDep = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: snapshot)
+        let timeData = timeIndex ?? PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies)
+        let projectStatuses = timeData.statuses
+        let blockedByDep = timeData.blocked
         let term = query.clean
 
         var rows = [PlanItem]()
@@ -77,7 +79,7 @@ enum WeekBacklogModel {
                 matchesBucket = item.planned == nil
             case .dueSoon:
                 if let due = item.due, due >= todayStart, due < soonEnd {
-                    matchesBucket = item.planned == nil || calendar.startOfDay(for: item.planned!) < todayStart
+                    matchesBucket = item.planned.map { calendar.startOfDay(for: $0) < todayStart } ?? true
                 } else {
                     matchesBucket = false
                 }
@@ -113,8 +115,7 @@ struct WeekBacklogRail: View {
     @Binding var query: String
     let today: Date
     let catalog: OmniCatalog?
-    let dependencies: [PlanDependency]
-    let allItems: [PlanItem]
+    let timeIndex: PlanTimeIndex
     let dragAccess: GanttMove.Access
     let dragSession: UUID
     let storeGeneration: UUID
@@ -123,17 +124,10 @@ struct WeekBacklogRail: View {
     let edit: (PlanItem) -> Void
     let close: () -> Void
 
-    private var projectStatuses: [String: OmniCatalog.ProjectStatus] {
-        PlanTimeModel.projectStatusMap(catalog: catalog)
-    }
-    private var blockedByDep: Set<UUID> {
-        PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: allItems)
-    }
-
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
-        let statuses = projectStatuses
-        let blocked = blockedByDep
+        let statuses = timeIndex.statuses
+        let blocked = timeIndex.blocked
         VStack(spacing: .zero) {
             HStack(spacing: MistLayout.gap) {
                 Text("待排任务").font(.headline)

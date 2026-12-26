@@ -1,0 +1,297 @@
+import AppKit
+import SwiftUI
+import IsleCore
+import OSLog
+
+extension PlanCenter {
+    var insertionAction: PlanInsertionAction {
+        PlanInsertionAction(external: model.omniEnabled && store.catalog?.supportsWriting == true &&
+                            !sync.requiresRefresh, submit: insert)
+    }
+
+    func insert(_ anchor: PlanItem, kind: PlanInsertion) {
+        guard !associationFailed else { return }
+        guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
+              insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
+        if supportsInline && dialog == nil {
+            startInline(.init(version: store.generation, day: anchor.planned,
+                              filter: viewingCalendar ? filter : PlanFilter(),
+                              insertion: LocalInsertion(anchor: anchor, kind: kind)))
+        } else if anchor.origin == .omniFocus {
+            compose(kind == .child ? .child(anchor) : .sibling(anchor))
+        } else {
+            create(.init(version: store.generation, day: anchor.planned,
+                         filter: viewingCalendar ? filter : PlanFilter(),
+                         insertion: LocalInsertion(anchor: anchor, kind: kind)))
+        }
+    }
+
+    func create(_ request: PlanCreationRequest, detailed: Bool = false) {
+        guard !entering else { return }
+        if supportsInline && !detailed && request.seed == nil && dialog == nil {
+            startInline(request)
+            return
+        }
+        clearFeedback()
+        guard !importing, !writes.busy else { problem = OmniWritePolicy.busy.message; return }
+        createdID = nil
+        dialog = .creation(request)
+    }
+
+    private func startInline(_ request: PlanCreationRequest, continuing: Bool = false) {
+        guard !entering, dialog == nil, !importing, !writes.busy, store.issue == nil,
+              !model.inProgress, request.version == store.generation else {
+            problem = OmniWritePolicy.busy.message
+            return
+        }
+        if !continuing { clearFeedback(); createdID = nil; createdToday = nil }
+        inlinePreparation = request.id
+        let items = store.items, catalog = store.catalog, preferences = store.preferences
+        let pending = sync.requiresRefresh, enabled = model.omniEnabled
+        let initialSection = section
+        Task { @MainActor in
+            let job = Task.detached(priority: .userInitiated) {
+                try InlineTaskDraft.prepare(request, items: items, preferences: preferences, catalog: catalog,
+                                            enabled: enabled, pending: pending)
+            }
+            defer { if inlinePreparation == request.id { inlinePreparation = nil } }
+            do {
+                let prepared = try await job.value
+                guard inlinePreparation == request.id else { return }
+                guard request.version == store.generation, store.issue == nil, section == initialSection,
+                      dialog == nil, !importing, !writes.busy, enabled == model.omniEnabled,
+                      !prepared.useOmni || !sync.requiresRefresh else { throw PlanArchivePolicy.stale }
+                inlineEntry = InlineTaskEntry(prepared)
+                PlanWorkflow.log.debug("Opened inline task, external=\(prepared.useOmni), depth=\(prepared.depth)")
+            } catch {
+                guard inlinePreparation == request.id else { return }
+                problem = (continuing ? InlinePlanUI.noNext : "") + error.localizedDescription
+                PlanWorkflow.log.warning("Could not prepare inline task, continued=\(continuing)")
+            }
+        }
+    }
+
+    func cancelInline(_ entry: InlineTaskEntry) {
+        guard inlineEntry === entry, !entry.busy else { return }
+        inlineEntry = nil
+        PlanWorkflow.log.debug("Cancelled uncommitted inline task")
+    }
+
+    func submitInline(_ entry: InlineTaskEntry, _ more: Bool) {
+        guard inlineEntry === entry, !entry.busy else { return }
+        if entry.draft.title.clean.isEmpty && entry.draft.note.isEmpty { cancelInline(entry); return }
+        let draft: InlineTaskDraft
+        do { draft = try entry.draft.submitting() }
+        catch { entry.issue = error.localizedDescription; return }
+        entry.busy = true
+        entry.issue = nil
+        Task { @MainActor in
+            guard inlineEntry === entry else { return }
+            do {
+                guard !importing, !writes.busy, dialog == nil, !model.inProgress,
+                      store.issue == nil, draft.version == store.generation else { throw PlanArchivePolicy.stale }
+                let saved: PlanItem
+                if draft.useOmni {
+                    let remote = try draft.checkedOmni()
+                    switch try await InlineOmniWrite.submit(remote, model: model, writer: completionWriter,
+                                                            reader: completionReader) {
+                    case .saved(let verified):
+                        saved = verified
+                    case .needsRefresh(let message):
+                        inlineEntry = nil
+                        problem = message
+                        return
+                    }
+                } else {
+                    saved = try draft.saveLocal(store: store, enabled: model.omniEnabled)
+                }
+                inlineEntry = nil
+                finishCreation(saved, nil)
+                // A read-back can reorder rows or move one outside the active filter.
+                // Follow the confirmed identity only. Never submit the previous draft again.
+                if more && (createdID == saved.id || createdToday == saved.id) {
+                    startInline(.init(version: store.generation, day: saved.planned,
+                                      filter: viewingCalendar ? filter : PlanFilter(),
+                                      insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
+                }
+            } catch {
+                entry.issue = error.localizedDescription
+                entry.busy = false
+                entry.focus = UUID()
+                PlanWorkflow.log.warning("Inline task rejected, external=\(draft.useOmni)")
+            }
+        }
+    }
+
+    func add(_ date: Date?) {
+        create(.init(version: store.generation, day: date, filter: filter))
+    }
+
+    func createOmniTask() {
+        if viewingToday {
+            compose(todayFilter.newTask(at: .now))
+        } else {
+            create(.init(version: store.generation, day: filter.scope == .unscheduled ? nil : filter.focus,
+                         filter: filter, preferOmni: true))
+        }
+    }
+
+    // The destination may be outside a date or project filter after the
+    // refreshed list is projected. Stop only a not-yet-typed continuation.
+    func creationOutside() {
+        if let entry = inlineEntry, entry.anchor != nil, !entry.busy,
+           entry.draft.title.isEmpty, entry.draft.note.isEmpty {
+            inlineEntry = nil
+        }
+        inlinePreparation = nil
+        feedback = PlanCreationUI.outside
+    }
+
+    func creationVisibility(_ id: UUID, _ visible: Bool) {
+        guard createdID == id else { return }
+        if !visible { creationOutside() }
+        createdID = nil
+    }
+
+    func finishCreation(_ item: PlanItem?, _ issue: String?) {
+        dialog = nil
+        problem = issue
+        guard let item else { return }
+        associationFailed = issue != nil
+        let remote = item.origin == .omniFocus
+        feedback = remote ? PlanCreationUI.synced : PlanCreationUI.saved
+        PlanWorkflow.log.info("Created task, external=\(remote), linked=\(item.key != nil)")
+        if viewingProjects || viewingToday {
+            let sources = viewingToday ? todayFilter.sources : projectSources
+            guard sources.includes(item.origin) else { feedback = PlanCreationUI.localOnly; return }
+            if viewingToday { createdToday = item.id }
+            else { createdID = item.id }
+        } else if viewingGantt {
+            createdID = item.id
+        } else {
+            do {
+                if try filter.revealCreated(item, catalog: model.omniEnabled ? store.catalog : nil,
+                                            items: store.items, preferences: store.preferences) {
+                    createdID = item.id
+                } else {
+                    feedback = !remote && filter.customer?.sources == .omni ? PlanCreationUI.localOnly : PlanCreationUI.outside
+                }
+            } catch {
+                PlanWorkflow.log.error("Saved task could not be located in the calendar")
+                feedback = PlanCreationUI.unlocated
+            }
+        }
+    }
+
+    func compose(_ target: OmniEditTarget) {
+        compose(target, detailed: false)
+    }
+
+    func compose(_ target: OmniEditTarget, detailed: Bool) {
+        guard !entering else { return }
+        switch target {
+        case .create(let project):
+            create(.init(version: store.generation, day: nil, projectID: project, preferOmni: true), detailed: detailed)
+            return
+        case let .scheduled(project, tag, date, folder, required, ids):
+            guard ids?.isEmpty != true, !required || folder != nil || ids != nil || project != nil else {
+                problem = OmniWritePolicy.missingProject.message
+                return
+            }
+            let sources = viewingProjects ? projectSources : activeCustomer?.sources ?? .omni
+            let scope = folder.map { OmniCustomerScope(folderID: $0, projectID: project, tagID: tag, sources: sources) }
+            create(.init(version: store.generation, day: date, filter: PlanFilter(customer: scope),
+                         ganttProjects: ids ?? [], projectID: project, tagID: tag, preferOmni: true), detailed: detailed)
+            return
+        case let .today(project, tag, date):
+            create(.init(version: store.generation, day: date, filter: PlanFilter(customer: activeCustomer),
+                         projectID: project, tagID: tag, preferOmni: true), detailed: detailed)
+            return
+        case .child(let anchor) where supportsInline && dialog == nil && !detailed:
+            insert(anchor, kind: .child)
+            return
+        case .sibling(let anchor) where supportsInline && dialog == nil && !detailed:
+            insert(anchor, kind: .sibling)
+            return
+        case .child, .sibling, .edit: break
+        }
+        perform {
+            guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+            guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+            guard !importing, !model.omniWrites.busy else { throw OmniWritePolicy.busy }
+            let work = try store.preferences.workScope.resolve(catalog: store.catalog)
+            let draft = try OmniEditDraft(target: target, catalog: store.catalog, items: store.items,
+                                          version: store.generation, work: work)
+            dialog = .omni(draft)
+        }
+    }
+
+    func edit(_ item: PlanItem) {
+        clearFeedback()
+        dialog = .editor(item, item)
+    }
+
+    func toggle(_ item: PlanItem) {
+        if item.origin == .omniFocus {
+            Task { @MainActor in await toggleExternal(item) }
+            return
+        }
+        perform {
+            let next = try PlanWorkflow.updating(item, status: item.status == .done ? .todo : .done)
+            try store.save(next, replacing: item)
+        }
+    }
+
+    private func toggleExternal(_ item: PlanItem) async {
+        guard !importing, !writes.busy, !completing, !model.inProgress, dialog == nil,
+              !confirmClear, !confirmSync, model.omniEnabled, store.issue == nil else { return }
+        clearFeedback()
+        defer { model.updateOmniRefresh() }
+        do {
+            let outcome = try await writes.toggleCompletion(item, store: store, preferences: { model.extensions },
+                                                            sync: sync, writer: completionWriter, reader: completionReader) {
+                model.taskLinks.reload()
+                if let issue = model.taskLinks.issue { throw Problem(issue) }
+                return model.taskLinks.items
+            }
+            switch outcome {
+            case .saved(let saved):
+                if saved.remoteID != item.remoteID {
+                    feedback = OmniWritePolicy.completedOnce
+                } else {
+                    feedback = saved.status == .done ? OmniCompletionAccess.finished : OmniCompletionAccess.reopened
+                }
+            case .needsRefresh(let message):
+                problem = message
+            }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    func reveal(_ item: PlanItem) {
+        if item.key != nil { perform { try model.revealPlan(item) }; return }
+        openInOmni(item)
+    }
+
+    func locate(_ id: UUID) {
+        guard model.omniEnabled, store.items.contains(where: { $0.id == id && !$0.missing && $0.origin == .omniFocus })
+        else { problem = OmniWritePolicy.unavailable.message; return }
+        clearFeedback()
+        projectEntry = nil
+        projectSources = .omni
+        section = .projects
+        revealTask = id
+    }
+
+    func openInOmni(_ item: PlanItem) {
+        Task {
+            do {
+                guard store.items.contains(item) else { throw PlanArchivePolicy.stale }
+                try store.checkRevision(store.generation)
+                try await model.openOmni(item)
+            }
+            catch { problem = error.localizedDescription }
+        }
+    }
+}

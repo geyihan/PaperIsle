@@ -15,14 +15,12 @@ struct DayTimelineView: View {
     private typealias Layout = PlanCalendarLayout
     let date: Date
     let today: Date
-    let dayItems: [PlanItem]
+    let snapshot: DayTimelineSnapshot
     let allItems: [PlanItem]
     let carryoverItems: [PlanItem]
     let urgentItems: [PlanItem]
     let catalog: OmniCatalog?
-    let dependencies: [PlanDependency]
     let settings: PlanCapacitySettings
-    let busy: [CalendarBusySpan]
     let dragAccess: GanttMove.Access
     let storeGeneration: UUID
     let edit: (PlanItem) -> Void
@@ -31,6 +29,8 @@ struct DayTimelineView: View {
     let createAt: (Date, PlanClock?) -> Void
     let commitBlock: (DayTimelineTimeProposal) -> Void
     var showBacklog: Bool
+    var fixedNow: Date?
+    private enum Marker { static let gutter: CGFloat = 49 }
 
     @AppStorage("PaperIsle.day.timelineZoom") private var zoomRaw: Double = 60
     @UIState private var untimedExpanded = false
@@ -49,14 +49,6 @@ struct DayTimelineView: View {
     private var calendar: Calendar { PlanPolicy.calendar }
     private var isToday: Bool { calendar.isDate(date, inSameDayAs: today) }
     private var totalHeight: CGFloat { hourHeight * 24 }
-
-    private var snapshot: DayTimelineSnapshot {
-        DayTimelineLayout.build(
-            date: date, items: dayItems, allItems: allItems,
-            catalog: catalog, dependencies: dependencies,
-            settings: settings, busy: busy, calendar: calendar
-        )
-    }
 
     var body: some View {
         let data = snapshot
@@ -79,7 +71,7 @@ struct DayTimelineView: View {
                             workdayShading
                             meetingLayer(data)
                             blockLayer(data)
-                            if isToday { currentTimeLine }
+                            TimelineNowIndicator(day: date, hourHeight: hourHeight, leading: Marker.gutter, fixedDate: fixedNow)
                             if let dropMinute = dropHoverMinute {
                                 dropPreview(minute: dropMinute)
                             }
@@ -456,6 +448,7 @@ struct DayTimelineView: View {
                             .foregroundStyle(item.status == .done ? Ink.completion : Ink.accent)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(item.status == .done ? "重新打开任务" : "完成任务")
                     Text(verbatim: item.title)
                         .font(.callout.weight(.medium))
                         .foregroundStyle(item.status == .done ? Ink.secondary : Ink.primary)
@@ -518,6 +511,8 @@ struct DayTimelineView: View {
                 }
             }
             .help(blockTooltip(block))
+            .modifier(TimelineBlockControls(block: block, day: date, version: storeGeneration, editable: canEdit,
+                                            edit: edit, commit: commitBlock))
             .gesture(
                 DragGesture(minimumDistance: 4)
                     .onChanged { value in
@@ -593,18 +588,6 @@ struct DayTimelineView: View {
             parts.append("与会议「\(block.overlappingMeetings.joined(separator: "、"))」时段重叠")
         }
         return parts.joined(separator: " · ")
-    }
-
-    private var currentTimeLine: some View {
-        let clock = PlanClock(date: today) ?? PlanClock(hour: 9, minute: 0)
-        let y = DayTimelineLayout.y(forMinute: clock.totalMinutes, hourHeight: hourHeight)
-        return HStack(spacing: 0) {
-            Circle().fill(Color.red).frame(width: 7, height: 7)
-            Rectangle().fill(Color.red).frame(height: 1.5)
-        }
-        .padding(.leading, 49)
-        .offset(y: y - 3.5)
-        .allowsHitTesting(false)
     }
 
     private func dropPreview(minute: Int) -> some View {

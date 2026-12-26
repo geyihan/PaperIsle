@@ -20,7 +20,16 @@ struct InlineTaskDraft {
     private(set) var local: PlanForm?
     private(set) var external: OmniEditDraft?
     private(set) var useOmni: Bool
-    var title = ""
+    private(set) var ignoredFragments: Set<String> = []
+    private(set) var manualSchedule = false
+    private(set) var manualEstimate = false
+    var title = "" {
+        didSet {
+            if !ignoredFragments.isEmpty {
+                ignoredFragments = ignoredFragments.filter { title.contains($0) }
+            }
+        }
+    }
     var note = ""
     var planned: Date?
     var plannedClock: PlanClock? = nil
@@ -168,12 +177,19 @@ struct InlineTaskDraft {
         guard note.isEmpty else { throw Rule.localNote }
         if useOmni {
             self.external?.values.planned = planned
+            plannedClock = planned.flatMap { PlanClock(date: $0) }
             planned = planned.map(PlanPolicy.calendar.startOfDay(for:))
             self.external?.values.tagIDs = tagIDs
             tagIDs = local.item.tags.map(\.id)
         } else {
             let chosen = try selectedTags()
-            planned = try PlanCreationDraft.instant(planned, clock: external.values.planned ?? now)
+            if let day = planned, let plannedClock {
+                guard let exact = plannedClock.exactDate(on: day) else { throw PlanCapacitySettings.invalid }
+                planned = exact
+            } else {
+                planned = try PlanCreationDraft.instant(planned, clock: external.values.planned ?? now)
+            }
+            plannedClock = nil
             self.local?.item.tags = chosen
             tagIDs = external.values.tagIDs
         }
@@ -186,6 +202,65 @@ struct InlineTaskDraft {
         let selected = tags.filter { wanted.contains($0.id) }
         guard selected.count == wanted.count else { throw OmniWritePolicy.invalidChoice }
         return selected
+    }
+
+    mutating func ignore(_ match: NaturalDateMatch) {
+        ignoredFragments.formUnion(match.matchedFragments)
+    }
+
+    mutating func setSchedule(_ value: Date?) {
+        manualSchedule = true
+        planned = value
+        // A remote picker already supplies the entire instant, including the clock.
+        if useOmni || value == nil { plannedClock = nil }
+    }
+
+    mutating func setEstimate(_ value: Int?) {
+        manualEstimate = true
+        estimatedMinutes = value
+    }
+
+    func suggestion(at now: Date = .now) -> NaturalDateMatch? {
+        NaturalDateParser.parse(title, referenceDate: now, ignoring: ignoredFragments)
+    }
+
+    func conflicts(with match: NaturalDateMatch) -> Bool {
+        (manualSchedule && (match.plannedDay != nil || match.plannedClock != nil)) ||
+        ((manualEstimate || estimatedMinutes != nil) && match.estimatedMinutes != nil)
+    }
+
+    /// The row remains unchanged until the validated write succeeds, even on a retry.
+    func submitting(at now: Date = .now) throws -> Self {
+        var copy = self
+        if let match = suggestion(at: now), match.hasStructuredFields, !conflicts(with: match) {
+            try copy.apply(match, now: now)
+        }
+        return copy
+    }
+
+    mutating func apply(_ match: NaturalDateMatch, now: Date = .now) throws {
+        guard match.hasStructuredFields else { throw PlanPolicy.invalid }
+        var copy = self
+        if match.plannedDay != nil || match.plannedClock != nil {
+            let day = match.plannedDay ?? planned ?? now
+            let clock = match.plannedClock ?? plannedClock ?? (useOmni ? planned.flatMap { PlanClock(date: $0) } : nil)
+            try PlanPolicy.validateDate(day)
+            if let clock {
+                guard let instant = clock.exactDate(on: day) else { throw PlanCapacitySettings.invalid }
+                copy.planned = useOmni ? instant : PlanPolicy.calendar.startOfDay(for: day)
+                copy.plannedClock = useOmni ? nil : clock
+            } else {
+                copy.planned = PlanPolicy.calendar.startOfDay(for: day)
+                copy.plannedClock = nil
+            }
+            copy.manualSchedule = true
+        }
+        if let estimate = match.estimatedMinutes {
+            guard PlanCapacitySettings.estimatedRange.contains(estimate) else { throw PlanCapacitySettings.invalid }
+            copy.setEstimate(estimate)
+        }
+        copy.title = match.cleanedTitle
+        self = copy
     }
 
     private func validateFields() throws {

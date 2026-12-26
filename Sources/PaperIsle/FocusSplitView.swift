@@ -88,6 +88,19 @@ struct FocusSplitRail: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: MistLayout.interval) {
+                    if let message = session.message {
+                        Label(message, systemImage: "timer").font(.callout).foregroundStyle(Ink.accent)
+                    }
+                    if session.sleepSeconds > .zero {
+                        VStack(alignment: .leading, spacing: MistLayout.gap) {
+                            Text("休眠 \(FocusTimerMath.formatClock(session.sleepSeconds))，是否计入本轮？")
+                            HStack {
+                                Button("计入") { session.resolveSleep(include: true) }
+                                Button("不计入") { session.resolveSleep(include: false) }
+                            }
+                        }
+                        .font(.callout)
+                    }
                     if let item {
                         taskHeader(item)
                         timerCard(item)
@@ -96,6 +109,7 @@ struct FocusSplitRail: View {
                         noteSection(item)
                     } else {
                         Text("任务已移除或换期。可先复制本次备注。")
+                        Text("待记录 \(session.pendingMinutes) 分钟").font(.caption)
                         TextEditor(text: $session.noteDraft)
                     }
                     if let notice {
@@ -164,16 +178,24 @@ struct FocusSplitRail: View {
                     .monospacedDigit()
                     .foregroundStyle(session.running ? Ink.accent : Ink.primary)
                 Spacer()
-                Button(session.running ? "暂停" : "开始") {
-                    if session.running { session.pause() } else { session.start() }
+                Button(session.running ? "暂停" : (session.countdownFinished ? "下一轮" : "开始")) {
+                    if session.running { session.pause() }
+                    else {
+                        if session.countdownFinished { session.nextRound() }
+                        session.start()
+                    }
                 }
-                .mistPrimaryAction()
+                .mistPrimaryAction().disabled(session.sleepSeconds > .zero)
+            }
+            if session.bankedSeconds > .zero {
+                Text("本次累计 \(FocusTimerMath.formatClock(session.pendingSeconds))")
+                    .font(.caption.monospacedDigit()).foregroundStyle(Ink.secondary)
             }
             HStack(spacing: MistLayout.compact) {
                 modeChip("正计时", active: session.mode == .stopwatch) { session.reset(to: .stopwatch) }
-                modeChip("25m", active: session.mode == .countdown(minutes: 25)) { session.reset(to: .countdown(minutes: 25)) }
-                modeChip("45m", active: session.mode == .countdown(minutes: 45)) { session.reset(to: .countdown(minutes: 45)) }
-                if let est, est >= 5 && est <= 240 && est != 25 && est != 45 {
+                modeChip("\(FocusPolicy.defaultRound)m", active: session.mode == .countdown(minutes: FocusPolicy.defaultRound)) { session.reset(to: .countdown(minutes: FocusPolicy.defaultRound)) }
+                modeChip("\(FocusPolicy.longRound)m", active: session.mode == .countdown(minutes: FocusPolicy.longRound)) { session.reset(to: .countdown(minutes: FocusPolicy.longRound)) }
+                if let est, FocusPolicy.customRound.contains(est) && est != FocusPolicy.defaultRound && est != FocusPolicy.longRound {
                     modeChip(PlanTimeModel.formatMinutes(est), active: session.mode == .countdown(minutes: est)) {
                         session.reset(to: .countdown(minutes: est))
                     }
@@ -190,6 +212,7 @@ struct FocusSplitRail: View {
 
     private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
+            .disabled(session.sleepSeconds > .zero)
             .buttonStyle(.plain)
             .font(.caption)
             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -330,7 +353,8 @@ struct FocusSplitRail: View {
 
     private func requestExit() {
         session.pause()
-        if session.pendingMinutes >= 1, item != nil {
+        guard session.sleepSeconds == .zero else { session.collapsed = false; return }
+        if session.pendingMinutes > .zero, item != nil {
             confirmExit = true
         } else {
             saveFocusTimeAndExit(recordTime: false)

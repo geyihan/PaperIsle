@@ -31,6 +31,7 @@ struct GanttBaselineMark: Equatable, Sendable {
 /// A disposable comparison for an open chart. Do not create a weekly review
 /// or retain task names, external IDs or hidden projects to draw a baseline.
 struct GanttBaselineCapture: Sendable {
+    let id = UUID()
     let spans: [UUID: GanttScheduleSpan]
 
     init(listing: GanttListing) {

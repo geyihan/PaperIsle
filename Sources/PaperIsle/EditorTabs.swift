@@ -310,14 +310,17 @@ extension Workspace {
     }
 
     func editorTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !editorTabs.isEmpty else { return .terminateNow }
+        guard !editorTabs.isEmpty else { return stageFocusExit() ? .terminateNow : .terminateCancel }
         guard canSwitchEditor else { return .terminateCancel }
         guard editorTabs.contains(where: \.needsDecision) else {
             rememberEditorTabs()
-            return .terminateNow
+            return stageFocusExit() ? .terminateNow : .terminateCancel
         }
         guard confirmEditorExit() else { return .terminateCancel }
-        Task { sender.reply(toApplicationShouldTerminate: await stageEditorTabs()) }
+        Task {
+            let staged = await stageEditorTabs()
+            sender.reply(toApplicationShouldTerminate: staged && stageFocusExit())
+        }
         return .terminateLater
     }
 }

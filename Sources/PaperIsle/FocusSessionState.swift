@@ -9,7 +9,7 @@ enum FocusTimerMath {
     static func accumulatedMinutes(existing: Int?, addedSeconds: Int) -> Int? {
         guard addedSeconds >= secondsPerMinute else { return nil }
         let added = addedSeconds / secondsPerMinute
-        let base = max(.zero, existing ?? .zero)
+        let base = min(PlanCapacitySettings.actualMinutesRange.upperBound, max(.zero, existing ?? .zero))
         return min(PlanCapacitySettings.actualMinutesRange.upperBound, base + added)
     }
 
@@ -38,9 +38,15 @@ final class FocusSessionState {
     let taskID: UUID
     let reviewIdentity: UUID
     let returnFilter: PlanFilter
-    var mode: Mode = .stopwatch
+    private(set) var mode: Mode = .stopwatch
     var running = false
     var elapsedSeconds = 0
+    private(set) var bankedSeconds = Int.zero
+    private(set) var sleepSeconds = Int.zero
+    var message: String?
+    @ObservationIgnored var onCountdownFinished: (() -> Void)?
+    @ObservationIgnored private var sleepStart: ContinuousClock.Instant?
+    @ObservationIgnored private var carry = Duration.zero
     var collapsed = false
     var noteDraft: String
     @ObservationIgnored private var baseNote: String
@@ -55,75 +61,149 @@ final class FocusSessionState {
         self.baseNote = item.note
     }
 
-    var displayedSeconds: Int {
+    init(resuming value: FocusResume) {
+        taskID = value.taskID
+        reviewIdentity = value.identity
+        returnFilter = PlanFilter(scope: .day)
+        baseNote = value.original
+        noteDraft = value.draft
+        mode = value.countdown.map { .countdown(minutes: $0) } ?? .stopwatch
+        elapsedSeconds = value.elapsed
+        bankedSeconds = value.banked
+        sleepSeconds = value.sleep
+        message = FocusPolicy.resumed
+    }
+
+    func checkpoint() -> FocusResume {
+        let minutes: Int?
+        if case .countdown(let count) = mode { minutes = count } else { minutes = nil }
+        return FocusResume(schema: FocusPolicy.version, taskID: taskID, identity: reviewIdentity,
+                           original: baseNote, draft: noteDraft, elapsed: elapsedSeconds,
+                           banked: bankedSeconds, countdown: minutes, sleep: sleepSeconds)
+    }
+
+    var hasPendingDraft: Bool { pendingSeconds > .zero || sleepSeconds > .zero || noteDraft != baseNote }
+
+    private var roundLimit: Int {
         switch mode {
-        case .stopwatch:
-            return elapsedSeconds
-        case .countdown(let minutes):
-            return max(.zero, minutes * FocusTimerMath.secondsPerMinute - elapsedSeconds)
+        case .stopwatch: FocusPolicy.maxSeconds
+        case .countdown(let minutes): minutes * FocusTimerMath.secondsPerMinute
         }
+    }
+
+    var displayedSeconds: Int {
+        if case .countdown = mode { return max(.zero, roundLimit - max(.zero, elapsedSeconds)) }
+        return elapsedSeconds
     }
 
     var countdownFinished: Bool {
-        if case .countdown(let minutes) = mode {
-            return elapsedSeconds >= minutes * FocusTimerMath.secondsPerMinute
-        }
+        if case .countdown = mode { return elapsedSeconds >= roundLimit }
         return false
     }
 
-    var pendingMinutes: Int {
-        elapsedSeconds / FocusTimerMath.secondsPerMinute
+    var pendingSeconds: Int {
+        bankedSeconds + min(FocusPolicy.maxSeconds - bankedSeconds, max(.zero, elapsedSeconds))
     }
 
-    func start() {
-        guard !running else { return }
+    var pendingMinutes: Int { pendingSeconds / FocusTimerMath.secondsPerMinute }
+
+    func start(at now: ContinuousClock.Instant = .now) {
+        guard !running, !countdownFinished, sleepSeconds == .zero, sleepStart == nil,
+              pendingSeconds < FocusPolicy.maxSeconds else { return }
+        message = nil
         running = true
-        lastTick = .now
+        lastTick = now
         ticker?.cancel()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                guard let self, self.running else { return }
+                guard !Task.isCancelled, let self, self.running else { return }
                 self.advance(to: .now)
-                if self.countdownFinished {
-                    self.pause()
-                    return
-                }
             }
         }
     }
 
-    // A delayed run loop must not turn a long interval into a single tick.
-    private func advance(to now: ContinuousClock.Instant) {
-        guard let lastTick else { return }
-        let seconds = lastTick.duration(to: now).components.seconds
-        guard seconds > .zero else { return }
-        self.lastTick = lastTick.advanced(by: .seconds(seconds))
-        elapsedSeconds += Int(seconds)
-        if case .countdown(let minutes) = mode {
-            elapsedSeconds = min(elapsedSeconds, minutes * FocusTimerMath.secondsPerMinute)
+    // One monotonic clock. Tick frequency affects repaint only. Preserve partial seconds across pause.
+    func advance(to now: ContinuousClock.Instant) {
+        guard running, let lastTick, now >= lastTick else { return }
+        self.lastTick = now
+        let delta = carry + lastTick.duration(to: now)
+        let seconds = delta.components.seconds
+        carry = delta - .seconds(seconds)
+        credit(Int(seconds))
+    }
+
+    private func credit(_ seconds: Int) {
+        guard seconds > .zero, !countdownFinished else { return }
+        let limit = min(roundLimit, FocusPolicy.maxSeconds - bankedSeconds)
+        let elapsed = min(limit, max(.zero, elapsedSeconds))
+        elapsedSeconds = elapsed + min(seconds, limit - elapsed)
+        if elapsedSeconds == limit {
+            halt()
+            carry = .zero
+            if countdownFinished { onCountdownFinished?() }
         }
     }
 
-    func pause() {
-        advance(to: .now)
+    private func halt() {
         lastTick = nil
         running = false
         ticker?.cancel()
         ticker = nil
     }
 
-    func reset(to newMode: Mode) {
-        pause()
-        mode = newMode
-        elapsedSeconds = 0
+    func pause(at now: ContinuousClock.Instant = .now) {
+        advance(to: now)
+        halt()
     }
 
-    func stop() {
+    func reset(to newMode: Mode) {
+        guard mode != newMode, sleepStart == nil, sleepSeconds == .zero else { return }
+        if case .countdown(let minutes) = newMode,
+           !(1...FocusPolicy.customRound.upperBound).contains(minutes) { return }
         pause()
+        bankRound()
+        mode = newMode
     }
+
+    private func bankRound() {
+        bankedSeconds = pendingSeconds
+        elapsedSeconds = .zero
+        message = nil
+    }
+
+    func nextRound() {
+        guard countdownFinished else { return }
+        halt()
+        bankRound()
+    }
+
+    func prepareForSleep(at now: ContinuousClock.Instant = .now) {
+        guard running else { return }
+        pause(at: now)
+        if !countdownFinished { sleepStart = now }
+    }
+
+    func finishSleep(at now: ContinuousClock.Instant = .now) {
+        guard let start = sleepStart else { return }
+        sleepStart = nil
+        let seconds = Int(max(.zero, start.duration(to: now).components.seconds))
+        sleepSeconds = min(FocusPolicy.maxSeconds, seconds)
+        message = FocusPolicy.wake
+        collapsed = false
+    }
+
+    func resolveSleep(include: Bool) {
+        let seconds = sleepSeconds
+        sleepSeconds = .zero
+        message = nil
+        if include { credit(seconds) }
+    }
+
+    func stop() { pause() }
 
     func save(to store: PlanStore, recordTime: Bool) throws {
+        if recordTime { pause() }
         guard let current = store.items.first(where: {
             $0.id == taskID && !$0.missing && $0.reviewIdentity == reviewIdentity
         }) else {
@@ -140,7 +220,7 @@ final class FocusSessionState {
         if recordTime,
            let updatedMinutes = FocusTimerMath.accumulatedMinutes(
                existing: current.actualMinutes,
-               addedSeconds: elapsedSeconds
+               addedSeconds: pendingSeconds
            ) {
             next.actualMinutes = updatedMinutes
         }
@@ -151,7 +231,9 @@ final class FocusSessionState {
             baseNote = noteDraft
         }
         if recordTime {
-            elapsedSeconds = 0
+            elapsedSeconds = .zero
+            bankedSeconds = .zero
+            carry = .zero
         }
     }
 }

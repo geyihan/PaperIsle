@@ -82,8 +82,19 @@
 | 0.60.0 | [MCP 图片预览](MCP.md#读取笔记里的图片) | 读取授权范围内的配图与图片附件，支持保留文字权限并关闭预览 | 215 组 1570 项通过。153 帧进程联测、Codex CLI 与两套 SDK 验证图文回传和同会话撤权 |
 | 0.61.0 | [写作工作区](MarkdownEditor.md#写作工作区)、[客户端独立授权](MCP.md#客户端独立授权)、[可选 Markdown 库](Storage.md#迁移与回退) | 跨库保存、排版导出、旧库迁移回退、授权隔离 | 243 组 1,747 项测试、27 项脚本测试通过。真实双机 iCloud、实体打印和部分人工交互待验，详见[检查记录](Checks.md) |
 | 0.62.0 | [日周排期与甘特图](Planner.md)、只读系统日历、OmniFocus 工时与标星 | 计划升级留档、成环阻断、工时归属、回读核对和导出保护 | 258 组 1,791 项 Swift 测试、27 项脚本测试通过。日周时间轴已用虚构任务离屏复验，真实外部账号待验 |
+| 0.63.0 | [计划中心](Planner.md)的专注恢复、行内排期、日周布局与甘特图 | 保护手选值和未保存的工时，复用计算结果，提供键盘操作和日历状态提示 | 261 组 1,807 项 Swift 测试、27 项脚本测试通过。严格并发检查未新增诊断。OmniFocus 三种日期调整已实机回读 |
 
 已完成本机计划中心与首个内置任务适配器，新增跨设备共享仍暂缓。已有发布、订阅和挂载保持兼容。`Deferred/` 只保留早期草稿，正式服务在 `Sources/IsleMCP/`。各版本保留独立应用与镜像。
+
+## 0.63.0 计划中心与专注记录
+
+1. [专注计时](../Sources/PaperIsle/FocusSessionState.swift)按单调时钟的实际间隔累计，休眠单独确认。[本机草稿](../Sources/PaperIsle/FocusRecovery.swift)只在正常退出时写入，恢复时校验任务实例、计时上限和备注。应用领取草稿后不再重复读取，保存前再次核对当前任务和原备注。覆盖休眠选择、重复提交与冲突保留的[恢复测试](../Tests/PaperIsleTests/FocusRoundTests.swift)使用受控时间。
+2. [行内草稿](../Sources/PaperIsle/InlineTaskDraft.swift)记录忽略的片段和手选字段，提交时只修改候选副本。[识别测试](../Tests/PaperIsleTests/PlanSuggestionTests.swift)覆盖续写、移除、重新输入、主动清空和歧义。
+3. [日周快照](../Sources/PaperIsle/PlanCalendarSnapshot.swift)在后台建立时间块、待办和依赖索引。[甘特图](../Sources/PaperIsle/GanttMetrics.swift)让界面与导出使用相同的基线和负荷。改变计划版本、筛选、日历修订或时区会更新结果。[基准测试](../Tests/PaperIsleTests/CalendarSnapshotTests.swift)把 10,000 项合成任务分布在一年中，验证一周 196 个时间块，排除下周一零点，反复读取 100 次。构建和读取分别计时，不把耗时当作交互延迟。
+4. [时刻线](../Sources/PaperIsle/TimelineNowIndicator.swift)每分钟单独刷新。日历换日、时区变化时重新检查页面。窄周视图将日期和负荷分两行。
+5. [计划中心](../Sources/PaperIsle/PlanCenter.swift)保留状态和视图切换，工具栏、筛选、内容、弹窗、加载和提交操作拆到同一类型的扩展。持久化仍沿用 0.62.0 的格式。
+6. [键盘与辅助操作](../Sources/PaperIsle/ScheduleKeyboard.swift)复用拖动的校验和确认流程。[日历读取](../Sources/PaperIsle/CalendarBusyFeed.swift)区分未开启、来源不可用、部分可读、权限不足、读取中断和正常空结果。没有变更系统授权。
+7. 两种主题、深浅色、840 和 1280 点宽度下分别离屏检查日、周和甘特图，共 24 个示例场景，另核对分页 PDF 和整图 PNG。在 OmniFocus 实机上用独立测试任务核对仅改计划日、仅改截止日和整体平移，回读后清理测试任务。万级规模只用合成数据。真实日历授权和撤权、物理休眠与 VoiceOver 连续朗读仍待人工复核。
 
 ## 0.62.0 时间轴、甘特图与计划回退
 

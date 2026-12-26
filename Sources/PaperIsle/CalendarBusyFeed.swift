@@ -6,6 +6,7 @@ import Combine
 /// Only a user action in capacity settings may prompt. EventKit objects stay on
 /// the query thread. Nothing from an event except the time span leaves it.
 enum CalendarBusyFeed {
+    static let warningIcon = "calendar.badge.exclamationmark"
     static let preference = "PaperIsle.planner.includeCalendar"
     static let selectionKey = "PaperIsle.planner.calendarSelection"
     static let refresh = Notification.Name("PaperIsle.planner.refreshCalendar")
@@ -13,6 +14,8 @@ enum CalendarBusyFeed {
     static var changes: AnyPublisher<Notification, Never> {
         NotificationCenter.default.publisher(for: .EKEventStoreChanged)
             .merge(with: NotificationCenter.default.publisher(for: refresh))
+            .merge(with: NotificationCenter.default.publisher(for: .NSCalendarDayChanged))
+            .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
             .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
             .debounce(for: delay, scheduler: RunLoop.main).eraseToAnyPublisher()
     }
@@ -54,14 +57,45 @@ enum CalendarBusyFeed {
         return CalendarBusySpan(start: max(start, range.start), end: min(end, range.end), isAllDay: allDay)
     }
 
+    enum Status: Equatable, Sendable {
+        case off, ready, denied, missing, partial, interrupted
+        var warning: String? {
+            switch self {
+            case .off, .ready: nil
+            case .denied: "系统日历权限不可用，容量未扣除日程。"
+            case .missing: "已选日历不可用，请在每日容量设置中重新选择。"
+            case .partial: "部分日历不可用，容量仅扣除可读取的日程。"
+            case .interrupted: "未完成日历读取，请刷新后核对容量。"
+            }
+        }
+        static func resolve(enabled: Bool, readable: Bool, selected: Int, available: Int) -> Self {
+            guard enabled else { return .off }
+            guard readable else { return .denied }
+            guard selected > .zero, available > .zero else { return .missing }
+            return available == selected ? .ready : .partial
+        }
+    }
+
+    struct Result: Sendable {
+        let status: Status
+        var spans: [CalendarBusySpan] = []
+    }
+
     static func read(_ range: DateInterval) -> [CalendarBusySpan] {
-        guard enabled, readable, !Task.isCancelled, range.duration > .zero,
+        query(range).spans
+    }
+
+    static func query(_ range: DateInterval) -> Result {
+        guard enabled else { return Result(status: .off) }
+        guard readable else { return Result(status: .denied) }
+        guard !Task.isCancelled, range.duration.isFinite, range.duration > .zero,
               let limit = PlanPolicy.calendar.date(byAdding: .year, value: 1, to: range.start),
-              range.end <= limit else { return [] }
+              range.end <= limit else { return Result(status: .interrupted) }
         let store = EKEventStore()
         let colors = selection
         let sources = store.calendars(for: .event).filter { colors[$0.calendarIdentifier] != nil }
-        guard !sources.isEmpty else { return [] }
+        let status = Status.resolve(enabled: true, readable: true, selected: colors.count, available: sources.count)
+        guard !sources.isEmpty else { return Result(status: status) }
         let predicate = store.predicateForEvents(withStart: range.start, end: range.end, calendars: sources)
         let result = store.events(matching: predicate).compactMap { event -> CalendarBusySpan? in
             guard let id = event.calendar?.calendarIdentifier, let color = colors[id] else { return nil }
@@ -72,7 +106,10 @@ enum CalendarBusyFeed {
             value?.color = PlaceRGB(color)
             return value
         }
-        return enabled && readable && colors == selection && !Task.isCancelled ? result : []
+        guard enabled else { return Result(status: .off) }
+        guard readable else { return Result(status: .denied) }
+        guard colors == selection, !Task.isCancelled else { return Result(status: .interrupted) }
+        return Result(status: status, spans: result)
     }
 }
 

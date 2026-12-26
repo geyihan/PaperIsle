@@ -180,15 +180,20 @@ struct GanttTable: NSViewRepresentable {
             guard parent.listing.lines.indices.contains(row) else { return nil }
             let line = parent.listing.lines[row]
             let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
-            let visibleIDs = Set(parent.listing.lines.compactMap { entry -> UUID? in
-                if case .task(let itemRow, _) = entry { return itemRow.id }
-                return nil
-            })
+            let visibleIDs = parent.listing.visibleTaskIDs
+            var dependencySummary = ""
             let baseline: GanttBaselineMark?
             let hiddenPreds: Int
             let workloadMatch: Bool
             if case .task(let itemRow, _) = line {
                 baseline = parent.baselines[itemRow.id]
+                if parent.showDependencies, let graph = parent.dependencyGraph {
+                    let before = graph.incoming[itemRow.id]?.count ?? .zero
+                    let after = graph.outgoing[itemRow.id]?.count ?? .zero
+                    if before > .zero || after > .zero {
+                        dependencySummary = "，前置 \(before) 项，后续 \(after) 项"
+                    }
+                }
                 hiddenPreds = parent.showDependencies
                     ? (parent.dependencyGraph?.hiddenPredecessorCount(for: itemRow.id, visibleIDs: visibleIDs) ?? 0)
                     : 0
@@ -205,7 +210,8 @@ struct GanttTable: NSViewRepresentable {
                                          baseline: baseline,
                                          hiddenPredecessors: hiddenPreds,
                                          createProject: parent.createProject,
-                                         move: parent.move,
+                                         move: parent.move, moveFourWay: parent.moveFourWay,
+                                         dependencySummary: dependencySummary,
                                          revealDocument: parent.revealDocument,
                                          manageDependencies: parent.manageDependencies,
                                          hideProject: parent.hideProject,
@@ -239,6 +245,8 @@ private struct GanttHostedRow: View {
     let hiddenPredecessors: Int
     let createProject: ((String) -> Void)?
     let move: ((PlanItem, Date) -> Void)?
+    let moveFourWay: ((PlanItem, GanttFourWayTarget) -> Void)?
+    let dependencySummary: String
     let revealDocument: ((PlanItem) -> Void)?
     let manageDependencies: ((PlanItem) -> Void)?
     let hideProject: (String) -> Void
@@ -361,9 +369,11 @@ private struct GanttHostedRow: View {
                     }
                     .help(hint)
                     .accessibilityLabel(Text(verbatim: row.item.title))
-                    .accessibilityValue(Text(verbatim: hint))
+                    .accessibilityValue(Text(verbatim: hint + dependencySummary))
                     .accessibilityHint(UI.task)
                     .accessibilityAddTraits(highlighted ? .isSelected : [])
+                    .modifier(GanttKeyControls(row: row, move: enabled && period.zoom != .month ? moveFourWay : nil,
+                                               dependencies: enabled ? manageDependencies : nil))
                     .modifier(GanttMoveMenu(row: row, move: enabled ? move : nil,
                                             manageDependencies: enabled ? manageDependencies : nil))
                 }

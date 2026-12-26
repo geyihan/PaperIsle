@@ -124,6 +124,7 @@ enum DayTimelineLayout {
         allItems: [PlanItem]? = nil,
         catalog: OmniCatalog?,
         dependencies: [PlanDependency] = [],
+        timeIndex: PlanTimeIndex? = nil,
         settings: PlanCapacitySettings = .init(),
         busy: [CalendarBusySpan] = [],
         calendar: Calendar = PlanPolicy.calendar
@@ -154,8 +155,9 @@ enum DayTimelineLayout {
         meetingBlocks.sort { $0.startMinute == $1.startMinute ? $0.endMinute < $1.endMinute : $0.startMinute < $1.startMinute }
 
         let universe = allItems ?? items
-        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
-        let blockedByDep = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: universe)
+        let timeData = timeIndex ?? PlanTimeIndex(items: universe, catalog: catalog, dependencies: dependencies)
+        let projectStatuses = timeData.statuses
+        let blockedByDep = timeData.blocked
 
         struct RawBlock {
             let item: PlanItem

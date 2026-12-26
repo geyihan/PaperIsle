@@ -70,7 +70,6 @@ struct InlineTaskRow: View {
     let step: CGFloat
     let previous: PlanItem?
     @UIState private var picking = false
-    @UIState private var ignoredDateText: String?
 
     init(_ access: InlineTaskAccess, depth: Int = .zero, compact: Bool = false,
          step: CGFloat = Outline.indent, previous: PlanItem? = nil) {
@@ -125,39 +124,23 @@ struct InlineTaskRow: View {
         }
     }
 
-    private var parsedDate: NaturalDateMatch? {
-        guard ignoredDateText != entry.draft.title else { return nil }
-        return NaturalDateParser.parse(entry.draft.title)
-    }
-
-    private func applyNaturalDateIfActive() {
-        guard let match = parsedDate, match.hasStructuredFields else { return }
-        entry.draft.title = match.cleanedTitle
-        if let day = match.plannedDay { entry.draft.planned = day }
-        if let clock = match.plannedClock {
-            if entry.draft.planned == nil { entry.draft.planned = PlanPolicy.calendar.startOfDay(for: .now) }
-            entry.draft.plannedClock = clock
-        }
-        if let est = match.estimatedMinutes { entry.draft.estimatedMinutes = est }
-    }
-
     var body: some View {
         let level = min(draft.displayedDepth(below: depth), compact ? UI.compactLevels : Outline.levels)
         let label = draft.parent.map { PlanOutlineUI.parent + PlanPolicy.separator + $0.title } ?? draft.projectLabel
         VStack(alignment: .leading, spacing: MistLayout.compact) {
             InlineTaskField(token: entry.focus, title: $entry.draft.title, note: $entry.draft.note,
-                            planned: $entry.draft.planned, due: $entry.draft.due, tagIDs: $entry.draft.tagIDs,
+                            planned: Binding(get: { draft.planned }, set: { entry.draft.setSchedule($0) }),
+                            due: $entry.draft.due, tagIDs: $entry.draft.tagIDs,
                             tags: draft.tags, origin: draft.origin, context: label,
                             canIndent: draft.canIndent || draft.permitsPrevious(previous), canOutdent: draft.canOutdent,
                             busy: entry.busy, issue: entry.issue,
                             submit: { more in
-                                applyNaturalDateIfActive()
                                 access.submit(entry, more)
                             },
                             indent: { entry.change { try $0.move(inward: true, previous: previous) } },
                             outdent: { entry.change { try $0.move(inward: false) } },
                             cancel: { access.cancel(entry) }, compact: compact, destination: destination)
-            if let match = parsedDate {
+            if let match = draft.suggestion() {
                 HStack(spacing: MistLayout.gap) {
                     if match.ambiguous {
                         Image(systemName: "questionmark.circle").foregroundStyle(Ink.secondary)
@@ -166,9 +149,11 @@ struct InlineTaskRow: View {
                     } else {
                         Image(systemName: "calendar.badge.plus").foregroundStyle(Ink.accent)
                         Text("识别为 \(match.summary())").foregroundStyle(Ink.primary)
-                        Button("立即填入") { applyNaturalDateIfActive() }
+                        Button(draft.conflicts(with: match) ? "替换手动排期" : "立即填入") {
+                            entry.change { try $0.apply(match) }
+                        }
                             .buttonStyle(.plain).foregroundStyle(Ink.accent)
-                        Button("保留为普通文字") { ignoredDateText = entry.draft.title }
+                        Button("保留为普通文字") { entry.draft.ignore(match) }
                             .buttonStyle(.plain).foregroundStyle(Ink.secondary)
                     }
                 }

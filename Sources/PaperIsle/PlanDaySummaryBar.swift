@@ -33,9 +33,15 @@ struct PlanDaySummaryBar: View {
                 .accessibilityHidden(true)
             }
 
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("计划完成")
+            .accessibilityValue("\(stats.finished) 项，共 \(stats.total) 项")
+
             if let capacity {
                 Text("·").foregroundStyle(Ink.secondary)
                 capacityPill(capacity)
+                    .accessibilityLabel(capacity.isOverloaded ? "今日容量，已超限" : "今日容量")
+                    .accessibilityValue(Text(capacity.tooltip))
             }
 
             if stats.extras > .zero {

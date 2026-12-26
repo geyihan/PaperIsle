@@ -30,6 +30,7 @@ struct PaperIsleApp: App {
                     delegate.workspace = model
                     delegate.reopen = { [openWindow] in openWindow(id: Policy.app) }
                     model.launch()
+                    model.resumeFocusIfNeeded()
                 }
                 .onOpenURL { url in model.openURL(url) }
         }
@@ -221,16 +222,23 @@ struct PaperIsleApp: App {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var workspace: Workspace?
     var reopen: (() -> Void)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
             name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep),
+            name: NSWorkspace.willSleepNotification, object: nil)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
+    @objc private func willSleep(_ notification: Notification) {
+        workspace?.focusSession?.prepareForSleep()
+    }
     @objc private func didWake(_ notification: Notification) {
+        workspace?.focusSession?.finishSleep()
         Task { @MainActor [weak self] in self?.workspace?.updateOmniRefresh() }
     }
     func applicationDidBecomeActive(_ notification: Notification) { workspace?.updateOmniRefresh() }

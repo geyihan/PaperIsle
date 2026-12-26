@@ -220,13 +220,16 @@ enum PlanTimeModel {
 
     static func blockedSuccessors(dependencies: [PlanDependency], items: [PlanItem]) -> Set<UUID> {
         guard !dependencies.isEmpty else { return [] }
-        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        // The dependency engine needs IDs, never copies of the entire plan archive.
+        var remaining = Set(dependencies.map(\.predecessorID))
+        var active = Set<UUID>()
+        for item in items where !item.missing && (item.status == .todo || item.status == .doing) {
+            if remaining.remove(item.id) != nil { active.insert(item.id) }
+            if remaining.isEmpty { break }
+        }
         var blocked = Set<UUID>()
-        for dep in dependencies {
-            if let pred = byID[dep.predecessorID], !pred.missing,
-               pred.status == .todo || pred.status == .doing {
-                blocked.insert(dep.successorID)
-            }
+        for edge in dependencies where active.contains(edge.predecessorID) {
+            blocked.insert(edge.successorID)
         }
         return blocked
     }
@@ -255,5 +258,16 @@ enum PlanTimeModel {
         if minutes % minutesPerHour == .zero { return "\(minutes / minutesPerHour)h" }
         if minutes % (minutesPerHour / 2) == .zero { return "\(minutes / minutesPerHour).5h" }
         return String(format: "%.1fh", Double(minutes) / Double(minutesPerHour))
+    }
+}
+
+/// Scoped to exactly one archive generation. Shared by capacity, layout and the backlog.
+struct PlanTimeIndex: Sendable {
+    let statuses: [String: OmniCatalog.ProjectStatus]
+    let blocked: Set<UUID>
+
+    init(items: [PlanItem], catalog: OmniCatalog?, dependencies: [PlanDependency]) {
+        statuses = PlanTimeModel.projectStatusMap(catalog: catalog)
+        blocked = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: items)
     }
 }

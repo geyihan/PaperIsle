@@ -23,13 +23,15 @@ struct WorkloadMonitorTests {
 
     private func expectInvalidation(_ watch: Task<Void, Error>, expected: Problem? = nil,
                                     change: () async throws -> Void) async throws {
+        defer { watch.cancel() }
+        try await Task.sleep(for: Sample.settle)
+        try await change()
+        // Start the timeout after change() so it only measures post-write invalidation response.
         let deadline = Task {
             try await Task.sleep(for: Sample.timeout)
             watch.cancel()
         }
-        defer { watch.cancel(); deadline.cancel() }
-        try await Task.sleep(for: Sample.settle)
-        try await change()
+        defer { deadline.cancel() }
         do {
             try await watch.value
             Issue.record("存档变化后未使旧快照失效。")

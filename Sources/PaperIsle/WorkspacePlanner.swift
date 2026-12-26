@@ -67,9 +67,18 @@ extension Workspace {
     var focusSession: FocusSessionState? { planner.focusSession }
 
     func startFocusSession(_ item: PlanItem, returnFilter: PlanFilter) {
-        planner.focusSession?.stop()
-        let session = FocusSessionState(item: item, returnFilter: returnFilter)
-        planner.focusSession = session
+        if let active = focusSession {
+            if active.taskID == item.id && active.reviewIdentity == item.reviewIdentity {
+                active.collapsed = false
+                panel = nil
+                return
+            }
+            guard allowFocusSwitch(active) else { return }
+        }
+        guard let live = plans.items.first(where: {
+            $0.id == item.id && !$0.missing && $0.reviewIdentity == item.reviewIdentity
+        }) else { report(PlanArchivePolicy.stale); return }
+        installFocus(FocusSessionState(item: live, returnFilter: returnFilter))
         planner.returnFilter = returnFilter
         panel = nil
         if item.key != nil {

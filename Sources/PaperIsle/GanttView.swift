@@ -77,6 +77,7 @@ struct GanttListing: Sendable {
     let id = UUID()
     let period: GanttPeriod
     let lines: [GanttLine]
+    let visibleTaskIDs: Set<UUID>
     let buckets: [PlanBucket]
     let hiddenIDs: Set<String>
     let creationProjects: Set<String>?
@@ -132,6 +133,10 @@ struct GanttListing: Sendable {
         }
         creationProjects = !selection.projects.isEmpty && targets.isEmpty ? nil : targets
         lines = rows
+        visibleTaskIDs = Set(rows.compactMap { line -> UUID? in
+            guard case .task(let row, _) = line else { return nil }
+            return row.id
+        })
         buckets = choices
     }
 
@@ -184,7 +189,7 @@ struct GanttListing: Sendable {
 
 struct GanttView: View {
     private typealias UI = GanttUI
-    private struct Request: Equatable {
+    private struct Request: Equatable, Sendable {
         let version: UUID
         let filter: PlanFilter
         let omni: Bool
@@ -193,18 +198,24 @@ struct GanttView: View {
         let zoom: GanttZoom
         let clock: Date
         let zone: TimeZone
+        let baseline: GanttBaselineMode
+        let captureID: UUID?
+        let sequential: Bool
+        let calendarEnabled: Bool
+        let calendarReadable: Bool
     }
     private struct Snapshot: Sendable {
         let period: GanttPeriod
         let projection: GanttProjection
-        let busy: [CalendarBusySpan]
+        let calendar: CalendarBusyFeed.Result
         let refresh: Date
     }
-    private struct Display: Identifiable {
+    private struct Display: Identifiable, Sendable {
         var id: UUID { listing.id }
         let request: Request
         let snapshot: Snapshot
         let listing: GanttListing
+        let metrics: GanttMetrics
     }
     private struct Reveal: Equatable {
         let task: UUID?
@@ -236,6 +247,7 @@ struct GanttView: View {
     @AppStorage("PaperIsle.gantt.showDependencies") private var showDependencies = true
     @AppStorage("PaperIsle.gantt.showSequential") private var showSequential = true
     @AppStorage("PaperIsle.gantt.showWorkload") private var showWorkload = true
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var baselineMode: GanttBaselineMode = .off
     @UIState private var currentBaseline: GanttBaselineCapture?
     @UIState private var workloadMode: PlanCapacitySettings.Mode = .hours
@@ -253,7 +265,9 @@ struct GanttView: View {
 
     private var request: Request {
         Request(version: store.generation, filter: filter, omni: omniEnabled, selection: selection,
-                visibility: visibility, zoom: zoom, clock: clock, zone: .current)
+                visibility: visibility, zoom: zoom, clock: clock, zone: .current,
+                baseline: baselineMode, captureID: currentBaseline?.id, sequential: showSequential,
+                calendarEnabled: includeCalendar, calendarReadable: includeCalendar && CalendarBusyFeed.readable)
     }
 
     var body: some View {
@@ -261,6 +275,10 @@ struct GanttView: View {
         let page = display?.request == input ? display?.listing : nil
         VStack(spacing: .zero) {
             toolbar(page)
+            if display?.request == input, let warning = display?.snapshot.calendar.status.warning {
+                Label(warning, systemImage: CalendarBusyFeed.warningIcon)
+                    .font(.caption).foregroundStyle(PlanCalendarLayout.amber)
+            }
             Divider()
             Group {
                 if let issue {
@@ -274,16 +292,9 @@ struct GanttView: View {
                     }
                 } else if let display, Self.sameScope(display.request, input), !display.listing.lines.isEmpty {
                     let listing = display.listing
-                    let allRows = display.snapshot.projection.projects.flatMap(\.rows)
-                    let baselines = GanttBaselineEngine.resolve(mode: baselineMode, rows: allRows, weeks: store.weeks, capture: currentBaseline)
-                    let depGraph = GanttDependencyGraph(
-                        items: store.items, catalog: omniEnabled ? store.catalog : nil,
-                        explicit: store.dependencies, includeSequential: showSequential
-                    )
-                    let dayLoads = GanttWorkloadModel.compute(
-                        listing: listing, catalog: omniEnabled ? store.catalog : nil,
-                        settings: store.preferences.effectiveCapacity, busy: display.snapshot.busy
-                    )
+                    let baselines = display.metrics.baselines
+                    let depGraph = display.metrics.graph
+                    let dayLoads = display.metrics.loads
                     let highlightedByWorkload: Set<UUID> = workloadSelectedDay.flatMap { day in
                         dayLoads.first(where: { PlanPolicy.calendar.isDate($0.date, inSameDayAs: day) })?.coveringTaskIDs
                     } ?? []
@@ -445,11 +456,12 @@ struct GanttView: View {
     // scroll position survives. Never show another customer's cached rows.
     private static func sameSource(_ lhs: Request, _ rhs: Request) -> Bool {
         lhs.version == rhs.version && lhs.filter == rhs.filter && lhs.omni == rhs.omni &&
-        lhs.zoom == rhs.zoom && lhs.zone == rhs.zone
+        lhs.zoom == rhs.zoom && lhs.zone == rhs.zone &&
+        lhs.calendarEnabled == rhs.calendarEnabled && lhs.calendarReadable == rhs.calendarReadable
     }
 
     private static func sameScope(_ lhs: Request, _ rhs: Request) -> Bool {
-        sameSource(lhs, rhs) && lhs.selection.projects == rhs.selection.projects && lhs.visibility == rhs.visibility
+        sameSource(lhs, rhs) && (!rhs.calendarEnabled || lhs.clock == rhs.clock) && lhs.selection.projects == rhs.selection.projects && lhs.visibility == rhs.visibility
     }
 
     private func saveVisibility(_ draft: GanttVisibility, for expected: Request) throws {
@@ -637,16 +649,9 @@ struct GanttView: View {
     private func prepareExport() {
         guard let display, display.request == request, !display.listing.lines.isEmpty else { return }
         let listing = display.listing
-        let allRows = display.snapshot.projection.projects.flatMap(\.rows)
-        let baselines = GanttBaselineEngine.resolve(mode: baselineMode, rows: allRows, weeks: store.weeks, capture: currentBaseline)
-        let graph = GanttDependencyGraph(
-            items: store.items, catalog: omniEnabled ? store.catalog : nil,
-            explicit: store.dependencies, includeSequential: showSequential
-        )
-        let loads = GanttWorkloadModel.compute(
-            listing: listing, catalog: omniEnabled ? store.catalog : nil,
-            settings: store.preferences.effectiveCapacity, busy: display.snapshot.busy
-        )
+        let baselines = display.metrics.baselines
+        let graph = display.metrics.graph
+        let loads = display.metrics.loads
         let scopeParts = [
             filter.source?.label ?? "全部来源",
             selection.projects.isEmpty ? "全部可见项目" : "已选 \(selection.projects.count) 个项目",
@@ -678,10 +683,18 @@ struct GanttView: View {
             Self.sameSource(previous.request, input) && previous.request.clock == input.clock
                 ? previous.snapshot : nil
         }
+        let capture = currentBaseline, weeks = store.weeks, dependencies = store.dependencies
         let worker = Task.detached(priority: .userInitiated) {
             let options = try GanttVisibility.decode(input.visibility)
+            func prepare(_ snapshot: Snapshot, _ listing: GanttListing) throws -> Display {
+                let metrics = try GanttMetrics(listing: listing, projection: snapshot.projection,
+                    items: items, catalog: catalog, dependencies: dependencies, sequential: input.sequential,
+                    mode: input.baseline, weeks: weeks, capture: capture, settings: preferences.effectiveCapacity,
+                    busy: snapshot.calendar.spans)
+                return Display(request: input, snapshot: snapshot, listing: listing, metrics: metrics)
+            }
             if let cached, cached.refresh > .now {
-                return (cached, try GanttListing(period: cached.period, projection: cached.projection,
+                return try prepare(cached, GanttListing(period: cached.period, projection: cached.projection,
                                                  selection: input.selection, visibility: options))
             }
             let now = Date.now
@@ -699,14 +712,16 @@ struct GanttView: View {
                     refresh = min(refresh, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
                 }
             }
-            return (Snapshot(period: period, projection: projection,
-                             busy: CalendarBusyFeed.read(period.interval), refresh: refresh), listing)
+            let calendar = input.calendarEnabled ? CalendarBusyFeed.query(period.interval) : .init(status: .off)
+            return try prepare(Snapshot(period: period, projection: projection,
+                                        calendar: calendar, refresh: refresh), listing)
         }
         do {
-            let (snapshot, listing) = try await withTaskCancellationHandler(operation: { try await worker.value },
+            let next = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                                            onCancel: { worker.cancel() })
             guard !Task.isCancelled, request == input else { return }
-            display = Display(request: input, snapshot: snapshot, listing: listing)
+            let snapshot = next.snapshot, listing = next.listing
+            display = next
             PlanArchivePolicy.log.debug("Gantt ready, rows=\(listing.lines.count), projects=\(listing.buckets.count)")
             try await Task.sleep(for: .seconds(max(OmniTodayUI.minRefresh, snapshot.refresh.timeIntervalSinceNow)))
             if !Task.isCancelled, request == input { clock = .now }

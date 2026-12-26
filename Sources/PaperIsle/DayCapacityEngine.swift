@@ -91,6 +91,7 @@ enum DayCapacityEngine {
         allItems: [PlanItem]? = nil,
         catalog: OmniCatalog?,
         dependencies: [PlanDependency] = [],
+        timeIndex: PlanTimeIndex? = nil,
         settings: PlanCapacitySettings = .init(),
         busy: [CalendarBusySpan] = [],
         calendar: Calendar = PlanPolicy.calendar
@@ -100,8 +101,9 @@ enum DayCapacityEngine {
         guard !daySet.isEmpty else { return [:] }
 
         let universe = allItems ?? items
-        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
-        let blockedByDependency = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: universe)
+        let timeData = timeIndex ?? PlanTimeIndex(items: universe, catalog: catalog, dependencies: dependencies)
+        let projectStatuses = timeData.statuses
+        let blockedByDependency = timeData.blocked
 
         // Identify parents that have open independently-scheduled children so
         // container + child are not double-counted in the same capacity rollup.

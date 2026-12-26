@@ -40,11 +40,13 @@ enum NaturalDateParser {
     static func parse(
         _ input: String,
         referenceDate: Date = .now,
-        calendar: Calendar = PlanPolicy.calendar
+        calendar: Calendar = PlanPolicy.calendar,
+        ignoring: Set<String> = []
     ) -> NaturalDateMatch? {
         guard !input.isEmpty, input.count <= PlanPolicy.maxTitle else { return nil }
         let today = calendar.startOfDay(for: referenceDate)
 
+        var ignoredRanges = [NSRange]()
         var dateMatches = [(range: NSRange, date: Date, text: String)]()
         var clockMatch: (range: NSRange, clock: PlanClock, text: String)?
         var durationMatch: (range: NSRange, minutes: Int, text: String)?
@@ -54,20 +56,27 @@ enum NaturalDateParser {
 
         // Helper to match non-overlapping patterns cleanly
         func occupied(_ range: NSRange) -> Bool {
+            for r in ignoredRanges where NSIntersectionRange(r, range).length > 0 { return true }
             for m in dateMatches where NSIntersectionRange(m.range, range).length > 0 { return true }
             if let c = clockMatch, NSIntersectionRange(c.range, range).length > 0 { return true }
             if let d = durationMatch, NSIntersectionRange(d.range, range).length > 0 { return true }
+            if !ignoring.isEmpty, ignoring.contains(ns.substring(with: range)) {
+                // Reserve ignored tokens so a later grammar cannot consume part of them.
+                ignoredRanges.append(range)
+                return true
+            }
             return false
         }
 
         // 1. Explicit YYYY年M月D日
         if let rx = try? NSRegularExpression(pattern: #"(\d{4})年(\d{1,2})月(\d{1,2})日?"#) {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let y = Int(ns.substring(with: match.range(at: 1))) ?? 0
                 let m = Int(ns.substring(with: match.range(at: 2))) ?? 0
                 let d = Int(ns.substring(with: match.range(at: 3))) ?? 0
                 if let date = validCivilDate(year: y, month: m, day: d, calendar: calendar) {
-                    dateMatches.append((match.range, date, ns.substring(with: match.range)))
+                    dateMatches.append((match.range, date, text))
                 }
             }
         }
@@ -75,11 +84,12 @@ enum NaturalDateParser {
         // 2. Explicit M月D日
         if let rx = try? NSRegularExpression(pattern: #"(\d{1,2})月(\d{1,2})日"#) {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let m = Int(ns.substring(with: match.range(at: 1))) ?? 0
                 let d = Int(ns.substring(with: match.range(at: 2))) ?? 0
                 let year = calendar.component(.year, from: today)
                 if let date = validCivilDate(year: year, month: m, day: d, calendar: calendar) {
-                    dateMatches.append((match.range, date, ns.substring(with: match.range)))
+                    dateMatches.append((match.range, date, text))
                 }
             }
         }
@@ -87,11 +97,12 @@ enum NaturalDateParser {
         // 3. Numeric M/D or M-D (bounded so it doesn't collide with version numbers like 0.61.0 or times)
         if let rx = try? NSRegularExpression(pattern: #"(?<![\d./-])(\d{1,2})[/-](\d{1,2})(?![\d./-])"#) {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let m = Int(ns.substring(with: match.range(at: 1))) ?? 0
                 let d = Int(ns.substring(with: match.range(at: 2))) ?? 0
                 let year = calendar.component(.year, from: today)
                 if let date = validCivilDate(year: year, month: m, day: d, calendar: calendar) {
-                    dateMatches.append((match.range, date, ns.substring(with: match.range)))
+                    dateMatches.append((match.range, date, text))
                 }
             }
         }
@@ -99,6 +110,7 @@ enum NaturalDateParser {
         // 4. Relative offsets: +3d, +2w, +1m
         if let rx = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9])\+(\d{1,3})([dwmDWM])(?![A-Za-z0-9])"#) {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let n = Int(ns.substring(with: match.range(at: 1))) ?? 0
                 let unit = ns.substring(with: match.range(at: 2)).lowercased()
                 let resolved: Date?
@@ -109,7 +121,7 @@ enum NaturalDateParser {
                 default: resolved = nil
                 }
                 if let date = resolved, (try? PlanPolicy.validateDate(date)) != nil {
-                    dateMatches.append((match.range, calendar.startOfDay(for: date), ns.substring(with: match.range)))
+                    dateMatches.append((match.range, calendar.startOfDay(for: date), text))
                 }
             }
         }
@@ -117,11 +129,12 @@ enum NaturalDateParser {
         // 5. Weekdays: 本周一..本周日, 下周一..下周日, 周一..周日
         if let rx = try? NSRegularExpression(pattern: #"(本周|下周|周)([一二三四五六日天])"#) {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let prefix = ns.substring(with: match.range(at: 1))
                 let ch = ns.substring(with: match.range(at: 2)).first
                 guard let ch, let targetWeekday = weekdayMap[ch] else { continue }
                 if let date = resolveWeekday(prefix: prefix, weekday: targetWeekday, today: today, calendar: calendar) {
-                    dateMatches.append((match.range, date, ns.substring(with: match.range)))
+                    dateMatches.append((match.range, date, text))
                 }
             }
         }
@@ -146,7 +159,8 @@ enum NaturalDateParser {
 
         // 7. Clock: 上午9点半 / 下午3点 / 晚上8点15 / 10:30
         if let rx = try? NSRegularExpression(pattern: #"(上午|下午|晚上|中午)(\d{1,2})[点时](半|(\d{1,2})分?)?"#) {
-            if let match = rx.matches(in: input, range: full).first(where: { !occupied($0.range) }) {
+            for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let period = ns.substring(with: match.range(at: 1))
                 var hour = Int(ns.substring(with: match.range(at: 2))) ?? -1
                 var minute = 0
@@ -161,18 +175,21 @@ enum NaturalDateParser {
                 if period == "中午" && hour >= 1 && hour <= 11 { hour = hour == 12 ? 12 : hour + 12 }
                 let clock = PlanClock(hour: hour, minute: minute)
                 if (try? clock.validate()) != nil {
-                    clockMatch = (match.range, clock, ns.substring(with: match.range))
+                    clockMatch = (match.range, clock, text)
+                    break
                 }
             }
         }
         if clockMatch == nil,
            let rx = try? NSRegularExpression(pattern: #"(?<![:\d])([01]?\d|2[0-3]):([0-5]\d)(?![:\d])"#) {
-            if let match = rx.matches(in: input, range: full).first(where: { !occupied($0.range) }) {
+            for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
                 let h = Int(ns.substring(with: match.range(at: 1))) ?? -1
                 let m = Int(ns.substring(with: match.range(at: 2))) ?? -1
                 let clock = PlanClock(hour: h, minute: m)
                 if (try? clock.validate()) != nil {
-                    clockMatch = (match.range, clock, ns.substring(with: match.range))
+                    clockMatch = (match.range, clock, text)
+                    break
                 }
             }
         }
@@ -180,14 +197,16 @@ enum NaturalDateParser {
         // 8. Duration: 30m, 1.5h, 2小时, 45分钟
         let minutesPerHour = Double(PlanClock.minutesPerHour)
         if let rx = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9.-])(\d+(?:\.\d+)?)\s*(小时|分钟|h|H|m|M)(?![A-Za-z0-9])"#) {
-            if let match = rx.matches(in: input, range: full).first(where: { !occupied($0.range) }),
-               let num = Double(ns.substring(with: match.range(at: 1))) {
+            for match in rx.matches(in: input, range: full) where !occupied(match.range) {
+                let text = ns.substring(with: match.range)
+                guard let num = Double(ns.substring(with: match.range(at: 1))) else { continue }
                 let unit = ns.substring(with: match.range(at: 2)).lowercased()
                 let scaledMinutes = (unit == "h" || unit == "小时") ? num * minutesPerHour : num
                 if scaledMinutes.isFinite,
                    let mins = Int(exactly: scaledMinutes.rounded()),
                    PlanCapacitySettings.estimatedRange.contains(mins) {
-                    durationMatch = (match.range, mins, ns.substring(with: match.range))
+                    durationMatch = (match.range, mins, text)
+                    break
                 }
             }
         }

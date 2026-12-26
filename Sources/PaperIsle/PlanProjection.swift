@@ -255,6 +255,7 @@ struct PlanProjection: Sendable {
     let tree: PlanTagTree
     let selected: Set<String>
     let rows: [PlanItem]
+    let timeIndex: PlanTimeIndex
     let dayCapacities: [Date: DayCapacitySummary]
     let availabilities: [UUID: PlanAvailability]
     let needsOmniMetaRefresh: Bool
@@ -346,8 +347,9 @@ struct PlanProjection: Sendable {
         var hiddenCancelled = Int.zero
         var hiddenUnavailable = Int.zero
         var results = [(item: PlanItem, day: Date, keys: Set<String>)]()
-        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
-        let blockedByDep = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: snapshot)
+        let timeIndex = PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies)
+        let projectStatuses = timeIndex.statuses
+        let blockedByDep = timeIndex.blocked
         let referenceToday = cal.startOfDay(for: .now)
         let unassigned = PlanBucket(id: unassigned, label: grouping.unassigned, path: grouping.unassigned, count: .zero)
 
@@ -481,7 +483,7 @@ struct PlanProjection: Sendable {
             items: all,
             allItems: snapshot,
             catalog: catalog,
-            dependencies: dependencies,
+            timeIndex: timeIndex,
             settings: preferences.effectiveCapacity,
             busy: busy,
             calendar: cal
@@ -506,7 +508,7 @@ struct PlanProjection: Sendable {
                     hiddenCancelled: hiddenCancelled, hiddenUnavailable: hiddenUnavailable,
                     includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all,
-                    dayCapacities: dayCapacities, availabilities: availabilities,
+                    timeIndex: timeIndex, dayCapacities: dayCapacities, availabilities: availabilities,
                     needsOmniMetaRefresh: needsOmniMetaRefresh,
                     customer: filter.customer, customerLabel: customer?.label, workScope: work,
                     workNeedsCatalog: preferences.workScope.requiresCatalog)

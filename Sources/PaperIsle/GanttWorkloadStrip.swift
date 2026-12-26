@@ -193,6 +193,9 @@ struct GanttWorkloadStrip: View {
                     .buttonStyle(.plain)
                     .offset(x: x, y: 2)
                     .help(dayTooltip(load))
+                    .accessibilityLabel(over ? "当天负荷，已超限" : "当天负荷")
+                    .accessibilityValue(Text(dayTooltip(load)))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }
