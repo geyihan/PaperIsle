@@ -138,13 +138,18 @@ extension Workspace {
 
 struct BrowseTrailButtons: View {
     @ObservedObject var model: Workspace
+    var inToolbar = false
     var body: some View {
         button(.back)
         button(.forward)
     }
 
     private func button(_ direction: TrailDirection) -> some View {
-        Button { model.travel(direction) } label: { Label(direction.title, systemImage: direction.icon) }
-            .disabled(!model.canTravel(direction)).help(direction.title)
+        Button { model.travel(direction) } label: {
+            let label = Label(direction.title, systemImage: direction.icon)
+            if inToolbar { label.labelStyle(.iconOnly).navigationTarget() }
+            else { label }
+        }
+        .disabled(!model.canTravel(direction)).help(direction.title)
     }
 }

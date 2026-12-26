@@ -241,7 +241,7 @@ struct OmniTodayView: View {
                         .tag(option)
                 }
             }
-            .pickerStyle(.segmented).labelsHidden().frame(width: UI.tabs)
+            .navigationSegments().frame(width: UI.tabs)
             Spacer(minLength: .zero)
             HStack(spacing: MistLayout.interval) {
                 TodayChoice(project: true, filter: $filter, page: page)

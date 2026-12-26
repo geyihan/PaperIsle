@@ -5,8 +5,8 @@ import OSLog
 
 extension PlanCenter {
     func filters(_ page: PlanProjection, backlogCount: Int) -> some View {
-        let limit = size.width >= Layout.workArea ? Layout.previewLimit : Layout.previewLimit - 2
         let spacing = plain ? Layout.Plain.filterSpacing : MistLayout.gap
+        let showTags = group == .tag && !page.chooserBuckets.isEmpty
         return HStack(spacing: spacing) {
             Menu {
                 ForEach(PlanGroup.allCases) { option in
@@ -29,33 +29,30 @@ extension PlanCenter {
                 }
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
             pill("全部", page.count, selected: page.selected.isEmpty) { filter.selected.removeAll() }
-            if group == .project {
-                if !page.buckets.isEmpty {
-                    // Keep a single set of controls. A dynamic ForEach of alternative
-                    // button rows in ViewThatFits can cycle when macOS asks for AXChildren.
-                    GeometryReader { area in
-                        let limit = PlanProjectStrip.limit(for: page.buckets, selected: page.selected,
-                                                           width: area.size.width, spacing: spacing, plain: plain)
-                        HStack(spacing: spacing) {
-                            choices(page, limit: limit)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(height: Layout.stripHeight)
+                .fixedSize()
+            if showTags || !page.buckets.isEmpty {
+                // Keep a single set of controls. A dynamic ForEach of alternative
+                // button rows in ViewThatFits can cycle when macOS asks for AXChildren.
+                GeometryReader { area in
+                    let limit = PlanProjectStrip.limit(for: page.buckets, selected: page.selected,
+                                                       width: area.size.width, spacing: spacing,
+                                                       plain: plain, group: group, showTags: showTags)
+                    HStack(spacing: spacing) {
+                        choices(page, limit: limit, showTags: showTags)
                     }
-                } else {
-                    Spacer(minLength: .zero)
-                }
-                projectDisplayMenu
+                    .frame(height: Layout.stripHeight)
+                }.frame(minWidth: ControlLayout.width)
             } else {
-                choices(page, limit: limit)
                 Spacer(minLength: .zero)
             }
+            if group == .project { projectDisplayMenu }
             if filter.scope != .review && (model.omniEnabled || !store.dependencies.isEmpty) {
                 Button {
                     filter.hideUnavailable.toggle()
                 } label: {
                     Image(systemName: filter.hideUnavailable ? "eye.slash.fill" : "eye")
                         .foregroundStyle(filter.hideUnavailable ? Ink.accent : Ink.secondary)
+                        .navigationTarget()
                 }
                 .buttonStyle(.plain)
                 .help(filter.hideUnavailable ? "已隐藏不可用任务（推迟/阻塞/暂停）" : "隐藏不可用任务（推迟/阻塞/暂停）")
@@ -66,18 +63,19 @@ extension PlanCenter {
                     Text("清单").tag("list")
                     Text("时间轴").tag("timeline")
                 }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .navigationSegments().fixedSize()
                 if dayMode == PlanRequest.dayTimeline && size.width >= 940 {
                     Button { dayBacklogOpen.toggle() } label: {
                         Image(systemName: "sidebar.left")
                             .foregroundStyle(dayBacklogOpen ? Ink.accent : Ink.secondary)
+                            .navigationTarget()
                     }
                     .buttonStyle(.plain)
                     .help("展开或收起时间轴待排栏")
                 }
-                Button("早规划") { dialog = .dayMorning }
+                Button { dialog = .dayMorning } label: { Text("早规划").navigationTarget() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
-                Button("今日收尾…") { dialog = .dayEvening }
+                Button { dialog = .dayEvening } label: { Text("今日收尾…").navigationTarget() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
             }
             if filter.scope == .week {
@@ -85,7 +83,7 @@ extension PlanCenter {
                     Text("任务列").tag("columns")
                     Text("时间网格").tag("grid")
                 }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .navigationSegments().fixedSize()
                 if weekMode == "columns" {
                     Button(action: toggleBacklogRail) {
                         HStack(spacing: MistLayout.verticalInset) {
@@ -122,6 +120,7 @@ extension PlanCenter {
             Button { capacityPopover.toggle() } label: {
                 Image(systemName: "gauge.with.dots.needle.33percent")
                     .foregroundStyle(store.preferences.capacitySettings != nil ? Ink.accent : Ink.secondary)
+                    .navigationTarget()
             }
             .buttonStyle(.plain)
             .help("每日容量与工作时段设置")
@@ -162,7 +161,7 @@ extension PlanCenter {
         .accessibilityValue(model.appearance.projectDisplay.title)
     }
 
-    @ViewBuilder private func choices(_ page: PlanProjection, limit: Int) -> some View {
+    @ViewBuilder private func choices(_ page: PlanProjection, limit: Int, showTags: Bool) -> some View {
         let visible = page.buckets.prefix(limit)
         ForEach(visible) { choice in
             pill(choice.label, choice.count, selected: page.selected.contains(choice.id), pin: choice.pinned,
@@ -173,19 +172,24 @@ extension PlanCenter {
             .accessibilityLabel(Text(verbatim: choice.displayPath))
             .accessibilityValue(Text(String(choice.count)))
         }
-        let showTags = group == .tag && !page.chooserBuckets.isEmpty
         if showTags || page.buckets.count > limit {
             let others = page.selected.subtracting(visible.map(\.id))
             let title = showTags ? Layout.tagChooser : Layout.moreGroups
-            Button(PlanProjectStrip.chooserTitle(title, hidden: others.count)) { dialog = .groups(page.chooserBuckets) }
-                .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain).fixedSize()
-                .help(showTags ? Layout.tagChooserHelp : title)
+            let label = PlanProjectStrip.chooserTitle(title, hidden: others.count)
+            Button { dialog = .groups(page.chooserBuckets) } label: {
+                ViewThatFits(in: .horizontal) {
+                    Text(label).fixedSize()
+                    Image(systemName: Layout.compactChooserIcon)
+                }.navigationTarget()
+            }
+            .foregroundStyle(others.isEmpty ? Ink.secondary : Ink.accent).buttonStyle(.plain)
+            .accessibilityLabel(label).help(showTags ? Layout.tagChooserHelp : label)
         }
     }
 
     private func pill(_ label: String, _ count: Int, selected: Bool, pin: Bool = false,
                       project: Bool = false, action: @escaping () -> Void) -> some View {
-        let width = project ? Layout.projectLabelWidth : (label.count > Layout.compactLabelLength ? Layout.pillLabelWidth : nil)
+        let width = PlanProjectStrip.labelWidth(label, group: group)
         let active = plain ? Ink.primary : Ink.accent
         return Button(action: action) {
             HStack(spacing: MistLayout.verticalInset) {

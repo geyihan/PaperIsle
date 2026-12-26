@@ -1,19 +1,33 @@
 import SwiftUI
 import IsleCore
 
-private enum TabLayout {
-    static let height: CGFloat = 48, bodyHeight: CGFloat = 32, tabWidth: CGFloat = 174
+enum TabLayout {
+    static let height: CGFloat = 48, bodyHeight: CGFloat = 36, tabWidth: CGFloat = 184
+    static let minimumWidth: CGFloat = 144
     static let gap: CGFloat = 6, icon: CGFloat = 12, inset: CGFloat = 10, radius: CGFloat = 8
-    static let dot: CGFloat = 7, close: CGFloat = 21, rule: CGFloat = 1
+    static let dot: CGFloat = 7, divider: CGFloat = 21, close: CGFloat = 32
+    static let closeBadge: CGFloat = 22, closeRadius: CGFloat = 6
+    static let rule: CGFloat = 1, highlightRule: CGFloat = 2
     static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的标签"
     static let closeHelp = "关闭标签 ⌘W", edited = "尚未正式保存", error = "保存有误"
     static let search = "快速打开笔记 ⇧⌘P"
     static let left = "向左移动", right = "向右移动"
     static let leftIcon = "arrow.left", rightIcon = "arrow.right"
     static let orderHelp = "拖到另一个标签的位置，或右键调整顺序"
+    static let separator = " · "
     static let libraryIcon = "books.vertical", fileIcon = "doc.text", dirtyIcon = "circle.fill"
     static let closeIcon = "xmark", addIcon = "plus", listIcon = "chevron.down"
     static let failure = "exclamationmark.circle"
+
+    // Keep a readable title and a separate close target, even with many open files.
+    static func width(available: CGFloat, count: Int) -> CGFloat {
+        guard count > .zero, available.isFinite, available > .zero else { return tabWidth }
+        // Divide by the number that can actually be seen, not all the offscreen tabs.
+        let space = available - rule * 2 + gap
+        let capacity = max(1, (space / (minimumWidth + gap)).rounded(.down))
+        let width = space / min(CGFloat(count), capacity) - gap
+        return min(tabWidth, max(minimumWidth, width))
+    }
 }
 
 struct EditorTabBar: View {
@@ -29,6 +43,10 @@ struct EditorTabBar: View {
                 IconButton(WritingSidebarStyle.symbol, WritingSidebarStyle.toggle, active: model.editors.showsWritingSidebar) {
                     if model.canSwitchEditor { model.editors.showsWritingSidebar.toggle() }
                 }
+            } else {
+                // Keep the library and document targets in place when returning to the library.
+                Color.clear.frame(width: ControlLayout.width, height: ControlLayout.height)
+                    .allowsHitTesting(false).accessibilityHidden(true)
             }
             Button { model.activateEditor(nil) } label: {
                 Label(Style.library, systemImage: Style.libraryIcon)
@@ -37,31 +55,9 @@ struct EditorTabBar: View {
                     .background(model.activeEditorID == nil ? Ink.selected : .clear,
                                 in: RoundedRectangle(cornerRadius: Style.radius))
             }.buttonStyle(.plain).foregroundStyle(model.activeEditorID == nil ? Ink.accent : Ink.primary)
-            Divider().frame(height: Style.close)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Style.gap) {
-                        ForEach(model.editorTabs) { tab in
-                            EditorTab(session: tab, selected: tab.id == model.activeEditorID, model: model) {
-                                reveal = $0
-                            }.id(tab.id)
-                        }
-                    }.padding(.horizontal, Style.rule)
-                }
-                .onChange(of: model.activeEditorID, initial: true) { _, current in
-                    if let current { proxy.scrollTo(current) }
-                }
-                .onChange(of: model.editorTabs.count) { before, after in
-                    guard after > before, model.activeEditorID == nil, let tab = model.editorTabs.last,
-                          model.tabState.pendingVisits.contains(tab.id) else { return }
-                    proxy.scrollTo(tab.id)
-                }
-                .onChange(of: reveal) { _, current in
-                    guard let current else { return }
-                    proxy.scrollTo(current)
-                    reveal = nil
-                }
-            }
+                .accessibilityAddTraits(model.activeEditorID == nil ? .isSelected : [])
+            Divider().frame(height: Style.divider)
+            documents
             SaveAllButton(model: model)
             IconButton(Workbench.quickSymbol, Style.search) { model.panel = .quickOpen }
             IconButton(Style.addIcon, Style.add) { model.newDocument() }
@@ -74,14 +70,49 @@ struct EditorTabBar: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Ink.edge).frame(height: Style.rule) }
         .disabled(model.inProgress || model.leavingEditors || model.editors.batchTarget != nil)
     }
+
+    private var documents: some View {
+        GeometryReader { viewport in
+            let width = Style.width(available: viewport.size.width, count: model.editorTabs.count)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Style.gap) {
+                        ForEach(model.editorTabs) { tab in
+                            EditorTab(session: tab, selected: tab.id == model.activeEditorID, width: width, model: model) {
+                                reveal = $0
+                            }.id(tab.id)
+                        }
+                    }.padding(.horizontal, Style.rule)
+                }
+                .onChange(of: model.activeEditorID, initial: true) { _, current in
+                    if let current { proxy.scrollTo(current) }
+                }
+                .onChange(of: viewport.size.width) { _, _ in
+                    if let current = model.activeEditorID { proxy.scrollTo(current) }
+                }
+                .onChange(of: model.editorTabs.count) { before, after in
+                    guard after > before, model.activeEditorID == nil, let tab = model.editorTabs.last,
+                          model.tabState.pendingVisits.contains(tab.id) else { return }
+                    proxy.scrollTo(tab.id)
+                }
+                .onChange(of: reveal) { _, current in
+                    guard let current else { return }
+                    proxy.scrollTo(current)
+                    reveal = nil
+                }
+            }
+        }.frame(height: Style.bodyHeight)
+    }
 }
 
 private struct EditorTab: View {
     @ObservedObject var session: EditorSession
     let selected: Bool
+    let width: CGFloat
     @ObservedObject var model: Workspace
     let reveal: (UUID) -> Void
     @UIState private var hovering = false
+    @UIState private var closeHovering = false
     @UIState private var targeted = false
     private typealias Style = TabLayout
     private var pinned: Bool { model.tabState.pinned.contains(session.id) }
@@ -90,14 +121,18 @@ private struct EditorTab: View {
         if session.isReadOnly { return ReadOnlyTabPolicy.symbol }
         return failed ? Style.failure : (session.needsDecision ? Style.dirtyIcon : Style.fileIcon)
     }
-    private var subtitle: String {
+    private var details: (help: String, value: String) {
         let shelf = model.shelves.first { $0.id == session.key.library && $0.mode.writable != session.isReadOnly }
         let name = shelf?.displayName ?? ""
         let path = shelf?.library.folderPath(session.input.folderID) ?? ""
         let status = session.isReadOnly ? (shelf?.mode.label ?? ReadOnlyTabPolicy.unavailable) :
             (failed ? Style.error : (session.needsDecision ? Style.edited : session.draftStatus))
         let help = model.editorTabs.count > EditorTabTransfer.single ? Style.orderHelp : ""
-        return [name, path, session.tabName, status, pinned ? TabManagementPolicy.pinned : "", help].filter { !$0.isEmpty }.joined(separator: " · ")
+        let pin = pinned ? TabManagementPolicy.pinned : ""
+        let full = [name, path, session.tabName, status, pin, help]
+        let value = [name, path, status, pin]
+        return (full.filter { !$0.isEmpty }.joined(separator: Style.separator),
+                value.filter { !$0.isEmpty }.joined(separator: Style.separator))
     }
 
     private var transfer: EditorTabTransfer {
@@ -129,7 +164,8 @@ private struct EditorTab: View {
 
     var body: some View {
         let highlight = targeted && model.canArrangeEditors
-        HStack(spacing: Style.gap) {
+        let description = details
+        HStack(spacing: .zero) {
             Button { model.activateEditor(session.id) } label: {
                 HStack(spacing: Style.gap) {
                     if pinned {
@@ -144,29 +180,37 @@ private struct EditorTab: View {
                         .font(.body.weight(selected ? .semibold : .regular))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.leading, Style.inset)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: Style.bodyHeight).contentShape(Rectangle())
-            }.buttonStyle(.plain).help(subtitle)
+            }.buttonStyle(.plain).help(description.help)
+                .accessibilityLabel(Text(verbatim: session.tabName))
+                .accessibilityValue(Text(verbatim: description.value))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityActions { tabActions }
                 .draggable(transfer) {
                     Label(session.tabName, systemImage: icon)
                         .lineLimit(1).truncationMode(.middle).padding(.horizontal, Style.inset)
-                        .frame(width: Style.tabWidth, height: Style.bodyHeight)
+                        .frame(width: width, height: Style.bodyHeight)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Style.radius))
                 }
             Button { model.closeEditor(session) } label: {
                 Image(systemName: Style.closeIcon).font(.caption)
-                    .frame(width: Style.close, height: Style.close).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundStyle(Ink.secondary)
+                    .frame(width: Style.closeBadge, height: Style.closeBadge)
+                    .background(closeHovering ? Ink.edge : .clear,
+                                in: RoundedRectangle(cornerRadius: Style.closeRadius))
+                    .frame(width: Style.close, height: Style.bodyHeight).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundStyle(closeHovering ? Ink.primary : Ink.secondary)
+                .onHover { closeHovering = $0 }
                 .help(Style.closeHelp).accessibilityLabel("关闭「\(session.tabName)」")
         }
-        .padding(.leading, Style.inset).padding(.trailing, Style.gap)
-        .frame(width: Style.tabWidth, height: Style.bodyHeight)
-        .background(highlight ? Ink.selected : (selected ? Ink.sheet : (hovering ? Ink.wash : .clear)),
+        .frame(width: width, height: Style.bodyHeight)
+        .background(highlight || selected ? Ink.selected : (hovering ? Ink.wash : .clear),
                     in: RoundedRectangle(cornerRadius: Style.radius))
         .overlay {
             RoundedRectangle(cornerRadius: Style.radius)
-                .strokeBorder(highlight ? Ink.accent : (selected ? Ink.edge : .clear), lineWidth: Style.rule)
+                .strokeBorder(highlight ? Ink.accent : (selected ? Ink.edge : .clear),
+                              lineWidth: highlight ? Style.highlightRule : Style.rule)
                 .allowsHitTesting(false)
         }
         .onHover { hovering = $0 }

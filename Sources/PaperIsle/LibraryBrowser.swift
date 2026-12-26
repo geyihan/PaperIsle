@@ -100,6 +100,7 @@ struct BrowserPath: View {
                 Button { model.showHome() } label: {
                     if paperStyle != .plain && !libraryIcon.hasCustomSymbol && !libraryIcon.hasCustomTint {
                         Label(shelf.displayName, systemImage: BrowserLayout.librarySymbol).lineLimit(FolderPageLayout.single)
+                            .navigationTarget()
                     } else {
                         pathLabel(shelf.displayName, icon: libraryIcon)
                     }
@@ -117,12 +118,11 @@ struct BrowserPath: View {
                         Picker("知识库视图", selection: Binding(get: { model.showingHome }, set: switchPage)) {
                             Text(Layout.home).tag(true)
                             Text(Layout.contents).tag(false)
-                        }.labelsHidden().pickerStyle(.segmented).fixedSize().controlSize(.small)
+                        }.navigationSegments().fixedSize()
                     }
                 }
                 if path.count > BrowserLayout.shownAncestors {
-                    Button { model.panel = .jump } label: { Image(systemName: "ellipsis") }
-                        .help("跳转文件夹 ⌘P")
+                    IconButton("ellipsis", "跳转文件夹 ⌘P") { model.panel = .jump }
                 }
                 ForEach(path.suffix(BrowserLayout.shownAncestors)) { folder in
                     Image(systemName: "chevron.right").font(.caption2)
@@ -144,7 +144,7 @@ struct BrowserPath: View {
         HStack(spacing: FolderPageLayout.small) {
             BrowserPlaceIcon(display: icon)
             Text(verbatim: title).lineLimit(FolderPageLayout.single).truncationMode(.middle)
-        }
+        }.navigationTarget()
     }
 
     private func switchPage(_ home: Bool) {
@@ -156,7 +156,7 @@ struct BrowserPath: View {
         return Button { switchPage(home) } label: {
             Text(home ? Layout.home : Layout.contents)
                 .fontWeight(active ? .semibold : .regular).foregroundStyle(active ? Ink.accent : Ink.secondary)
-                .padding(.horizontal, MistLayout.gap).frame(height: ControlLayout.height)
+                .padding(.horizontal, MistLayout.interval).frame(height: PaperLayout.actionHeight)
                 .background(active ? Ink.selected : .clear, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                 .contentShape(Rectangle())
         }
@@ -167,17 +167,19 @@ struct BrowserPath: View {
 
 struct BrowserCommands: View {
     @Environment(\.compactMainPane) private var compact
+    @Environment(\.expandedBrowserCommands) private var expanded
     @ObservedObject var model: Workspace
     @Environment(\.paperStyle) private var paperStyle
     private typealias Layout = BrowserPageLayout
 
     var body: some View {
         let plain = paperStyle == .plain
+        let inlineLibraries = !plain && expanded && !compact
         HStack(spacing: plain ? Layout.plainCommandGap : Layout.commandGap) {
             Button { model.panel = .quickOpen } label: {
-                Label("快速打开", systemImage: Workbench.quickSymbol)
+                Label("快速打开", systemImage: Workbench.quickSymbol).navigationTarget()
             }.help(Workbench.quickHelp)
-            if !plain {
+            if inlineLibraries {
                 Divider().frame(height: Layout.commandDivider)
                 libraryActions
                 Divider().frame(height: Layout.commandDivider)
@@ -188,7 +190,7 @@ struct BrowserCommands: View {
                 if let shelf = model.scopedShelf, shelf.mode.writable {
                     Button("同步访达文件夹…") { model.panel = .folderSync(shelf.library, model.currentFolderID) }
                 }
-                if plain {
+                if !inlineLibraries {
                     Divider()
                     libraryActions
                 }
@@ -219,7 +221,9 @@ struct BrowserCommands: View {
     }
 
     private var newNote: some View {
-        Button { model.newDocument() } label: { Label("新建笔记", systemImage: "square.and.pencil") }
+        Button { model.newDocument() } label: {
+            Label("新建笔记", systemImage: "square.and.pencil").navigationTarget()
+        }
     }
 }
 

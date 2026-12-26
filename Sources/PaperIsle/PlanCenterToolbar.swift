@@ -13,7 +13,7 @@ extension PlanCenter {
     var projectHeader: some View {
         HStack(spacing: Layout.gap) {
             Button { section = .calendar; clearFeedback() } label: {
-                Label(Layout.back, systemImage: Layout.backIcon)
+                Label(Layout.back, systemImage: Layout.backIcon).navigationTarget()
             }.buttonStyle(.plain).foregroundStyle(Ink.accent)
             Divider().frame(height: Layout.Plain.compactTitle)
             Text(sectionTitle)
@@ -78,7 +78,7 @@ extension PlanCenter {
                     Label(Layout.Work.title, systemImage: symbol).fixedSize()
                 }
                 Image(systemName: symbol)
-            }
+            }.navigationTarget()
         }
         .buttonStyle(.plain).foregroundStyle(active ? Ink.accent : Ink.secondary)
         .accessibilityLabel(title).help(title + PlanReport.Format.separator + Layout.Work.hint)
@@ -103,8 +103,8 @@ extension PlanCenter {
     @ViewBuilder private var folderButton: some View {
         if model.omniEnabled && store.catalog != nil && activeCustomer == nil {
             Button { dialog = .customer } label: {
-                if compactHeader && viewingCalendar { Image(systemName: CustomerUI.icon) }
-                else { Label(CustomerUI.title, systemImage: CustomerUI.icon) }
+                if compactHeader && viewingCalendar { Image(systemName: CustomerUI.icon).navigationTarget() }
+                else { Label(CustomerUI.title, systemImage: CustomerUI.icon).navigationTarget() }
             }
             .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
             .accessibilityLabel(CustomerUI.title).help(CustomerUI.title + PlanReport.Format.separator + CustomerUI.views)
@@ -129,7 +129,7 @@ extension PlanCenter {
                     returnToDate.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                 } else {
                     period.padding(.horizontal, MistLayout.buttonInset).mistCapsule()
-                    returnToDate
+                    returnToDate.controlSize(.large)
                 }
             }
             Spacer(minLength: .zero)
@@ -137,7 +137,7 @@ extension PlanCenter {
             folderButton
             Picker("计划视图", selection: $filter.scope) {
                 ForEach(PlanScope.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
+            }.navigationSegments()
                 .frame(width: compactHeader ? Layout.compactPicker : Layout.pickerWidth)
             Button {
                 clearFeedback()
@@ -146,14 +146,14 @@ extension PlanCenter {
                 if compactHeader { Image(systemName: GanttUI.icon) }
                 else { Label(GanttUI.title, systemImage: GanttUI.icon) }
             }
-            .fixedSize().help(GanttUI.title).accessibilityLabel(GanttUI.title)
+            .controlSize(.large).fixedSize().help(GanttUI.title).accessibilityLabel(GanttUI.title)
             .disabled(importing || store.issue != nil)
             if plain {
                 createButton.paperAction().fixedSize()
                 closeButton.paperAction(primary: false).fixedSize()
             } else {
-                createButton.mistPrimaryAction()
-                closeButton
+                createButton.buttonStyle(.borderedProminent).controlSize(.large)
+                closeButton.controlSize(.large)
             }
         }
         .padding(.horizontal, Layout.margin)
@@ -195,8 +195,10 @@ extension PlanCenter {
             IconButton("chevron.left", "上一时段") { shift(-1) }.disabled(filter.shifting(-1) == nil)
             ViewThatFits(in: .horizontal) {
                 Text(filter.title).fixedSize()
-                Text(shortPeriod)
-            }.fontWeight(.medium).lineLimit(PlanCalendarLayout.secondaryLines)
+                Text(shortPeriod).fixedSize()
+                Text(shortPeriod.replacingOccurrences(of: Layout.rangeSeparator, with: "\n"))
+                    .multilineTextAlignment(.center).lineLimit(Layout.periodLines)
+            }.fontWeight(.medium)
                 .minimumScaleFactor(plain ? Layout.Plain.periodScale : Layout.periodScale)
                 .help(filter.title).accessibilityLabel(filter.title)
             IconButton("chevron.right", "下一时段") { shift(1) }.disabled(filter.shifting(1) == nil)
@@ -204,11 +206,15 @@ extension PlanCenter {
     }
 
     @ViewBuilder private var returnToDate: some View {
-        if filter.isDailyReview {
-            Button("整周") { filter.reviewDay = false }.help("返回整周复盘")
-        } else {
-            Button("今天") { filter.focus = Layout.calendar.startOfDay(for: .now) }
+        let review = filter.isDailyReview
+        Button {
+            if review { filter.reviewDay = false }
+            else { filter.focus = Layout.calendar.startOfDay(for: .now) }
+        } label: {
+            let title = Text(review ? "整周" : "今天")
+            if plain { title.navigationTarget() } else { title }
         }
+        .help(review ? "返回整周复盘" : "回到今天")
     }
 
     private var createButton: some View {

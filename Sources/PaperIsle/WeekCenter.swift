@@ -230,7 +230,7 @@ struct WeekCenter: View {
         HStack(spacing: Layout.gap) {
             Picker("周计划工具", selection: $tab) {
                 ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }.navigationSegments().fixedSize()
             Spacer(minLength: .zero)
             HStack(spacing: Layout.small) {
                 arrow(WeekPolicy.prior, icon: "chevron.left", label: "上一周")

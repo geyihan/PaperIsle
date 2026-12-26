@@ -510,7 +510,7 @@ private struct TopBar: View {
             }
             Spacer(minLength: MistLayout.gap)
             if model.reference == nil && (model.canTravel(.back) || model.canTravel(.forward)) {
-                BrowseTrailButtons(model: model).labelStyle(.iconOnly).buttonStyle(.plain)
+                BrowseTrailButtons(model: model, inToolbar: true).buttonStyle(.plain)
             }
             if model.inProgress { ProgressView().controlSize(.small) }
             if model.browsing {

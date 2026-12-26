@@ -2,9 +2,9 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.63.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.63.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.64.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.64.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
-![纸屿中的文件夹与文章卡片](Documentation/Images/Folder-cards.png)
+![在多个笔记标签之间切换，回到知识库查看文件夹与文章卡片](Documentation/Images/Navigation-Library-Light.png)
 
 ## 安装与第一次使用
 
@@ -20,7 +20,7 @@
 
 本地笔记与[计划中心](Documentation/Planner.md)可独立使用。[OmniFocus 扩展](Documentation/OmniFocus.md)按需启用，访问外部应用时按系统提示授予自动化权限。
 
-**0.63.0 的计划中心**　[日周时间轴与甘特图](Documentation/Planner.md)支持键盘改期。专注计时会在正常退出时保存草稿，重新打开后保持暂停。行内新建优先保留手选日期。可选的系统日历会标明哪些忙碌时段未能计入容量。
+**0.64.0 的导航与外观**　[文档标题与关闭按钮](Documentation/Appearance.md)各有独立的点击区域。标签过多时可以横向滚动。文件夹展开箭头和计划中心的视图切换按钮也更大了。选择简白后，启动时直接显示简白背景。
 
 本版沿用 0.62.0 的计划格式。从更早版本升级时，保存新字段或同步 OmniFocus 扩展信息可能升级本机计划。首次升级会留存旧计划，[回退说明](Documentation/Planner.md)列出了备份范围。
 

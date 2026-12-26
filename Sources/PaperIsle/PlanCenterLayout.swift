@@ -21,11 +21,13 @@ enum PlannerLayout {
     static let footer: CGFloat = 38
     static let gap: CGFloat = 12
     static let stripHeight: CGFloat = 30
-    static let pickerWidth: CGFloat = 248
-    static let compactPicker: CGFloat = 216
+    static let pickerWidth: CGFloat = 272
+    static let compactPicker: CGFloat = 248
+    static let compactChooserIcon = "ellipsis.circle"
     static let dateSeparator = "/", rangeSeparator = " – "
     static let previousDay = -1
     static let periodScale = 0.85
+    static let periodLines = 2
     static let filterWidth: CGFloat = 100
     static let pillLabelWidth: CGFloat = 62
     static let projectLabelWidth: CGFloat = 275
@@ -87,14 +89,19 @@ enum PlannerLayout {
 }
 
 /// Measure only the leading shortcuts. The chooser must still fit when
-/// selected projects move out of the visible prefix.
+/// selected projects, tags or libraries move out of the visible prefix.
 enum PlanProjectStrip {
     static func chooserTitle(_ title: String, hidden: Int) -> String {
         hidden > .zero ? "\(title) · \(hidden)" : "\(title)…"
     }
 
+    static func labelWidth(_ text: String, group: PlanGroup) -> CGFloat? {
+        if group == .project { return PlannerLayout.projectLabelWidth }
+        return text.count > PlannerLayout.compactLabelLength ? PlannerLayout.pillLabelWidth : nil
+    }
+
     static func limit(for buckets: [PlanBucket], selected: Set<String>, width: CGFloat,
-                      spacing: CGFloat, plain: Bool) -> Int {
+                      spacing: CGFloat, plain: Bool, group: PlanGroup = .project, showTags: Bool = false) -> Int {
         guard width.isFinite, width > .zero, spacing.isFinite, spacing >= .zero,
               !buckets.isEmpty else { return .zero }
         let body = NSFont.preferredFont(forTextStyle: .body)
@@ -111,12 +118,14 @@ enum PlanProjectStrip {
             if index > .zero { used += spacing }
             used += MistLayout.interval * 2 + MistLayout.verticalInset
             if bucket.pinned { used += label.pointSize + MistLayout.verticalInset }
-            used += min(PlannerLayout.projectLabelWidth, measure(bucket.label, label)) + measure(String(bucket.count), digits)
+            let cap = labelWidth(bucket.label, group: group) ?? .infinity
+            used += min(cap, measure(bucket.label, label)) + measure(String(bucket.count), digits)
             if used > width { break }
             if selected.contains(bucket.id) { hidden -= 1 }
             let count = index + 1
-            let more = count < buckets.count
-                ? spacing + measure(chooserTitle(PlannerLayout.moreGroups, hidden: hidden), body) : .zero
+            let title = showTags ? PlannerLayout.tagChooser : PlannerLayout.moreGroups
+            let more = showTags || count < buckets.count
+                ? spacing + measure(chooserTitle(title, hidden: hidden), body) : .zero
             if used + more <= width { fitting = count }
         }
         return fitting

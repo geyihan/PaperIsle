@@ -164,7 +164,7 @@ struct TaskLinkSheet: View {
                 Text("新建任务").tag(Tab.create)
                 Text(Layout.existing).tag(Tab.existing)
                 Text("已关联 \(store.items.lazy.filter { $0.key == entry.id }.count)").tag(Tab.links)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: Layout.tabsWidth)
+            }.navigationSegments().frame(width: Layout.tabsWidth)
         }.padding(.horizontal, Layout.margin).padding(.vertical, Layout.sectionGap)
     }
 

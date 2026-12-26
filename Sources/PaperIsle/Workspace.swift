@@ -187,6 +187,10 @@ final class Workspace: ObservableObject {
         selection = WorkspaceSelection(database: LibraryDatabase(url: files.database))
         readingHistory = ReadingHistory(file: files.home.appending(path: ReadingPolicy.historyName))
         clippings = ClippingStore(file: files.home.appending(path: ClippingPolicy.fileName))
+        // The first SwiftUI body runs before the window's launch task.
+        // Assign the field directly: the public appearance setter saves to disk.
+        do { local.appearance = try LocalState.launchAppearance(from: files.settings) }
+        catch { Desktop.log.warning("Opening appearance unavailable, awaiting full settings load") }
     }
 
     private(set) lazy var planner = WorkspacePlanner(home: files.home, read: { [weak self] trigger in
@@ -280,7 +284,8 @@ final class Workspace: ObservableObject {
     @Published var status: String?
     @Published var requestSearch: UUID?
     private var pending: ReadingDestination?
-    private var invalidSettings = false
+    private enum SettingsPhase { case loading, ready, invalid }
+    private var settingsPhase = SettingsPhase.loading
     private var clearMessage: Task<Void, Never>?
 
     var selected: Entry? { results.first { $0.id == current } }
@@ -353,13 +358,15 @@ final class Workspace: ObservableObject {
                 shelves = boot.shelves
                 for id in boot.retryMarkdown { markdownMonitor.signal(id) }
                 reloading = false
-                local = boot.state
+                // A damaged non-visual preference must not change the window
+                // palette or allow the partial settings to replace the file.
+                local = boot.corrupt ? LocalState(appearance: local.appearance) : boot.state
                 publicationPreview = nil
                 publications = boot.publications
                 editors.drafts = boot.drafts
-                invalidSettings = boot.corrupt
+                settingsPhase = boot.corrupt ? .invalid : .ready
                 subscriptionCounts = boot.updates.merging(subscriptionCounts.filter { boot.retryMarkdown.contains($0.key) }) { _, old in old }
-                if boot.addedBaselines && !invalidSettings { update { _ in } }
+                if boot.addedBaselines && settingsPhase == .ready { update { _ in } }
                 if firstLoad {
                     if let restored = local.openFolders {
                         expanded = restored
@@ -544,7 +551,7 @@ final class Workspace: ObservableObject {
 
     func finishReading() {
         readingHistory.flush()
-        guard !invalidSettings else { return }
+        guard settingsPhase == .ready else { return }
         update {
             $0.rememberBrowse(browsing ? scope : nil, surface: surface)
             $0.openFolders = expanded
@@ -572,7 +579,11 @@ final class Workspace: ObservableObject {
     }
 
     private func persist(_ state: LocalState) throws {
-        guard !invalidSettings else { throw Problem("本机设置损坏，已暂停更新设置以保护原文件。") }
+        switch settingsPhase {
+        case .loading: throw Problem("本机设置尚未加载完成，请稍后再试。")
+        case .invalid: throw Problem("本机设置损坏，已暂停更新设置以保护原文件。")
+        case .ready: break
+        }
         try state.save(to: files.settings)
         local = state
     }
@@ -1329,7 +1340,7 @@ extension Workspace {
               shelf.library.root == library.root, shelf.library.revision == library.revision,
               folderID == nil || library.folders.contains(where: { $0.id == folderID })
         else { throw PublicationPolicy.changed }
-        guard !invalidSettings, let publications else { throw PublicationPolicy.unavailable }
+        guard settingsPhase == .ready, let publications else { throw PublicationPolicy.unavailable }
         let reserved = shelves.filter { $0.mode == .local || $0.mode == .example }.map(\.mount)
         return (publications, local.mounts + reserved)
     }

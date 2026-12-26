@@ -116,7 +116,7 @@ struct GanttVisibilitySheet: View {
                         Text(UI.period).tag(Tab.period)
                         Text(UI.manual(draft.hidden.count)).tag(Tab.manual)
                     }
-                    .labelsHidden().pickerStyle(.segmented).frame(width: UI.tabWidth)
+                    .navigationSegments().frame(width: UI.tabWidth)
                     PlanChoiceSearch(text: $query, prompt: manual ? UI.manualSearch : PlanChoiceLayout.searchHint)
                     if manual {
                         Button(UI.restoreSearch) { restore(Set(results.map(\.id))) }

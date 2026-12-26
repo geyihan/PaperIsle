@@ -88,8 +88,10 @@ struct WritingSidebar: View {
                             Image(systemName: open ? Style.collapse : Style.expand).font(.caption)
                             Image(systemName: icon.symbol).foregroundStyle(icon.tint).frame(width: Style.icon)
                             Text(node.title).lineLimit(1).fontWeight(folder == nil ? .semibold : .regular)
-                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.frame(maxWidth: .infinity, minHeight: Style.line, alignment: .leading)
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain).help(node.title)
+                        .accessibilityLabel((open ? "收起" : "展开") + node.title)
                     if mount.mode.writable {
                         IconButton(Style.add, Style.create + " · " + node.title) { model.openWritingTarget(node.id) }
                     }
@@ -141,11 +143,11 @@ private struct WritingButton: View {
             }
             .padding(.horizontal, Style.gap)
             .padding(.vertical, Style.gap)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Style.line, alignment: .leading)
             .foregroundStyle(selected ? Ink.accent : Ink.primary)
             .background(selected ? Ink.selected : Color.clear, in: RoundedRectangle(cornerRadius: Style.gap))
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).help(node.title)
+        }.buttonStyle(.plain).help(node.title).accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

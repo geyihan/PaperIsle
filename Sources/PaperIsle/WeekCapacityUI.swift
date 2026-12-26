@@ -77,7 +77,7 @@ struct PlanCapacityPopover: View {
                 Picker("负荷模式", selection: $draft.mode) {
                     ForEach(PlanCapacitySettings.Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .navigationSegments().fixedSize()
             }
             Divider()
             HStack {

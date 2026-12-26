@@ -70,7 +70,7 @@ struct ScopeImpactView<Rules: View>: View {
                     Text(Tab.rules.count(ruleCount)).tag(Tab.rules)
                     Text(Tab.all.count(impact.total.total)).tag(Tab.all)
                     if impact.chart != nil { Text(Tab.chart.rawValue).tag(Tab.chart) }
-                }.labelsHidden().pickerStyle(.segmented)
+                }.navigationSegments()
             }
             .font(.callout).monospacedDigit().lineLimit(UI.line)
             .padding(.horizontal, PlannerLayout.margin).padding(.vertical, PlannerLayout.gap)

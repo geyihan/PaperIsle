@@ -11,14 +11,15 @@ enum SidebarLayout {
     static let selectionRadius = ControlLayout.radius
     static let sectionGap: CGFloat = 14
     static let heading = Font.system(size: 12, weight: .medium)
-    static let disclosureWidth: CGFloat = 15
-    static let disclosureGap: CGFloat = 3
+    static let disclosureWidth = ControlLayout.height
+    static let disclosureIcon: CGFloat = 11
 }
 
 enum PlainSidebarLayout {
-    static let outerInset = PaperLayout.sideInset + SidebarLayout.gap
+    // Let the wider disclosure slot use the margin, keeping room for both activity badges.
+    static let outerInset = PaperLayout.sideInset + MistLayout.compact
     // Match the leading edge of LibraryBranch's root labels, including the disclosure slot.
-    static let inset = SidebarLayout.disclosureWidth + SidebarLayout.disclosureGap - MistLayout.compact
+    static let inset = SidebarLayout.disclosureWidth - MistLayout.compact
     static let gap: CGFloat = 5
     static let rowHeight = PaperLayout.commandHeight
     static let rowSpacing: CGFloat = 2

@@ -201,7 +201,7 @@ struct EditorPane: View {
                     markdown.mode = value
                 })) {
                     ForEach(WritingMode.allCases, id: \.self) { Text($0.label).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).fixedSize().help(WritingLayout.modeHint)
+                }.navigationSegments().fixedSize().help(WritingLayout.modeHint)
                 WritingOutputMenu(session: session, library: target)
                 DocumentThemeMenu(model: workspace)
                 IconButton(WritingLayout.outlineSymbol,

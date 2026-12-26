@@ -121,7 +121,7 @@ struct ChecklistCenter: View {
                     ForEach(ChecklistStatus.allCases, id: \.self) { status in
                         Text(status.rawValue).tag(status)
                     }
-                }.labelsHidden().pickerStyle(.segmented).frame(width: Layout.status)
+                }.navigationSegments().frame(width: Layout.status)
                 Spacer()
                 if let page, page.total > .zero {
                     Text("未完成 \(page.pending) · 已完成 \(page.completed) / \(page.total)")

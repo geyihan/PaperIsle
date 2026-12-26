@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import IsleCore
 
 enum AccessMode: String, Codable {
@@ -140,12 +141,41 @@ struct LocalState: Codable {
         }
     }
 
+    /// The first window only needs presentation. Leave mounts, extensions and
+    /// document state to the normal, fully validated background load.
+    private struct LaunchSettings: Decodable {
+        let appearance: MistAppearance?
+    }
+
+    static func launchAppearance(from url: URL) throws -> MistAppearance? {
+        guard let data = try settingsData(from: url) else { return .firstRun }
+        // Existing settings without this key predate the plain theme.
+        return try JSONDecoder().decode(LaunchSettings.self, from: data).appearance
+    }
+
+    private static func settingsData(from url: URL) throws -> Data? {
+        let invalid = Problem("本机设置文件异常。")
+        guard url.isFileURL, !url.path.contains("\0") else { throw invalid }
+        // Only a missing file means first run. Check and read the same regular
+        // file, even if an atomic save replaces the path while opening it.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= .zero else {
+            if errno == ENOENT { return nil }
+            throw invalid
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == .zero, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > .zero, info.st_size <= Desktop.maxSettings,
+              let data = try handle.read(upToCount: Int(info.st_size) + 1),
+              data.count == info.st_size else { throw invalid }
+        return data
+    }
+
     static func read(from url: URL = Desktop.settings) throws -> Self {
-        if !FileManager.default.fileExists(atPath: url.path) { return Self(appearance: .firstRun) }
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              (values.fileSize ?? Int.max) <= Desktop.maxSettings else { throw Problem("本机设置文件异常。") }
-        let state = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        guard let data = try settingsData(from: url) else { return Self(appearance: .firstRun) }
+        let state = try JSONDecoder().decode(Self.self, from: data)
         guard state.mounts.count <= Desktop.maxMounts,
               state.mounts.allSatisfy({ $0.path.hasPrefix("/") && !$0.path.contains("\0") && [.readOnly, .editor].contains($0.mode) }),
               Set(state.mounts.map(\.id)).count == state.mounts.count else {

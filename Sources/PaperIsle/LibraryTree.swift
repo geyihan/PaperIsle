@@ -151,15 +151,17 @@ private struct BranchRow: View {
         let emphasized = selected && paperStyle == .plain
         let detailInk = emphasized ? Ink.accent : Ink.secondary
         let expanded = model.expanded.contains(key)
-        HStack(spacing: SidebarLayout.disclosureGap) {
+        HStack(spacing: .zero) {
             if canExpand {
                 Button {
                     if expanded { model.expanded.remove(key) } else { model.expanded.insert(key) }
                 } label: {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold)).frame(width: SidebarLayout.disclosureWidth, height: SidebarLayout.rowHeight).contentShape(Rectangle())
+                        .font(.system(size: SidebarLayout.disclosureIcon, weight: .semibold))
+                        .frame(width: SidebarLayout.disclosureWidth, height: SidebarLayout.rowHeight)
+                        .contentShape(Rectangle())
                 }.accessibilityLabel((expanded ? "收起" : "展开") + title).foregroundStyle(detailInk)
-            } else { Color.clear.frame(width: SidebarLayout.disclosureWidth) }
+            }
             Button { model.openFolder(key) } label: {
                 HStack(spacing: 7) {
                     Image(systemName: icon.symbol).frame(width: 15).font(.system(size: 13))
@@ -181,13 +183,16 @@ private struct BranchRow: View {
                                 .font(.caption.monospacedDigit()).foregroundStyle(detailInk)
                         }
                     }
-                }.frame(height: SidebarLayout.rowHeight).contentShape(Rectangle())
+                }
+                .padding(.leading, canExpand ? .zero : SidebarLayout.disclosureWidth)
+                .frame(height: SidebarLayout.rowHeight).contentShape(Rectangle())
             }.accessibilityAddTraits(selected ? .isSelected : []).help(details)
             if hover && !targeted {
                 Menu {
                     FolderActions(model: model, shelf: shelf, folderID: line?.id)
-                } label: { Image(systemName: "ellipsis").frame(width: 18, height: 24) }
+                } label: { Image(systemName: "ellipsis").navigationTarget() }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(title + "操作")
+                    .accessibilityLabel(title + "操作")
             }
         }.buttonStyle(.plain)
             .padding(.leading, CGFloat(min(line?.level ?? 0, BrowserLayout.visibleLevels)) * BrowserLayout.indent)

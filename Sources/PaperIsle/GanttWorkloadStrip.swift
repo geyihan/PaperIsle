@@ -105,7 +105,7 @@ struct GanttWorkloadStrip: View {
                     Picker("口径", selection: $mode) {
                         ForEach(PlanCapacitySettings.Mode.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    .pickerStyle(.segmented).labelsHidden().controlSize(.mini).fixedSize()
+                    .navigationSegments().fixedSize()
                 }
                 .padding(.horizontal, UI.headerInset)
                 .frame(width: left, height: Self.height, alignment: .leading)

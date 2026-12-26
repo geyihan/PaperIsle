@@ -102,6 +102,17 @@ enum ControlLayout {
 }
 
 extension View {
+    /// Size the native segments themselves so their visible and clickable bounds agree.
+    func navigationSegments() -> some View {
+        pickerStyle(.segmented).labelsHidden().controlSize(.large)
+    }
+
+    /// Apply inside the button label, before SwiftUI computes the hit region.
+    func navigationTarget() -> some View {
+        frame(minWidth: ControlLayout.height, minHeight: ControlLayout.height)
+            .contentShape(Rectangle())
+    }
+
     func mistSheet() -> some View {
         background(Ink.chrome).paperTint()
     }

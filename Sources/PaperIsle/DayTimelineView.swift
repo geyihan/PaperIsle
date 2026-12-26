@@ -163,10 +163,10 @@ struct DayTimelineView: View {
                     Text(mode.label).tag(Double(mode.rawValue))
                 }
             }
-            .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            .navigationSegments().fixedSize()
         }
         .padding(.horizontal, Layout.columnInset)
-        .frame(height: 30)
+        .frame(height: PlannerLayout.stripHeight)
         .background(Ink.chrome)
         .overlay(alignment: .bottom) { Rectangle().fill(Ink.edge).frame(height: MistLayout.separator) }
     }

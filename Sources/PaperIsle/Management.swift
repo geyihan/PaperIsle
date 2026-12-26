@@ -178,7 +178,7 @@ struct Preferences: View {
                 Spacer()
                 Picker(PreferencesPage.title, selection: $page) {
                     ForEach(PreferencesPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: PreferencesPage.switchWidth)
+                }.navigationSegments().frame(width: PreferencesPage.switchWidth)
             }
             switch page {
             case .general:

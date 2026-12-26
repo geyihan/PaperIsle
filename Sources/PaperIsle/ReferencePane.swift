@@ -5,7 +5,16 @@ private struct CompactMainPaneKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct ExpandedBrowserCommandsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    var expandedBrowserCommands: Bool {
+        get { self[ExpandedBrowserCommandsKey.self] }
+        set { self[ExpandedBrowserCommandsKey.self] = newValue }
+    }
+
     var compactMainPane: Bool {
         get { self[CompactMainPaneKey.self] }
         set { self[CompactMainPaneKey.self] = newValue }
@@ -39,6 +48,7 @@ struct ReferenceSplit<Content: View>: View {
             HStack(spacing: .zero) {
                 content()
                     .environment(\.compactMainPane, mainWidth < Style.compactBelow)
+                    .environment(\.expandedBrowserCommands, mainWidth >= Desktop.launchSize.width)
                     .frame(width: mainWidth, height: proxy.size.height)
                     .clipped()
                 if let entry {

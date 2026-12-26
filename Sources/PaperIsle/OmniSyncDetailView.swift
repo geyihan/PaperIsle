@@ -234,7 +234,7 @@ struct OmniSyncDetailView: View {
             Picker(UI.shortTitle, selection: $tab) {
                 Text(UI.count(UI.changes, displayedChanges?.rows.count ?? .zero)).tag(Tab.changes)
                 Text(UI.count(UI.missing, missing.count)).tag(Tab.missing)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: UI.tabs)
+            }.navigationSegments().frame(width: UI.tabs)
             if tab == .changes {
                 Picker(UI.kinds, selection: $kind) {
                     Text(UI.all).tag(Changes.Kind?.none)

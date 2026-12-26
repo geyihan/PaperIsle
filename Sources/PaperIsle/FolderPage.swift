@@ -351,7 +351,7 @@ struct FolderPage: View {
                     Image(systemName: item == .cards ? Layout.cardIcon : Layout.listIcon)
                         .accessibilityLabel(item.title).help(item.title).tag(item)
                 }
-            }.pickerStyle(.segmented).labelsHidden().fixedSize().accessibilityLabel(Labels.layout)
+            }.navigationSegments().fixedSize().accessibilityLabel(Labels.layout)
             Menu {
                 Button(Labels.directory) { model.showContents() }
                 Button(Labels.overview) { model.showOverview() }

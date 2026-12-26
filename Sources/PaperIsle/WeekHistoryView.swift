@@ -239,7 +239,7 @@ struct WeekHistoryView: View {
                 Text(Layout.completion).font(.headline)
                 Picker(Layout.completion, selection: $breakdown) {
                     ForEach(Breakdown.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
-                }.labelsHidden().pickerStyle(.segmented).controlSize(.small).fixedSize()
+                }.navigationSegments().fixedSize()
                 Spacer(minLength: .zero)
                 Text(breakdown == .projects ? "按周累计" : "按周累计 · 多标签分别计入")
                     .font(.caption).foregroundStyle(Ink.secondary)
