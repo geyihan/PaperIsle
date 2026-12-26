@@ -9,7 +9,20 @@ struct GanttDragSession {
     let task: PlanItem
     let plot: CGRect
     let press: CGPoint
+    let kind: GanttDragKind
+    let span: GanttScheduleSpan?
     private(set) var dragging = false
+
+    init(listingID: UUID, index: Int, task: PlanItem, plot: CGRect, press: CGPoint,
+         kind: GanttDragKind = .shiftBody, span: GanttScheduleSpan? = nil) {
+        self.listingID = listingID
+        self.index = index
+        self.task = task
+        self.plot = plot
+        self.press = press
+        self.kind = kind
+        self.span = span
+    }
 
     mutating func update(to point: CGPoint, period: GanttPeriod) -> GanttDragTarget? {
         if abs(point.x - press.x) >= GanttDragUI.threshold || abs(point.y - press.y) >= GanttDragUI.threshold {
@@ -19,10 +32,31 @@ struct GanttDragSession {
         return period.dragTarget(x: point.x - plot.minX, width: plot.width, planned: planned, deadline: task.due)
     }
 
+    mutating func updateFourWay(to point: CGPoint, period: GanttPeriod) -> GanttFourWayTarget? {
+        if abs(point.x - press.x) >= GanttDragUI.threshold || abs(point.y - press.y) >= GanttDragUI.threshold {
+            dragging = true
+        }
+        guard dragging, plot.contains(point), let span else { return nil }
+        guard let raw = period.dragTarget(x: point.x - plot.minX, width: plot.width,
+                                          planned: span.startDay, deadline: nil) else { return nil }
+        var target = raw.day
+        if kind == .shiftBody {
+            // Translate by civil days travelled, independent of the point grabbed on a multi-day bar.
+            guard let anchor = period.dragTarget(x: press.x - plot.minX, width: plot.width,
+                                                 planned: span.startDay, deadline: nil),
+                  let shifted = PlanPolicy.calendar.date(byAdding: .day, value: raw.distance - anchor.distance,
+                                                        to: span.startDay),
+                  (try? PlanPolicy.validateDate(shifted)) != nil else { return nil }
+            target = shifted
+        }
+        return GanttFourWayHitMap.computeTarget(kind: kind, span: span, draggedTo: target)
+    }
+
     func matches(_ listing: GanttListing) -> Bool {
         guard listing.id == listingID, listing.lines.indices.contains(index),
               case .task(let row, _) = listing.lines[index] else { return false }
-        return row.canMove && row.id == task.id
+        let eligible = kind == .moveDue ? row.canMoveDue : row.canMove
+        return eligible && row.id == task.id
     }
 }
 
@@ -30,12 +64,13 @@ struct GanttDragSession {
     private struct Hit {
         let task: PlanItem
         let plot: CGRect
-        let handle: GanttDragHandle
+        let map: GanttFourWayHitMap
     }
 
     private var parent: GanttTable? { (dataSource as? GanttTable.Coordinator)?.parent }
     private var session: GanttDragSession?
     private var preview: NSHostingView<GanttDragPreview>?
+    private var dropHint: NSTextField?
     private var monitor: Any?
     private var observers: [NSObjectProtocol] = []
     private var tracking = false
@@ -46,34 +81,51 @@ struct GanttDragSession {
         return CGRect(x: cell.minX + inset, y: cell.minY, width: max(.zero, cell.width - inset), height: cell.height)
     }
 
-    private func handle(at index: Int, parent: GanttTable) -> Hit? {
+    private func hitMap(at index: Int, parent: GanttTable) -> Hit? {
         let listing = parent.listing
-        guard parent.enabled, parent.move != nil, listing.period.zoom != .month,
+        guard parent.enabled, (parent.move != nil || parent.moveFourWay != nil),
+              listing.period.zoom != .month,
               listing.lines.indices.contains(index), case .task(let row, _) = listing.lines[index],
-              row.canMove, let day = row.item.planned else { return nil }
+              let span = row.scheduleSpan, (row.canMove || row.canMoveDue) else { return nil }
         let frame = plot(at: index)
-        guard let block = GanttBlock(period: listing.period, size: frame.size, planned: day, deadline: row.item.due),
-              let handle = GanttDragHandle(period: listing.period, size: frame.size, block: block,
-                                           planned: day, deadline: row.item.due) else { return nil }
-        return Hit(task: row.item, plot: frame, handle: handle)
+        guard let map = GanttFourWayHitMap(period: listing.period, size: frame.size, span: span,
+                                           canMove: row.canMove, canMoveDue: row.canMoveDue) else { return nil }
+        return Hit(task: row.item, plot: frame, map: map)
     }
 
     private func candidate(at point: CGPoint) -> GanttDragSession? {
         guard let parent, visibleRect.contains(point) else { return nil }
         let index = row(at: point)
-        guard let hit = handle(at: index, parent: parent),
-              hit.handle.contains(CGPoint(x: point.x - hit.plot.minX, y: point.y - hit.plot.minY)) else { return nil }
-        return GanttDragSession(listingID: parent.listing.id, index: index, task: hit.task, plot: hit.plot, press: point)
+        guard let hit = hitMap(at: index, parent: parent) else { return nil }
+        let local = CGPoint(x: point.x - hit.plot.minX, y: point.y - hit.plot.minY)
+        guard let kind = hit.map.hit(at: local) else { return nil }
+        return GanttDragSession(listingID: parent.listing.id, index: index, task: hit.task,
+                                plot: hit.plot, press: point, kind: kind, span: hit.map.span)
     }
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        guard let parent, parent.enabled, parent.move != nil, parent.listing.period.zoom != .month,
+        guard let parent, parent.enabled, (parent.move != nil || parent.moveFourWay != nil),
+              parent.listing.period.zoom != .month,
               let visible = Range(rows(in: visibleRect)) else { return }
         for index in visible {
-            guard let hit = handle(at: index, parent: parent) else { continue }
-            let rect = hit.handle.rect.offsetBy(dx: hit.plot.minX, dy: hit.plot.minY).intersection(visibleRect)
-            if !rect.isEmpty { addCursorRect(rect, cursor: hit.handle.single ? .openHand : .resizeLeftRight) }
+            guard let hit = hitMap(at: index, parent: parent) else { continue }
+            if let bar = hit.map.barRect {
+                let rect = bar.offsetBy(dx: hit.plot.minX, dy: hit.plot.minY).intersection(visibleRect)
+                if !rect.isEmpty { addCursorRect(rect, cursor: .openHand) }
+            }
+            if let left = hit.map.leftGrip {
+                let rect = left.offsetBy(dx: hit.plot.minX, dy: hit.plot.minY).intersection(visibleRect)
+                if !rect.isEmpty { addCursorRect(rect, cursor: .resizeLeftRight) }
+            }
+            if let right = hit.map.rightGrip {
+                let rect = right.offsetBy(dx: hit.plot.minX, dy: hit.plot.minY).intersection(visibleRect)
+                if !rect.isEmpty { addCursorRect(rect, cursor: .resizeLeftRight) }
+            }
+            if let due = hit.map.dueRect {
+                let rect = due.offsetBy(dx: hit.plot.minX, dy: hit.plot.minY).intersection(visibleRect)
+                if !rect.isEmpty { addCursorRect(rect, cursor: .openHand) }
+            }
         }
     }
 
@@ -114,28 +166,78 @@ struct GanttDragSession {
         }
     }
 
-    private func update(_ event: NSEvent) -> GanttDragTarget? {
-        guard var input = session, let parent, parent.enabled, parent.move != nil,
+    private func update(_ event: NSEvent) -> GanttFourWayTarget? {
+        guard var input = session, let parent, parent.enabled, (parent.move != nil || parent.moveFourWay != nil),
               input.matches(parent.listing), plot(at: input.index) == input.plot, event.window === window else {
             cancelDrag()
             return nil
         }
         let point = convert(event.locationInWindow, from: nil)
-        let target = input.update(to: point, period: parent.listing.period)
+        let target = input.updateFourWay(to: point, period: parent.listing.period)
         session = input
         return visibleRect.contains(point) ? target : nil
     }
 
+    private func destination(_ event: NSEvent) -> (Int, PlanBucket)? {
+        guard let input = session, input.kind == .shiftBody, input.dragging,
+              let parent, parent.regroup != nil, parent.enabled, input.matches(parent.listing) else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        let index = row(at: point)
+        guard visibleRect.contains(point), let project = parent.listing.dropProject(at: index, for: input.task)
+        else { return nil }
+        return (index, project)
+    }
+
+    private func showDestination(_ index: Int, _ project: PlanBucket) {
+        let label = dropHint ?? NSTextField(labelWithString: "")
+        label.alignment = .center
+        label.drawsBackground = true
+        label.backgroundColor = .selectedContentBackgroundColor
+        label.textColor = .alternateSelectedControlTextColor
+        label.stringValue = "移到项目「\(project.label)」 · 保留排期"
+        label.frame = rect(ofRow: index).intersection(visibleRect)
+        if label.superview == nil { addSubview(label, positioned: .above, relativeTo: nil) }
+        label.isHidden = false
+        dropHint = label
+    }
+
     override func mouseDragged(with event: NSEvent) {
         guard tracking else { super.mouseDragged(with: event); return }
-        guard let target = update(event), let input = session, let parent else {
+        let proposal = update(event)
+        if let (index, project) = destination(event) {
+            preview?.isHidden = true
+            showDestination(index, project)
+            return
+        }
+        dropHint?.isHidden = true
+        guard let target = proposal, let input = session, let parent else {
             preview?.isHidden = true
             return
         }
-        if let preview, preview.rootView.target == target { preview.isHidden = false; return }
+        let displayStart: Date
+        let displayEnd: Date?
+        switch target.kind {
+        case .shiftBody:
+            displayStart = target.targetDay
+            displayEnd = PlanPolicy.calendar.date(byAdding: .day, value: max(0, target.newDurationDays - 1), to: target.targetDay)
+        case .resizeLeft:
+            displayStart = target.targetDay
+            displayEnd = input.span?.estimatedEnd
+        case .resizeRight:
+            displayStart = input.span?.startDay ?? target.targetDay
+            displayEnd = target.targetDay
+        case .moveDue:
+            displayStart = target.targetDay
+            displayEnd = nil
+        }
+        let dragTarget = GanttDragTarget(day: displayStart, distance: target.deltaDays, conflict: target.conflict)
+        if let preview, preview.rootView.target == dragTarget, preview.rootView.deadline == displayEnd {
+            preview.isHidden = false
+            return
+        }
         let line = parent.listing.lines[input.index]
         let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
-        let view = GanttDragPreview(period: parent.listing.period, target: target, deadline: input.task.due,
+        let view = GanttDragPreview(period: parent.listing.period, target: dragTarget, deadline: displayEnd,
                                     tone: tone, style: parent.style, scheme: parent.scheme)
         if let preview {
             preview.rootView = view
@@ -153,14 +255,21 @@ struct GanttDragSession {
         guard tracking else { super.mouseUp(with: event); return }
         tracking = false
         let target = update(event)
+        let project = destination(event)?.1
         let input = session
         cancelDrag()
         guard let input, let parent else { return }
-        if !input.dragging {
+        if let project {
+            parent.regroup?(input.task, project.id)
+        } else if !input.dragging {
             let point = convert(event.locationInWindow, from: nil)
             if visibleRect.contains(point), input.plot.contains(point) { parent.edit(input.task) }
-        } else if let target, target.distance != .zero {
-            parent.move?(input.task, target.day)
+        } else if let target, target.deltaDays != .zero {
+            if let moveFourWay = parent.moveFourWay {
+                moveFourWay(input.task, target)
+            } else {
+                parent.move?(input.task, target.targetDay)
+            }
         }
     }
 
@@ -184,6 +293,8 @@ struct GanttDragSession {
         for token in observers { NotificationCenter.default.removeObserver(token) }
         observers.removeAll()
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+        dropHint?.removeFromSuperview()
+        dropHint = nil
         preview?.removeFromSuperview()
         preview = nil
     }

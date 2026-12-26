@@ -96,6 +96,12 @@ struct OmniTaskEditor: View {
             if let parent = form.parentTitle { lines.append(UI.parent + UI.separator + parent) }
             lines.append(UI.planned + UI.separator + planned)
         }
+        if form.before?.estimatedMinutes != form.values.estimatedMinutes {
+            lines.append("预计时长" + UI.separator + (form.values.estimatedMinutes.map { PlanTimeModel.formatMinutes($0) } ?? "清除"))
+        }
+        if (form.before?.flagged ?? false) != (form.values.flagged ?? false) {
+            lines.append(form.values.flagged == true ? "标星" : "取消标星")
+        }
         if let rule = form.values.recurrence {
             lines.append(rule.summary)
             let date = rule.anchor == .planned ? form.values.planned : form.values.due
@@ -139,6 +145,10 @@ struct OmniTaskEditor: View {
                             .textFieldStyle(.plain).font(.title3.weight(.medium))
                             .frame(height: UI.titleHeight)
                     }
+                    PlanScheduleSuggestion(title: form.values.title) { match in
+                        do { try form.applySchedule(match); problem = nil }
+                        catch { problem = error.localizedDescription }
+                    }
                     Divider()
                     field(UI.project) {
                         OmniFacetPicker(options: form.projects, selected: project, kind: .project,
@@ -154,6 +164,29 @@ struct OmniTaskEditor: View {
                     date(.planned, $form.values.planned, original: form.before?.planned,
                          fallback: Layout.calendar.dateInterval(of: .minute, for: .now)?.start ?? .now)
                     date(.due, $form.values.due, original: form.before?.due, fallback: TaskPanelLayout.defaultDue)
+                    field("预计时长") {
+                        Toggle("设置预计时长", isOn: Binding(
+                            get: { form.values.estimatedMinutes != nil },
+                            set: { form.values.estimatedMinutes = $0
+                                ? (form.before?.estimatedMinutes ?? PlanCapacitySettings.defaultBlock) : nil }
+                        )).labelsHidden().toggleStyle(.switch)
+                        if let minutes = form.values.estimatedMinutes {
+                            Stepper(value: Binding(get: { minutes }, set: { form.values.estimatedMinutes = $0 }),
+                                    in: PlanCapacitySettings.estimatedRange) {
+                                Text(PlanTimeModel.formatMinutes(minutes)).monospacedDigit()
+                            }
+                            Menu("常用时长") {
+                                ForEach(PlanCapacitySettings.blockChoices, id: \.self) { value in
+                                    Button(PlanTimeModel.formatMinutes(value)) { form.values.estimatedMinutes = value }
+                                }
+                            }.fixedSize()
+                        } else { Text("未估时").foregroundStyle(Ink.secondary) }
+                    }
+                    field("标星") {
+                        Toggle("标记此任务", isOn: Binding(
+                            get: { form.values.flagged ?? false }, set: { form.values.flagged = $0 }
+                        ))
+                    }
                     field(UI.recurrence) {
                         OmniRepeatPicker(values: $form.values, editable: form.canEditRecurrence,
                                          repeating: form.isRepeating, historical: form.isHistorical,

@@ -70,10 +70,13 @@ enum OmniTaskWriteScript {
         function same(task, record) {
             const parent = task.parent
             const parentID = parent !== null && parent.project === null ? id(parent) : null
+            const sameEst = !estChange || (task.estimatedMinutes == null || task.estimatedMinutes === 0 ?
+                null : Math.round(task.estimatedMinutes)) === key(record.estimatedMinutes)
+            const sameFlag = !flagChange || (task.flagged === true) === (record.flagged === true)
             return task.name === record.title && task.completed === record.completed &&
                 id(task.containingProject) === key(record.projectID) && parentID === key(record.parentID) &&
                 sameTime(task.plannedDate, record.planned) && sameTime(task.dueDate, record.due) &&
-                sameTags(task.tags, record.tagIDs)
+                sameTags(task.tags, record.tagIDs) && sameEst && sameFlag
         }
         function usable(tag) {
             let current = tag, depth = 0
@@ -124,6 +127,7 @@ enum OmniTaskWriteScript {
             }) && expected.size === 0
         }
 
+        let estChange = false, flagChange = false
         let started = false
         try {
             const before = request.before, after = request.after
@@ -148,13 +152,36 @@ enum OmniTaskWriteScript {
             const statusChange = creating ? after.completed : before.completed !== after.completed
             const planChange = creating ? after.planned != null : second(before.planned) !== second(after.planned)
             const dueChange = creating ? after.due != null : second(before.due) !== second(after.due)
+            estChange = key(creating ? null : before.estimatedMinutes) !== key(after.estimatedMinutes)
+            flagChange = after.flagged != null && (creating || before.flagged !== after.flagged)
             const actions = flattenedTasks
-            const findAction = identity => actions.find(t => t.project === null && id(t) === identity)
-            if (direct && (creating || !statusChange || moving || planChange || dueChange ||
+            const findAction = identity => {
+                if (typeof Task !== 'undefined' && typeof Task.byIdentifier === 'function') {
+                    const hit = Task.byIdentifier(identity)
+                    return hit && hit.project === null ? hit : null
+                }
+                return actions.find(t => t.project === null && id(t) === identity)
+            }
+            const findProject = identity => {
+                if (typeof Project !== 'undefined' && typeof Project.byIdentifier === 'function') {
+                    return Project.byIdentifier(identity)
+                }
+                return flattenedProjects.find(p => id(p) === identity)
+            }
+            const rescheduleMode = request.rescheduleMode || 'planOnly'
+            if (direct && (creating || !statusChange || moving || planChange || dueChange || estChange || flagChange ||
                            before.title !== after.title || request.note != null)) return fail('invalid')
-            if (reschedule && (creating || direct || !planChange || moving || ruleChange || dueChange ||
-                                statusChange || after.completed || before.title !== after.title ||
-                                before.planned == null || after.planned == null || request.note != null)) return fail('invalid')
+            if (reschedule) {
+                const modeValid =
+                    (rescheduleMode === 'planOnly' && planChange && !dueChange && before.planned != null && after.planned != null) ||
+                    (rescheduleMode === 'dueOnly' && !planChange && dueChange && before.due != null && after.due != null) ||
+                    (rescheduleMode === 'shiftBoth' && planChange && dueChange && before.planned != null && after.planned != null &&
+                     before.due != null && after.due != null && after.planned <= after.due)
+                if (creating || direct || !modeValid || moving || ruleChange || estChange || flagChange ||
+                    statusChange || after.completed || before.title !== after.title || request.note != null) {
+                    return fail('invalid')
+                }
+            }
             let task = creating ? null : findAction(request.id)
             if (!creating) {
                 if (!task || task.dropDate !== null || task.effectiveDropDate != null || !same(task, before)) {
@@ -185,8 +212,8 @@ enum OmniTaskWriteScript {
                 const origin = checkParent(task.parent, request.id, !direct && (statusChange || moving || reschedule))
                 if (origin) return fail(origin)
             }
-            const project = after.projectID == null ? null : flattenedProjects.find(p => id(p) === after.projectID)
-            if (project !== null && (!project || project.completed || project.dropDate !== null ||
+            const project = after.projectID == null ? null : findProject(after.projectID)
+            if (after.projectID != null && (!project || project.completed || project.dropDate !== null ||
                                       project.effectiveDropDate != null)) return fail('project')
             const enablingRule = ruleChange && newRule != null
             if (enablingRule && task && !checkDescendants(task, child =>
@@ -234,6 +261,8 @@ enum OmniTaskWriteScript {
             }
             if (planChange) task.plannedDate = date(after.planned)
             if (dueChange) task.dueDate = date(after.due)
+            if (estChange) task.estimatedMinutes = key(after.estimatedMinutes)
+            if (flagChange) task.flagged = after.flagged
             if (ruleChange) task.repetitionRule = preparedRule
             if (changeTags) {
                 const old = task.tags

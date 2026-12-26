@@ -23,6 +23,8 @@ struct InlineTaskDraft {
     var title = ""
     var note = ""
     var planned: Date?
+    var plannedClock: PlanClock? = nil
+    var estimatedMinutes: Int? = nil
     var due: Date?
     var tagIDs: [String]
     var origin: PlanOrigin { useOmni ? .omniFocus : .local }
@@ -202,6 +204,8 @@ struct InlineTaskDraft {
         form.item.note = note
         form.item.tags = try selectedTags()
         form.item.planned = planned.map(PlanPolicy.calendar.startOfDay(for:))
+        form.item.plannedClock = form.item.planned == nil ? nil : plannedClock
+        form.item.estimatedMinutes = estimatedMinutes
         form.item.due = due
         return try form.checked()
     }
@@ -213,7 +217,13 @@ struct InlineTaskDraft {
         guard note.isEmpty else { throw Rule.localNote }
         _ = try selectedTags()
         draft.values.title = title.clean
-        draft.values.planned = planned
+        draft.values.estimatedMinutes = estimatedMinutes
+        if let day = planned, let clock = plannedClock {
+            guard let exact = clock.exactDate(on: day) else { throw PlanPolicy.invalid }
+            draft.values.planned = exact
+        } else {
+            draft.values.planned = planned
+        }
         draft.values.due = due
         draft.values.tagIDs = tagIDs
         try draft.values.validate()

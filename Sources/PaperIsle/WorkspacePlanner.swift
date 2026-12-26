@@ -7,6 +7,8 @@ import Observation
 final class WorkspacePlanner {
     var visible = false
     var editing = false
+    var focusSession: FocusSessionState?
+    var returnFilter: PlanFilter?
 
     private let home: URL
     private let read: OmniRefreshController.Read
@@ -59,6 +61,31 @@ extension Workspace {
         set {
             planner.editing = newValue
             updateOmniRefresh()
+        }
+    }
+
+    var focusSession: FocusSessionState? { planner.focusSession }
+
+    func startFocusSession(_ item: PlanItem, returnFilter: PlanFilter) {
+        planner.focusSession?.stop()
+        let session = FocusSessionState(item: item, returnFilter: returnFilter)
+        planner.focusSession = session
+        planner.returnFilter = returnFilter
+        panel = nil
+        if item.key != nil {
+            try? revealPlan(item)
+        }
+    }
+
+    func endFocusSession(reopenPlanner: Bool) {
+        let savedFilter = planner.focusSession?.returnFilter ?? planner.returnFilter
+        planner.focusSession?.stop()
+        planner.focusSession = nil
+        if reopenPlanner {
+            planner.returnFilter = savedFilter
+            panel = .planner(nil)
+        } else {
+            planner.returnFilter = nil
         }
     }
 }

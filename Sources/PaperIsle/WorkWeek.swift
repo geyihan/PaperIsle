@@ -39,6 +39,7 @@ struct WorkWeek: Sendable {
     let unscheduled: Int
     let overdue: [PlanItem]
     let upcoming: [PlanItem]
+    let weeklyFocus: [PlanItem]
 
     typealias Owner = (id: String, name: String)
     private let owners: [String: Owner]
@@ -82,7 +83,7 @@ struct WorkWeek: Sendable {
 
     static func make(items: [PlanItem], catalog: OmniCatalog, filter: OmniTodayIndex.Filter,
                      start: Date, now: Date, workScope: PlanWorkScope = .init(),
-                     reportFolders: Set<String>? = nil) throws -> Self {
+                     reportFolders: Set<String>? = nil, focusIDs: [UUID] = []) throws -> Self {
         try Task.checkCancellation()
         try WeekPolicy.validate(start)
         try PlanPolicy.validateDate(now)
@@ -97,7 +98,11 @@ struct WorkWeek: Sendable {
         var carried = Int.zero, unscheduled = Int.zero
         var projectIDs = Set<String>()
         var completedIDs = Set<UUID>(), paths = [String: String]()
+        let orderedFocus = WeekFocusModel.trimmed(focusIDs)
+        let focusSet = Set(orderedFocus)
+        var focusByID = [UUID: PlanItem]()
         let selected = try index.visitReportItems(filter: filter, reportFolders: reportFolders) { item in
+            if focusSet.contains(item.id) { focusByID[item.id] = item }
             let plannedHere = item.planned.map { $0 >= start && $0 < end } ?? false
             if plannedHere { scheduled.append(item) }
             if item.status == .done {
@@ -145,11 +150,13 @@ struct WorkWeek: Sendable {
                                 reportOwners: selected.reportOwners)
         let groups = try group(completed, owners: owners)
         let stats = PlanStats(scheduled)
+        let weeklyFocus = orderedFocus.compactMap { focusByID[$0] }
         try Task.checkCancellation()
         Desktop.log.debug("Weekly report prepared, sources \(filter.sources.rawValue, privacy: .public), selected folders \(reportFolders?.count ?? .zero), completed \(completed.count, privacy: .public), overdue \(overdue.count, privacy: .public), upcoming \(upcoming.count, privacy: .public)")
         return Self(start: start, end: end, opened: now, filter: filter, reportFolders: reportFolders, scope: scope,
                     completed: completed, completedIDs: completedIDs, groups: groups, stats: stats, carried: carried,
-                    unscheduled: unscheduled, overdue: overdue, upcoming: upcoming, owners: owners, highlightPaths: paths)
+                    unscheduled: unscheduled, overdue: overdue, upcoming: upcoming, weeklyFocus: weeklyFocus,
+                    owners: owners, highlightPaths: paths)
     }
 
     private static func owners(for ids: Set<String>, in catalog: OmniCatalog,

@@ -353,6 +353,26 @@ struct OmniTaskWriterTests {
         #expect(try await writer(inspect: inspect).write(change).id == "child")
     }
 
+    @Test func estimatesAndFlagsCanBeSetClearedOrPreserved() async throws {
+        let setting = edit {
+            $0.estimatedMinutes = 35
+            $0.flagged = true
+        }
+        let after = "if (item.estimatedMinutes !== 35 || item.flagged !== true) throw Error()"
+        #expect(try await writer(inspect: after).write(setting).id == "child")
+        let setup = "item.estimatedMinutes = 35; item.flagged = true"
+        let rename = edit { $0.title = Fixture.title }
+        #expect(try await writer(setup: setup, inspect: after).write(rename).id == "child")
+        var cleared = Fixture.before
+        cleared.flagged = false
+        let clearing = OmniTaskChange(id: setting.id, before: setting.after, after: cleared, note: nil)
+        let empty = "if (item.estimatedMinutes !== null || item.flagged !== false) throw Error()"
+        #expect(try await writer(setup: setup, inspect: empty).write(clearing).id == "child")
+        await #expect(throws: TaskNotCreated.self) {
+            try await writer(setup: "item.estimatedMinutes = 10; item.flagged = true").write(clearing)
+        }
+    }
+
     @Test func reopenClearDatesAndMoveToInbox() async throws {
         var before = Fixture.before
         before.completed = true

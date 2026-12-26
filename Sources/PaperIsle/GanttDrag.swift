@@ -3,7 +3,7 @@ import SwiftUI
 enum GanttDragUI {
     static let menu = "调整计划日…"
     static let hint = "右键调整计划日，或聚焦后按 Control + 回车"
-    static let handleHint = "拖动单日色块或区间左侧把手调整计划日，截止时间不变。"
+    static let handleHint = "横向拖动调整排期，纵向拖到另一项目可更改分组。"
     static let threshold: CGFloat = 3
     static let grip: CGFloat = 16, gripLine: CGFloat = 2, gripGap: CGFloat = 4, gripHeight: CGFloat = 12
     static let labelPadding: CGFloat = 8, outline: CGFloat = 2

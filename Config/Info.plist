@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
 <key>CFBundleExecutable</key><string>PaperIsle</string>
 <key>CFBundleIconFile</key><string>PaperIsle</string>
-<key>CFBundleShortVersionString</key><string>0.61.0</string>
-<key>CFBundleVersion</key><string>83</string>
+<key>CFBundleShortVersionString</key><string>0.62.0</string>
+<key>CFBundleVersion</key><string>84</string>
 <key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>local.paperisle.mac.library-documents</string>
@@ -30,6 +30,7 @@
 <key>CFBundleURLName</key><string>local.paperisle.mac.document</string>
 <key>CFBundleURLSchemes</key><array><string>paperisle</string></array>
 </dict></array>
+<key>NSCalendarsFullAccessUsageDescription</key><string>在你开启日历忙碌时段后，纸屿只读取本机日历中已占用的时间，用于时间轴与工作容量计算。不会修改日历或保存会议内容。</string>
 <key>NSAppleEventsUsageDescription</key><string>读取 OmniFocus 项目、标签、层级、日期与重复规则。确认后新建或修改任务及重复规则。勾选直接同步，父任务会影响下级，重复任务仅完成本次。</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

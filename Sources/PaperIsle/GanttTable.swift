@@ -7,9 +7,28 @@ private final class GanttScrollView: NSScrollView {
     var reveal: ((GanttScrollView) -> Void)? {
         didSet { if reveal != nil { needsLayout = true } }
     }
+    let dependencyOverlay = GanttDependencyOverlayView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        dependencyOverlay.autoresizingMask = [.width, .height]
+        addSubview(dependencyOverlay, positioned: .above, relativeTo: contentView)
+        contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(syncScrollOffset),
+                                               name: NSView.boundsDidChangeNotification, object: contentView)
+    }
+
+    @objc private func syncScrollOffset() {
+        dependencyOverlay.scrollOffsetY = contentView.bounds.minY
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
 
     override func layout() {
         super.layout()
+        dependencyOverlay.frame = contentView.frame
+        dependencyOverlay.scrollOffsetY = contentView.bounds.minY
         guard let action = reveal, contentView.bounds.height > .zero, contentView.bounds.width > .zero,
               let documentView, documentView.bounds.height > .zero else { return }
         reveal = nil
@@ -25,9 +44,18 @@ struct GanttTable: NSViewRepresentable {
     let colorByProject: Bool
     var showOrigins = false
     var highlightedRow: Int? = nil
+    var workloadHighlightedIDs: Set<UUID> = []
+    var baselines: [UUID: GanttBaselineMark] = [:]
+    var dependencyGraph: GanttDependencyGraph? = nil
+    var showDependencies = true
+    var showSequential = true
     var createProject: ((String) -> Void)? = nil
     var anchor: GanttScrollAnchor? = nil
     var move: ((PlanItem, Date) -> Void)? = nil
+    var moveFourWay: ((PlanItem, GanttFourWayTarget) -> Void)? = nil
+    var revealDocument: ((PlanItem) -> Void)? = nil
+    var regroup: ((PlanItem, String) -> Void)? = nil
+    var manageDependencies: ((PlanItem) -> Void)? = nil
     let hideProject: (String) -> Void
     let workAction: (GanttWorkAction, String) -> Void
     let toggleProject: (String) -> Void
@@ -66,6 +94,10 @@ struct GanttTable: NSViewRepresentable {
         table.setAccessibilityLabel(UI.column)
         table.sizeLastColumnToFit()
         table.reloadData()
+        scroll.dependencyOverlay.listing = listing
+        scroll.dependencyOverlay.graph = dependencyGraph
+        scroll.dependencyOverlay.showDependencies = showDependencies
+        scroll.dependencyOverlay.showSequential = showSequential
         anchor?.scroll = scroll
         scrollToHighlight(in: table)
         return scroll
@@ -75,8 +107,19 @@ struct GanttTable: NSViewRepresentable {
         guard let table = scroll.documentView as? GanttDragTable else { return }
         let old = context.coordinator.parent
         context.coordinator.parent = self
+        if let ganttScroll = scroll as? GanttScrollView {
+            ganttScroll.dependencyOverlay.listing = listing
+            ganttScroll.dependencyOverlay.graph = dependencyGraph
+            ganttScroll.dependencyOverlay.showDependencies = showDependencies
+            ganttScroll.dependencyOverlay.showSequential = showSequential
+            ganttScroll.dependencyOverlay.scrollOffsetY = ganttScroll.contentView.bounds.minY
+            ganttScroll.dependencyOverlay.needsDisplay = true
+        }
         if old.listing.id != listing.id || old.colorByProject != colorByProject || old.showOrigins != showOrigins ||
+            old.baselines != baselines || old.workloadHighlightedIDs != workloadHighlightedIDs ||
+            old.dependencyGraph != dependencyGraph || old.showDependencies != showDependencies ||
             (old.createProject == nil) != (createProject == nil) || (old.move == nil) != (move == nil) ||
+            (old.moveFourWay == nil) != (moveFourWay == nil) ||
             old.style != style || old.scheme != scheme || old.enabled != enabled {
             table.cancelDrag()
             table.reloadData()
@@ -137,11 +180,34 @@ struct GanttTable: NSViewRepresentable {
             guard parent.listing.lines.indices.contains(row) else { return nil }
             let line = parent.listing.lines[row]
             let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
+            let visibleIDs = Set(parent.listing.lines.compactMap { entry -> UUID? in
+                if case .task(let itemRow, _) = entry { return itemRow.id }
+                return nil
+            })
+            let baseline: GanttBaselineMark?
+            let hiddenPreds: Int
+            let workloadMatch: Bool
+            if case .task(let itemRow, _) = line {
+                baseline = parent.baselines[itemRow.id]
+                hiddenPreds = parent.showDependencies
+                    ? (parent.dependencyGraph?.hiddenPredecessorCount(for: itemRow.id, visibleIDs: visibleIDs) ?? 0)
+                    : 0
+                workloadMatch = parent.workloadHighlightedIDs.contains(itemRow.id)
+            } else {
+                baseline = nil
+                hiddenPreds = 0
+                workloadMatch = false
+            }
             let content = GanttHostedRow(line: line, period: parent.listing.period, tone: tone,
                                          style: parent.style, scheme: parent.scheme, enabled: parent.enabled,
-                                         showOrigins: parent.showOrigins, highlighted: parent.highlightedRow == row,
+                                         showOrigins: parent.showOrigins,
+                                         highlighted: parent.highlightedRow == row || workloadMatch,
+                                         baseline: baseline,
+                                         hiddenPredecessors: hiddenPreds,
                                          createProject: parent.createProject,
                                          move: parent.move,
+                                         revealDocument: parent.revealDocument,
+                                         manageDependencies: parent.manageDependencies,
                                          hideProject: parent.hideProject,
                                          workAction: parent.workAction,
                                          toggleProject: parent.toggleProject, toggleParent: parent.toggleParent,
@@ -169,8 +235,12 @@ private struct GanttHostedRow: View {
     @UIState private var hovered = false
     let showOrigins: Bool
     let highlighted: Bool
+    let baseline: GanttBaselineMark?
+    let hiddenPredecessors: Int
     let createProject: ((String) -> Void)?
     let move: ((PlanItem, Date) -> Void)?
+    let revealDocument: ((PlanItem) -> Void)?
+    let manageDependencies: ((PlanItem) -> Void)?
     let hideProject: (String) -> Void
     let workAction: (GanttWorkAction, String) -> Void
     let toggleProject: (String) -> Void
@@ -188,6 +258,14 @@ private struct GanttHostedRow: View {
                             arrow(folded)
                             Image(systemName: UI.parentIcon).foregroundStyle(tone)
                             Text(verbatim: project.title).lineLimit(1).truncationMode(.head)
+                            if project.linkedDocumentCount > .zero {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "doc.text")
+                                    if project.linkedDocumentCount > 1 { Text("\(project.linkedDocumentCount)") }
+                                }
+                                .font(.caption2).foregroundStyle(Ink.secondary)
+                                .help("已关联 \(project.linkedDocumentCount) 篇文档")
+                            }
                             Spacer(minLength: .zero)
                             if createProject != nil { Color.clear.frame(width: UI.iconWidth) }
                             VStack(spacing: UI.textGap) {
@@ -261,14 +339,24 @@ private struct GanttHostedRow: View {
                                                 .background(Ink.wash, in: RoundedRectangle(cornerRadius: UI.blockInset))
                                                 .fixedSize()
                                         }
+                                        if row.linkedDocumentCount > .zero, let revealDocument {
+                                            Button { revealDocument(row.item) } label: {
+                                                Image(systemName: "doc.text.fill")
+                                                    .font(.caption2).foregroundStyle(Ink.accent)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("打开关联文档")
+                                        }
                                     }
                                     Text(subtitle(row)).font(.caption).lineLimit(1).monospacedDigit()
-                                        .foregroundStyle(row.overdue || row.conflict ? PlanCalendarLayout.amber : Ink.secondary)
+                                        .foregroundStyle((row.overdue || row.conflict || row.scheduleSpan?.overrunsDue == true)
+                                                         ? PlanCalendarLayout.amber : Ink.secondary)
                                 }
                             }
                             .padding(.trailing, UI.innerInset)
                             .frame(width: max(.zero, left - indent - UI.iconWidth), alignment: .leading)
-                            GanttTimeline(period: period, line: line, tone: tone, movable: enabled && move != nil)
+                            GanttTimeline(period: period, line: line, tone: tone, movable: enabled && move != nil,
+                                          baseline: baseline, hiddenPredecessors: hiddenPredecessors)
                         }.contentShape(Rectangle())
                     }
                     .help(hint)
@@ -276,7 +364,8 @@ private struct GanttHostedRow: View {
                     .accessibilityValue(Text(verbatim: hint))
                     .accessibilityHint(UI.task)
                     .accessibilityAddTraits(highlighted ? .isSelected : [])
-                    .modifier(GanttMoveMenu(row: row, move: enabled ? move : nil))
+                    .modifier(GanttMoveMenu(row: row, move: enabled ? move : nil,
+                                            manageDependencies: enabled ? manageDependencies : nil))
                 }
                 .padding(.leading, indent)
             }
@@ -303,9 +392,17 @@ private struct GanttHostedRow: View {
     }
 
     private func subtitle(_ row: GanttProjection.Row) -> String {
-        let state = row.conflict ? UI.conflict : (row.overdue ? UI.overdue : row.item.status.label)
+        let state: String
+        if row.isMilestone { state = "里程碑" }
+        else if row.conflict { state = UI.conflict }
+        else if row.scheduleSpan?.overrunsDue == true { state = "预计超期" }
+        else if row.overdue { state = UI.overdue }
+        else { state = row.item.status.label }
         var dates = row.inherited ? UI.follows : ""
         if let plan = row.planned { dates += UI.shortDate(plan) }
+        if let span = row.scheduleSpan, !span.isMilestone, span.durationDays > 1 {
+            dates += " (\(span.durationDays)天)"
+        }
         if let due = row.item.due {
             if let planned = row.planned {
                 if !PlanPolicy.calendar.isDate(planned, inSameDayAs: due) {
@@ -340,6 +437,7 @@ private struct GanttHostedRow: View {
 private struct GanttMoveMenu: ViewModifier {
     let row: GanttProjection.Row
     let move: ((PlanItem, Date) -> Void)?
+    let manageDependencies: ((PlanItem) -> Void)?
 
     @ViewBuilder func body(content: Content) -> some View {
         if let move, row.canMove, let day = row.item.planned {
@@ -347,6 +445,9 @@ private struct GanttMoveMenu: ViewModifier {
                 .contextMenu {
                     PlanInsertionButtons(item: row.item)
                     Button(GanttDragUI.menu) { move(row.item, day) }
+                    if let manageDependencies, row.item.status.countsAsWork {
+                        Button("管理前置依赖…") { manageDependencies(row.item) }
+                    }
                 }
                 .accessibilityAction(named: Text(GanttDragUI.menu)) { move(row.item, day) }
                 .onKeyPress(keys: [.return], phases: .down) { press in
@@ -354,6 +455,13 @@ private struct GanttMoveMenu: ViewModifier {
                     move(row.item, day)
                     return .handled
                 }
-        } else { content.contextMenu { PlanInsertionButtons(item: row.item) } }
+        } else {
+            content.contextMenu {
+                PlanInsertionButtons(item: row.item)
+                if let manageDependencies, row.item.status.countsAsWork {
+                    Button("管理前置依赖…") { manageDependencies(row.item) }
+                }
+            }
+        }
     }
 }

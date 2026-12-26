@@ -89,6 +89,7 @@ struct OmniEditDraft {
     let before: OmniTaskValues?
     var values: OmniTaskValues
     var ganttMove: GanttMove?
+    var ganttRescheduleMode: OmniRescheduleMode = .planOnly
     let projects: [PlanFacet]
     let requiresProject: Bool
     let projectLabels: [String: String]
@@ -175,7 +176,9 @@ struct OmniEditDraft {
             values = OmniTaskValues(title: item.title, projectID: item.project?.id, parentID: catalog.parents[remote],
                                     tagIDs: item.tags.map(\.id), planned: catalog.plannedDates?[remote],
                                     due: item.due, completed: item.status == .done,
-                                    recurrence: catalog.completionStates?[remote]?.recurrence)
+                                    recurrence: catalog.completionStates?[remote]?.recurrence,
+                                    estimatedMinutes: catalog.taskMeta?[remote]?.estimatedMinutes,
+                                    flagged: catalog.taskMeta?[remote]?.flagged)
         }
         if existing == nil {
             if let project = values.projectID {
@@ -291,6 +294,28 @@ struct OmniEditDraft {
         }
     }
 
+    mutating func applySchedule(_ match: NaturalDateMatch, now: Date = .now) throws {
+        guard match.hasStructuredFields else { throw PlanPolicy.invalid }
+        var next = values
+        next.title = match.cleanedTitle
+        if match.plannedDay != nil || match.plannedClock != nil {
+            let day = match.plannedDay ?? next.planned ?? now
+            let calendar = PlanPolicy.calendar
+            let existing = next.planned.map {
+                PlanClock(hour: calendar.component(.hour, from: $0), minute: calendar.component(.minute, from: $0))
+            }
+            if let clock = match.plannedClock ?? existing {
+                guard let instant = clock.exactDate(on: day) else { throw PlanCapacitySettings.invalid }
+                next.planned = instant
+            } else {
+                next.planned = calendar.startOfDay(for: day)
+            }
+        }
+        if let minutes = match.estimatedMinutes { next.estimatedMinutes = minutes }
+        try next.validate()
+        values = next
+    }
+
     func change(direct: Bool = false) throws -> OmniTaskChange {
         guard !isHistorical else { throw OmniCompletionAccess.history }
         guard !needsProjectSelection else { throw Rule.missingProject }
@@ -305,11 +330,25 @@ struct OmniEditDraft {
         var change = OmniTaskChange(id: id, before: before, after: values, note: nil)
         if let move = ganttMove {
             guard !direct, let id, id == move.item.remoteID, version == move.version,
-                  !hasChildren, !isRepeating, let state = catalog.completionStates?[id],
-                  let date = values.planned, try move.remoteDate(day: date) == date else {
+                  !hasChildren, !isRepeating, let state = catalog.completionStates?[id] else {
                 throw PlanArchivePolicy.stale
             }
+            switch ganttRescheduleMode {
+            case .planOnly:
+                guard let date = values.planned, try move.remoteDate(day: date) == date else {
+                    throw PlanArchivePolicy.stale
+                }
+            case .dueOnly:
+                guard let due = values.due, try move.remoteDueDate(day: due) == due else {
+                    throw PlanArchivePolicy.stale
+                }
+            case .shiftBoth:
+                guard let date = values.planned, let due = values.due else { throw PlanArchivePolicy.stale }
+                let shifted = try move.remoteShiftBoth(day: date)
+                guard shifted.planned == date && shifted.due == due else { throw PlanArchivePolicy.stale }
+            }
             change.reschedule = state
+            change.rescheduleMode = ganttRescheduleMode
         }
         if direct, let id, let state = catalog.completionStates?[id] {
             change.completion = OmniCompletionIntent(id: id, catalog: catalog, state: state)
@@ -339,6 +378,7 @@ extension OmniTaskValues {
         }
         return title == other.title && parentID == other.parentID && projectID == other.projectID &&
             Set(tagIDs) == Set(other.tagIDs) && completed == other.completed &&
+            estimatedMinutes == other.estimatedMinutes && (flagged ?? false) == (other.flagged ?? false) &&
             (!compareRecurrence || recurrence == other.recurrence) &&
             sameInstant(planned, other.planned) && sameInstant(due, other.due)
     }
@@ -431,14 +471,19 @@ final class OmniWriteback: ObservableObject {
             }
             let verified = try OmniEditDraft(target: .edit(item), catalog: store.catalog, items: store.items,
                                              version: store.generation)
-            guard verified.values.matches(change.after, compareRecurrence: change.completion == nil) else {
+            guard verified.values.matches(change.after, compareRecurrence: change.completion == nil),
+                  (change.before?.estimatedMinutes == change.after.estimatedMinutes &&
+                   change.before?.flagged == change.after.flagged) || store.catalog?.taskMeta?[receipt.id] != nil else {
                 throw PlanArchivePolicy.stale
             }
             if change.reschedule != nil {
                 guard !verified.hasChildren, !verified.isRepeating, !verified.isHistorical,
-                      !verified.localDayDiffers, let date = change.after.planned,
-                      item.planned == PlanPolicy.calendar.startOfDay(for: date),
                       store.catalog?.completionStates?[receipt.id] != nil else { throw PlanArchivePolicy.stale }
+                // A deadline-only edit intentionally preserves a local override or no plan.
+                if change.rescheduleMode != .dueOnly {
+                    guard !verified.localDayDiffers, let date = change.after.planned,
+                          item.planned == PlanPolicy.calendar.startOfDay(for: date) else { throw PlanArchivePolicy.stale }
+                }
             }
             // A nil decoded rule can also mean an unsupported remote pattern.
             // A removal succeeds only if the source no longer repeats at all.

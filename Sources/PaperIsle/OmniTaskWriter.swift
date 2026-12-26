@@ -3,6 +3,12 @@ import Foundation
 import IsleCore
 import OSLog
 
+enum OmniRescheduleMode: String, Codable, Equatable, Sendable {
+    case planOnly
+    case dueOnly
+    case shiftBoth
+}
+
 /// Only the fields exposed by the task editor can participate in write-back.
 /// Planned and due values are the original remote instants, not calendar buckets.
 struct OmniTaskValues: Codable, Equatable, Sendable {
@@ -14,12 +20,17 @@ struct OmniTaskValues: Codable, Equatable, Sendable {
     var due: Date?
     var completed: Bool
     var recurrence: OmniRepeatRule? = nil
+    var estimatedMinutes: Int? = nil
+    var flagged: Bool? = nil
 
     func validate() throws {
         try PlanPolicy.check(title, "任务名称", limit: PlanPolicy.maxTitle)
         try PlanPolicy.validateDate(planned)
         try PlanPolicy.validateDate(due)
         try recurrence?.validate()
+        if let estimatedMinutes, !PlanCapacitySettings.estimatedRange.contains(estimatedMinutes) {
+            throw PlanPolicy.invalid
+        }
         guard [projectID, parentID].compactMap({ $0 }).allSatisfy(TaskLinkPolicy.validID),
               tagIDs.count <= PlanPolicy.maxTags, tagIDs.allSatisfy(TaskLinkPolicy.validID),
               Set(tagIDs).count == tagIDs.count else { throw PlanPolicy.invalid }
@@ -88,6 +99,13 @@ struct OmniTaskChange: Codable, Sendable {
     let note: String?
     var completion: OmniCompletionIntent? = nil
     var reschedule: OmniCatalog.CompletionState? = nil
+    var rescheduleMode: OmniRescheduleMode? = nil
+    private static func days(from start: Date, to end: Date) -> Int? {
+        let calendar = PlanPolicy.calendar
+        return calendar.dateComponents([.day], from: calendar.startOfDay(for: start),
+                                       to: calendar.startOfDay(for: end)).day
+    }
+
     var changesRecurrence: Bool { before?.recurrence != after.recurrence }
 
     func validate() throws {
@@ -109,17 +127,37 @@ struct OmniTaskChange: Codable, Sendable {
                   after.parentID != id else { throw PlanPolicy.invalid }
             try before.validate()
             if let reschedule {
-                // Only the calendar day can change. Reject altered clocks,
+                // Only the selected schedule fields can change. Reject altered clocks,
                 // mixed edits and completion intents before starting a script.
                 try reschedule.validate()
+                let mode = rescheduleMode ?? .planOnly
                 guard completion == nil, !reschedule.past, !reschedule.repeating,
-                      !before.completed, before.recurrence == nil,
-                      let original = before.planned, let planned = after.planned,
-                      !PlanPolicy.calendar.isDate(original, inSameDayAs: planned),
-                      try GanttMove.preservingTime(original, on: planned, in: .current) == planned,
-                      after.due.map({ planned <= $0 }) ?? true else { throw PlanPolicy.invalid }
+                      !before.completed, before.recurrence == nil else { throw PlanPolicy.invalid }
                 var expected = before
-                expected.planned = planned
+                switch mode {
+                case .planOnly:
+                    guard let original = before.planned, let planned = after.planned,
+                          !PlanPolicy.calendar.isDate(original, inSameDayAs: planned),
+                          try GanttMove.preservingTime(original, on: planned, in: .current) == planned,
+                          after.due.map({ planned <= $0 }) ?? true else { throw PlanPolicy.invalid }
+                    expected.planned = planned
+                case .dueOnly:
+                    guard let original = before.due, let due = after.due,
+                          !PlanPolicy.calendar.isDate(original, inSameDayAs: due),
+                          try GanttMove.preservingTime(original, on: due, in: .current) == due,
+                          after.planned.map({ $0 <= due }) ?? true else { throw PlanPolicy.invalid }
+                    expected.due = due
+                case .shiftBoth:
+                    guard let origPlan = before.planned, let newPlan = after.planned,
+                          let origDue = before.due, let newDue = after.due,
+                          !PlanPolicy.calendar.isDate(origPlan, inSameDayAs: newPlan),
+                          try GanttMove.preservingTime(origPlan, on: newPlan, in: .current) == newPlan,
+                          try GanttMove.preservingTime(origDue, on: newDue, in: .current) == newDue,
+                          Self.days(from: origPlan, to: newPlan) == Self.days(from: origDue, to: newDue),
+                          newPlan <= newDue else { throw PlanPolicy.invalid }
+                    expected.planned = newPlan
+                    expected.due = newDue
+                }
                 guard expected == after else { throw PlanPolicy.invalid }
             }
             try completion?.validate(id: id, before: before, after: after)

@@ -49,6 +49,8 @@ struct GanttTimeline: View {
     var line: GanttLine?
     var tone = GanttPalette.primary
     var movable = false
+    var baseline: GanttBaselineMark? = nil
+    var hiddenPredecessors = 0
 
     var body: some View {
         Canvas { context, size in
@@ -59,6 +61,22 @@ struct GanttTimeline: View {
                 if let block = GanttBlock(period: period, size: size, planned: project.summaryStart,
                                           deadline: project.summaryEnd, summary: true) {
                     context.fill(block.bracket, with: .color(tone))
+                    if project.exceedsProjectDue {
+                        let dot = CGRect(x: block.rect.maxX - 3, y: block.rect.minY - 3, width: 6, height: 6)
+                        context.fill(Path(ellipseIn: dot), with: .color(PlanCalendarLayout.amber))
+                    }
+                }
+                if let due = project.dueDate, let pos = period.position(of: due) {
+                    let x = pos * size.width
+                    let mid = size.height * UI.mid
+                    var guide = Path()
+                    guide.move(to: CGPoint(x: x, y: 4))
+                    guide.addLine(to: CGPoint(x: x, y: size.height - 4))
+                    context.stroke(guide, with: .color(Ink.primary.opacity(0.45)),
+                                   style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                    let color = project.exceedsProjectDue ? PlanCalendarLayout.amber : Ink.primary
+                    context.draw(Text(Image(systemName: UI.dueSymbol)).font(.system(size: 11, weight: .bold))
+                        .foregroundColor(color), at: CGPoint(x: x, y: mid))
                 }
             case .task(let row, _):
                 task(row, in: &context, size: size)
@@ -90,8 +108,9 @@ struct GanttTimeline: View {
     }
 
     private func task(_ row: GanttProjection.Row, in context: inout GraphicsContext, size: CGSize) {
-        let plot = GanttPlot(period: period, size: size, planned: row.planned,
-                             deadline: row.item.due, completed: row.item.completed)
+        let span = row.scheduleSpan
+        let plot = GanttPlot(period: period, size: size, planned: span?.startDay ?? row.planned,
+                             deadline: span?.estimatedEnd ?? row.item.due, completed: row.item.completed)
         func symbol(_ name: String, at point: CGPoint, color: Color, fontSize: CGFloat = UI.marker) {
             context.draw(Text(Image(systemName: name)).font(.system(size: fontSize, weight: .semibold))
                 .foregroundColor(color), at: point)
@@ -100,34 +119,104 @@ struct GanttTimeline: View {
             CGRect(x: point.x - UI.markerPad, y: point.y - UI.markerPad,
                    width: UI.markerPad + UI.markerPad, height: UI.markerPad + UI.markerPad)
         }
+        func dayX(_ date: Date?) -> CGFloat? {
+            guard let date, let pos = period.position(of: date) else { return nil }
+            let pad = min(UI.markerPad, size.width * UI.mid)
+            return max(pad, min(size.width - pad, pos * size.width))
+        }
 
-        // No dots at either end of an ordinary span. Its edges already show
-        // both dates. Single dates and conflicts retain their own semantics.
-        if row.conflict {
-            if let start = plot.plan { symbol(UI.planSymbol, at: start, color: PlanCalendarLayout.amber) }
-            if let end = plot.due { symbol(UI.dueSymbol, at: end, color: PlanCalendarLayout.amber) }
-        } else if let block = plot.window {
-            context.fill(block.path, with: .color(tone))
-            var gripWidth = CGFloat.zero
-            if movable, row.canMove, let planned = row.item.planned,
-               let handle = GanttDragHandle(period: period, size: size, block: block, planned: planned,
-                                            deadline: row.item.due), !handle.single {
-                handle.draw(in: &context)
-                gripWidth = handle.rect.width
+        // Baseline overlay strip along the bottom edge of the row.
+        if let baseline, let baseBlock = GanttBlock(period: period, size: size,
+                                                    planned: baseline.startDay, deadline: baseline.endDay) {
+            let bRect = CGRect(x: baseBlock.rect.minX, y: size.height - 7,
+                               width: baseBlock.rect.width, height: 4)
+            context.fill(Path(roundedRect: bRect, cornerRadius: 2),
+                         with: .color(Ink.secondary.opacity(0.38)))
+        }
+
+        let mid = size.height * UI.mid
+        let duePoint = dayX(row.item.due).map { CGPoint(x: $0, y: mid) }
+
+        if row.isMilestone, let mPoint = dayX(span?.startDay ?? row.planned ?? row.item.due).map({ CGPoint(x: $0, y: mid) }) {
+            // Milestone: large solid 14 pt diamond + right label, no duration bar.
+            symbol(UI.dueSymbol, at: mPoint, color: tone, fontSize: 14)
+            caption(row.item.title, target: markBox(mPoint), width: size.width, allowInside: false, in: &context)
+        } else if row.conflict {
+            if let start = dayX(row.planned).map({ CGPoint(x: $0, y: mid) }) {
+                symbol(UI.planSymbol, at: start, color: PlanCalendarLayout.amber)
             }
-            let dateOnly = row.item.due == nil
-            if dateOnly && block.rect.width >= UI.legendWidth {
+            if let end = duePoint { symbol(UI.dueSymbol, at: end, color: PlanCalendarLayout.amber) }
+        } else if let span, let block = GanttBlock(period: period, size: size, planned: span.startDay, deadline: span.estimatedEnd) {
+            context.fill(block.path, with: .color(tone))
+
+            // Draw diagonal amber-red overrun hatch beyond dueDay when estimatedEnd > dueDay.
+            if span.overrunsDue, let dueX = dayX(span.dueDay), dueX < block.rect.maxX {
+                let overrunRect = CGRect(x: max(block.rect.minX, dueX), y: block.rect.minY,
+                                         width: block.rect.maxX - max(block.rect.minX, dueX), height: block.rect.height)
+                context.clipToLayer { layer in
+                    layer.fill(block.path, with: .color(.white))
+                }
+                context.fill(Path(overrunRect), with: .color(PlanCalendarLayout.amber.opacity(0.45)))
+                var hatch = Path()
+                var x = overrunRect.minX - overrunRect.height
+                while x < overrunRect.maxX {
+                    hatch.move(to: CGPoint(x: x, y: overrunRect.maxY))
+                    hatch.addLine(to: CGPoint(x: x + overrunRect.height, y: overrunRect.minY))
+                    x += 6
+                }
+                context.stroke(hatch, with: .color(GanttDragUI.invalid.opacity(0.85)), lineWidth: 1.5)
+            }
+
+            // Draw dashed buffer line + due diamond when estimatedEnd < dueDay.
+            if span.hasBuffer, let duePt = duePoint, duePt.x > block.rect.maxX + 2 {
+                var dash = Path()
+                dash.move(to: CGPoint(x: block.rect.maxX + 2, y: mid))
+                dash.addLine(to: CGPoint(x: duePt.x - 6, y: mid))
+                context.stroke(dash, with: .color(Ink.secondary.opacity(0.65)),
+                               style: StrokeStyle(lineWidth: 1.25, dash: [4, 3]))
+                symbol(UI.dueSymbol, at: duePt, color: row.overdue ? PlanCalendarLayout.amber : tone, fontSize: 10)
+            } else if let duePt = duePoint {
+                // Due diamond sits on or inside the bar end.
+                let color = (span.overrunsDue || row.overdue) ? GanttDragUI.invalid : Ink.sheet
+                symbol(UI.dueSymbol, at: duePt, color: color, fontSize: 10)
+            }
+
+            // Subtle side grip indicators on movable bars.
+            var gripWidth = CGFloat.zero
+            if movable, row.canMove, period.zoom != .month {
+                if !block.clippedStart && block.rect.width >= 26 {
+                    let g = CGRect(x: block.rect.minX + 3, y: block.rect.midY - 5, width: 2, height: 10)
+                    context.fill(Path(roundedRect: g, cornerRadius: 1), with: .color(GanttPalette.onBlock.opacity(0.75)))
+                    gripWidth = 8
+                }
+                if !block.clippedEnd && block.rect.width >= 22 {
+                    let g = CGRect(x: block.rect.maxX - 5, y: block.rect.midY - 5, width: 2, height: 10)
+                    context.fill(Path(roundedRect: g, cornerRadius: 1), with: .color(GanttPalette.onBlock.opacity(0.75)))
+                }
+            }
+
+            let singleDay = span.durationDays == 1
+            if singleDay && block.rect.width >= UI.legendWidth && !span.hasBuffer && duePoint == nil {
                 symbol(row.inherited ? UI.followsIcon : UI.daySymbol,
                        at: CGPoint(x: block.rect.midX, y: block.rect.midY), color: GanttPalette.onBlock)
             }
-            caption(row.item.title, target: block.rect, width: size.width, allowInside: !dateOnly,
-                    grip: gripWidth, in: &context)
-        } else if let end = plot.due {
+
+            // Label target extends past buffer/due diamond so caption doesn't collide with diamond.
+            let labelRight = max(block.rect.maxX, duePoint.map { $0.x + 8 } ?? block.rect.maxX)
+            let captionTarget = CGRect(x: block.rect.minX, y: block.rect.minY,
+                                       width: singleDay ? (labelRight - block.rect.minX) : block.rect.width,
+                                       height: block.rect.height)
+            var titleText = row.item.title
+            if let badge = baseline?.badgeText { titleText += " \(badge)" }
+            if hiddenPredecessors > 0 { titleText = "←\(hiddenPredecessors) " + titleText }
+            caption(titleText, target: captionTarget, width: size.width,
+                    allowInside: !singleDay, grip: gripWidth, in: &context)
+        } else if let end = duePoint {
             symbol(UI.dueSymbol, at: end, color: tone)
             caption(row.item.title, target: markBox(end), width: size.width, allowInside: false, in: &context)
         }
         if let finish = plot.done {
-            if !row.conflict && plot.window == nil && plot.due == nil {
+            if !row.conflict && span == nil && duePoint == nil {
                 caption(row.item.title, target: markBox(finish), width: size.width, allowInside: false, in: &context)
             }
             context.fill(Path(ellipseIn: markBox(finish)), with: .color(Ink.sheet))
@@ -216,28 +305,28 @@ struct GanttHeader: View {
 struct GanttLegend: View {
     private typealias UI = GanttUI
     @Binding var colorByProject: Bool
+    @Binding var showDependencies: Bool
+    @Binding var showSequential: Bool
+    @Binding var showWorkload: Bool
     let zoom: GanttZoom
     var undoVisibility: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: PlannerLayout.gap) {
+        HStack(spacing: MistLayout.interval) {
             HStack(spacing: MistLayout.compact) {
                 RoundedRectangle(cornerRadius: UI.blockInset).fill(GanttPalette.primary)
                     .frame(width: UI.legendWidth, height: UI.marker)
-                Text(UI.window)
-            }.help(UI.windowHelp)
-            Label(UI.follows, systemImage: UI.followsIcon)
-            Label(UI.dueOnly, systemImage: UI.dueSymbol)
+                Text("工期条")
+            }.help("从计划日按工期或预计时长绘制，未填工期为 1 天。")
+            HStack(spacing: MistLayout.compact) {
+                Rectangle().fill(Ink.secondary.opacity(0.65)).frame(width: 14, height: 1.5)
+                Text("缓冲余量")
+            }
+            Label("截止/里程碑", systemImage: UI.dueSymbol)
             Label(UI.done, systemImage: UI.completionSymbol).foregroundStyle(Ink.completion)
             HStack(spacing: MistLayout.compact) {
                 GanttPalette.primary.frame(width: UI.dayLine, height: UI.finishMarker)
                 Text(UI.today)
-            }
-            if zoom == .day {
-                HStack(spacing: MistLayout.compact) {
-                    GanttPalette.weekend.frame(width: UI.marker, height: UI.marker)
-                    Text(UI.weekend)
-                }
             }
             Spacer()
             if let undoVisibility {
@@ -246,6 +335,12 @@ struct GanttLegend: View {
                 }
                 .controlSize(.small).fixedSize().help(GanttVisibilityUI.undoHelp)
             }
+            Toggle("依赖", isOn: $showDependencies).toggleStyle(.checkbox).controlSize(.small)
+            if showDependencies {
+                Toggle("顺序链", isOn: $showSequential).toggleStyle(.checkbox).controlSize(.small)
+                    .help("显示或隐藏从 OmniFocus 顺序项目/任务组自动推导的依赖箭头")
+            }
+            Toggle("负荷图", isOn: $showWorkload).toggleStyle(.checkbox).controlSize(.small)
             Toggle(UI.colorChoice, isOn: $colorByProject).toggleStyle(.checkbox)
                 .controlSize(.small).help(UI.colorHelp)
         }

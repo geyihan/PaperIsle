@@ -5,6 +5,7 @@ import IsleCore
 enum PlanPolicy {
     static let maxDepth = 32, maxTags = 64, maxTitle = 512
     static let maxRemote = 10_000, maxItems = 20_000, maxMoves = 100, maxReason = 256
+    static let maxDependencies = PlanDependencyValidator.maxDependencies
     // Manual history stays bounded. Imported moves after that point each carry
     // the sync reason, so even this upper bound cannot fit in the archive.
     // The actual encoded byte limit is enforced for the whole commit.
@@ -158,14 +159,42 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var savedCustomers: [OmniSavedCustomer]?
     // Absent in legacy archives and when there are no work restrictions.
     var workRules: PlanWorkScope?
+    var capacitySettings: PlanCapacitySettings? = nil
+    var weeklyFocus: [String: [UUID]]? = nil
+    var collapseDaySummary: Bool? = nil
     var workScope: PlanWorkScope {
         get { workRules ?? .init() }
         set { workRules = newValue.active ? newValue : nil }
+    }
+    var effectiveCapacity: PlanCapacitySettings { capacitySettings ?? .init() }
+    func retainingFocus(in items: [PlanItem]) -> Self {
+        guard let weeklyFocus else { return self }
+        let active = Set(items.lazy.filter { !$0.missing && $0.status.countsAsWork }.map(\.id))
+        let map = weeklyFocus.compactMapValues { ids -> [UUID]? in
+            let valid = ids.filter(active.contains)
+            return valid.isEmpty ? nil : valid
+        }
+        var result = self
+        result.weeklyFocus = map.isEmpty ? nil : map
+        return result
+    }
+
+    var hasScheduledSettings: Bool {
+        capacitySettings != nil || weeklyFocus != nil || collapseDaySummary != nil
     }
 
     func validate() throws {
         try OmniSavedCustomer.validate(savedCustomers ?? [])
         try workRules?.validate()
+        try capacitySettings?.validate()
+        if let weeklyFocus {
+            guard weeklyFocus.count <= WeekPolicy.maxWeeks else { throw PlanPolicy.invalid }
+            for (key, ids) in weeklyFocus {
+                _ = try WeekPolicy.decode(key)
+                guard !ids.isEmpty, ids.count <= PlanCapacitySettings.maxWeeklyFocus,
+                      Set(ids).count == ids.count else { throw PlanPolicy.invalid }
+            }
+        }
         let error = Problem("标签显示设置无效或超过 \(PlanPolicy.maxPreferences) 项。")
         guard max(pinned.count, hidden.count, collapsed.count) <= PlanPolicy.maxPreferences,
               Set(pinned).count == pinned.count, hidden.isDisjoint(with: pinned),
@@ -215,12 +244,38 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var note = ""
     var moves: [PlanMove] = []
     var localParentID: UUID?
+    var plannedClock: PlanClock? = nil
+    var estimatedMinutes: Int? = nil
+    var durationDays: Int? = nil
+    var actualMinutes: Int? = nil
+    var milestone: Bool? = nil
+
+    var hasScheduledFields: Bool {
+        plannedClock != nil || estimatedMinutes != nil || durationDays != nil ||
+            actualMinutes != nil || milestone == true
+    }
 
     func validate() throws {
         typealias P = PlanPolicy
         try P.check(title, "任务名", limit: P.maxTitle)
         try P.check(note, "计划备注", limit: P.maxNote, lines: true, empty: true)
         for date in [planned, original, completed, due, remotePlan] { try P.validateDate(date) }
+        if let plannedClock {
+            guard planned != nil else { throw P.invalid }
+            try plannedClock.validate()
+        }
+        if let estimatedMinutes {
+            guard PlanCapacitySettings.estimatedRange.contains(estimatedMinutes) else { throw P.invalid }
+        }
+        if let durationDays {
+            guard PlanCapacitySettings.durationDaysRange.contains(durationDays) else { throw P.invalid }
+        }
+        if let actualMinutes {
+            guard PlanCapacitySettings.actualMinutesRange.contains(actualMinutes) else { throw P.invalid }
+        }
+        if milestone == true {
+            guard durationDays == nil else { throw P.invalid }
+        }
         guard moves.count <= P.moveLimit(for: origin), tags.count <= P.maxTags,
               Set(tags.map(\.id)).count == tags.count,
               status == .done || completed == nil,

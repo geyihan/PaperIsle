@@ -9,6 +9,7 @@ struct WorkWeekInput: Sendable {
     private let items: [PlanItem]
     private let catalog: OmniCatalog
     private let workScope: PlanWorkScope
+    private let weeklyFocus: [String: [UUID]]
     private let zone = TimeZone.current
     let version: UUID
     let synced: Date
@@ -25,6 +26,7 @@ struct WorkWeekInput: Sendable {
         self.items = store.items
         self.catalog = catalog
         self.workScope = store.preferences.workScope
+        self.weeklyFocus = store.preferences.weeklyFocus ?? [:]
         self.version = store.generation
         self.synced = synced
         self.opened = now
@@ -56,7 +58,8 @@ struct WorkWeekInput: Sendable {
         try WeekPolicy.validate(start)
         guard zone == TimeZone.current, start <= self.start else { throw Self.invalidWeek }
         return try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: start, now: opened,
-                                 workScope: workScope, reportFolders: reportFolders)
+                                 workScope: workScope, reportFolders: reportFolders,
+                                 focusIDs: weeklyFocus[WeekPolicy.key(start)] ?? [])
     }
 
     /// Keep the full directory out of the writing material and exported files.

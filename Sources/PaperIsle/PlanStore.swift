@@ -7,6 +7,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let file = "plans.json"
     static let legacy = 1, weekly = 2, schema = 3, reviewSchema = 4
     static let outlineSchema = 5, syncedOutlineSchema = 6
+    static let scheduledSchema = 7, syncedScheduledSchema = 8
     static let maxProjectDocuments = PlanPolicy.maxItems
     static let maxBytes = 32 * Policy.mebibyte
     static let log = Logger(subsystem: Policy.subsystem, category: "plans")
@@ -32,6 +33,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     }
 }
 
+enum PlanUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-0.62.0.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留升级前的计划备份，未改写计划。请检查备份文件、权限和可用空间。")
+    static let stale = unavailable
+}
+
 /// The planner owns its local timeline. Document links have a separate,
 /// authoritative archive and are joined to the live plan by exact task ID.
 @MainActor
@@ -39,7 +47,7 @@ final class PlanStore: ObservableObject {
     private typealias Config = PlanArchivePolicy
     private typealias File = LocalArchiveFile<Config>
     private enum Operation: String {
-        case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument
+        case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument, dependencies
     }
 
     private struct MarkdownSource: Hashable {
@@ -64,12 +72,20 @@ final class PlanStore: ObservableObject {
         let weeks: [WeekSnapshot]?
         let catalog: OmniCatalog?
         let projectDocuments: [String: [EntryKey]]?
+        let dependencies: [PlanDependency]?
 
         init(items: [PlanItem] = [], preferences: PlanPreferences = .init(), lastSync: Date? = nil,
-             weeks: [WeekSnapshot], catalog: OmniCatalog?, projectDocuments: [String: [EntryKey]] = [:]) {
-            // Old clients must reject archives with a catalog. Require both collections
-            // even when empty so a truncated history or document map cannot pass as empty.
-            if items.contains(where: { $0.localParentID != nil }) {
+             weeks: [WeekSnapshot], catalog: OmniCatalog?, projectDocuments: [String: [EntryKey]] = [:],
+             dependencies: [PlanDependency] = []) {
+            let hasScheduled = !dependencies.isEmpty ||
+                preferences.hasScheduledSettings ||
+                weeks.contains { $0.entries.contains { $0.durationDays != nil } } ||
+                items.contains(where: \.hasScheduledFields) ||
+                (catalog?.hasExtendedMetadata == true)
+            // Old clients must reject archives with a catalog or scheduled metadata.
+            if hasScheduled {
+                schema = catalog == nil ? Config.scheduledSchema : Config.syncedScheduledSchema
+            } else if items.contains(where: { $0.localParentID != nil }) {
                 // Prevent a pre-outline client from silently dropping every edge on save.
                 schema = catalog == nil ? Config.outlineSchema : Config.syncedOutlineSchema
             } else if catalog == nil {
@@ -81,6 +97,8 @@ final class PlanStore: ObservableObject {
             self.weeks = schema == Config.legacy ? nil : weeks
             self.catalog = catalog
             self.projectDocuments = catalog == nil ? nil : projectDocuments
+            self.dependencies = (schema == Config.scheduledSchema || schema == Config.syncedScheduledSchema)
+                ? (dependencies.isEmpty ? nil : dependencies) : nil
             self.items = items
             self.preferences = preferences
             self.lastSync = lastSync
@@ -91,7 +109,8 @@ final class PlanStore: ObservableObject {
             let schema = try fields.decode(Int.self, forKey: .schema)
             let catalog: OmniCatalog?
             let documents: [String: [EntryKey]]
-            if schema == Config.schema || schema == Config.reviewSchema || schema == Config.syncedOutlineSchema {
+            if schema == Config.schema || schema == Config.reviewSchema ||
+                schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -103,9 +122,12 @@ final class PlanStore: ObservableObject {
             switch schema {
             case Config.legacy:
                 guard !fields.contains(.weeks) else { throw Config.unavailable }
-            case Config.weekly, Config.schema, Config.reviewSchema, Config.outlineSchema, Config.syncedOutlineSchema:
+            case Config.weekly, Config.schema, Config.reviewSchema,
+                 Config.outlineSchema, Config.syncedOutlineSchema,
+                 Config.scheduledSchema, Config.syncedScheduledSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
-                guard catalog != nil || schema == Config.outlineSchema || !records.isAtEnd,
+                guard catalog != nil || schema == Config.outlineSchema ||
+                      schema == Config.scheduledSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -117,6 +139,23 @@ final class PlanStore: ObservableObject {
                 }
             default: throw Config.unavailable
             }
+            var dependencies = [PlanDependency]()
+            if schema == Config.scheduledSchema || schema == Config.syncedScheduledSchema {
+                if fields.contains(.dependencies), try !fields.decodeNil(forKey: .dependencies) {
+                    var edges = try fields.nestedUnkeyedContainer(forKey: .dependencies)
+                    guard (edges.count ?? .zero) <= PlanDependencyValidator.maxDependencies else {
+                        throw PlanDependencyValidator.full
+                    }
+                    while !edges.isAtEnd {
+                        guard dependencies.count < PlanDependencyValidator.maxDependencies else {
+                            throw PlanDependencyValidator.full
+                        }
+                        dependencies.append(try edges.decode(PlanDependency.self))
+                    }
+                }
+            } else {
+                guard !fields.contains(.dependencies) else { throw Config.unavailable }
+            }
             let preferences = try fields.decode(PlanPreferences.self, forKey: .preferences)
             let lastSync = try fields.decodeIfPresent(Date.self, forKey: .lastSync)
             var rows = try fields.nestedUnkeyedContainer(forKey: .items)
@@ -127,7 +166,7 @@ final class PlanStore: ObservableObject {
                 items.append(try rows.decode(PlanItem.self))
             }
             self.init(items: items, preferences: preferences, lastSync: lastSync, weeks: weeks,
-                      catalog: catalog, projectDocuments: documents)
+                      catalog: catalog, projectDocuments: documents, dependencies: dependencies)
             guard self.schema == schema else { throw Config.unavailable }
             try validate()
             if schema == Config.schema { self = try separatingLegacyReviews() }
@@ -201,6 +240,7 @@ final class PlanStore: ObservableObject {
             }
             try LocalTaskTree.check(items)
             try WeekIdentities.validate(items)
+            try PlanDependencyValidator.validate(dependencies ?? [], items: items)
             if let catalog {
                 guard lastSync != nil, let projectDocuments else { throw Config.invalidSync }
                 try catalog.validate(items: items)
@@ -218,6 +258,7 @@ final class PlanStore: ObservableObject {
 
     private let home: URL
     private var baseline: Data?
+    private var installedSchema = Config.legacy
     let taskLinks: TaskLinkStore
     let syncActivity = OmniSyncActivity()
     @Published private(set) var generation = UUID()
@@ -227,6 +268,7 @@ final class PlanStore: ObservableObject {
     @Published private(set) var lastSync: Date?
     @Published private(set) var catalog: OmniCatalog?
     @Published private(set) var projectDocuments = [String: [EntryKey]]()
+    @Published private(set) var dependencies = [PlanDependency]()
     @Published private(set) var issue: String?
 
     init(home: URL = Desktop.home) {
@@ -275,15 +317,179 @@ final class PlanStore: ObservableObject {
 
     /// Preserve the last successful import across unrelated local edits.
     private func snapshot(items: [PlanItem]? = nil, preferences: PlanPreferences? = nil,
-                          weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil) -> Archive {
-        Archive(items: items ?? self.items, preferences: preferences ?? self.preferences, lastSync: lastSync,
-                weeks: weeks ?? self.weeks, catalog: catalog, projectDocuments: documents ?? projectDocuments)
+                          weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
+                          dependencies: [PlanDependency]? = nil) -> Archive {
+        let next = items ?? self.items
+        return Archive(items: next, preferences: (preferences ?? self.preferences).retainingFocus(in: next), lastSync: lastSync,
+                weeks: weeks ?? self.weeks, catalog: catalog, projectDocuments: documents ?? projectDocuments,
+                dependencies: dependencies ?? self.dependencies)
     }
 
     func configure(_ preferences: PlanPreferences) throws {
         guard issue == nil else { throw Config.unavailable }
         try preferences.validate()
         try publish(snapshot(preferences: preferences), operation: .configure)
+    }
+
+    func saveDependencies(_ next: [PlanDependency], version: UUID) throws {
+        try checkRevision(version)
+        try PlanDependencyValidator.validate(next, items: items)
+        if !Set(next).isSubset(of: Set(dependencies)),
+           GanttDependencyGraph(items: items, catalog: catalog, explicit: next).hasCycle {
+            throw PlanDependencyValidator.cycle
+        }
+        try publish(snapshot(dependencies: next), operation: .dependencies)
+    }
+
+    func toggleWeeklyFocus(_ id: UUID, weekStart: Date) throws -> Bool {
+        guard issue == nil else { throw Config.unavailable }
+        try WeekPolicy.validate(weekStart)
+        guard items.contains(where: { $0.id == id && !$0.missing && $0.status.countsAsWork }) else {
+            throw Config.stale
+        }
+        let key = WeekPolicy.key(weekStart)
+        var next = preferences
+        var map = next.weeklyFocus ?? [:]
+        var list = map[key] ?? []
+        let added: Bool
+        if let index = list.firstIndex(of: id) {
+            list.remove(at: index)
+            added = false
+        } else {
+            guard list.count < PlanCapacitySettings.maxWeeklyFocus else {
+                throw Problem("每周最多置顶 \(PlanCapacitySettings.maxWeeklyFocus) 项本周重点。")
+            }
+            list.append(id)
+            added = true
+        }
+        if list.isEmpty { map.removeValue(forKey: key) }
+        else { map[key] = list }
+        next.weeklyFocus = map.isEmpty ? nil : map
+        try configure(next)
+        return added
+    }
+
+    struct QuickMoveUndo: Equatable {
+        fileprivate let before: PlanItem
+        fileprivate let after: PlanItem
+        let version: UUID
+        var id: UUID { before.id }
+        var title: String { before.title }
+    }
+
+    @discardableResult
+    func quickMove(_ item: PlanItem, to target: Date?, reason: String, version: UUID) throws -> QuickMoveUndo {
+        try checkRevision(version)
+        if let target {
+            let day = PlanPolicy.calendar.startOfDay(for: target)
+            if PlanDeadline.conflicts(day: day, due: item.due) { throw PlanDeadline.exceeded }
+        }
+        var updated = item
+        updated.planned = target.map(PlanPolicy.calendar.startOfDay)
+        if updated.planned == nil { updated.plannedClock = nil }
+        try save(updated, replacing: item, reason: reason)
+        guard let saved = items.first(where: { $0.id == item.id }) else { throw Config.stale }
+        return QuickMoveUndo(before: item, after: saved, version: generation)
+    }
+
+    func undoQuickMove(_ token: QuickMoveUndo) throws {
+        try checkRevision(token.version)
+        guard let index = items.firstIndex(where: { $0.id == token.id }), items[index] == token.after else {
+            throw Config.stale
+        }
+        var next = items
+        next[index] = token.before
+        try publish(snapshot(items: next), operation: .save)
+    }
+
+    @discardableResult
+    func updateQuickMoveReason(_ token: QuickMoveUndo, reason: String) throws -> QuickMoveUndo {
+        try checkRevision(token.version)
+        let cleaned = reason.clean
+        try WeekSchedule.checkReason(cleaned)
+        guard !cleaned.isEmpty else { throw Config.reason }
+        guard let index = items.firstIndex(where: { $0.id == token.id }),
+              items[index] == token.after, !items[index].moves.isEmpty else {
+            throw Config.stale
+        }
+        var next = items
+        let last = next[index].moves[next[index].moves.count - 1]
+        next[index].moves[next[index].moves.count - 1] = PlanMove(from: last.from, to: last.to,
+                                                                  reason: cleaned, at: last.at)
+        try publish(snapshot(items: next), operation: .save)
+        return QuickMoveUndo(before: token.before, after: next[index], version: generation)
+    }
+
+    /// Update a task's scheduled day, wall-clock time, and/or local estimated duration
+    /// in a single validated commit with undo support. Same-day clock edits never burn a move slot.
+    @discardableResult
+    func updateTimeBlock(
+        _ item: PlanItem,
+        day: Date,
+        clock: PlanClock?,
+        estimatedMinutes: Int?,
+        reason: String,
+        version: UUID
+    ) throws -> QuickMoveUndo {
+        try checkRevision(version)
+        let targetDay = PlanPolicy.calendar.startOfDay(for: day)
+        try PlanPolicy.validateDate(targetDay)
+        if let clock {
+            try clock.validate()
+            if let instant = clock.exactDate(on: targetDay), let due = item.due, instant > due {
+                throw PlanDeadline.exceeded
+            }
+        }
+        if PlanDeadline.conflicts(day: targetDay, due: item.due) {
+            throw PlanDeadline.exceeded
+        }
+        var updated = item
+        updated.planned = targetDay
+        updated.plannedClock = clock
+        if let estimatedMinutes, item.origin != .omniFocus {
+            updated.estimatedMinutes = estimatedMinutes
+        }
+        try save(updated, replacing: item, reason: reason)
+        guard let saved = items.first(where: { $0.id == item.id }) else { throw Config.stale }
+        return QuickMoveUndo(before: item, after: saved, version: generation)
+    }
+
+    /// Atomically commit a batch of local planning updates (used by Morning Planning & Evening Wrap-up).
+    func commitBatch(_ updates: [(before: PlanItem, after: PlanItem, reason: String)], version: UUID) throws {
+        guard !updates.isEmpty else { return }
+        try checkRevision(version)
+        let now = Date()
+        var next = items
+        var cancelledIDs = Set<UUID>()
+        for entry in updates {
+            try WeekSchedule.checkReason(entry.reason)
+            guard let index = next.firstIndex(where: { $0.id == entry.before.id }),
+                  next[index] == entry.before else { throw Config.stale }
+            var updated = entry.after
+            if entry.before.origin == .omniFocus {
+                var allowed = entry.before
+                allowed.planned = updated.planned
+                allowed.note = updated.note
+                allowed.extra = updated.extra
+                allowed.plannedClock = updated.plannedClock
+                allowed.durationDays = updated.durationDays
+                allowed.actualMinutes = updated.actualMinutes
+                guard allowed == updated else { throw Config.remoteOnly }
+            }
+            if let target = updated.planned {
+                let day = PlanPolicy.calendar.startOfDay(for: target)
+                if PlanDeadline.conflicts(day: day, due: updated.due) { throw PlanDeadline.exceeded }
+            } else {
+                updated.plannedClock = nil
+            }
+            try schedule(&updated, previous: entry.before.planned, reason: entry.reason.clean, at: now)
+            if !updated.status.countsAsWork { cancelledIDs.insert(updated.id) }
+            next[index] = updated
+        }
+        let nextDeps = cancelledIDs.isEmpty
+            ? dependencies
+            : PlanDependencyValidator.pruning(removedIDs: cancelledIDs, from: dependencies)
+        try publish(snapshot(items: next, dependencies: nextDeps), operation: .save)
     }
 
     func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "") throws {
@@ -308,19 +514,27 @@ final class PlanStore: ObservableObject {
                 allowed.planned = item.planned
                 allowed.note = item.note
                 allowed.extra = item.extra
+                allowed.plannedClock = item.plannedClock
+                allowed.durationDays = item.durationDays
+                allowed.actualMinutes = item.actualMinutes
                 guard allowed == item else { throw Config.remoteOnly }
             }
+            if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: original.planned, reason: reason.clean, at: Date())
             next[index] = updated
         } else {
             guard items.count < PlanPolicy.maxItems else { throw Config.full }
             guard item.origin != .omniFocus else { throw Config.remoteOnly }
             guard item.original == nil, item.moves.isEmpty else { throw Config.stale }
+            if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: nil, reason: reason.clean, at: Date())
             if updated.localParentID == nil { next.insert(updated, at: .zero) }
             else { next.append(updated) }
         }
-        try publish(snapshot(items: next), operation: .save)
+        let nextDependencies = updated.status.countsAsWork
+            ? dependencies
+            : PlanDependencyValidator.pruning(removedIDs: [updated.id], from: dependencies)
+        try publish(snapshot(items: next, dependencies: nextDependencies), operation: .save)
         if item.localParentID != original?.localParentID {
             Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
         }
@@ -442,7 +656,8 @@ final class PlanStore: ObservableObject {
         if let index = updated.firstIndex(where: { $0.start == start }) {
             updated[index].notes = notes
         } else {
-            var snapshot = try WeekSnapshot.capture(items: items, start: start, at: Date())
+            var snapshot = try WeekSnapshot.capture(items: items, start: start, at: Date(),
+                                                    catalog: catalog, settings: preferences.effectiveCapacity)
             snapshot.notes = notes
             updated.append(snapshot)
         }
@@ -482,7 +697,8 @@ final class PlanStore: ObservableObject {
             try schedule(&updated[index], previous: previous, reason: explanation, at: timestamp)
         }
         if leavingSource && !weeks.contains(where: { $0.start == start }) {
-            history.append(try WeekSnapshot.capture(items: items, start: start, at: timestamp))
+            history.append(try WeekSnapshot.capture(items: items, start: start, at: timestamp,
+                                                    catalog: catalog, settings: preferences.effectiveCapacity))
         }
         try publish(snapshot(items: updated, weeks: history), operation: .reschedule)
     }
@@ -498,7 +714,8 @@ final class PlanStore: ObservableObject {
             next[offset].localParentID = item.localParentID
             lifted += LocalTaskTree.Rule.rootDepth
         }
-        try publish(snapshot(items: next), operation: .remove)
+        let nextDependencies = PlanDependencyValidator.pruning(removedIDs: [item.id], from: dependencies)
+        try publish(snapshot(items: next, dependencies: nextDependencies), operation: .remove)
         if lifted > .zero { Config.log.info("Promoted local tasks after removal, count=\(lifted)") }
     }
 
@@ -507,6 +724,7 @@ final class PlanStore: ObservableObject {
     struct MissingUndo {
         fileprivate let removed: [(offset: Int, item: PlanItem)]
         fileprivate let links: [TaskLink]
+        fileprivate let dependencies: [PlanDependency]
         let version: UUID
         var count: Int { removed.count }
     }
@@ -527,9 +745,11 @@ final class PlanStore: ObservableObject {
             else { retained.append(item) }
         }
         guard removed.count == preview.items.count else { throw Config.stale }
-        try commitMissing(retained, version: preview.version)
+        let priorDependencies = dependencies
+        let retainedDependencies = PlanDependencyValidator.pruning(removedIDs: selected, from: priorDependencies)
+        try commitMissing(retained, dependencies: retainedDependencies, version: preview.version)
         Config.log.info("Cleaned missing copies, count \(removed.count, privacy: .public)")
-        return MissingUndo(removed: removed, links: links, version: generation)
+        return MissingUndo(removed: removed, links: links, dependencies: priorDependencies, version: generation)
     }
 
     func undoMissing(_ token: MissingUndo) throws {
@@ -548,13 +768,13 @@ final class PlanStore: ObservableObject {
             restored.append(item)
         }
         restored.append(contentsOf: remaining)
-        try commitMissing(restored, version: token.version)
+        try commitMissing(restored, dependencies: token.dependencies, version: token.version)
         Config.log.info("Restored missing copies, count \(token.count, privacy: .public)")
     }
 
-    private func commitMissing(_ next: [PlanItem], version: UUID) throws {
+    private func commitMissing(_ next: [PlanItem], dependencies nextDependencies: [PlanDependency], version: UUID) throws {
         try Task.checkCancellation()
-        let updated = snapshot(items: next)
+        let updated = snapshot(items: next, dependencies: nextDependencies)
         do {
             let lease = try OmniWriteCheckpoint(home: home).acquire()
             defer { withExtendedLifetime(lease) {} }
@@ -568,7 +788,7 @@ final class PlanStore: ObservableObject {
                 guard issue == nil, generation == version else { throw Config.stale }
                 guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
                 try taskLinks.checkRevision()
-                try file.replaceLocked(data, replacing: baseline)
+                try commitLocked(data, schema: updated.schema, file: file)
             }
             install(updated, baseline: data)
         } catch is CancellationError {
@@ -581,11 +801,21 @@ final class PlanStore: ObservableObject {
 
     func clearRemote() throws {
         guard issue == nil else { throw Config.unavailable }
+        let removedIDs = Set(items.lazy.filter { $0.origin == .omniFocus }.map(\.id))
         let next = items.filter { $0.origin != .omniFocus }
         let sanitized = weeks.map { $0.removingRemote() }
+        let nextDependencies = PlanDependencyValidator.pruning(removedIDs: removedIDs, from: dependencies)
         var retained = preferences
         retained.savedCustomers = nil
-        try publish(.init(items: next, preferences: retained, weeks: sanitized, catalog: nil), operation: .clearRemote)
+        if var focus = retained.weeklyFocus {
+            for (key, ids) in focus {
+                let filtered = ids.filter { !removedIDs.contains($0) }
+                if filtered.isEmpty { focus.removeValue(forKey: key) } else { focus[key] = filtered }
+            }
+            retained.weeklyFocus = focus.isEmpty ? nil : focus
+        }
+        try publish(.init(items: next, preferences: retained, weeks: sanitized, catalog: nil,
+                          dependencies: nextDependencies), operation: .clearRemote)
         syncActivity.clear()
     }
 
@@ -702,6 +932,8 @@ final class PlanStore: ObservableObject {
                 next[index].reviewID = UUID()
                 next[index].remotePlan = nil
                 next[index].planned = nil
+                next[index].plannedClock = nil
+                next[index].actualMinutes = nil
                 next[index].original = nil
                 next[index].moves = []
             } else if catalog != nil, arrivals.contains(id) {
@@ -718,6 +950,8 @@ final class PlanStore: ObservableObject {
             if let timeline = timelines[record.id] {
                 item.reviewID = timeline.reviewIdentity
                 item.planned = timeline.planned
+                item.plannedClock = timeline.plannedClock
+                item.actualMinutes = timeline.actualMinutes
                 item.original = timeline.original
                 item.moves = timeline.moves
                 item.extra = timeline.extra
@@ -729,8 +963,15 @@ final class PlanStore: ObservableObject {
             WeekIdentities.mark(&next, sources: series)
         }
         let priorItems = items, priorCatalog = self.catalog, firstRead = lastSync == nil
-        try publish(.init(items: next, preferences: preferences, lastSync: at, weeks: weeks,
-                          catalog: catalog, projectDocuments: projectDocuments), operation: .merge)
+        let invalidDepNodes = Set(next.lazy.filter { $0.missing || !$0.status.countsAsWork }.map(\.id))
+        let nextDependencies = PlanDependencyValidator.pruning(removedIDs: invalidDepNodes, from: dependencies)
+        // Preserve both sources and allow removing individual links even after a remote reorder.
+        if !nextDependencies.isEmpty, GanttDependencyGraph(items: next, catalog: catalog, explicit: nextDependencies).hasCycle {
+            Config.log.warning("Merged task dependency cycle detected, disabling schedule cascades")
+        }
+        try publish(.init(items: next, preferences: preferences.retainingFocus(in: next), lastSync: at, weeks: weeks,
+                          catalog: catalog, projectDocuments: projectDocuments,
+                          dependencies: nextDependencies), operation: .merge)
         syncActivity.record(before: priorItems, beforeCatalog: priorCatalog, after: next, afterCatalog: catalog,
                             firstRead: firstRead, at: at, source: source)
         if uncertain > .zero {
@@ -761,6 +1002,7 @@ final class PlanStore: ObservableObject {
             let previous = item.planned
             item.remotePlan = remote
             item.planned = remote
+            if remote == nil { item.plannedClock = nil }
             try schedule(&item, previous: previous, reason: Config.remoteMove, at: at, source: .sync)
         }
     }
@@ -795,11 +1037,14 @@ final class PlanStore: ObservableObject {
     private func install(_ snapshot: Archive, baseline: Data?) {
         generation = UUID()
         self.baseline = baseline
+        installedSchema = snapshot.schema
         if weeks != (snapshot.weeks ?? []) { weeks = snapshot.weeks ?? [] }
-        if preferences != snapshot.preferences { preferences = snapshot.preferences }
+        let active = snapshot.preferences.retainingFocus(in: snapshot.items)
+        if preferences != active { preferences = active }
         if lastSync != snapshot.lastSync { lastSync = snapshot.lastSync }
         if catalog != snapshot.catalog { catalog = snapshot.catalog }
         if projectDocuments != (snapshot.projectDocuments ?? [:]) { projectDocuments = snapshot.projectDocuments ?? [:] }
+        if dependencies != (snapshot.dependencies ?? []) { dependencies = snapshot.dependencies ?? [] }
         if items != snapshot.items { items = snapshot.items }
     }
 
@@ -814,12 +1059,38 @@ final class PlanStore: ObservableObject {
         return data
     }
 
+    /// Both files share the plan directory lock. Preserve the first pre-upgrade
+    /// revision verbatim, even if the schema drops back after removing tasks.
+    private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.scheduledSchema, installedSchema < Config.scheduledSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let previous = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard previous.schema < Config.scheduledSchema else { throw PlanUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanUpgradeBackup.unavailable }
+                    Config.log.info("Preserved local planner archive before schema upgrade")
+                }
+            } catch {
+                Config.log.error("Could not preserve local planner archive, upgrade stopped")
+                throw PlanUpgradeBackup.unavailable
+            }
+        }
+        try file.replaceLocked(data, replacing: baseline)
+    }
+
     private func publish(_ snapshot: Archive, operation: Operation) throws {
         let trace = UUID().uuidString
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
             let data = try encoded(snapshot)
-            try File(home: home).publish(data, replacing: baseline)
+            let file = try File(home: home)
+            try file.exclusively {
+                try commitLocked(data, schema: snapshot.schema, file: file)
+            }
             install(snapshot, baseline: data)
             Config.log.info("Plan commit \(trace, privacy: .public) finished, count \(snapshot.items.count, privacy: .public)")
         } catch {

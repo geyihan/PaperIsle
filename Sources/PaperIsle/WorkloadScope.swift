@@ -14,10 +14,16 @@ struct WorkloadScope: Sendable {
     let inputID: UUID
     let rows: [Row]
     let label: String
+    let catalog: OmniCatalog?
+    let dependencies: [PlanDependency]
+    let allItems: [PlanItem]
 
     init(items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences, filter: PlanFilter,
-         inputID: UUID = UUID()) throws {
+         dependencies: [PlanDependency] = [], inputID: UUID = UUID()) throws {
         self.inputID = inputID
+        self.catalog = catalog
+        self.dependencies = dependencies
+        self.allItems = items
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         let selected = try filter.validatedSelection(preferences: preferences)

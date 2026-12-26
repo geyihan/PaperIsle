@@ -60,6 +60,7 @@ struct PlanFilter: Hashable, Sendable {
     var selected = Set<String>()
     var reviewDay = false
     var showCancelled = false
+    var hideUnavailable = false
     var customer: OmniCustomerScope? = nil
 
     var isDailyReview: Bool { scope == .review && reviewDay }
@@ -249,10 +250,14 @@ struct PlanProjection: Sendable {
     let count: Int
     /// Number that the current selection can reveal, counting each task once.
     let hiddenCancelled: Int
+    let hiddenUnavailable: Int
     let includesCancelled: Bool
     let tree: PlanTagTree
     let selected: Set<String>
     let rows: [PlanItem]
+    let dayCapacities: [Date: DayCapacitySummary]
+    let availabilities: [UUID: PlanAvailability]
+    let needsOmniMetaRefresh: Bool
     let customer: OmniCustomerScope?
     let customerLabel: String?
     let workScope: PlanWorkScope.Resolution
@@ -283,7 +288,9 @@ struct PlanProjection: Sendable {
 
     static func make(items snapshot: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
-                     projectDisplay: PlanProjectDisplay = .automatic) throws -> Self {
+                     projectDisplay: PlanProjectDisplay = .automatic,
+                     dependencies: [PlanDependency] = [],
+                     busy: [CalendarBusySpan] = []) throws -> Self {
         try Task.checkCancellation()
         let selected = try filter.validatedSelection(preferences: preferences)
         guard snapshot.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
@@ -337,7 +344,11 @@ struct PlanProjection: Sendable {
         let pins = Dictionary(uniqueKeysWithValues: preferences.pinned.enumerated().map { ($0.element, $0.offset) })
         var choices = [String: PlanBucket]()
         var hiddenCancelled = Int.zero
+        var hiddenUnavailable = Int.zero
         var results = [(item: PlanItem, day: Date, keys: Set<String>)]()
+        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
+        let blockedByDep = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: snapshot)
+        let referenceToday = cal.startOfDay(for: .now)
         let unassigned = PlanBucket(id: unassigned, label: grouping.unassigned, path: grouping.unassigned, count: .zero)
 
         // Establish the visible directory independently from the tasks in the
@@ -434,15 +445,49 @@ struct PlanProjection: Sendable {
             choices[id] = id == Self.unassigned ? unassigned : PlanBucket(id: id, label: label, path: label, count: .zero)
         }
         var byDay = [Date: [PlanItem]]()
+        var availabilities = [UUID: PlanAvailability]()
         for row in results where selected.isEmpty || !selected.isDisjoint(with: row.keys) {
+            let refDay = filter.scope == .unscheduled ? referenceToday : row.day
+            let availability = PlanTimeModel.availability(
+                for: row.item, referenceDay: refDay, catalog: catalog,
+                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                calendar: cal
+            )
+            availabilities[row.item.id] = availability
+            if filter.hideUnavailable && filter.scope != .review &&
+                (row.item.status == .todo || row.item.status == .doing) && !availability.isAvailable {
+                hiddenUnavailable += 1
+                continue
+            }
             byDay[row.day, default: []].append(row.item)
         }
         let days = try filter.dates.map { date in
             let assigned = (byDay[date] ?? []).sorted(by: ordered)
             let outline = try hierarchy.map { try PlanCalendarOutline(items: assigned, tree: $0, context: context) }
+            if let outline {
+                for row in outline.rows where availabilities[row.id] == nil {
+                    availabilities[row.id] = PlanTimeModel.availability(
+                        for: row.item, referenceDay: date, catalog: catalog,
+                        projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                        calendar: cal
+                    )
+                }
+            }
             return PlanDay(date: date, items: assigned, outline: outline)
         }
         let all = days.flatMap(\.items)
+        let dayCapacities = DayCapacityEngine.summarize(
+            days: filter.dates,
+            items: all,
+            allItems: snapshot,
+            catalog: catalog,
+            dependencies: dependencies,
+            settings: preferences.effectiveCapacity,
+            busy: busy,
+            calendar: cal
+        )
+        let needsOmniMetaRefresh = catalog != nil && catalog?.taskMeta == nil &&
+            snapshot.contains { $0.origin == .omniFocus && !$0.missing }
         if hierarchy != nil {
             let displayed = days.reduce(Int.zero) { $0 + $1.outline.rows.count }
             PlanArchivePolicy.log.debug("Calendar hierarchy built, assigned=\(all.count), displayed=\(displayed)")
@@ -458,8 +503,11 @@ struct PlanProjection: Sendable {
             ? chooserBuckets.filter { $0.count > .zero || selected.contains($0.id) } : chooserBuckets
         return Self(days: days, buckets: buckets, chooserBuckets: chooserBuckets,
                     projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
-                    hiddenCancelled: hiddenCancelled, includesCancelled: filter.includesCancelled,
+                    hiddenCancelled: hiddenCancelled, hiddenUnavailable: hiddenUnavailable,
+                    includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all,
+                    dayCapacities: dayCapacities, availabilities: availabilities,
+                    needsOmniMetaRefresh: needsOmniMetaRefresh,
                     customer: filter.customer, customerLabel: customer?.label, workScope: work,
                     workNeedsCatalog: preferences.workScope.requiresCatalog)
     }

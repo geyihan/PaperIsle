@@ -149,6 +149,12 @@ struct PlanCalendarTaskRow: View {
     var hasDisclosure = false
     var showOrigin = false
     var justCreated = false
+    var availability: PlanAvailability = .available
+    var estimatedMinutes: Int? = nil
+    var isWeeklyFocus = false
+    var toggleWeeklyFocus: (() -> Void)? = nil
+    var enterFocus: (() -> Void)? = nil
+    var quickReschedule: ((Date?, String) -> Void)? = nil
     private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
@@ -189,15 +195,30 @@ struct PlanCalendarTaskRow: View {
                 if canReveal {
                     IconButton("arrow.up.right.square", mark.sourceLabel, action: reveal)
                 }
+                if let enterFocus, item.status != .done, !item.missing {
+                    IconButton("scope", "进入专注", action: enterFocus)
+                }
                 IconButton("ellipsis.circle", Layout.details, action: edit)
             }
         }
+        .opacity(availability.isAvailable || item.status == .done ? 1.0 : 0.55)
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu {
             PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)
             if mark.canToggle { Button(mark.toggleLabel, action: toggle) }
+            if let enterFocus, item.status != .done, !item.missing {
+                Button("进入专注", action: enterFocus)
+            }
+            if let toggleWeeklyFocus, item.status.countsAsWork, !item.missing {
+                Button(isWeeklyFocus ? "取消本周重点" : "设为本周重点", action: toggleWeeklyFocus)
+            }
+            if let quickReschedule, item.status == .todo || item.status == .doing, !item.missing {
+                Menu("快速改期") {
+                    QuickRescheduleMenuContent(item: item, today: today, onSelect: quickReschedule)
+                }
+            }
             if canReveal { Button(mark.sourceLabel, action: reveal) }
         }
     }
@@ -229,11 +250,22 @@ struct PlanCalendarTaskRow: View {
     }
 
     @ViewBuilder private var flags: some View {
-        if !review, let label = schedule?.clockLabel {
+        if !review, let label = schedule?.clockLabel ?? item.plannedClock?.label {
             Text(label).monospacedDigit().foregroundStyle(Ink.secondary)
                 .help(isContext ? Layout.Outline.contextHelp : schedule?.fullLabel ?? label)
         } else if isContext {
             Text(Layout.Outline.unscheduled).foregroundStyle(Ink.secondary)
+        }
+        if let estimatedMinutes {
+            Text(PlanTimeModel.formatMinutes(estimatedMinutes))
+                .monospacedDigit().foregroundStyle(Ink.secondary)
+        }
+        if !availability.isAvailable, item.status != .done, let badge = availability.badge() {
+            HStack(spacing: 2) {
+                if let symbol = availability.symbol { Image(systemName: symbol) }
+                Text(badge)
+            }
+            .foregroundStyle(Ink.secondary)
         }
         if let marker = mark.marker, marker != .group || !hasDisclosure {
             Text(marker.rawValue).foregroundStyle(Ink.secondary)

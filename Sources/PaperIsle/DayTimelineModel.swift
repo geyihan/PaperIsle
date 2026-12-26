@@ -1,0 +1,282 @@
+import Foundation
+import CoreGraphics
+
+enum DayTimelineZoom: CGFloat, CaseIterable, Identifiable, Sendable {
+    case compact = 40
+    case normal = 60
+    case expanded = 90
+
+    var id: CGFloat { rawValue }
+    var hourHeight: CGFloat { rawValue }
+    var gridStepMinutes: Int { self == .compact ? 30 : 15 }
+    var label: String {
+        switch self {
+        case .compact: "紧凑"
+        case .normal: "标准"
+        case .expanded: "宽松"
+        }
+    }
+}
+
+struct DayTimelineBlock: Identifiable, Equatable, Sendable {
+    var id: UUID { item.id }
+    let item: PlanItem
+    let startMinute: Int
+    let durationMinutes: Int
+    let isEstimated: Bool
+    let column: Int
+    let columnCount: Int
+    let exceedsDue: Bool
+    let overlappingMeetings: [String]
+    let availability: PlanAvailability
+
+    var endMinute: Int { min(PlanClock.minutesPerDay, startMinute + durationMinutes) }
+    var startClock: PlanClock { PlanClock(hour: startMinute / 60, minute: startMinute % 60) }
+    var endClock: PlanClock {
+        let clamped = min(PlanClock.minutesPerDay - 1, max(startMinute, endMinute))
+        return PlanClock(hour: clamped / 60, minute: clamped % 60)
+    }
+    var timeRangeLabel: String {
+        let endText = endMinute >= PlanClock.minutesPerDay
+            ? "24:00"
+            : String(format: "%02d:%02d", endMinute / 60, endMinute % 60)
+        return "\(startClock.label)–\(endText)"
+    }
+}
+
+struct DayTimelineMeetingBlock: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let startMinute: Int
+    let endMinute: Int
+    var color: PlaceRGB? = nil
+
+    var durationMinutes: Int { max(1, endMinute - startMinute) }
+}
+
+struct DayTimelineSnapshot: Equatable, Sendable {
+    let date: Date
+    let timedBlocks: [DayTimelineBlock]
+    let untimedItems: [PlanItem]
+    let allDayMeetings: [CalendarBusySpan]
+    let meetingBlocks: [DayTimelineMeetingBlock]
+}
+
+enum DayTimelineLayout {
+    static let snapMinutes = 15
+    static let minBlockMinutes = 15
+
+    static func y(forMinute minute: Int, hourHeight: CGFloat) -> CGFloat {
+        CGFloat(max(0, min(PlanClock.minutesPerDay, minute))) * hourHeight / 60.0
+    }
+
+    static func height(forDuration minutes: Int, hourHeight: CGFloat) -> CGFloat {
+        max(CGFloat(minBlockMinutes) * hourHeight / 60.0, CGFloat(minutes) * hourHeight / 60.0)
+    }
+
+    static func snappedMinute(forY y: CGFloat, hourHeight: CGFloat, step: Int = snapMinutes) -> Int {
+        guard hourHeight.isFinite, hourHeight > .zero, y.isFinite, step > .zero else { return .zero }
+        let minutes = y / hourHeight * CGFloat(PlanClock.minutesPerHour)
+        let raw = Int(max(.zero, min(CGFloat(PlanClock.minutesPerDay), minutes)).rounded())
+        let snapped = (raw / step) * step
+        return max(.zero, min(PlanClock.minutesPerDay - minBlockMinutes, snapped))
+    }
+
+    static func snappedDuration(
+        deltaY: CGFloat,
+        initialMinutes: Int,
+        startMinute: Int,
+        hourHeight: CGFloat,
+        step: Int = snapMinutes
+    ) -> Int {
+        let day = PlanClock.minutesPerDay
+        let maxAllowed = max(minBlockMinutes, day - max(.zero, min(day, startMinute)))
+        let initial = max(minBlockMinutes, min(day, initialMinutes))
+        guard hourHeight.isFinite, hourHeight > .zero, deltaY.isFinite, (.zero...day).contains(step), step > .zero
+        else { return min(maxAllowed, initial) }
+        let minutes = deltaY / hourHeight * CGFloat(PlanClock.minutesPerHour)
+        let delta = Int(max(-CGFloat(day), min(CGFloat(day), minutes)).rounded())
+        let rounded = Int((Double(initial + delta) / Double(step)).rounded()) * step
+        return max(minBlockMinutes, min(maxAllowed, rounded))
+    }
+
+    /// Resolve a task's clock time on `day`: explicit `plannedClock` first,
+    /// then OmniFocus synced exact timestamp (only if it belongs to `day`).
+    static func resolvedClock(
+        for item: PlanItem,
+        on day: Date,
+        catalog: OmniCatalog?,
+        calendar: Calendar = PlanPolicy.calendar
+    ) -> PlanClock? {
+        if let clock = item.plannedClock { return clock }
+        if item.origin == .omniFocus, let id = item.remoteID,
+           let exact = catalog?.plannedDates?[id],
+           item.planned.map({ $0 == item.remotePlan }) == true,
+           calendar.isDate(exact, inSameDayAs: day) {
+            return PlanClock(date: exact, in: calendar.timeZone)
+        }
+        return nil
+    }
+
+    static func build(
+        date: Date,
+        items: [PlanItem],
+        allItems: [PlanItem]? = nil,
+        catalog: OmniCatalog?,
+        dependencies: [PlanDependency] = [],
+        settings: PlanCapacitySettings = .init(),
+        busy: [CalendarBusySpan] = [],
+        calendar: Calendar = PlanPolicy.calendar
+    ) -> DayTimelineSnapshot {
+        let dayStart = calendar.startOfDay(for: date)
+        let dayInterval = calendar.dateInterval(of: .day, for: dayStart)
+        let dayEnd = dayInterval?.end ?? dayStart.addingTimeInterval(86_400)
+
+        let allDayMeetings = busy.filter { $0.isAllDay && $0.end > dayStart && $0.start < dayEnd }
+        var meetingBlocks = [DayTimelineMeetingBlock]()
+        var meetingIntervals = [(interval: DateInterval, title: String)]()
+        for (index, span) in busy.enumerated() where !span.isAllDay && span.end > span.start {
+            let start = max(span.start, dayStart)
+            let end = min(span.end, dayEnd)
+            guard end > start else { continue }
+            let startMin = Int((start.timeIntervalSince(dayStart) / 60.0).rounded(.down))
+            let endMin = Int((end.timeIntervalSince(dayStart) / 60.0).rounded(.up))
+            let label = span.title?.clean ?? ""
+            let title = label.isEmpty ? "日历日程" : label
+            meetingBlocks.append(DayTimelineMeetingBlock(
+                id: "meeting-\(index)-\(startMin)",
+                title: title,
+                startMinute: max(0, min(PlanClock.minutesPerDay - 1, startMin)),
+                endMinute: max(1, min(PlanClock.minutesPerDay, endMin)), color: span.color
+            ))
+            meetingIntervals.append((DateInterval(start: start, end: end), title))
+        }
+        meetingBlocks.sort { $0.startMinute == $1.startMinute ? $0.endMinute < $1.endMinute : $0.startMinute < $1.startMinute }
+
+        let universe = allItems ?? items
+        let projectStatuses = PlanTimeModel.projectStatusMap(catalog: catalog)
+        let blockedByDep = PlanTimeModel.blockedSuccessors(dependencies: dependencies, items: universe)
+
+        struct RawBlock {
+            let item: PlanItem
+            let startMinute: Int
+            let durationMinutes: Int
+            let isEstimated: Bool
+            let exceedsDue: Bool
+            let overlappingMeetings: [String]
+            let availability: PlanAvailability
+            var endMinute: Int { min(PlanClock.minutesPerDay, startMinute + durationMinutes) }
+        }
+
+        var rawBlocks = [RawBlock]()
+        var untimed = [PlanItem]()
+
+        for item in items where !item.missing && item.status.countsAsWork {
+            guard let clock = resolvedClock(for: item, on: dayStart, catalog: catalog, calendar: calendar) else {
+                untimed.append(item)
+                continue
+            }
+            let est = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+            let duration = max(minBlockMinutes, min(PlanClock.minutesPerDay - clock.totalMinutes,
+                                                    est ?? settings.defaultBlockMinutes))
+            let startDate = clock.exactDate(on: dayStart, in: calendar.timeZone)
+                ?? dayStart.addingTimeInterval(TimeInterval(clock.totalMinutes * 60))
+            let endDate = startDate.addingTimeInterval(TimeInterval(duration * 60))
+            let blockInterval = DateInterval(start: startDate, end: max(startDate, endDate))
+
+            let exceedsDue: Bool = {
+                guard let due = item.due else { return false }
+                return startDate > due || endDate > due
+            }()
+            let conflicts = meetingIntervals.compactMap { entry in
+                CalendarBusyEngine.overlaps(blockInterval, entry.interval) ? entry.title : nil
+            }
+            let avail = PlanTimeModel.availability(
+                for: item, referenceDay: dayStart, catalog: catalog,
+                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                calendar: calendar
+            )
+            rawBlocks.append(RawBlock(
+                item: item,
+                startMinute: clock.totalMinutes,
+                durationMinutes: duration,
+                isEstimated: est != nil,
+                exceedsDue: exceedsDue,
+                overlappingMeetings: conflicts,
+                availability: avail
+            ))
+        }
+
+        rawBlocks.sort { a, b in
+            if a.startMinute != b.startMinute { return a.startMinute < b.startMinute }
+            if a.durationMinutes != b.durationMinutes { return a.durationMinutes > b.durationMinutes }
+            return a.item.title.localizedStandardCompare(b.item.title) == .orderedAscending
+        }
+
+        // Greedy interval graph coloring by connected overlapping clusters.
+        var placed = [DayTimelineBlock]()
+        placed.reserveCapacity(rawBlocks.count)
+        var index = Int.zero
+        while index < rawBlocks.count {
+            var clusterEnd = rawBlocks[index].endMinute
+            var end = index + 1
+            while end < rawBlocks.count && rawBlocks[end].startMinute < clusterEnd {
+                clusterEnd = max(clusterEnd, rawBlocks[end].endMinute)
+                end += 1
+            }
+            let cluster = rawBlocks[index..<end]
+            var columnEnds = [Int]()
+            var assigned = [(RawBlock, Int)]()
+            for block in cluster {
+                if let col = columnEnds.firstIndex(where: { $0 <= block.startMinute }) {
+                    columnEnds[col] = block.endMinute
+                    assigned.append((block, col))
+                } else {
+                    let col = columnEnds.count
+                    columnEnds.append(block.endMinute)
+                    assigned.append((block, col))
+                }
+            }
+            let totalColumns = max(1, columnEnds.count)
+            for (block, col) in assigned {
+                placed.append(DayTimelineBlock(
+                    item: block.item,
+                    startMinute: block.startMinute,
+                    durationMinutes: block.durationMinutes,
+                    isEstimated: block.isEstimated,
+                    column: col,
+                    columnCount: totalColumns,
+                    exceedsDue: block.exceedsDue,
+                    overlappingMeetings: block.overlappingMeetings,
+                    availability: block.availability
+                ))
+            }
+            index = end
+        }
+
+        return DayTimelineSnapshot(
+            date: dayStart,
+            timedBlocks: placed,
+            untimedItems: untimed,
+            allDayMeetings: allDayMeetings,
+            meetingBlocks: meetingBlocks
+        )
+    }
+
+    static func initialScrollMinute(
+        for snapshot: DayTimelineSnapshot,
+        isToday: Bool,
+        now: Date = .now,
+        settings: PlanCapacitySettings = .init(),
+        calendar: Calendar = PlanPolicy.calendar
+    ) -> Int {
+        let workday = max(0, settings.workdayStart.totalMinutes - 30)
+        if isToday, let clock = PlanClock(date: now, in: calendar.timeZone) {
+            return max(0, min(clock.totalMinutes - 60, workday))
+        }
+        if let first = snapshot.timedBlocks.first {
+            return max(0, min(first.startMinute - 30, workday))
+        }
+        return workday
+    }
+}

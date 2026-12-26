@@ -30,6 +30,19 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         let date: Date
         let planned: Int
         let due: Int
+        let plannedMinutes: Int
+        let availableMinutes: Int
+        let meetingMinutes: Int
+        let unestimatedCount: Int
+
+        func isOverloaded(mode: PlanCapacitySettings.Mode, countLimit: Int) -> Bool {
+            switch mode {
+            case .hours:
+                return plannedMinutes > availableMinutes || (availableMinutes == .zero && planned > .zero)
+            case .count:
+                return planned > countLimit
+            }
+        }
     }
 
     struct Row: Identifiable, Sendable {
@@ -49,13 +62,27 @@ struct WorkloadAnalysis: Sendable, Identifiable {
     let days: [Day]
     let nextRefresh: Date
     let capacity: Int
+    let mode: PlanCapacitySettings.Mode
+    let dailyWorkMinutes: Int
     let atRisk: Int
     let counts: [Risk: Int]
     private static let order = Risk.allCases
 
     init(scope: WorkloadScope, now: Date, capacity: Int) throws {
-        try Task.checkCancellation()
         guard WorkloadPolicy.capacityRange.contains(capacity) else { throw WorkloadPolicy.invalidCapacity }
+        var settings = PlanCapacitySettings()
+        settings.mode = .count
+        settings.dailyCountLimit = capacity
+        try self.init(scope: scope, now: now, settings: settings, busy: [])
+    }
+
+    init(scope: WorkloadScope, now: Date, settings: PlanCapacitySettings,
+         busy: [CalendarBusySpan] = []) throws {
+        try Task.checkCancellation()
+        guard WorkloadPolicy.capacityRange.contains(settings.dailyCountLimit) else {
+            throw WorkloadPolicy.invalidCapacity
+        }
+        try settings.validate()
         try PlanPolicy.validateDate(now)
         guard scope.rows.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
 
@@ -88,10 +115,37 @@ struct WorkloadAnalysis: Sendable, Identifiable {
                 }
             }
         }
-        let days = intervals.map {
-            Day(date: $0.start, planned: planned[$0.start, default: .zero], due: due[$0.start, default: .zero])
+        let summaries = DayCapacityEngine.summarize(
+            days: intervals.map(\.start),
+            items: scope.rows.map(\.item),
+            allItems: scope.allItems,
+            catalog: scope.catalog,
+            dependencies: scope.dependencies,
+            settings: settings,
+            busy: busy,
+            calendar: calendar
+        )
+        let days = intervals.map { interval in
+            let summary = summaries[interval.start]
+            return Day(
+                date: interval.start,
+                planned: planned[interval.start, default: .zero],
+                due: due[interval.start, default: .zero],
+                plannedMinutes: summary?.scheduledMinutes ?? .zero,
+                availableMinutes: summary?.availableMinutes ?? settings.dailyWorkMinutes,
+                meetingMinutes: summary?.meetingMinutes ?? .zero,
+                unestimatedCount: summary?.unestimatedCount ?? .zero
+            )
         }
-        let overloaded = Set(days.lazy.filter { $0.planned > capacity }.map(\.date))
+        let overloaded: Set<Date>
+        switch settings.mode {
+        case .count:
+            overloaded = Set(days.lazy.filter { $0.planned > settings.dailyCountLimit }.map(\.date))
+        case .hours:
+            overloaded = Set(days.lazy.filter { summaryDay in
+                summaries[summaryDay.date]?.isOverloaded ?? false
+            }.map(\.date))
+        }
 
         // The day's final load determines the risk for all its tasks,
         // independently of which task happened to pass the capacity limit.
@@ -124,10 +178,12 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         self.rows = rows
         self.days = days
         self.nextRefresh = refresh
-        self.capacity = capacity
+        self.capacity = settings.dailyCountLimit
+        self.mode = settings.mode
+        self.dailyWorkMinutes = settings.dailyWorkMinutes
         self.atRisk = atRisk
         self.counts = counts
-        PlanArchivePolicy.log.debug("Workload analysed, tasks=\(rows.count), at risk=\(atRisk), overloaded days=\(overloaded.count)")
+        PlanArchivePolicy.log.debug("Workload analysed, tasks=\(rows.count), at risk=\(atRisk), overloaded days=\(overloaded.count), mode=\(settings.mode.rawValue, privacy: .public)")
     }
 
     private static func horizon(from now: Date, calendar: Calendar) throws -> [DateInterval] {

@@ -298,21 +298,27 @@ struct RootView: View {
     }
 
     var body: some View {
-        VStack(spacing: .zero) {
-            if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
-            ReferenceSplit(model: model) {
-                ZStack {
-                    // Keep the folder scroll view alive behind writing and reading
-                    // tabs. Inactive library controls must not receive keystrokes.
-                    if model.activeEditorID == nil || (model.browsing && model.showingHome) {
-                        library.opacity(model.activeEditorID == nil ? 1 : 0)
-                            .disabled(model.activeEditorID != nil)
-                            .allowsHitTesting(model.activeEditorID == nil)
-                            .accessibilityHidden(model.activeEditorID != nil)
+        HStack(spacing: .zero) {
+            if let focusSession = model.focusSession {
+                FocusSplitRail(model: model, session: focusSession)
+                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+            }
+            VStack(spacing: .zero) {
+                if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
+                ReferenceSplit(model: model) {
+                    ZStack {
+                        // Keep the folder scroll view alive behind writing and reading
+                        // tabs. Inactive library controls must not receive keystrokes.
+                        if model.activeEditorID == nil || (model.browsing && model.showingHome) {
+                            library.opacity(model.activeEditorID == nil ? 1 : 0)
+                                .disabled(model.activeEditorID != nil)
+                                .allowsHitTesting(model.activeEditorID == nil)
+                                .accessibilityHidden(model.activeEditorID != nil)
+                        }
+                        EditorStack(model: model)
+                            .allowsHitTesting(model.activeEditorID != nil)
+                            .accessibilityHidden(model.activeEditorID == nil)
                     }
-                    EditorStack(model: model)
-                        .allowsHitTesting(model.activeEditorID != nil)
-                        .accessibilityHidden(model.activeEditorID == nil)
                 }
             }
         }
@@ -395,7 +401,10 @@ struct RootView: View {
         case .drafts(let preferred): DraftCenter(model: model, preferred: preferred)
         case .tags(let shelf): TagCenter(model: model, shelf: shelf)
         case .quickOpen: QuickOpenSheet(model: model)
-        case .planner(let seed, let today): PlanCenter(model: model, seed: seed, startToday: today)
+        case .planner(let seed, let today):
+            let restored = model.planner.returnFilter
+            PlanCenter(model: model, seed: seed, filter: restored ?? PlanFilter(), startToday: today)
+                .onAppear { model.planner.returnFilter = nil }
         case .checklist(let key): ChecklistCenter(model: model, startingAt: key)
         case let .board(shelf, folder): BoardSheet(model: model, shelf: shelf, folderID: folder)
         case .templates(let source): TemplateCenter(model: model, source: source)

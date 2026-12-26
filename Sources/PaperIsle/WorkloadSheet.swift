@@ -8,7 +8,7 @@ struct WorkloadSheet: View {
 
     private struct Request: Equatable, Sendable {
         let id: UUID
-        let capacity: Int
+        let settings: PlanCapacitySettings
         let clock: UUID
         let zone: TimeZone
     }
@@ -23,7 +23,7 @@ struct WorkloadSheet: View {
     let size: CGSize
     let edit: (PlanItem) -> Void
     @Environment(\.dismiss) private var dismiss
-    @UIState private var capacity = WorkloadPolicy.defaultCapacity
+    @UIState private var settings: PlanCapacitySettings
     @UIState private var selection = WorkloadSelection()
     @UIState private var clock = UUID()
     @UIState private var rendered: Result?
@@ -32,8 +32,16 @@ struct WorkloadSheet: View {
     @UIState private var information = false
     @UIState private var clearedDay = false
 
+    init(store: PlanStore, input: WorkloadInput, size: CGSize, edit: @escaping (PlanItem) -> Void) {
+        self.store = store
+        self.input = input
+        self.size = size
+        self.edit = edit
+        _settings = SwiftUI.State(initialValue: input.initialCapacity)
+    }
+
     private var request: Request {
-        Request(id: input.id, capacity: capacity, clock: clock, zone: .current)
+        Request(id: input.id, settings: settings, clock: clock, zone: .current)
     }
     private var invalid: Bool { stale || store.issue != nil || store.generation != input.version }
     private var compact: Bool { size.height < UI.compactHeight }
@@ -77,6 +85,7 @@ struct WorkloadSheet: View {
         }
         .frame(width: min(size.width, UI.maxWidth), height: min(size.height, UI.maxHeight))
         .background(Ink.sheet).foregroundStyle(Ink.primary)
+        .onReceive(CalendarBusyFeed.changes) { _ in if CalendarBusyFeed.enabled { clock = UUID() } }
         .task(id: input.version) {
             do { try await store.monitorRevision(input.version) }
             catch {
@@ -142,10 +151,21 @@ struct WorkloadSheet: View {
             }
             Spacer()
             Text(UI.chartAction).font(.callout).foregroundStyle(Ink.secondary).help(UI.chartHelp)
-            Stepper(value: $capacity, in: WorkloadPolicy.capacityRange) {
-                Text(UI.limit(capacity)).monospacedDigit()
+            Picker("口径", selection: $settings.mode) {
+                ForEach(PlanCapacitySettings.Mode.allCases) { Text($0.rawValue).tag($0) }
             }
-            .fixedSize().accessibilityLabel(UI.capacity).help(UI.capacityHelp)
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            if settings.mode == .hours {
+                Stepper(value: $settings.dailyWorkMinutes, in: PlanCapacitySettings.workMinutesRange, step: 30) {
+                    Text(UI.hoursLimit(settings.dailyWorkMinutes)).monospacedDigit()
+                }
+                .fixedSize().accessibilityLabel(UI.capacity).help(UI.capacityHelp)
+            } else {
+                Stepper(value: $settings.dailyCountLimit, in: WorkloadPolicy.capacityRange) {
+                    Text(UI.limit(settings.dailyCountLimit)).monospacedDigit()
+                }
+                .fixedSize().accessibilityLabel(UI.capacity).help(UI.capacityHelp)
+            }
         }
         .padding(.horizontal, PlannerLayout.margin)
         .padding(.top, MistLayout.interval)
@@ -174,7 +194,14 @@ struct WorkloadSheet: View {
         }
         let job = Task.detached(priority: .userInitiated) { [input] in
             let scope = try cached ?? input.scope()
-            let page = try WorkloadAnalysis(scope: scope, now: .now, capacity: key.capacity)
+            let now = Date.now
+            let calendar = PlanPolicy.calendar
+            let start = calendar.startOfDay(for: now)
+            guard let end = calendar.date(byAdding: .day, value: PlanPolicy.weekDays, to: start) else {
+                throw PlanPolicy.invalid
+            }
+            let spans = CalendarBusyFeed.read(DateInterval(start: start, end: end))
+            let page = try WorkloadAnalysis(scope: scope, now: now, settings: key.settings, busy: spans)
             return Result(input: key, scope: scope, page: page)
         }
         do {

@@ -52,12 +52,16 @@ struct GanttProjection: Sendable {
         let planned: Date?
         let inherited: Bool
         let canMove: Bool
+        let canMoveDue: Bool
         let conflict: Bool
         let overdue: Bool
+        let scheduleSpan: GanttScheduleSpan?
+        let isMilestone: Bool
+        let linkedDocumentCount: Int
         var id: UUID { item.id }
 
         fileprivate init(_ item: PlanItem, depth: Int, schedule: OmniPlanSchedule?, now: Date,
-                         access: GanttMove.Access) {
+                         access: GanttMove.Access, catalog: OmniCatalog?, settings: PlanCapacitySettings) {
             self.item = item
             self.depth = depth
             let effective = item.status == .done ? nil : schedule
@@ -65,6 +69,11 @@ struct GanttProjection: Sendable {
             inherited = effective?.inherited == true
             // A clipped or filtered subtree is not evidence that a task is a leaf.
             canMove = !inherited && access.canMove(item)
+            canMoveDue = !inherited && item.due != nil && access.canSchedule(item)
+            let span = GanttScheduleSpan.resolve(for: item, planned: planned, catalog: catalog, settings: settings)
+            scheduleSpan = span
+            isMilestone = span?.isMilestone == true
+            linkedDocumentCount = item.key != nil ? 1 : .zero
             if let planned, let due = item.due {
                 conflict = PlanPolicy.calendar.compare(due, to: planned, toGranularity: .day) == .orderedAscending
             } else { conflict = false }
@@ -72,10 +81,10 @@ struct GanttProjection: Sendable {
         }
 
         fileprivate func intersects(_ window: DateInterval) -> Bool {
-            // The due day belongs to the window. The right edge (midnight
-            // starting the next period) does not. Never draw reversed spans.
-            if let planned, let due = item.due, !conflict {
-                return planned < window.end && due >= window.start
+            // The due day and estimated duration span both belong to the window.
+            if let planned, !conflict {
+                let endEdge = [item.due, scheduleSpan?.estimatedEnd].compactMap { $0 }.max() ?? planned
+                return planned < window.end && endEdge >= window.start
             }
             return window.includesMarker(planned) || window.includesMarker(item.due)
         }
@@ -85,6 +94,9 @@ struct GanttProjection: Sendable {
         let id: String
         fileprivate(set) var title: String
         fileprivate(set) var folderID: String?
+        fileprivate(set) var dueDate: Date?
+        fileprivate(set) var linkedDocumentCount = Int.zero
+        fileprivate(set) var exceedsProjectDue = false
         fileprivate(set) var finished = Int.zero
         fileprivate(set) var total = Int.zero
         fileprivate(set) var rows = [Row]()
@@ -113,10 +125,10 @@ struct GanttProjection: Sendable {
                 if item.status == .done { finished += 1 }
             }
             let row = Row(item, depth: depth, schedule: context.tree.schedules[item], now: context.now,
-                          access: context.moves)
+                          access: context.moves, catalog: context.catalog, settings: context.settings)
             let matches = row.intersects(context.interval)
             if matches && !row.conflict, let first = row.planned ?? item.due {
-                let last = item.due ?? first
+                let last = [item.due, row.scheduleSpan?.estimatedEnd, first].compactMap { $0 }.max() ?? first
                 summaryStart = min(summaryStart ?? first, first, last)
                 summaryEnd = max(summaryEnd ?? last, first, last)
             }
@@ -140,6 +152,8 @@ struct GanttProjection: Sendable {
     fileprivate struct Context {
         let tree: OmniTaskTree
         let moves: GanttMove.Access
+        let catalog: OmniCatalog?
+        let settings: PlanCapacitySettings
         let filter: PlanFilter
         let preferences: PlanPreferences
         let selected: Set<String>
@@ -156,7 +170,8 @@ struct GanttProjection: Sendable {
     }
 
     static func make(items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences,
-                     filter: PlanFilter, interval: DateInterval, now: Date) throws -> Self {
+                     filter: PlanFilter, interval: DateInterval, now: Date,
+                     projectDocuments: [String: [EntryKey]] = [:]) throws -> Self {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try PlanPolicy.validateDate(now)
@@ -186,6 +201,7 @@ struct GanttProjection: Sendable {
             tagParents = try PlanTagTree.scoped(items, catalog: catalog, customer: customer, work: work).parent
         }
         let context = Context(tree: tree, moves: GanttMove.Access(catalog: catalog, items: items),
+                              catalog: catalog, settings: preferences.effectiveCapacity,
                               filter: filter, preferences: preferences, selected: selected,
                               customer: customer, tagParents: tagParents, interval: interval, now: now)
         var groups = [String: Project]()
@@ -221,7 +237,19 @@ struct GanttProjection: Sendable {
             for project in catalog.projects {
                 try Task.checkCancellation()
                 groups[project.id]?.folderID = project.folderID
+                groups[project.id]?.dueDate = project.dueDate
+                groups[project.id]?.linkedDocumentCount = projectDocuments[project.id]?.count ?? .zero
             }
+        }
+        // Compute project deadline breach flags from open rows.
+        for key in groups.keys {
+            guard let pDue = groups[key]?.dueDate, let rows = groups[key]?.rows else { continue }
+            let dueDay = PlanPolicy.calendar.startOfDay(for: pDue)
+            let breaches = rows.contains { row in
+                row.item.status != .done &&
+                    (row.scheduleSpan?.estimatedEnd).map { PlanPolicy.calendar.compare($0, to: dueDay, toGranularity: .day) == .orderedDescending } == true
+            }
+            groups[key]?.exceedsProjectDue = breaches
         }
         // Allocate same-name ordinals before dropping offscreen projects,
         // so changing the period cannot relabel a project. Never count

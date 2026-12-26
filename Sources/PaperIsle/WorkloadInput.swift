@@ -8,10 +8,12 @@ struct WorkloadInput: Identifiable, Sendable {
     let id = UUID()
     let version: UUID
     let watchesLinks: Bool
+    let initialCapacity: PlanCapacitySettings
     private let items: [PlanItem]
     private let catalog: OmniCatalog?
     private let preferences: PlanPreferences
     private let filter: PlanFilter
+    private let dependencies: [PlanDependency]
 
     @MainActor init(store: PlanStore, filter: PlanFilter, omniEnabled: Bool) throws {
         let version = store.generation
@@ -26,15 +28,18 @@ struct WorkloadInput: Identifiable, Sendable {
         if watchesLinks { try store.taskLinks.checkRevision() }
         try store.checkRevision(version)
         self.version = version
+        self.initialCapacity = store.preferences.effectiveCapacity
         self.items = store.items
         self.catalog = omniEnabled ? store.catalog : nil
         self.preferences = store.preferences
         self.filter = filter
+        self.dependencies = store.dependencies
         PlanArchivePolicy.log.debug("Workload opened, customer=\(filter.customer != nil), selected=\(filter.selected.count)")
     }
 
     func scope() throws -> WorkloadScope {
-        try WorkloadScope(items: items, catalog: catalog, preferences: preferences, filter: filter, inputID: id)
+        try WorkloadScope(items: items, catalog: catalog, preferences: preferences, filter: filter,
+                          dependencies: dependencies, inputID: id)
     }
 
     @MainActor func open(_ row: WorkloadAnalysis.Row, from page: WorkloadAnalysis,

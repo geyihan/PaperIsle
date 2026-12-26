@@ -32,15 +32,26 @@ enum WorkloadUI {
     static let infoWidth: CGFloat = 374, badgeInset: CGFloat = 6, badgeTint = 0.11
     static let oneLine = 1
     static func limit(_ limit: Int) -> String { "\(capacity) \(limit) 项" }
+    static func hoursLimit(_ minutes: Int) -> String { "每日容量 \(PlanTimeModel.formatHours(minutes))" }
     static func number(_ value: Int) -> String { "\(value) 项" }
     static func count(_ label: String, _ value: Int) -> String { "\(label) \(value)" }
     static func excess(_ value: Int) -> String { "超出 \(value) 项" }
+    static func excessMinutes(_ minutes: Int) -> String { "超出 \(PlanTimeModel.formatHours(minutes))" }
     static func moves(_ count: Int) -> String { "改期 \(count) 次" }
     static func chartSummary(_ page: WorkloadAnalysis) -> String {
-        let scheduled = page.days.reduce(Int.zero) { $0 + $1.planned }
         let deadlines = page.days.reduce(Int.zero) { $0 + $1.due }
-        let busy = page.days.filter { $0.planned > page.capacity }.count
-        return "计划 \(scheduled) 项 · 截止 \(deadlines) 项 · 超限 \(busy) 天"
+        switch page.mode {
+        case .count:
+            let scheduled = page.days.reduce(Int.zero) { $0 + $1.planned }
+            let busy = page.days.filter { $0.planned > page.capacity }.count
+            return "计划 \(scheduled) 项 · 截止 \(deadlines) 项 · 超限 \(busy) 天"
+        case .hours:
+            let minutes = page.days.reduce(Int.zero) { $0 + $1.plannedMinutes }
+            let unestimated = page.days.reduce(Int.zero) { $0 + $1.unestimatedCount }
+            let busy = page.days.filter { $0.isOverloaded(mode: .hours, countLimit: page.capacity) }.count
+            let unestPart = unestimated > .zero ? " (+\(unestimated)未估时)" : ""
+            return "已估时 \(PlanTimeModel.formatHours(minutes))\(unestPart) · 截止 \(deadlines) 项 · 超限 \(busy) 天"
+        }
     }
 }
 
@@ -83,9 +94,10 @@ struct WorkloadChart: View {
     @Binding var selection: WorkloadSelection
 
     var body: some View {
-        let peak = max(page.capacity, page.days.map(\.planned).max() ?? .zero)
+        let limitValue = page.mode == .hours ? max(1, page.dailyWorkMinutes) : max(1, page.capacity)
+        let peak = max(limitValue, page.days.map { page.mode == .hours ? $0.plannedMinutes : $0.planned }.max() ?? .zero)
         let height = compact ? UI.chartCompact : UI.chartHeight
-        let limit = height * CGFloat(page.capacity) / CGFloat(peak)
+        let limit = height * CGFloat(limitValue) / CGFloat(peak)
         HStack(alignment: .bottom, spacing: MistLayout.compact) {
             ForEach(page.days) { day in column(day, scale: height / CGFloat(peak), height: height) }
         }
@@ -106,22 +118,49 @@ struct WorkloadChart: View {
     private func column(_ day: WorkloadAnalysis.Day, scale: CGFloat, height: CGFloat) -> some View {
         let selected = selection.day == day.date
         let today = day.date == page.days.first?.date
-        let high = day.planned > page.capacity
+        let high = day.isOverloaded(mode: page.mode, countLimit: page.capacity)
+        let metric = page.mode == .hours ? day.plannedMinutes : day.planned
+        let topText: String = {
+            switch page.mode {
+            case .count: return day.planned.formatted()
+            case .hours:
+                let base = PlanTimeModel.formatHours(day.plannedMinutes)
+                return day.unestimatedCount > .zero ? "\(base)+\(day.unestimatedCount)" : base
+            }
+        }()
         let date = day.date.formatted(Desktop.dateFormat)
         let label = today ? UI.today : date
-        let hint = [date, UI.count(UI.planned, day.planned), UI.count(UI.due, day.due),
-                    high ? UI.excess(day.planned - page.capacity) : nil].compactMap { $0 }.joined(separator: UI.separator)
+        let hint: String = {
+            var parts = [date]
+            switch page.mode {
+            case .count:
+                parts.append(UI.count(UI.planned, day.planned))
+                parts.append(UI.count(UI.due, day.due))
+                if high { parts.append(UI.excess(day.planned - page.capacity)) }
+            case .hours:
+                parts.append("已估时 \(PlanTimeModel.formatHours(day.plannedMinutes))")
+                if day.unestimatedCount > .zero { parts.append("\(day.unestimatedCount) 项未估时") }
+                parts.append("可用 \(PlanTimeModel.formatHours(day.availableMinutes))")
+                parts.append(UI.count(UI.due, day.due))
+                if high && day.plannedMinutes > day.availableMinutes {
+                    parts.append(UI.excessMinutes(day.plannedMinutes - day.availableMinutes))
+                } else if high {
+                    parts.append(UI.over)
+                }
+            }
+            return parts.joined(separator: UI.separator)
+        }()
         return Button { selection.toggle(day.date) } label: {
             VStack(spacing: .zero) {
-                Text(day.planned.formatted()).font(.headline)
+                Text(topText).font(page.mode == .hours ? .callout.weight(.semibold) : .headline)
                     .foregroundStyle(high ? PlanCalendarLayout.amber : Ink.primary)
                     .frame(height: UI.countHeight)
                 ZStack(alignment: .bottom) {
                     Color.clear
-                    if day.planned > .zero {
+                    if metric > .zero {
                         RoundedRectangle(cornerRadius: UI.barRadius)
                             .fill(high ? PlanCalendarLayout.amber : Ink.accent)
-                            .frame(width: UI.barWidth, height: CGFloat(day.planned) * scale)
+                            .frame(width: UI.barWidth, height: max(2, CGFloat(metric) * scale))
                     }
                 }
                 .frame(height: height)

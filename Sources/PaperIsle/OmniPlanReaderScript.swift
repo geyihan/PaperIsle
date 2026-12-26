@@ -18,6 +18,7 @@ enum OmniPlanReaderScript {
         const maxDepth = \#(PlanPolicy.maxDepth)
         const maxTags = \#(PlanPolicy.maxTags)
         const maxRuleLength = \#(OmniRepeatRule.maxRuleLength)
+        const maxEstimatedMinutes = \#(PlanCapacitySettings.estimatedRange.upperBound)
         const unnamedTask = '\#(OmniCatalog.unnamedTask)'
         const maxTitleBytes = \#(PlanPolicy.maxTitle * MemoryLayout<Unicode.Scalar>.size)
         const maxBytes = \#(maxBytes)
@@ -57,6 +58,45 @@ enum OmniPlanReaderScript {
             const n = value.getTime()
             if (!Number.isFinite(n)) throw Error()
             return n
+        }
+        function projectStatus(value) {
+            if (value == null) return null
+            if (typeof Project !== 'undefined' && Project.Status) {
+                const s = Project.Status
+                if (value === s.Active) return 'active'
+                if (value === s.OnHold) return 'onHold'
+                if (value === s.Done) return 'done'
+                if (value === s.Dropped) return 'dropped'
+            }
+            throw Error()
+        }
+        function projectSequential(node) {
+            const seq = node.sequential
+            const single = node.containsSingletonActions
+            if (seq === undefined && single === undefined) return null
+            if (typeof seq !== 'boolean') throw Error()
+            if (single !== undefined && typeof single !== 'boolean') throw Error()
+            return seq && single !== true
+        }
+        function taskAvailability(value) {
+            if (value == null) return null
+            if (typeof Task !== 'undefined' && Task.Status) {
+                const s = Task.Status
+                if (value === s.Available) return 'available'
+                if (value === s.Next) return 'next'
+                if (value === s.Blocked) return 'blocked'
+                if (value === s.DueSoon) return 'dueSoon'
+                if (value === s.Overdue) return 'overdue'
+                if (value === s.Completed) return 'completed'
+                if (value === s.Dropped) return 'dropped'
+            }
+            throw Error()
+        }
+        function estimated(value) {
+            if (value == null) return null
+            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw Error()
+            const minutes = Math.round(value)
+            return (minutes >= 1 && minutes <= maxEstimatedMinutes) ? minutes : null
         }
         // Unknown OmniFocus schedules and anchors stay on the source task.
         // Swift checks the bounded ICS subset before caching any rule.
@@ -104,7 +144,14 @@ enum OmniPlanReaderScript {
                 const node = allProjects[i]
                 const id = identifier(node)
                 projectIDs.add(id)
-                projects.push(encode({id: id, name: node.name.trim(), folderID: reference(node.parentFolder)}))
+                const projectRow = {id: id, name: node.name.trim(), folderID: reference(node.parentFolder)}
+                const pStatus = projectStatus(node.status)
+                if (pStatus !== null) projectRow.status = pStatus
+                const pDue = node.dueDate == null ? null : date(node.dueDate)
+                if (pDue !== null) projectRow.dueDate = pDue
+                const pSeq = projectSequential(node)
+                if (pSeq !== null) projectRow.sequential = pSeq
+                projects.push(encode(projectRow))
             }
             for (let i = 0; i < directoryTagCount; ++i) {
                 directoryTags.push(encode(facet(allTags[i], false)))
@@ -152,6 +199,7 @@ enum OmniPlanReaderScript {
                 const rawTitle = task.name
                 if (typeof rawTitle !== 'string' || rawTitle.length > maxTitleBytes) return failure('invalid')
                 const displayTitle = rawTitle.trim().replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/g, ' ') || unnamedTask
+                const availability = taskAvailability(task.taskStatus)
                 const row = {
                     id: taskID,
                     parentID: taskParent(task, project),
@@ -169,6 +217,19 @@ enum OmniPlanReaderScript {
                     },
                     completed: dropped ? null : completedAt,
                     status: dropped ? 'dropped' : (completed || completedAt !== null) ? 'completed' : 'open'
+                }
+                if (availability !== null) {
+                    const flagged = task.flagged === undefined ? false : task.flagged
+                    if (typeof flagged !== 'boolean') return failure('invalid')
+                    const sequential = task.sequential === undefined ? false : task.sequential
+                    if (typeof sequential !== 'boolean') return failure('invalid')
+                    row.taskMeta = {
+                        estimatedMinutes: estimated(task.estimatedMinutes),
+                        deferDate: task.deferDate == null ? null : date(task.deferDate),
+                        flagged: flagged,
+                        availability: availability,
+                        sequential: sequential
+                    }
                 }
                 items.push(encode(row))
             }

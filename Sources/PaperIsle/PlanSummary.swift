@@ -4,6 +4,7 @@ import SwiftUI
 /// Temporary work is visible without contributing to the planned fraction.
 struct PlanSummary: View {
     let stats: PlanStats
+    var onCollapse: (() -> Void)? = nil
     @Environment(\.paperStyle) private var paperStyle
     private var plain: Bool { paperStyle == .plain }
 
@@ -55,6 +56,23 @@ struct PlanSummary: View {
         .frame(height: plain ? Layout.plainHeight : Layout.height)
         .background(Ink.sheet, in: shape)
         .overlay { shape.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+        .overlay(alignment: .topTrailing) {
+            if let onCollapse {
+                Button(action: onCollapse) {
+                    HStack(spacing: 2) {
+                        Text("收起")
+                        Image(systemName: "chevron.up").font(.caption2)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Ink.accent)
+                    .padding(.horizontal, MistLayout.gap)
+                    .padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+                .help("折叠为单行摘要条")
+                .padding(4)
+            }
+        }
         .monospacedDigit()
     }
 

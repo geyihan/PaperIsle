@@ -2,7 +2,7 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.61.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.61.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.62.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.62.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![纸屿中的文件夹与文章卡片](Documentation/Images/Folder-cards.png)
 
@@ -22,7 +22,9 @@
 
 ## 让本机客户端读取资料
 
-**升级到 0.61.0**　助手 2.0.0 采用独立授权。先停止旧助手，打开「知识库 → MCP 访问…」。在「连接客户端」为每个客户端生成专属配置，更新个人设置并重启服务。到「知识库授权」选中客户端，逐库确认转入旧授权或重新选择文件夹。图片预览单独授权。客户端可能将读取的文字或图片发给模型。
+**0.62.0 的计划数据**　[计划中心](Documentation/Planner.md)新增日周时间轴、工时、甘特图依赖与可选的系统日历读取。保存新字段或同步 OmniFocus 扩展信息可能升级本机计划。首次升级保留旧计划备份，旧版无法直接读取新格式。
+
+**从 0.60.0 或更早版本升级 MCP**　助手 2.0.0 采用独立授权。先停止旧助手，打开「知识库 → MCP 访问…」。在「连接客户端」为每个客户端生成专属配置，更新个人设置并重启服务。到「知识库授权」选中客户端，逐库确认转入旧授权或重新选择文件夹。图片预览单独授权。客户端可能将读取的文字或图片发给模型。
 
 **不要分享专属配置**　其中含有读取凭据。下方公共模板只能检测服务和发现工具。[迁移、换发和访问记录](Documentation/MCP.md#客户端独立授权)
 

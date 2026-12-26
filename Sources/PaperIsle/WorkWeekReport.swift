@@ -41,7 +41,7 @@ struct WorkWeekReport: Sendable {
 
     private enum Copy {
         static let title = "工作周报", range = " 至 ", scope = "周报范围"
-        static let summary = "工作总结", completed = "本周实际完成", temporary = "临时"
+        static let summary = "工作总结", focus = "本周重点进展", completed = "本周实际完成", temporary = "临时"
         static let customer = "客户", project = "项目", other = "其他工作"
         static let overdue = "逾期任务", upcoming = "下周待办"
         static let due = "截止 ", planned = "计划 ", task = "任务名"
@@ -139,7 +139,7 @@ struct WorkWeekReport: Sendable {
 
     func hasContent(_ draft: WorkWeekDraft) -> Bool {
         draft.start == week.start && draft.reportFolders == week.reportFolders &&
-            (!week.completed.isEmpty || week.stats.total > .zero ||
+            (!week.completed.isEmpty || week.stats.total > .zero || !week.weeklyFocus.isEmpty ||
             !draft.summary.clean.isEmpty || (draft.includeOverdue && !week.overdue.isEmpty) ||
             (draft.includeUpcoming && !week.upcoming.isEmpty))
     }
@@ -182,6 +182,14 @@ struct WorkWeekReport: Sendable {
             let lines = draft.summary.clean.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             try output.append(lines.map { output.literal(String($0)) }
                 .joined(separator: output.writing ? Format.newline : Copy.hardBreak))
+        }
+        if !week.weeklyFocus.isEmpty {
+            try output.append(Copy.focus, as: .section)
+            for item in week.weeklyFocus {
+                try PlanPolicy.check(item.title, Copy.task, limit: PlanPolicy.maxTitle)
+                let line = [item.status.label, output.literal(item.title)].joined(separator: Format.separator)
+                try output.append(line, as: .list)
+            }
         }
         if !week.completed.isEmpty {
             let total = week.completed.count

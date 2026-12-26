@@ -45,7 +45,7 @@ enum MarkdownExport {
     }
 
     static func write(_ data: Data, as type: UTType, to destination: URL, excluding protected: [URL]) throws {
-        guard (type == .html || type == .pdf), let suffix = type.preferredFilenameExtension,
+        guard (type == .html || type == .pdf || type == .png), let suffix = type.preferredFilenameExtension,
               !data.isEmpty, data.count <= Policy.maxBatchBytes else { throw Config.invalid }
         try create(data, suffix: suffix, to: destination, excluding: protected)
     }

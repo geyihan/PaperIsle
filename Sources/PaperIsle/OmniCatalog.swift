@@ -15,10 +15,55 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         let parentID: String?
     }
 
+    enum ProjectStatus: String, Codable, Equatable, Sendable {
+        case active, onHold, done, dropped
+    }
+
+    enum OmniAvailability: String, Codable, Equatable, Sendable {
+        case available, next, blocked, dueSoon, overdue, completed, dropped
+    }
+
+    struct TaskMeta: Codable, Equatable, Sendable {
+        let estimatedMinutes: Int?
+        let deferDate: Date?
+        let flagged: Bool
+        let availability: OmniAvailability
+        let sequential: Bool
+
+        init(estimatedMinutes: Int? = nil, deferDate: Date? = nil, flagged: Bool = false,
+             availability: OmniAvailability = .available, sequential: Bool = false) {
+            self.estimatedMinutes = estimatedMinutes
+            self.deferDate = deferDate
+            self.flagged = flagged
+            self.availability = availability
+            self.sequential = sequential
+        }
+
+        func validate() throws {
+            if let estimatedMinutes, !PlanCapacitySettings.estimatedRange.contains(estimatedMinutes) {
+                throw PlanArchivePolicy.invalidSync
+            }
+            try PlanPolicy.validateDate(deferDate)
+        }
+    }
+
     struct Project: Codable, Equatable, Sendable, Identifiable {
         let id: String
         let name: String
         let folderID: String?
+        var status: ProjectStatus? = nil
+        var dueDate: Date? = nil
+        var sequential: Bool? = nil
+
+        init(id: String, name: String, folderID: String?,
+             status: ProjectStatus? = nil, dueDate: Date? = nil, sequential: Bool? = nil) {
+            self.id = id
+            self.name = name
+            self.folderID = folderID
+            self.status = status
+            self.dueDate = dueDate
+            self.sequential = sequential
+        }
     }
 
     /// Preserve the exact Omni Automation revision, including sub-second changes.
@@ -93,6 +138,12 @@ struct OmniCatalog: Codable, Equatable, Sendable {
     var displayOnly: Set<String>? = nil
     /// Legacy catalogs omit these fields. A new catalog covers every live task.
     var completionStates: [String: CompletionState]? = nil
+    /// Extended per-task metadata (duration, defer date, flag, availability, sequential).
+    var taskMeta: [String: TaskMeta]? = nil
+
+    var hasExtendedMetadata: Bool {
+        taskMeta != nil || projects.contains { $0.status != nil || $0.dueDate != nil || $0.sequential != nil }
+    }
 
     static let maxFolders = PlanPolicy.maxRemote
     static let maxProjects = PlanPolicy.maxRemote
@@ -156,6 +207,7 @@ struct OmniCatalog: Codable, Equatable, Sendable {
             try Task.checkCancellation()
             guard TaskLinkPolicy.validID(project.id), projectIDs.insert(project.id).inserted else { throw invalid }
             try PlanPolicy.check(project.name, "项目名称", limit: PlanPolicy.maxFacet)
+            try PlanPolicy.validateDate(project.dueDate)
             return PlanFacet(id: project.id, path: try path(project.folderID, suffix: [project.name]))
         }
         return (directory, choices)
@@ -194,6 +246,11 @@ struct OmniCatalog: Codable, Equatable, Sendable {
             guard tags != nil, completionStates.count == ids.count,
                   ids.isSuperset(of: completionStates.keys) else { throw invalid }
             for state in completionStates.values { try state.validate() }
+        }
+        if let taskMeta {
+            guard tags != nil, taskMeta.count == ids.count,
+                  ids.isSuperset(of: taskMeta.keys) else { throw invalid }
+            for meta in taskMeta.values { try meta.validate() }
         }
         if let plannedDates {
             guard ids.isSuperset(of: plannedDates.keys) else { throw invalid }

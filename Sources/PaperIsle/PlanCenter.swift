@@ -57,7 +57,7 @@ enum PlannerLayout {
     static let emptyReport = "当前范围没有可生成报告的任务"
     static let reportIcon = "doc.text"
     static let noteUnavailable = "个人知识库暂不可用，未创建笔记。"
-    static let upgrade = "保存重复任务的独立复盘记录或超出手动上限的改期历史后，本机计划需使用纸屿 0.24.1 或更高版本打开。"
+    static let upgrade = "首次写入新版排期或同步扩展信息时会保留旧计划备份。升级后的计划需用纸屿 0.62.0 或更高版本打开。"
     static let refreshNotice = "读取默认数据库的文件夹、项目和全部任务，包括空项目、父子关系、全部标签、日期与状态。在本机保存明文副本，不读取备注或附件。最多 \(PlanPolicy.maxRemote) 项任务。外部计划日变化时更新本机排期。"
     static let clearNotice = "将停止自动刷新，移除本机项目目录、常用文件夹筛选、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、任务与文档的本机关联和其他计划保留。"
     static let linked = "已在本机关联文档。", unlinked = "已解除本机关联。"
@@ -129,10 +129,16 @@ private struct PlanRequest: Equatable {
     let filter: PlanFilter
     let omniEnabled: Bool
     let projectDisplay: PlanProjectDisplay
+    let calendarEnabled: Bool
+    let calendarRevision: UUID
 }
 
 private enum PlanDialog: Identifiable {
     case move(GanttMove, project: String)
+    case weekOmniMove(WeekDragProposal)
+    case dayOmniTime(DayTimelineTimeProposal)
+    case dayMorning
+    case dayEvening
     case creation(PlanCreationRequest)
     case editor(PlanItem, PlanItem?)
     case omni(OmniEditDraft)
@@ -150,6 +156,10 @@ private enum PlanDialog: Identifiable {
     var id: String {
         switch self {
         case .move(let move, _): move.id.uuidString
+        case .weekOmniMove(let proposal): "week-omni-move-" + proposal.id.uuidString
+        case .dayOmniTime(let proposal): "day-omni-time-" + proposal.id.uuidString
+        case .dayMorning: "day-morning"
+        case .dayEvening: "day-evening"
         case .creation(let request): request.id.uuidString
         case .editor(let item, _): "plan-editor-" + item.id.uuidString
         case .omni(let draft): "omni-editor-" + (draft.id ?? draft.values.parentID ?? draft.version.uuidString)
@@ -201,6 +211,7 @@ struct PlanCenter: View {
     @UIState private var associationFailed = false
     @UIState private var confirmSync = false
     @UIState private var confirmClear = false
+    @UIState private var pendingRegroup: GanttRegroup?
     @ObservedObject private var sync: OmniRefreshController
     @ObservedObject private var writes: OmniWriteback
     private let completionWriter: OmniTaskWriter
@@ -221,6 +232,27 @@ struct PlanCenter: View {
     @UIState private var revealTask: UUID?
     @UIState private var projectEntry: String?
     @UIState private var projectSources = CustomerSources.omni
+    @AppStorage("PaperIsle.week.backlogOpen") private var backlogPreferredOpen = true
+    @AppStorage("PaperIsle.day.mode") private var dayMode = "list"
+    @AppStorage("PaperIsle.day.backlogOpen") private var dayBacklogOpen = true
+    @AppStorage("PaperIsle.week.mode") private var weekMode = "columns"
+    @UIState private var narrowBacklogOpen = false
+    @UIState private var backlogFilter: WeekBacklogModel.Filter = .unscheduled
+    @UIState private var backlogQuery = ""
+    @UIState private var capacityPopover = false
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
+    @UIState private var calendarRevision = UUID()
+    @UIState private var calendarSpans: [CalendarBusySpan] = []
+    private var busySpans: [CalendarBusySpan] { includeCalendar && CalendarBusyFeed.readable ? calendarSpans : [] }
+    @UIState private var dragSession = UUID()
+    @UIState private var activeDraggedItem: PlanItem?
+    @UIState private var focusedTaskID: UUID?
+    @UIState private var quickRescheduleTarget: PlanItem?
+    @UIState private var quickMoveToast: (token: PlanStore.QuickMoveUndo, message: String, canEditReason: Bool)?
+    private var isWideForBacklog: Bool { size.width >= WeekBacklogModel.wideThreshold }
+    private var backlogVisible: Bool {
+        filter.scope == .week && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
+    }
     private var viewingProjects: Bool { section == .projects && model.omniEnabled }
     private var viewingToday: Bool { section == .today && model.omniEnabled }
     private var viewingGantt: Bool { section == .gantt }
@@ -248,7 +280,8 @@ struct PlanCenter: View {
     private var request: PlanRequest {
         PlanRequest(version: store.generation, restricted: store.preferences.workScope.active,
                     filter: filter, omniEnabled: model.omniEnabled,
-                    projectDisplay: model.appearance.projectDisplay)
+                    projectDisplay: model.appearance.projectDisplay, calendarEnabled: includeCalendar,
+                    calendarRevision: calendarRevision)
     }
     private var group: PlanGroup { store.preferences.group }
     private var plain: Bool { paperStyle == .plain }
@@ -273,7 +306,7 @@ struct PlanCenter: View {
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
-        if entering || confirmClear || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
+        if entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
     }
@@ -286,11 +319,13 @@ struct PlanCenter: View {
             }
         } else if viewingGantt {
             GanttView(store: store, filter: $filter, zoom: $ganttZoom, selection: $ganttSelection,
-                      omniEnabled: model.omniEnabled, edit: edit, workAction: ganttWork,
+                      omniEnabled: model.omniEnabled, protectedRoots: { model.shelves.map(\.library.root) + [Desktop.home] }, edit: edit, workAction: ganttWork,
                       create: { day, projects in
                           create(.init(version: store.generation, day: day, filter: filter, ganttProjects: projects))
                       }, createdID: createdID, creationVisibility: creationVisibility,
-                      anchor: ganttAnchor, move: previewMove)
+                      anchor: ganttAnchor, move: previewMove,
+                      moveFourWay: previewFourWayMove, regroup: previewRegroup,
+                      revealDocument: reveal)
                 .disabled(importing)
         } else if viewingToday {
             OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
@@ -346,6 +381,9 @@ struct PlanCenter: View {
         .interactiveDismissDisabled(completing || entering)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
+        .onReceive(CalendarBusyFeed.changes) { _ in
+            if includeCalendar { calendarRevision = UUID() }
+        }
         .task(id: viewingCalendar ? request : nil) {
             if viewingCalendar { await load(request) }
         }
@@ -358,6 +396,14 @@ struct PlanCenter: View {
         }
         .onChange(of: store.generation) { _, version in
             if workUndo?.version != version { workUndo = nil }
+            if quickMoveToast?.token.version != version { quickMoveToast = nil }
+            activeDraggedItem = nil
+            dragSession = UUID()
+        }
+        .task(id: quickMoveToast?.token.version) {
+            guard let version = quickMoveToast?.token.version else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            if quickMoveToast?.token.version == version { quickMoveToast = nil }
         }
         .task(id: createdID) {
             guard let id = createdID, viewingCalendar else { return }
@@ -400,12 +446,48 @@ struct PlanCenter: View {
             sync.plannerClosed()
             model.editingPlan = false
         }
+        .sheet(item: $quickRescheduleTarget) { target in
+            VStack(alignment: .leading, spacing: MistLayout.interval) {
+                Text("快速改期 · \(target.title)").font(.headline).lineLimit(1)
+                Divider()
+                VStack(alignment: .leading, spacing: MistLayout.compact) {
+                    QuickRescheduleMenuContent(item: target, today: .now) { day, reason in
+                        quickRescheduleTarget = nil
+                        handleQuickReschedule(target, to: day, reason: reason)
+                    }
+                }
+                .buttonStyle(.plain)
+                Divider()
+                HStack {
+                    Spacer()
+                    Button(Layout.cancel) { quickRescheduleTarget = nil }.keyboardShortcut(.cancelAction)
+                }
+            }
+            .padding(Layout.margin)
+            .frame(width: 300)
+            .mistSheet().foregroundStyle(Ink.primary)
+        }
+        .onKeyPress(phases: .down) { press in
+            handlePlannerKeyPress(press)
+        }
         .sheet(item: $dialog, onDismiss: openReportDraft) { active in
             sheet(active).paperTint()
         }
         .alert(PlanCreationUI.partial, isPresented: $associationFailed) {
             Button(PlanCreationUI.close, role: .cancel) {}
         }
+        .alert("移动到其他项目", isPresented: Binding(
+            get: { pendingRegroup != nil }, set: { if !$0 { pendingRegroup = nil } }
+        ), presenting: pendingRegroup) { change in
+            Button(Layout.cancel, role: .cancel) {}
+            Button("移动") {
+                perform {
+                    guard viewingGantt, dialog == nil, !importing, !writes.busy else { throw PlanArchivePolicy.stale }
+                    try change.saveLocal(in: store)
+                    feedback = "已更改任务项目，排期保持不变。"
+                }
+            }
+        } message: { Text(verbatim: $0.description) }
         .alert(GanttWorkAction.confirm, isPresented: Binding(
             get: { pendingFolder != nil }, set: { if !$0 { pendingFolder = nil } }
         ), presenting: pendingFolder) { proposal in
@@ -461,6 +543,40 @@ struct PlanCenter: View {
                 case .unknown(let message):
                     problem = message
                 }
+            }
+        case .weekOmniMove(let proposal):
+            let canWrite = model.omniEnabled && store.catalog?.supportsWriting == true && !sync.requiresRefresh
+            WeekOmniMoveSheet(proposal: proposal, canWriteRemote: canWrite, onLocal: { reason in
+                dialog = nil
+                commitQuickMove(proposal, reason: reason)
+            }, onRemote: {
+                dialog = nil
+                openRemoteWeekMove(proposal)
+            })
+        case .dayOmniTime(let proposal):
+            let canWrite = model.omniEnabled && store.catalog?.supportsWriting == true && !sync.requiresRefresh
+            DayOmniTimeBlockSheet(proposal: proposal, canWriteRemote: canWrite, onLocal: {
+                dialog = nil
+                commitLocalTimeBlock(proposal)
+            }, onRemote: { syncDuration in
+                dialog = nil
+                openRemoteTimeBlock(proposal, syncDuration: syncDuration)
+            })
+        case .dayMorning:
+            DayMorningSheet(store: store, today: filter.focus, filter: filter,
+                            catalog: model.omniEnabled ? store.catalog : nil, busy: busySpans) { msg in
+                dialog = nil
+                feedback = msg
+            }
+        case .dayEvening:
+            let canReport = model.omniEnabled && store.catalog != nil && store.lastSync != nil && !sync.requiresRefresh
+            DayEveningSheet(store: store, today: filter.focus, filter: filter,
+                            catalog: model.omniEnabled ? store.catalog : nil,
+                            canOpenWorkDay: canReport, openWorkDayReport: {
+                showWorkDay(OmniTodayIndex.Filter(customer: filter.customer))
+            }) { msg in
+                dialog = nil
+                feedback = msg
             }
         case .creation(let input):
             PlanCreationView(model: model, request: input, finish: finishCreation)
@@ -790,22 +906,178 @@ struct PlanCenter: View {
     }
 
     private func content(_ page: PlanProjection) -> some View {
-        VStack(spacing: Layout.gap) {
-            filters(page).disabled(entering)
-            if filter.scope != .unscheduled {
+        let catalog = model.omniEnabled ? store.catalog : nil
+        let dragAccess = GanttMove.Access(catalog: catalog, items: store.items)
+        let weekStart = filter.interval.start
+        let focusItems = filter.scope == .week
+            ? WeekFocusModel.resolved(for: weekStart, preferences: store.preferences, items: store.items)
+            : []
+        let backlogItems = filter.scope == .week
+            ? (try? WeekBacklogModel.items(
+                in: store.items, weekStart: weekStart, today: .now,
+                filter: backlogFilter, query: backlogQuery, catalog: catalog,
+                preferences: store.preferences, planFilter: filter,
+                dependencies: store.dependencies
+            )) ?? []
+            : []
+        let carryoverItems = filter.scope == .day
+            ? (try? DayRoutineModel.carryover(
+                in: store.items, today: filter.focus, catalog: catalog,
+                preferences: store.preferences, filter: filter
+            )) ?? []
+            : []
+        let urgentItems = filter.scope == .day && dayMode == "timeline"
+            ? ((try? DayRoutineModel.morningSuggestions(
+                in: store.items, today: filter.focus, catalog: catalog,
+                preferences: store.preferences, filter: filter
+            )) ?? []).map(\.item)
+            : []
+        let collapseDay = store.preferences.collapseDaySummary != false
+        return VStack(spacing: Layout.gap) {
+            filters(page, backlogCount: backlogItems.count).disabled(entering)
+            if filter.scope == .day && !carryoverItems.isEmpty {
+                HStack(spacing: MistLayout.gap) {
+                    Image(systemName: "sunrise.fill").foregroundStyle(PlanCalendarLayout.amber)
+                    Text("昨日及更早未完 \(carryoverItems.count) 项")
+                        .font(.callout.weight(.medium))
+                    Spacer(minLength: .zero)
+                    Button("开始早规划") { dialog = .dayMorning }
+                        .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(Ink.accent)
+                }
+                .padding(.horizontal, MistLayout.interval)
+                .padding(.vertical, MistLayout.gap)
+                .background(PlanCalendarLayout.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ControlLayout.radius)
+                        .strokeBorder(PlanCalendarLayout.amber.opacity(0.35), lineWidth: MistLayout.separator)
+                        .allowsHitTesting(false)
+                }
+            }
+            if model.omniEnabled && page.needsOmniMetaRefresh {
+                HStack(spacing: MistLayout.gap) {
+                    Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Ink.accent)
+                    Text("刷新 OmniFocus 以读取时长、可用性与项目顺序")
+                        .font(.caption).foregroundStyle(Ink.secondary)
+                    Spacer(minLength: .zero)
+                    Button("刷新") { confirmSync = true }
+                        .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(Ink.accent)
+                        .disabled(!sync.canStartManual || store.issue != nil)
+                }
+                .padding(.horizontal, MistLayout.interval)
+                .padding(.vertical, MistLayout.compact)
+                .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ControlLayout.radius)
+                        .strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false)
+                }
+            }
+            if filter.scope == .week {
+                WeekFocusStrip(
+                    focusItems: focusItems,
+                    candidates: page.rows,
+                    edit: edit,
+                    toggleFocus: { toggleWeeklyFocus($0, weekStart: weekStart) }
+                )
+                .disabled(entering)
+            }
+            if filter.scope == .day {
+                if collapseDay {
+                    PlanDaySummaryBar(
+                        stats: page.stats,
+                        capacity: page.dayCapacities[PlanPolicy.calendar.startOfDay(for: filter.focus)],
+                        onExpand: { setDaySummaryCollapsed(false) }
+                    )
+                } else {
+                    PlanSummary(stats: page.stats, onCollapse: { setDaySummaryCollapsed(true) })
+                }
+            } else if filter.scope != .unscheduled {
                 PlanSummary(stats: page.stats)
             }
             TimelineView(.everyMinute) { time in
-                PlanCalendarView(scope: filter.scope, days: page.days, focus: filter.focus, today: time.date,
-                                 group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
-                                 omniEnabled: model.omniEnabled, completion: completion, createdID: createdID,
-                                 mixedCustomer: filter.customer?.sources == .all)
+                if filter.scope == .day && dayMode == "timeline", let dayPage = page.days.first {
+                    DayTimelineView(
+                        date: dayPage.date, today: time.date, dayItems: dayPage.items,
+                        allItems: store.items, carryoverItems: carryoverItems, urgentItems: urgentItems,
+                        catalog: catalog, dependencies: store.dependencies,
+                        settings: store.preferences.effectiveCapacity, busy: busySpans,
+                        dragAccess: dragAccess, storeGeneration: store.generation,
+                        edit: edit, toggle: toggle,
+                        focus: { startFocus($0) },
+                        createAt: { day, clock in createTimedTask(day: day, clock: clock) },
+                        commitBlock: { handleTimeBlockProposal($0) },
+                        showBacklog: dayBacklogOpen && size.width >= 940
+                    )
+                } else if filter.scope == .week && weekMode == "grid" {
+                    WeekTimeGridView(
+                        days: page.days, today: time.date, allItems: store.items,
+                        catalog: catalog, dependencies: store.dependencies,
+                        settings: store.preferences.effectiveCapacity, busy: busySpans,
+                        dayCapacities: page.dayCapacities, dragAccess: dragAccess,
+                        storeGeneration: store.generation, availableWidth: size.width,
+                        selectDay: { showDayTimeline($0) }, edit: edit, toggle: toggle,
+                        focus: { startFocus($0) },
+                        createAt: { day, clock in createTimedTask(day: day, clock: clock) },
+                        commitBlock: { handleTimeBlockProposal($0) }
+                    )
+                } else {
+                    let calendar = PlanCalendarView(
+                        scope: filter.scope, days: page.days, focus: filter.focus, today: time.date,
+                        group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
+                        omniEnabled: model.omniEnabled, completion: completion, createdID: createdID,
+                        mixedCustomer: filter.customer?.sources == .all,
+                        dayCapacities: page.dayCapacities, availabilities: page.availabilities,
+                        catalog: catalog, dragAccess: dragAccess, dragSession: dragSession,
+                        storeGeneration: store.generation, activeDraggedItem: activeDraggedItem,
+                        weeklyFocusIDs: Set(focusItems.map(\.id)),
+                        onDragStart: { activeDraggedItem = $0 },
+                        onDropTask: { payload, day in handleWeekDrop(payload, targetDay: day, access: dragAccess) },
+                        onToggleWeeklyFocus: filter.scope == .week ? { toggleWeeklyFocus($0, weekStart: weekStart) } : nil,
+                        selectDayCapacity: { showDayTimeline($0) },
+                        enterFocus: { startFocus($0) },
+                        quickReschedule: { item, day, reason in handleQuickReschedule(item, to: day, reason: reason) }
+                    )
+                    if backlogVisible {
+                        let rail = WeekBacklogRail(
+                            items: backlogItems, filter: $backlogFilter, query: $backlogQuery,
+                            today: time.date, catalog: catalog, dependencies: store.dependencies,
+                            allItems: store.items, dragAccess: dragAccess, dragSession: dragSession,
+                            storeGeneration: store.generation, onDragStart: { activeDraggedItem = $0 },
+                            addUnscheduled: { add(nil) }, edit: edit, close: toggleBacklogRail
+                        )
+                        if isWideForBacklog {
+                            HStack(spacing: Layout.gap) {
+                                calendar
+                                rail
+                            }
+                        } else {
+                            ZStack(alignment: .trailing) {
+                                calendar
+                                Color.black.opacity(0.12)
+                                    .ignoresSafeArea()
+                                    .onTapGesture { narrowBacklogOpen = false }
+                                rail
+                                    .shadow(color: .black.opacity(0.16), radius: 12, x: -4, y: 0)
+                            }
+                        }
+                    } else {
+                        calendar
+                    }
+                }
+            }
+            if let toast = quickMoveToast {
+                WeekQuickMoveToast(
+                    message: toast.message,
+                    canEditReason: toast.canEditReason,
+                    onUndo: undoQuickMove,
+                    onUpdateReason: updateQuickMoveReason,
+                    onDismiss: { quickMoveToast = nil }
+                )
             }
         }
         .padding(.horizontal, Layout.margin).padding(.top, plain ? MistLayout.verticalInset : Layout.gap)
     }
 
-    private func filters(_ page: PlanProjection) -> some View {
+    private func filters(_ page: PlanProjection, backlogCount: Int) -> some View {
         let limit = size.width >= Layout.workArea ? Layout.previewLimit : Layout.previewLimit - 2
         let spacing = plain ? Layout.Plain.filterSpacing : MistLayout.gap
         return HStack(spacing: spacing) {
@@ -850,6 +1122,85 @@ struct PlanCenter: View {
             } else {
                 choices(page, limit: limit)
                 Spacer(minLength: .zero)
+            }
+            if filter.scope != .review && (model.omniEnabled || !store.dependencies.isEmpty) {
+                Button {
+                    filter.hideUnavailable.toggle()
+                } label: {
+                    Image(systemName: filter.hideUnavailable ? "eye.slash.fill" : "eye")
+                        .foregroundStyle(filter.hideUnavailable ? Ink.accent : Ink.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(filter.hideUnavailable ? "已隐藏不可用任务（推迟/阻塞/暂停）" : "隐藏不可用任务（推迟/阻塞/暂停）")
+                .accessibilityLabel(filter.hideUnavailable ? "显示不可用任务" : "隐藏不可用任务")
+            }
+            if filter.scope == .day {
+                Picker("日视图模式", selection: $dayMode) {
+                    Text("清单").tag("list")
+                    Text("时间轴").tag("timeline")
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                if dayMode == "timeline" && size.width >= 940 {
+                    Button { dayBacklogOpen.toggle() } label: {
+                        Image(systemName: "sidebar.left")
+                            .foregroundStyle(dayBacklogOpen ? Ink.accent : Ink.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("展开或收起时间轴待排栏")
+                }
+                Button("早规划") { dialog = .dayMorning }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                Button("今日收尾…") { dialog = .dayEvening }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+            }
+            if filter.scope == .week {
+                Picker("周视图模式", selection: $weekMode) {
+                    Text("任务列").tag("columns")
+                    Text("时间网格").tag("grid")
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                if weekMode == "columns" {
+                    Button(action: toggleBacklogRail) {
+                        HStack(spacing: MistLayout.verticalInset) {
+                            Image(systemName: "sidebar.right")
+                            if !compact { Text("待排栏") }
+                            if backlogCount > .zero {
+                                Text("\(backlogCount)").font(.caption.monospacedDigit())
+                            }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, MistLayout.gap)
+                        .frame(height: Layout.stripHeight)
+                        .foregroundStyle(backlogVisible ? Ink.sheet : Ink.primary)
+                        .background(backlogVisible ? Ink.accent : Ink.sheet, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(backlogVisible ? Ink.accent : Ink.edge, lineWidth: MistLayout.separator)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("展开或收起右侧待排任务栏")
+                }
+            }
+            if includeCalendar {
+                IconButton(CalendarBusyFeed.readable ? "calendar.badge.clock" : "calendar.badge.exclamationmark",
+                           CalendarBusyFeed.readable ? "刷新日历忙碌时段" : "检查日历读取权限") {
+                    if CalendarBusyFeed.readable {
+                        NotificationCenter.default.post(name: CalendarBusyFeed.refresh, object: nil)
+                    } else {
+                        capacityPopover = true
+                    }
+                }
+            }
+            Button { capacityPopover.toggle() } label: {
+                Image(systemName: "gauge.with.dots.needle.33percent")
+                    .foregroundStyle(store.preferences.capacitySettings != nil ? Ink.accent : Ink.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("每日容量与工作时段设置")
+            .accessibilityLabel("每日容量设置")
+            .popover(isPresented: $capacityPopover) {
+                PlanCapacityPopover(store: store) { capacityPopover = false }
             }
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
             if filter.customer == nil { sourceMenu }
@@ -1237,6 +1588,38 @@ struct PlanCenter: View {
         }
     }
 
+    private func previewRegroup(_ item: PlanItem, key: String, version: UUID) {
+        guard viewingGantt, dialog == nil, pendingRegroup == nil, !confirmClear, !confirmSync else { return }
+        perform {
+            guard !importing, !writes.busy, !model.inProgress else { throw OmniWritePolicy.busy }
+            let change = try GanttRegroup(item: item, key: key, version: version, store: store, omniEnabled: model.omniEnabled)
+            if item.origin == .omniFocus {
+                guard model.omniEnabled, !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+                dialog = .omni(try change.remoteDraft(in: store))
+            } else {
+                pendingRegroup = change
+            }
+        }
+    }
+
+    private func previewFourWayMove(_ item: PlanItem, target: GanttFourWayTarget, version: UUID, project: String) {
+        guard viewingGantt, dialog == nil, !confirmClear, !confirmSync else { return }
+        perform {
+            guard !importing, !writes.busy, !model.inProgress else { throw OmniWritePolicy.busy }
+            if item.origin == .omniFocus {
+                guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+                guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+            }
+            let change = try GanttMove(
+                item: item, target: target.targetDay, version: version, store: store,
+                kind: target.kind, targetDurationDays: target.newDurationDays
+            )
+            createdID = nil
+            dialog = .move(change, project: project)
+            PlanArchivePolicy.log.info("Gantt 4-way move opened, kind=\(String(describing: target.kind), privacy: .public)")
+        }
+    }
+
     private func perform(_ work: () throws -> Void) {
         clearFeedback()
         do { try work() } catch { problem = error.localizedDescription }
@@ -1537,19 +1920,256 @@ struct PlanCenter: View {
         }
     }
 
+    private func toggleBacklogRail() {
+        if isWideForBacklog { backlogPreferredOpen.toggle() }
+        else { narrowBacklogOpen.toggle() }
+    }
+
+    private func setDaySummaryCollapsed(_ collapsed: Bool) {
+        perform {
+            var next = store.preferences
+            next.collapseDaySummary = collapsed ? nil : false
+            try store.configure(next)
+        }
+    }
+
+    private func showDayTimeline(_ date: Date) {
+        dayMode = "timeline"
+        filter.selectDay(date)
+    }
+
+    private func startFocus(_ item: PlanItem) {
+        model.startFocusSession(item, returnFilter: filter)
+    }
+
+    private func handleQuickReschedule(_ item: PlanItem, to target: Date?, reason: String) {
+        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        perform {
+            let token = try store.quickMove(item, to: target, reason: reason, version: store.generation)
+            let dest = target.map { $0.formatted(Desktop.dateFormat) } ?? "未排期"
+            quickMoveToast = (token, "已将「\(item.title)」调整至 \(dest)", item.original != nil)
+        }
+    }
+
+    private func handlePlannerKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard !entering, dialog == nil, quickRescheduleTarget == nil, !importing, !writes.busy,
+              store.issue == nil else { return .ignored }
+        if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
+
+        if press.modifiers == .command {
+            if press.characters == "[" { shift(-1); return .handled }
+            if press.characters == "]" { shift(1); return .handled }
+            return .ignored
+        }
+        guard press.modifiers.isEmpty else { return .ignored }
+
+        let lower = press.characters.lowercased()
+        if lower == "t" {
+            filter.focus = Layout.calendar.startOfDay(for: .now)
+            return .handled
+        }
+        if lower == "n" && viewingCalendar {
+            add(filter.scope == .unscheduled ? nil : filter.focus)
+            return .handled
+        }
+
+        guard viewingCalendar, let rows = result?.rows, !rows.isEmpty else {
+            if viewingCalendar && filter.scope == .day {
+                if press.key == .leftArrow { shift(-1); return .handled }
+                if press.key == .rightArrow { shift(1); return .handled }
+            }
+            return .ignored
+        }
+
+        let currentIndex = focusedTaskID.flatMap { id in rows.firstIndex { $0.id == id } }
+        let currentItem = currentIndex.map { rows[$0] }
+
+        switch press.key {
+        case .downArrow:
+            let next = currentIndex.map { min(rows.count - 1, $0 + 1) } ?? 0
+            focusedTaskID = rows[next].id
+            createdID = rows[next].id
+            return .handled
+        case .upArrow:
+            let prev = currentIndex.map { max(0, $0 - 1) } ?? (rows.count - 1)
+            focusedTaskID = rows[prev].id
+            createdID = rows[prev].id
+            return .handled
+        case .leftArrow where filter.scope == .day:
+            shift(-1); return .handled
+        case .rightArrow where filter.scope == .day:
+            shift(1); return .handled
+        case .space:
+            if let item = currentItem { toggle(item); return .handled }
+        case .return:
+            if let item = currentItem { edit(item); return .handled }
+        default:
+            break
+        }
+
+        if lower == "r", let item = currentItem, item.status == .todo || item.status == .doing, !item.missing {
+            quickRescheduleTarget = item
+            return .handled
+        }
+        if lower == "f", let item = currentItem, !item.missing {
+            if filter.scope == .day && item.status != .done {
+                startFocus(item)
+                return .handled
+            } else if filter.scope == .week && item.status.countsAsWork {
+                toggleWeeklyFocus(item, weekStart: filter.interval.start)
+                return .handled
+            }
+        }
+        return .ignored
+    }
+
+    private func createTimedTask(day: Date, clock: PlanClock?) {
+        if let clock {
+            let seed = PlanItem(title: "", planned: PlanPolicy.calendar.startOfDay(for: day), plannedClock: clock)
+            dialog = .editor(seed, nil)
+        } else {
+            add(day)
+        }
+    }
+
+    private func handleTimeBlockProposal(_ proposal: DayTimelineTimeProposal) {
+        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        if proposal.item.origin == .omniFocus {
+            dialog = .dayOmniTime(proposal)
+        } else {
+            commitLocalTimeBlock(proposal)
+        }
+    }
+
+    private func commitLocalTimeBlock(_ proposal: DayTimelineTimeProposal) {
+        perform {
+            let reason = proposal.item.planned.map({ PlanPolicy.calendar.isDate($0, inSameDayAs: proposal.targetDay) }) == true
+                ? "" : "时间轴排程"
+            let token = try store.updateTimeBlock(
+                proposal.item, day: proposal.targetDay, clock: proposal.targetClock,
+                estimatedMinutes: proposal.targetEstimatedMinutes, reason: reason,
+                version: proposal.version
+            )
+            let timeText = proposal.targetClock.map { " \($0.label)" } ?? "（未定时刻）"
+            let msg = "已更新「\(proposal.item.title)」至 \(proposal.targetDay.formatted(Desktop.dateFormat))\(timeText)"
+            quickMoveToast = (token, msg, false)
+        }
+    }
+
+    private func openRemoteTimeBlock(_ proposal: DayTimelineTimeProposal, syncDuration: Bool) {
+        perform {
+            guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+            guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+            guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+            try store.checkRevision(proposal.version)
+            let targetInstant: Date
+            if let clock = proposal.targetClock {
+                guard let resolved = clock.exactDate(on: proposal.targetDay) else {
+                    throw Problem("无法在该日期唯一确定此计划时刻（夏令时跳变或折返），请改选其他时刻。")
+                }
+                if let due = proposal.item.due, resolved > due { throw PlanDeadline.exceeded }
+                targetInstant = resolved
+            } else {
+                targetInstant = PlanPolicy.calendar.startOfDay(for: proposal.targetDay)
+            }
+            let work = try store.preferences.workScope.resolve(catalog: store.catalog)
+            var draft = try OmniEditDraft(target: .edit(proposal.item), catalog: store.catalog,
+                                          items: store.items, version: proposal.version, work: work)
+            draft.values.planned = targetInstant
+            if syncDuration, let minutes = proposal.targetEstimatedMinutes {
+                draft.values.estimatedMinutes = minutes
+            }
+            dialog = .omni(draft)
+        }
+    }
+
+    private func toggleWeeklyFocus(_ item: PlanItem, weekStart: Date) {
+        perform {
+            let added = try store.toggleWeeklyFocus(item.id, weekStart: weekStart)
+            feedback = added ? "已设为本周重点。" : "已取消本周重点。"
+        }
+    }
+
+    private func handleWeekDrop(_ payload: PlanDragPayload, targetDay: Date, access: GanttMove.Access) {
+        activeDraggedItem = nil
+        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        perform {
+            guard let proposal = try WeekDragProposal.validate(
+                payload: payload, targetDay: targetDay, items: store.items,
+                currentGeneration: store.generation, access: access
+            ) else { return }
+            if proposal.item.origin == .omniFocus {
+                dialog = .weekOmniMove(proposal)
+            } else {
+                commitQuickMove(proposal, reason: proposal.defaultReason)
+            }
+        }
+    }
+
+    private func commitQuickMove(_ proposal: WeekDragProposal, reason: String) {
+        perform {
+            let token = try store.quickMove(proposal.item, to: proposal.targetDay, reason: reason, version: proposal.version)
+            let canEdit = proposal.item.original != nil
+            quickMoveToast = (token, "已将「\(proposal.item.title)」移至 \(proposal.targetDay.formatted(Desktop.dateFormat))", canEdit)
+        }
+    }
+
+    private func undoQuickMove() {
+        guard let toast = quickMoveToast else { return }
+        perform {
+            try store.undoQuickMove(toast.token)
+            quickMoveToast = nil
+            feedback = "已撤销排期移动。"
+        }
+    }
+
+    private func updateQuickMoveReason(_ reason: String) {
+        guard let toast = quickMoveToast else { return }
+        perform {
+            let updated = try store.updateQuickMoveReason(toast.token, reason: reason)
+            quickMoveToast = (updated, toast.message, toast.canEditReason)
+            feedback = "已更新改期原因。"
+        }
+    }
+
+    private func openRemoteWeekMove(_ proposal: WeekDragProposal) {
+        perform {
+            guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+            guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
+            guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+            if proposal.item.planned != nil {
+                let change = try GanttMove(item: proposal.item, target: proposal.targetDay,
+                                           version: proposal.version, store: store)
+                let draft = try change.remoteDraft(day: proposal.targetDay, store: store)
+                dialog = .omni(draft)
+            } else {
+                try store.checkRevision(proposal.version)
+                let work = try store.preferences.workScope.resolve(catalog: store.catalog)
+                var draft = try OmniEditDraft(target: .edit(proposal.item), catalog: store.catalog,
+                                              items: store.items, version: proposal.version, work: work)
+                draft.values.planned = proposal.targetDay
+                dialog = .omni(draft)
+            }
+        }
+    }
+
     private func load(_ input: PlanRequest) async {
         guard store.issue == nil else { return }
-        let prefs = store.preferences, items = store.items
+        let prefs = store.preferences, items = store.items, deps = store.dependencies
         let catalog = input.omniEnabled ? store.catalog : nil
         var libraries = [UUID: String]()
         for shelf in model.shelves { libraries[shelf.id] = shelf.displayName }
         let work = Task.detached(priority: .userInitiated) {
-            try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries, catalog: catalog,
-                                    projectDisplay: input.projectDisplay)
+            let spans = input.calendarEnabled && input.filter.scope != .unscheduled
+                ? CalendarBusyFeed.read(input.filter.interval) : []
+            let projection = try PlanProjection.make(items: items, preferences: prefs, filter: input.filter, libraries: libraries, catalog: catalog,
+                                    projectDisplay: input.projectDisplay, dependencies: deps, busy: spans)
+            return (projection, spans)
         }
         do {
-            let output = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+            let (output, spans) = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
             guard !Task.isCancelled, request == input else { return }
+            calendarSpans = spans
             result = output
             rendered = input
             PlanArchivePolicy.log.debug("Calendar ready, group=\(prefs.group.rawValue, privacy: .public), shortcuts=\(output.buckets.count), selected=\(output.selected.count)")

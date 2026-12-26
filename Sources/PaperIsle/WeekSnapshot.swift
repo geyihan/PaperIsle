@@ -115,11 +115,13 @@ struct WeekEntry: Codable, Equatable, Sendable, Identifiable {
     let tags: [PlanFacet]
     let day: Int
     let moveCount: Int
+    let durationDays: Int?
     let delay: WeekDelay
 
     var unfinished: Bool { status == .todo || status == .doing }
 
-    fileprivate init(_ item: PlanItem, planned: Date, start: Date, at: Date) throws {
+    fileprivate init(_ item: PlanItem, planned: Date, start: Date, at: Date,
+                     catalog: OmniCatalog?, settings: PlanCapacitySettings) throws {
         let cal = WeekPolicy.calendar
         guard let offset = cal.dateComponents([.day], from: start, to: cal.startOfDay(for: planned)).day,
               (0..<PlanPolicy.weekDays).contains(offset) else { throw WeekPolicy.invalid }
@@ -131,6 +133,9 @@ struct WeekEntry: Codable, Equatable, Sendable, Identifiable {
         project = item.project
         tags = item.tags
         day = offset
+        // A missing duration in a legacy snapshot represents the start day only.
+        let span = GanttScheduleSpan.resolve(for: item, planned: planned, catalog: catalog, settings: settings)
+        durationDays = span.flatMap { $0.durationDays > 1 ? $0.durationDays : nil }
         moveCount = item.moves.lazy.filter { $0.from != nil }.count
         let goal = item.original ?? planned
         func afterGoal(_ date: Date) -> Bool {
@@ -145,6 +150,7 @@ struct WeekEntry: Codable, Equatable, Sendable, Identifiable {
 
     fileprivate func validate() throws {
         guard (0..<PlanPolicy.weekDays).contains(day), (0...PlanPolicy.moveLimit(for: origin)).contains(moveCount),
+              durationDays.map(PlanCapacitySettings.durationDaysRange.contains) ?? true,
               status != .cancelled || delay == .none, delay != .late || status == .done,
               delay != .overdue || unfinished, tags.count <= PlanPolicy.maxTags,
               Set(tags.map(\.id)).count == tags.count else { throw WeekPolicy.invalid }
@@ -202,7 +208,8 @@ struct WeekSnapshot: Identifiable, Codable, Equatable, Sendable {
         self.stats = WeekTotals(entries)
     }
 
-    static func capture(items: [PlanItem], start: Date, at: Date) throws -> Self {
+    static func capture(items: [PlanItem], start: Date, at: Date, catalog: OmniCatalog? = nil,
+                        settings: PlanCapacitySettings = .init()) throws -> Self {
         try WeekPolicy.validate(start)
         try PlanPolicy.validateDate(at)
         guard items.count <= PlanPolicy.maxItems, let end = WeekPolicy.calendar.date(byAdding: .weekOfYear, value: 1, to: start)
@@ -218,7 +225,7 @@ struct WeekSnapshot: Identifiable, Codable, Equatable, Sendable {
             guard ids.insert(item.id).inserted, reviewIDs.insert(item.reviewIdentity).inserted else {
                 throw WeekPolicy.invalid
             }
-            entries.append(try WeekEntry(item, planned: date, start: start, at: at))
+            entries.append(try WeekEntry(item, planned: date, start: start, at: at, catalog: catalog, settings: settings))
         }
         entries.sort { $0.day < $1.day }
         return Self(start: start, savedAt: at, entries: entries, notes: WeekNotes())

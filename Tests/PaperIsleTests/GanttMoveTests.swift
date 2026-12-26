@@ -220,6 +220,36 @@ struct GanttMoveTests {
         }
     }
 
+    @Test("本机有覆盖日期时同步平移使用远端跨度，仅改截止日允许保留本机覆盖")
+    func verifyRemoteDeadlineWithLocalOverride() async throws {
+        try await isolated { store, home in
+            let plan = first, due = fourth
+            let newDue = try #require(calendar.date(byAdding: .day, value: 3, to: due))
+            try store.mergeSnapshot(S.snapshot(planned: plan, due: due), links: [])
+            try move(store, to: third).saveLocal(day: third, reason: S.reason, store: store)
+            let shift = try move(store, to: fourth)
+            let change = try shift.remoteShiftBothDraft(day: fourth, store: store).change()
+            #expect(change.after.planned == fourth && change.after.due == newDue)
+            var wrong = change.after
+            wrong.due = calendar.date(byAdding: .day, value: 1, to: due)
+            let modified = OmniTaskChange(id: change.id, before: change.before, after: wrong, note: nil,
+                                          reschedule: change.reschedule, rescheduleMode: change.rescheduleMode)
+            #expect(throws: Problem.self) { try modified.validate() }
+            let deadline = try GanttMove(item: shift.item, target: newDue, version: store.generation,
+                                         store: store, kind: .moveDue)
+            let draft = try deadline.remoteDueDraft(day: newDue, store: store)
+            let sync = OmniRefreshController { _ in throw PlanPolicy.invalid }
+            sync.configure(S.enabled, foreground: true, blocked: true)
+            let writer = OmniTaskWriter { _ in try JSONEncoder().encode(["id": S.id]) }
+            let reader = OmniPlanReader { try S.reply(plan: plan, due: newDue) }
+            let result = try await OmniWriteback().apply(draft, store: store, sync: sync, preferences: { S.enabled },
+                                                         writer: writer, reader: reader, links: { [] })
+            guard case .saved = result else { throw PlanArchivePolicy.stale }
+            let saved = try #require(PlanStore(home: home).items.first)
+            #expect(saved.planned == third && saved.remotePlan == first && saved.due == newDue)
+        }
+    }
+
     @Test("写入后任务变为重复系列，即使回读日期一致也不能宣称成功或重试")
     func changedSeriesDuringVerification() async throws {
         try await isolated { store, _ in

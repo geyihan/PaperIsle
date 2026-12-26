@@ -91,7 +91,7 @@ struct OmniPlanReader: Sendable {
     private struct Reply: Decodable {
         private enum CodingKeys: CodingKey { case failure, count, items, folderCount, folders, projectCount, projects, tagCount, tags }
         private enum RowKey: CodingKey {
-            case project, planned, due, completed, parentID, folderID, displayOnly, completionState
+            case project, planned, due, completed, parentID, folderID, displayOnly, completionState, taskMeta
         }
         let snapshot: OmniSnapshot
 
@@ -134,6 +134,7 @@ struct OmniPlanReader: Sendable {
             var plannedDates = [String: Date](), projects = [String: [String]]()
             var displayOnly = Set<String>()
             var completionStates = [String: OmniCatalog.CompletionState]()
+            var taskMeta = [String: OmniCatalog.TaskMeta]()
             func check(_ facet: PlanFacet, in paths: inout [String: [String]]) throws {
                 if let path = paths[facet.id], path != facet.path { throw Problem("同一项目或标签出现不同路径。") }
                 paths[facet.id] = facet.path
@@ -155,6 +156,9 @@ struct OmniPlanReader: Sendable {
                     if present.contains(.completionState) {
                         completionStates[row.id] = try present.decode(OmniCatalog.CompletionState.self, forKey: .completionState)
                     }
+                    if present.contains(.taskMeta) {
+                        taskMeta[row.id] = try present.decode(OmniCatalog.TaskMeta.self, forKey: .taskMeta)
+                    }
                     parents[row.id] = try present.decodeIfPresent(String.self, forKey: .parentID)
                     if let project = row.project { try check(project, in: &projects) }
                     guard row.tags.allSatisfy({ tagPaths[$0.id] == $0.path }) else { throw Problem("标签与目录不一致。") }
@@ -168,7 +172,8 @@ struct OmniPlanReader: Sendable {
             let catalog = OmniCatalog(folders: folders, projects: directoryProjects,
                                       taskIDs: records.map(\.id), parents: parents,
                                       tags: directoryTags, plannedDates: plannedDates, displayOnly: displayOnly,
-                                      completionStates: completionStates.isEmpty && !records.isEmpty ? nil : completionStates)
+                                      completionStates: completionStates.isEmpty && !records.isEmpty ? nil : completionStates,
+                                      taskMeta: taskMeta.isEmpty ? nil : taskMeta)
             try catalog.validate(records: records)
             snapshot = OmniSnapshot(items: records, catalog: catalog)
         }
