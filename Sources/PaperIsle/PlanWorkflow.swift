@@ -138,10 +138,7 @@ extension Workspace {
 
     func showPlans(seed: PlanItem? = nil, startToday: Bool = false, inspecting: Bool = false) {
         guard !inProgress, !startToday || (omniEnabled && seed == nil) else { return }
-        switch panel {
-        case .checklist, .none: break
-        default: return
-        }
+        guard panel == nil else { return }
         plans.reload()
         if inspecting {
             guard let seed, plans.issue == nil, plans.items.contains(seed) else {
@@ -157,12 +154,6 @@ extension Workspace {
         guard isTaskSourceCurrent(entry) else { notify(ChecklistIndex.unavailable.message); return }
         do { showPlans(seed: try PlanWorkflow.document(entry, anchor: anchor)) }
         catch { notify(error.localizedDescription) }
-    }
-
-    func planChecklist(_ row: ChecklistRow) {
-        guard isTaskSourceCurrent(row.entry) else { notify(ChecklistIndex.unavailable.message); return }
-        do { showPlans(seed: try PlanWorkflow.checklist(row)) }
-        catch { panel = nil; report(error) }
     }
 
     func revealPlan(_ item: PlanItem) throws {

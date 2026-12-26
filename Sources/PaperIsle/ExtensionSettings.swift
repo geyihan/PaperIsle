@@ -1,15 +1,5 @@
 import SwiftUI
 
-enum PreferencesPage: String, CaseIterable {
-    case general = "知识库与阅读"
-    case extensions = "扩展"
-    static let title = "设置"
-    static let switchWidth: CGFloat = 210
-    static let local = "扩展开关只对这台 Mac 生效，不随知识库共享。"
-    static let open = "打开计划中心"
-    static let padding: CGFloat = 24
-}
-
 struct ExtensionSettings: View {
     private enum UI {
         static let iconSide: CGFloat = 42, iconSize: CGFloat = 21, inset: CGFloat = 16
@@ -22,10 +12,10 @@ struct ExtensionSettings: View {
         static let readHint = "同步文件夹、项目、任务、标签、项目回顾和自定义透视目录。仅主动查看或追加回链时读取单项备注，不读取附件。"
         static let writeHint = "勾选直接同步。父任务影响下级，重复任务只完成本次。新建、编辑和设置重复均需确认。本机计划不会自动上传。"
         static let cacheHint = "关闭扩展会停止读写。已保存的任务和复盘仍在本机显示并参与统计。"
-        static let mode = "计划刷新"
+        static let mode = PreferencesLabel.refresh
         static let manual = "在同步详情或计划中心手动读取。直接开启后台同步，默认\(OmniRefresh.manual.backgroundCadence.title)读取一次。"
         static let timed = "仅在计划中心处于前台时定时读取。"
-        static let background = "后台自动同步"
+        static let background = PreferencesLabel.sync
         static let running = "后台只读取 OmniFocus。关闭主窗口后继续同步，退出纸屿后停止。"
         static let backgroundConfirm = "允许在后台读取 OmniFocus？"
         static let backgroundAllow = "开启后台自动同步"
@@ -45,6 +35,7 @@ struct ExtensionSettings: View {
     }
 
     @ObservedObject var model: Workspace
+    let item: BuiltInExtension
     @UIState private var pending: Consent?
     @UIState private var problem: String?
     @UIState private var showSync = false
@@ -52,7 +43,7 @@ struct ExtensionSettings: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: UI.inset) {
-                ForEach(BuiltInExtension.allCases) { item in
+                Group {
                     VStack(alignment: .leading, spacing: UI.inset) {
                         heading(item)
                         switch item {
@@ -75,11 +66,14 @@ struct ExtensionSettings: View {
                             .strokeBorder(Ink.edge, lineWidth: MistLayout.separator)
                     }
                 }
-                VStack(alignment: .leading, spacing: MistLayout.interval) {
-                    Text(UI.privacy).font(.headline)
-                    detail(UI.read, UI.readHint)
-                    detail(UI.create, UI.writeHint)
-                    detail(UI.cache, UI.cacheHint)
+                if item == .omniFocus {
+                    OmniTimerPanel(installer: model.preferencesWindow.timer)
+                    VStack(alignment: .leading, spacing: MistLayout.interval) {
+                        Text(UI.privacy).font(.headline)
+                        detail(UI.read, UI.readHint)
+                        detail(UI.create, UI.writeHint)
+                        detail(UI.cache, UI.cacheHint)
+                    }
                 }
                 if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             }

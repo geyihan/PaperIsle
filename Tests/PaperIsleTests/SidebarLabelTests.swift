@@ -5,6 +5,15 @@ import Testing
 @MainActor
 @Suite("侧栏菜单对齐")
 struct SidebarLabelTests {
+    @Test func statusOnlyAppearsForIndexingAndFallback() throws {
+        #expect(IndexStatus.ready.notice == nil)
+        #expect(IndexStatus.working.notice == IndexStatus.working.rawValue)
+        #expect(IndexStatus.fallback.notice == IndexStatus.fallback.rawValue)
+        let prior = try JSONDecoder().decode(SidebarIcon.self, from: Data(#""checklist""#.utf8))
+        #expect(prior == .legacyChecklist)
+        #expect(prior.rawValue == "checklist")
+    }
+
     private enum Sample {
         static let title = "全部文档"
         static let symbols = [

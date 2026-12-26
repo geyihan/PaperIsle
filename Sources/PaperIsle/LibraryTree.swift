@@ -94,7 +94,7 @@ struct FolderActions: View {
             Button("校验库文件…") { model.panel = .audit(shelf) }
             Button("知识库用量…") { model.panel = .usage(library) }
             Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([library.root]) }
-            Button("管理知识库…") { model.panel = .settings }
+            Button("管理知识库…") { model.showPreferences(.libraries) }
         }
     }
 }

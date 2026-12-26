@@ -39,8 +39,10 @@ private struct QuadrantTagPicker: View {
 
 struct PlanQuadrantConfigSheet: View {
     private typealias UI = PlanQuadrantUI
-    let page: PlanQuadrantPage
+    private let input: PlanQuadrantPage.Input
+    private let directory: PlanQuadrantDirectory
     let canBuild: Bool
+    let localOnly: Bool
     let catalog: OmniCatalog?
     let save: (PlanQuadrantConfig?) throws -> Void
     let submit: (OmniTagPlan) async throws -> Void
@@ -53,18 +55,33 @@ struct PlanQuadrantConfigSheet: View {
     @UIState private var preview: OmniTagPlan?
     @UIState private var busy = false
     @UIState private var issue: String?
-    private var directory: PlanQuadrantDirectory { page.directory }
 
     init(page: PlanQuadrantPage, createGroup: Bool, canBuild: Bool, catalog: OmniCatalog?,
          save: @escaping (PlanQuadrantConfig?) throws -> Void,
          submit: @escaping (OmniTagPlan) async throws -> Void) {
-        self.page = page
-        self.canBuild = canBuild
+        self.init(input: page.input, directory: page.directory, createGroup: createGroup, canBuild: canBuild,
+                  catalog: catalog, localOnly: false, save: save, submit: submit)
+    }
+
+    init(input: PlanQuadrantPage.Input, directory: PlanQuadrantDirectory,
+         save: @escaping (PlanQuadrantConfig?) throws -> Void) {
+        self.init(input: input, directory: directory, createGroup: false, canBuild: false,
+                  catalog: nil, localOnly: true, save: save, submit: { _ in throw PlanArchivePolicy.stale })
+    }
+
+    private init(input: PlanQuadrantPage.Input, directory: PlanQuadrantDirectory,
+                 createGroup: Bool, canBuild: Bool, catalog: OmniCatalog?, localOnly: Bool,
+                 save: @escaping (PlanQuadrantConfig?) throws -> Void,
+                 submit: @escaping (OmniTagPlan) async throws -> Void) {
+        self.input = input
+        self.directory = directory
+        self.localOnly = localOnly
+        self.canBuild = canBuild && !localOnly
         self.catalog = catalog
         self.save = save
         self.submit = submit
-        _draft = SwiftUI.State(initialValue: page.input.config ?? page.directory.suggestions.first ?? .init())
-        _creating = .init(initialValue: createGroup)
+        _draft = SwiftUI.State(initialValue: input.config ?? directory.suggestions.first ?? .init())
+        _creating = .init(initialValue: createGroup && !localOnly)
     }
 
     var body: some View {
@@ -87,7 +104,7 @@ struct PlanQuadrantConfigSheet: View {
                         preview = nil
                         issue = nil
                     }
-                } else if page.input.config != nil {
+                } else if input.config != nil {
                     Button("恢复默认") { commit(nil) }.help("清除绑定和视图选项，保留任务原有标签")
                 }
                 Spacer()
@@ -101,7 +118,7 @@ struct PlanQuadrantConfigSheet: View {
                     Button("预览变更") {
                         do {
                             preview = try OmniTagPlan(parent: name, names: names, exclusive: exclusive,
-                                version: page.input.request.version, catalog: catalog)
+                                version: input.request.version, catalog: catalog)
                             issue = nil
                         } catch { issue = error.localizedDescription }
                     }.disabled(!canBuild).themedPrimary()
@@ -120,7 +137,9 @@ struct PlanQuadrantConfigSheet: View {
                 Button(UI.local) { draft = draft.replacingBindings(with: directory.defaults); issue = nil }
                 if canBuild { Button(UI.newGroup) { creating = true; issue = nil } }
             }
-            if !canBuild && page.input.request.omniEnabled {
+            if localOnly {
+                Text(PlannerSettingsRoute.groupHint).foregroundStyle(Ink.secondary)
+            } else if !canBuild && input.request.omniEnabled {
                 Text("完整刷新 OmniFocus 后可补建标签组。").foregroundStyle(Ink.secondary)
             }
             HStack {

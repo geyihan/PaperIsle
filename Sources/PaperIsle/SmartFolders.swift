@@ -3,6 +3,8 @@ import IsleCore
 
 enum IndexStatus: String {
     case working = "正在索引", ready = "本地索引", fallback = "内存检索"
+
+    var notice: String? { self == .ready ? nil : rawValue }
 }
 
 struct FolderShortcut: Codable, Hashable, Sendable {

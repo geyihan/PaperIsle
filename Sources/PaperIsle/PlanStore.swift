@@ -309,20 +309,26 @@ final class PlanStore: ObservableObject {
 
     private func readArchive() throws -> (Archive, Data?) {
         let bytes = try File(home: home).read()
-        let archive = try bytes.map { try JSONDecoder().decode(Archive.self, from: $0) } ?? Archive(weeks: [], catalog: nil)
-        return (archive, bytes)
+        return (try decodeArchive(bytes), bytes)
+    }
+
+    private func decodeArchive(_ bytes: Data?) throws -> Archive {
+        try bytes.map { try JSONDecoder().decode(Archive.self, from: $0) } ?? Archive(weeks: [], catalog: nil)
     }
 
     func reload() {
         taskLinks.reload()
         do {
-            var (snapshot, bytes) = try readArchive()
+            let bytes = try File(home: home).read()
             // Reopening a view with the exact same file must not invalidate a
             // running read. Recovery from an earlier read error still installs.
             if issue == nil, baseline == bytes {
                 reconcileTaskLinks()
                 return
             }
+            // The installed snapshot already validated identical bytes. A failed
+            // read always retries decoding, even when the file is now absent.
+            var snapshot = try decodeArchive(bytes)
             syncActivity.clear()
             ExistingTaskLink.project(taskLinks.items, onto: &snapshot.items)
             install(snapshot, baseline: bytes)

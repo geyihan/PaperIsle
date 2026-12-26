@@ -4,6 +4,7 @@ import IsleCore
 struct PlanCapacityPopover: View {
     @ObservedObject var store: PlanStore
     let close: () -> Void
+    @UIState private var openingVersion: UUID
     @UIState private var draft: PlanCapacitySettings
     @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var wantsCalendar = CalendarBusyFeed.enabled
@@ -63,9 +64,10 @@ struct PlanCapacityPopover: View {
     }
     @UIState private var error: String?
 
-    init(store: PlanStore, close: @escaping () -> Void) {
+    init(store: PlanStore, version: UUID? = nil, close: @escaping () -> Void) {
         self.store = store
         self.close = close
+        _openingVersion = SwiftUI.State(initialValue: version ?? store.generation)
         _draft = SwiftUI.State(initialValue: store.preferences.effectiveCapacity)
     }
 
@@ -137,6 +139,7 @@ struct PlanCapacityPopover: View {
                 Button(PlannerLayout.cancel, action: close)
                 Button("保存") {
                     do {
+                        try store.checkRevision(openingVersion)
                         try draft.validate()
                         let valid = selected.filter { id, _ in calendars.contains { $0.id == id } }
                         guard !wantsCalendar || (CalendarBusyFeed.readable && !valid.isEmpty) else {

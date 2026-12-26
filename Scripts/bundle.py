@@ -152,6 +152,30 @@ def verify_developer(path, details, identifier, team, *, runtime):
     tool("codesign", "--verify", "--strict", DEVELOPER_REQUIREMENT.format(team=team), path)
 
 
+def check_timer(resources, info):
+    timer = info.get("PaperIsleOmniTimer")
+    require(isinstance(timer, dict) and all(isinstance(timer.get(field), str)
+                                          for field in ("file", "identifier", "version", "sha256"))
+            and all(isinstance(value, str) and 0 < len(value.encode()) <= 255 for value in timer.values()),
+            "缺少计时插件清单字段")
+    require(re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", timer["identifier"])
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", timer["version"])
+            and re.fullmatch(r"[0-9a-f]{64}", timer["sha256"]), "计时插件清单格式无效")
+    name = timer["file"]
+    require(re.fullmatch(r"[\w-]+\.omnifocusjs", name), "插件资源名无效")
+    require(not resources.is_symlink() and (resources / name).is_file()
+            and (resources / name).stat().st_nlink == 1, "插件资源路径无效")
+    data = read(resources / name)
+    require(hashlib.sha256(data).hexdigest() == timer["sha256"], "计时插件校验失败")
+    header, end, _ = data.partition(b"*/")
+    require(header.startswith(b"/*") and end, "缺少计时插件清单")
+    metadata = json.loads(header[2:])
+    require(isinstance(metadata, dict) and metadata.get("type") == "action"
+            and metadata.get("targets") == ["omnifocus"] and metadata.get("identifier") == timer["identifier"]
+            and metadata.get("version") == timer["version"],
+            "计时插件身份或版本不匹配")
+
+
 def check_app(app, product, *, current=True):
     files = inventory(app)
     contents = app / "Contents"
@@ -160,6 +184,7 @@ def check_app(app, product, *, current=True):
     if current:
         require(info == read(CONFIG / "Info.plist"), "构建信息不一致")
         check_example(contents / "Resources")
+        check_timer(contents / "Resources", product.info)
     helper = contents / "Helpers" / product.helper
     for executable in (contents / "MacOS" / product.executable, helper):
         require(executable.is_file() and os.access(executable, os.X_OK)

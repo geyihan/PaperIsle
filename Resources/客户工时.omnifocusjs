@@ -1,0 +1,672 @@
+/*{
+  "type": "action",
+  "targets": [
+    "omnifocus"
+  ],
+  "author": "Local Tools",
+  "identifier": "local.of.workhours",
+  "version": "1.0.1",
+  "description": "为选中的动作计时、补录实际工时，按客户和项目汇总日、周、月报。",
+  "label": "客户工时",
+  "shortLabel": "工时",
+  "paletteLabel": "客户工时",
+  "image": "stopwatch"
+}*/
+(() => {
+"use strict";
+const CFG = {
+  "database": {
+    "key": "workLog",
+    "version": 1,
+    "maxChars": 1550000,
+    "maxEntries": 10000,
+    "reserve": 256
+  },
+  "customer": {
+    "root": "工作客户",
+    "separators": [
+      "|",
+      "｜"
+    ],
+    "fallback": "未分客户",
+    "inbox": "收件箱",
+    "pathSeparator": " › "
+  },
+  "limits": {
+    "name": 512,
+    "id": 200,
+    "depth": 48,
+    "firstYear": 2000,
+    "lastYear": 2199,
+    "checkAfterHours": 6,
+    "reportDays": 370,
+    "alertChars": 630,
+    "shortName": 42,
+    "pickerSize": 30,
+    "dateLength": 12,
+    "stampLength": 25,
+    "minuteLength": 5
+  },
+  "time": {
+    "second": 1000,
+    "minute": 60000,
+    "hour": 3600000,
+    "week": 7,
+    "monday": 1
+  },
+  "action": {
+    "start": "开始计时",
+    "stop": "结束计时并保存",
+    "pause": "暂停并保存本段",
+    "resume": "继续计时",
+    "switch": "保存当前时段并切换到所选动作",
+    "discard": "放弃未保存的计时",
+    "fixStop": "指定结束时间并保存",
+    "manual": "补录工时",
+    "today": "今日工时",
+    "yesterday": "昨日工时",
+    "week": "本周工时",
+    "previous": "上周工时",
+    "month": "本月工时",
+    "range": "自定义日期报表",
+    "edit": "更正或删除已存记录",
+    "all": "导出全部记录",
+    "endPause": "结束暂停状态"
+  },
+  "field": {
+    "option": "choice",
+    "from": "from",
+    "to": "to",
+    "time": "time",
+    "date": "date",
+    "minutes": "minutes"
+  },
+  "labels": {
+    "busy": "正在计时",
+    "idle": "未计时",
+    "paused": "已暂停",
+    "resumeHint": "本段已保存。再次打开客户工时，选择「继续计时」可开始下一段。暂停期间不计时。",
+    "noTask": "选中一个动作或动作组可开始计时或补录。",
+    "pick": "操作",
+    "proceed": "继续",
+    "ok": "确定",
+    "cancel": "取消",
+    "save": "保存",
+    "remove": "删除此段",
+    "removeAsk": "确认删除这段工时？",
+    "discardAsk": "放弃当前计时？此前保存的工时仍会保留。",
+    "discard": "放弃本段",
+    "change": "更正起止时间",
+    "prevPage": "更早的记录",
+    "chooseEntry": "选择一段工时",
+    "clock": "开始时刻（HH:mm）",
+    "day": "日期（YYYY-MM-DD）",
+    "mins": "实际分钟数（正整数）",
+    "from": "开始（日期和时间）",
+    "to": "结束（日期和时间）",
+    "startDay": "起始日（YYYY-MM-DD）",
+    "endDay": "结束日（含当天）",
+    "period": "选择统计日期，按本机时区计算",
+    "tweak": "核对本段实际起止时间，跨日请保留完整日期。",
+    "runningHint": "计时中的时段尚未入账，报表只包含已保存时段。",
+    "longTimer": "计时已超过常规时长，请核对实际结束时间。",
+    "saved": "本段已保存",
+    "removed": "已删除该时段",
+    "discarded": "已放弃未保存的计时",
+    "report": "客户工时",
+    "copy": "复制报告",
+    "table": "复制表格",
+    "close": "关闭",
+    "nothing": "所选日期没有已保存的工时。",
+    "noLog": "尚未保存工时。",
+    "nothingToDo": "无可执行操作。",
+    "remainder": "完整明细可通过下方按钮复制。",
+    "started": "计时已开始",
+    "asOf": "开始于",
+    "selected": "记录",
+    "short": "…",
+    "divider": " · ",
+    "errorTitle": "工时操作未完成",
+    "zeroTime": "00:00",
+    "switchTo": "切换到",
+    "done": "已结束，本次暂停期间未计时。",
+    "pickNew": "当前选择",
+    "groupHint": "整组计时",
+    "formTip": "可修改日期、开始时刻和实际分钟数。",
+    "shortRange": " – ",
+    "inactive": "已完成的动作可以补录工时。",
+    "controls": {
+      "change": "change",
+      "remove": "remove",
+      "previous": "previous"
+    },
+    "preview": "查看"
+  },
+  "errors": {
+    "state": "插件的本地工时数据格式异常，已停止写入以保护原有记录。",
+    "concurrent": "计时记录在操作期间已更新。请重新打开插件查看最新状态。",
+    "storage": "本机设置未能确认保存，请重新打开插件检查记录后再操作。",
+    "full": "本地工时记录已接近容量上限，请导出全部记录，核对备份后清理旧记录。",
+    "invalid": "输入无效，请重新打开插件检查选项。",
+    "name": "任务或客户名称为空、过长或含非法字符。",
+    "target": "请选择一个动作或动作组。项目和多选不能直接计时。",
+    "done": "已完成动作仅允许补录工时，已丢弃动作不能新记工时。",
+    "gone": "找不到原动作，或它已完成、已丢弃。之前保存的记录仍会保留。",
+    "future": "工时不能晚于当前时间。",
+    "clock": "系统时间早于计时起点，请检查时钟或放弃未保存的计时。",
+    "date": "日期或时间无效。请使用 YYYY-MM-DD 和 24 小时时间 HH:mm 或 HH:mm:ss。",
+    "duration": "实际工时须为正整数分钟，单次不超过 24 小时。",
+    "range": "开始须早于结束，单段工时最多 24 小时。",
+    "overlap": "这段时间与其他工时重叠，未重复记入。",
+    "period": "日期顺序错误或超出可选范围，单次最多统计 370 天。",
+    "unsaved": "请先保存当前计时，再补录或更正工时。",
+    "unavailable": "无法读取动作或访问本机工时设置。请检查 OmniFocus 自动化权限与可用空间。",
+    "justStarted": "不足 1 秒，请稍后再结束本次计时。"
+  },
+  "maxMinutes": 1440,
+  "logPrefix": "[WorkHours]",
+  "events": {
+    "opened": "open",
+    "write": "saved",
+    "copied": "copied",
+    "failed": "failed",
+    "cancelled": "cancelled"
+  },
+  "reportActions": [
+    "today",
+    "yesterday",
+    "week",
+    "previous",
+    "month",
+    "range",
+    "all"
+  ],
+  "identifier": "local.of.workhours"
+};
+// 单一设备上使用一个账本，同一次写入同时结算旧时段并更新计时器。
+const T = CFG.time, DB = CFG.database, L = CFG.labels, F = CFG.field, A = CFG.action
+const ERR = CFG.errors, LIMIT = CFG.limits, CUSTOMER = CFG.customer
+const MAX_SPAN = T.minute * CFG.maxMinutes
+const UNITS = Object.freeze(["小时", "分", "秒"])
+const DATE_SHAPE = /^(\d{4})-(\d{2})-(\d{2})$/
+const TIME_SHAPE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g
+class UserIssue extends Error {}
+function check(ok, reason) { if (!ok) throw new UserIssue(reason || ERR.invalid) }
+function audit(event, op) {
+    console.log([CFG.logPrefix, event, Object.prototype.hasOwnProperty.call(A,op) ? op : ""].join(" ").trim())
+}
+const pad = value => String(value).padStart(2,"0")
+const nowTick = () => Math.floor(Date.now() / T.second) * T.second
+function dayKey(ms) {
+    const d = new Date(ms)
+    return [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join("-")
+}
+function clockText(ms) {
+    const d = new Date(ms)
+    return [d.getHours(),d.getMinutes(),d.getSeconds()].map(pad).join(":")
+}
+function stamp(ms) { return dayKey(ms) + " " + clockText(ms) }
+function durationText(ms) {
+    const hours = Math.floor(ms/T.hour), min = Math.floor(ms%T.hour/T.minute), sec = Math.floor(ms%T.minute/T.second)
+    return [hours,min,sec].map((n,i) => n ? n+UNITS[i] : "").join("") || 0+UNITS[2]
+}
+function dateLimit(ms) {
+    const year = new Date(ms).getFullYear()
+    return Number.isSafeInteger(ms) && ms % T.second === 0 && year >= LIMIT.firstYear && year <= LIMIT.lastYear
+}
+function trimmed(text, max, msg) {
+    check(typeof text === "string" && text.length <= max && text.trim().length > 0, msg)
+    return text.trim()
+}
+function localTime(day, time) {
+    const dt = DATE_SHAPE.exec(trimmed(day, LIMIT.dateLength, ERR.date))
+    const tm = TIME_SHAPE.exec(trimmed(time, LIMIT.dateLength, ERR.date))
+    check(dt && tm, ERR.date)
+    const y=+dt[1], m=+dt[2]-1, d=+dt[3], h=+tm[1], min=+tm[2], s=Number(tm[3]||0)
+    const value = new Date(y,m,d,h,min,s)
+    check(dateLimit(+value) && value.getFullYear()===y && value.getMonth()===m && value.getDate()===d &&
+          value.getHours()===h && value.getMinutes()===min && value.getSeconds()===s, ERR.date)
+    return +value
+}
+function parseStamp(text, original) {
+    const parts = trimmed(text,LIMIT.stampLength,ERR.date).split(/\s+/)
+    check(parts.length===2,ERR.date)
+    // 夏令时回拨时，同一墙上时刻可对应两次。未经编辑的时间使用原时间戳。
+    if (original != null && stamp(original)===text.trim()) return original
+    return localTime(parts[0],parts[1])
+}
+function minutesOf(value) {
+    const s=trimmed(value,LIMIT.minuteLength,ERR.duration)
+    check(/^[0-9]+$/.test(s) && +s>0 && +s<=CFG.maxMinutes,ERR.duration)
+    return Number(s)
+}
+function midnight(ms, delta=0) {
+    const d=new Date(ms)
+    return +new Date(d.getFullYear(),d.getMonth(),d.getDate()+delta)
+}
+function reportPeriod(op,now,entries,range) {
+    const today=midnight(now), tomorrow=midnight(today,1), date=new Date(today)
+    const monday=midnight(today,-((date.getDay()+T.week-T.monday)%T.week))
+    switch(op) {
+        case "today": return [today,tomorrow]
+        case "yesterday": return [midnight(today,-1),today]
+        case "week": return [monday,tomorrow]
+        case "previous": return [midnight(monday,-T.week),monday]
+        case "month": return [+new Date(date.getFullYear(),date.getMonth(),1),tomorrow]
+        case "range": {
+            const from=localTime(range[F.from],L.zeroTime), last=localTime(range[F.to],L.zeroTime)
+            check(last>=from && last<midnight(from,LIMIT.reportDays),ERR.period)
+            return [from,midnight(last,1)]
+        }
+        case "all": return entries.length ? [midnight(entries[0].start),midnight(entries[entries.length-1].end-1,1)] : [today,tomorrow]
+        default: throw new UserIssue(ERR.invalid)
+    }
+}
+function normalized(value,max=LIMIT.name) {
+    return trimmed(value,max,ERR.name).replace(CONTROL_CHARS," ")
+}
+function resolveClient(project) {
+    if (!project) return CUSTOMER.fallback
+    let folder=project.parentFolder, level=0
+    while(folder) {
+        check(++level<=LIMIT.depth,ERR.name)
+        const parent=folder.parent
+        if (parent && parent.name===CUSTOMER.root) return normalized(folder.name)
+        folder=parent
+    }
+    const name=normalized(project.name)
+    const cuts=CUSTOMER.separators.map(s=>name.indexOf(s)).filter(n=>n>0)
+    if (cuts.length) return normalized(name.slice(0,Math.min(...cuts)))
+    return CUSTOMER.fallback
+}
+function canRun(t) {
+    return t && !t.project && !t.completed && !t.completionDate && !t.effectiveCompletionDate && !t.effectiveCompletedDate && !t.effectiveDropDate && !t.dropDate
+}
+function snapshot(task,manual=false) {
+    check(task && !task.project && task.id,ERR.target)
+    check(!task.effectiveDropDate && !task.dropDate && (manual || canRun(task)),ERR.done)
+    const p=task.containingProject
+    const parts=[normalized(task.name)]
+    let parent=task.parent
+    while(parent && !parent.project) {
+        check(parts.length<LIMIT.depth,ERR.name)
+        parts.unshift(normalized(parent.name))
+        parent=parent.parent
+    }
+    return {taskId:normalized(task.id.primaryKey,LIMIT.id),title:normalized(parts.join(CUSTOMER.pathSeparator)),
+            project:p ? normalized(p.name) : CUSTOMER.inbox,client:resolveClient(p)}
+}
+function assertIdentity(item) {
+    check(item && typeof item==="object" && !Array.isArray(item),ERR.state)
+    for(const key of ["taskId","title","project","client"]) {
+        check(normalized(item[key],key==="taskId"?LIMIT.id:LIMIT.name)===item[key],ERR.state)
+    }
+}
+function checkSpan(start,end,now) {
+    check(dateLimit(start) && dateLimit(end) && end>start && end-start<=MAX_SPAN,ERR.range)
+    check(end<=now,ERR.future)
+}
+function assertBook(book) {
+    check(book && book.version===DB.version && Number.isSafeInteger(book.revision) && book.revision>=0,ERR.state)
+    check(Array.isArray(book.entries) && book.entries.length<=DB.maxEntries,ERR.state)
+    let last=-Infinity
+    for (const entry of book.entries) {
+        assertIdentity(entry)
+        checkSpan(entry.start,entry.end,Infinity)
+        check(entry.start>=last,ERR.overlap)
+        last=entry.end
+    }
+    check(book.paused===null || book.active===null,ERR.state)
+    if (book.active!==null) {
+        assertIdentity(book.active)
+        check(dateLimit(book.active.start) && book.active.start>=last,ERR.clock)
+    }
+    if (book.paused!==null) {
+        assertIdentity(book.paused)
+        check(!("start" in book.paused) && !("end" in book.paused), ERR.state)
+    }
+}
+function readBook(pref) {
+    const raw=pref.read(DB.key)
+    if (raw==null) return {raw,book:{version:DB.version,revision:0,active:null,paused:null,entries:[]}}
+    check(typeof raw==="string" && raw.length<=DB.maxChars,ERR.state)
+    try {
+        const book=JSON.parse(raw)
+        assertBook(book)
+        return {raw,book}
+    } catch (_) { throw new UserIssue(ERR.state) }
+}
+function persist(pref,ctx,op) {
+    const book=ctx.book
+    book.revision++
+    check(book.entries.length<=DB.maxEntries,ERR.full)
+    assertBook(book)
+    const json=JSON.stringify(book)
+    check(json.length<=DB.maxChars,ERR.full)
+    // 对话框打开期间另一次执行可能已经保存。旧窗口不能覆盖新计时。
+    check(pref.read(DB.key)===ctx.raw,ERR.concurrent)
+    try {
+        pref.write(DB.key,json)
+        check(pref.read(DB.key)===json,ERR.storage)
+    } catch (_) { throw new UserIssue(ERR.storage) }
+    audit(CFG.events.write,op)
+}
+function startTimer(book,identity,now) {
+    check(!book.active && dateLimit(now),ERR.clock)
+    check(book.entries.length<DB.maxEntries,ERR.full)
+    const last=book.entries[book.entries.length-1]
+    check(!last || last.end<=now,ERR.clock)
+    book.active={...identity,start:now}
+    book.paused=null
+    // 预留结束计时所需的空间，避免计时能开始却无法入账。
+    check(JSON.stringify(book).length+JSON.stringify(identity).length+DB.reserve<DB.maxChars,ERR.full)
+}
+function saveSpan(book,identity,start,end,now,oldEntry=null) {
+    checkSpan(start,end,now)
+    check(!book.active,ERR.unsaved)
+    const items=oldEntry?book.entries.filter(e=>e!==oldEntry):book.entries.slice()
+    if(oldEntry) check(items.length===book.entries.length-1,ERR.concurrent)
+    check(!items.some(e=>e.start<end && e.end>start),ERR.overlap)
+    const {taskId,title,project,client}=identity
+    const entry={taskId,title,project,client,start,end}
+    items.push(entry)
+    book.entries=items.sort((a,b)=>a.start-b.start)
+    return entry
+}
+function finishTimer(book,start,end,now,pause) {
+    const active=book.active
+    check(active,ERR.concurrent)
+    check(end!==start,ERR.justStarted)
+    const {taskId,title,project,client}=active
+    book.active=null
+    book.paused=pause ? {taskId,title,project,client} : null
+    return saveSpan(book,active,start,end,now)
+}
+
+const REPORT_CFG = Object.freeze({
+    msPerSecond: 1000,
+    msPerHour: 3600000,
+    hourDecimals: 8,
+    endOfDay: "24:00:00",
+    columnSeparator: "\t",
+    lineSeparator: "\n",
+    columns: ["日期", "客户", "项目", "动作", "开始", "结束", "实际秒数", "工时(小时)"],
+    controls: /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu,
+    formula: /^[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f]*[=+@\-"＝＋＠－]/u,
+    escape: "'",
+    title: "客户工时报告",
+    empty: "所选日期内没有已记录的工时。",
+    invalidRange: "工时报告日期范围无效。"
+})
+
+// 输入已去重并校验。报告以工作发生时间归属日期，不依赖任务完成时间。
+function makeReport(entries, from, until) {
+    const cfg = REPORT_CFG
+    if (!Array.isArray(entries) || !Number.isSafeInteger(from) || !Number.isSafeInteger(until)
+        || from >= until || !Number.isFinite(new Date(from).getTime())
+        || !Number.isFinite(new Date(until).getTime())) {
+        throw new Error(cfg.invalidRange)
+    }
+    const clean = value => value.replace(cfg.controls, " ").trim()
+    const cell = value => cfg.formula.test(value) ? cfg.escape + value : value
+    const customers = new Map()
+    const rows = [cfg.columns.join(cfg.columnSeparator)]
+    let total = 0
+    let count = 0
+    const relevant = entries.filter(e => e.start < until && e.end > from)
+    relevant.sort((a, b) => a.start - b.start)
+    for (const entry of relevant) {
+        let start = Math.max(from, entry.start)
+        const end = Math.min(until, entry.end)
+        const client = clean(entry.client)
+        const project = clean(entry.project)
+        const title = clean(entry.title)
+        if (!customers.has(client)) customers.set(client, {client, total: 0, days: new Map()})
+        const customer = customers.get(client)
+        count += 1
+        while (start < end) {
+            // 用日历上的次日零点分段，避免把夏令时切换日固定成 24 小时。
+            const date = new Date(start)
+            const midnight = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime()
+            if (!(midnight > start)) throw new Error(cfg.invalidRange)
+            const stop = Math.min(midnight, end)
+            const elapsed = stop - start
+            const key = dayKey(start)
+            if (!customer.days.has(key)) customer.days.set(key, {total: 0, tasks: new Map()})
+            const day = customer.days.get(key)
+            const item = JSON.stringify([project, entry.taskId, title])
+            if (!day.tasks.has(item)) day.tasks.set(item, {project, title, total: 0})
+            day.tasks.get(item).total += elapsed
+            day.total += elapsed
+            customer.total += elapsed
+            total += elapsed
+            rows.push([
+                key, cell(client), cell(project), cell(title), clockText(start),
+                stop === midnight ? cfg.endOfDay : clockText(stop),
+                elapsed / cfg.msPerSecond, (elapsed / cfg.msPerHour).toFixed(cfg.hourDecimals)
+            ].join(cfg.columnSeparator))
+            start = stop
+        }
+    }
+    const first = dayKey(from)
+    const last = dayKey(until - 1)
+    const range = first === last ? first : `${first} 至 ${last}`
+    const list = Array.from(customers.values()).sort((a, b) => b.total - a.total)
+    const subtotal = c => `${c.client}  ${durationText(c.total)}`
+    const lines = [`${cfg.title}  ${range}`, `合计 ${durationText(total)}  共 ${count} 条记录`]
+    if (!count) lines.push(cfg.empty)
+    const summary = lines.concat(list.map(subtotal)).join(cfg.lineSeparator)
+    for (const customer of list) {
+        lines.push("", subtotal(customer))
+        for (const [date, day] of customer.days) {
+            lines.push(`  ${date}  ${durationText(day.total)}`)
+            for (const task of day.tasks.values()) {
+                lines.push(`    · ${task.project} · ${task.title}  ${durationText(task.total)}`)
+            }
+        }
+    }
+    return {plain: lines.join(cfg.lineSeparator), tsv: rows.join(cfg.lineSeparator), total, count, summary}
+}
+
+// 操作在 OmniFocus 菜单中运行，永远允许无选择状态下停止计时或查看工时。
+function short(value,length=LIMIT.shortName) {
+    return value.length>length ? value.slice(0,length)+L.short : value
+}
+function line(item) { return short(item.client) + L.divider + short(item.title) }
+async function show(title,body,options=[L.ok]) {
+    const alert=new Alert(title,body)
+    for (const name of options) alert.addOption(name)
+    return await alert.show()
+}
+async function choose(title,caption,items,button=L.proceed) {
+    check(items.length, L.nothingToDo)
+    const codes=items.map(row=>row[0])
+    const choice=new Form.Field.Option(F.option,caption,codes,items.map(row=>row[1]),codes[0])
+    choice.allowsNull=false
+    const form=new Form()
+    form.addField(choice)
+    const code=(await form.show(title,button)).values[F.option]
+    check(codes.includes(code))
+    return code
+}
+async function entryForm(title,fields,button=L.save) {
+    const form=new Form()
+    for (const [key,label,value] of fields) form.addField(new Form.Field.String(key,label,value))
+    form.validate=f=>fields.every(([key])=>typeof f.values[key]==="string" && f.values[key].trim().length>0)
+    return (await form.show(title,button)).values
+}
+function currentTarget(selection) {
+    if (!selection || !selection.tasks || selection.tasks.length!==1 ||
+        (selection.projects && selection.projects.length>0)) return null
+    return selection.tasks[0]
+}
+function optionsFor(book,task,now) {
+    const options=[],lines=[]
+    const {active,paused}=book
+    // 当前选择可能是一个尚未命名的新动作。不能让它阻止已有计时结算。
+    let selected=null, start=false, kind=L.pickNew
+    if (task) {
+        try {
+            selected=snapshot(task,true)
+            start=canRun(task)
+            if(task.hasChildren) kind=L.groupHint
+        } catch(error) {
+            selected=null
+            start=false
+            lines.push(error instanceof UserIssue ? error.message : ERR.target)
+        }
+    }
+    if(active) {
+        lines.push(L.busy+L.divider+line(active),stamp(active.start)+L.divider+
+                   (now>=active.start ? durationText(now-active.start):ERR.clock))
+        options.push("stop","pause")
+        if(start && selected.taskId!==active.taskId) options.push("switch")
+        options.push("fixStop")
+    } else {
+        if(paused) lines.push(L.paused+L.divider+line(paused))
+        if(start && (!paused || paused.taskId!==selected.taskId)) options.push("start")
+        if(paused) options.push("resume","endPause")
+        if(selected) options.push("manual")
+        else if(!task) lines.push(L.noTask)
+    }
+    if(selected && (!active || options.includes("switch"))) {
+        lines.push(kind+L.divider+line(selected))
+        if(!start) lines.push(L.inactive)
+    }
+    options.push(...CFG.reportActions)
+    if(active) options.push("discard")
+    else if(book.entries.length) options.push("edit")
+    return {title:lines.join("\n"),items:options.map(op=>[op,A[op]])}
+}
+async function corrected(item,from,until,hint) {
+    const form=await entryForm(line(item)+"\n"+hint,[
+        [F.from,L.from,stamp(from)],[F.to,L.to,stamp(until)]])
+    return [parseStamp(form[F.from],from),parseStamp(form[F.to],until)]
+}
+async function showReport(op,book,now) {
+    const hint=book.active ? "\n"+L.runningHint : ""
+    if(!book.entries.length) return show(L.report,L.noLog+hint)
+    let range=null
+    if(op==="range") {
+        range=await entryForm(L.period,[[F.from,L.startDay,dayKey(now)],[F.to,L.endDay,dayKey(now)]],L.preview)
+    }
+    const [first,until]=reportPeriod(op,now,book.entries,range)
+    const report=makeReport(book.entries,first,until)
+    if(!report.count) return show(L.report,L.nothing+hint)
+    const compact=report.plain.length>LIMIT.alertChars
+    const preview=compact ? short(report.summary,LIMIT.alertChars)+"\n"+L.remainder : report.plain
+    const result=await show(A[op],preview+hint,[L.close,L.copy,L.table])
+    if(result===1 || result===2) {
+        Pasteboard.general.string=result===1 ? report.plain : report.tsv
+        audit(CFG.events.copied,op)
+    }
+}
+async function editEntry(book) {
+    const ordered=book.entries.slice().reverse()
+    const controls=L.controls
+    let offset=0,entry
+    while(offset<ordered.length) {
+        const page=ordered.slice(offset,offset+LIMIT.pickerSize)
+        const items=page.map((e,j)=>[String(j),[stamp(e.start),durationText(e.end-e.start),line(e)].join(L.divider)])
+        if(offset+page.length<ordered.length) items.push([controls.previous,L.prevPage])
+        const choice=await choose(L.chooseEntry,L.selected,items)
+        if(choice===controls.previous) {offset+=page.length; continue}
+        entry=page[Number(choice)]
+        break
+    }
+    check(entry,ERR.invalid)
+    const info=line(entry)+"\n"+stamp(entry.start)+L.shortRange+stamp(entry.end)
+    const mode=await choose(info,L.pick,[[controls.change,L.change],[controls.remove,L.remove]])
+    if(mode===controls.remove) {
+        if(await show(L.removeAsk,info,[L.cancel,L.remove])!==1) return null
+        book.entries=book.entries.filter(e=>e!==entry)
+        return {title:L.removed,text:line(entry)}
+    }
+    const [from,until]=await corrected(entry,entry.start,entry.end,L.tweak)
+    return receipt(saveSpan(book,entry,from,until,nowTick(),entry))
+}
+function receipt(e,title=L.saved,extra="") {
+    return {title,text:line(e)+"\n"+stamp(e.start)+L.shortRange+
+        (dayKey(e.start)===dayKey(e.end)?clockText(e.end):stamp(e.end))+"\n"+durationText(e.end-e.start)+extra}
+}
+async function perform(op,book,task,now) {
+    const {active,paused}=book
+    if(op==="start" || op==="resume") {
+        let item
+        if(op==="resume") {
+            check(paused,ERR.gone)
+            const source=Task.byIdentifier(paused.taskId)
+            check(canRun(source),ERR.gone)
+            item=snapshot(source)
+        } else item=snapshot(task)
+        startTimer(book,item,now)
+        return {title:L.started,text:line(item)+"\n"+L.asOf+L.divider+clockText(now)}
+    }
+    if(op==="endPause") {
+        check(paused)
+        book.paused=null
+        return {title:L.done,text:line(paused)}
+    }
+    if(op==="discard") {
+        check(active)
+        if(await show(L.discardAsk,line(active),[L.cancel,L.discard])!==1) return null
+        book.active=null
+        return {title:L.discarded,text:line(active)}
+    }
+    if(op==="manual") {
+        check(!active,ERR.unsaved)
+        const item=snapshot(task,true)
+        const values=await entryForm(line(item)+"\n"+L.formTip,[
+            [F.date,L.day,dayKey(now)],[F.time,L.clock,null],[F.minutes,L.mins,null]])
+        const start=localTime(values[F.date],values[F.time])
+        const end=start+minutesOf(values[F.minutes])*T.minute
+        return receipt(saveSpan(book,item,start,end,nowTick()))
+    }
+    if(op==="edit") return editEntry(book)
+    check(active && ["pause","stop","fixStop","switch"].includes(op))
+    const long=now-active.start>=LIMIT.checkAfterHours*T.hour
+    const adjust=op==="fixStop" || long || now<active.start
+    const [from,until]=adjust ? await corrected(active,active.start,now,long?L.longTimer:L.tweak) : [active.start,now]
+    const isPause=op==="pause"
+    const saved=finishTimer(book,from,until,nowTick(),isPause)
+    if(op==="switch") {
+        const next=snapshot(task)
+        check(next.taskId!==saved.taskId)
+        startTimer(book,next,adjust?nowTick():now)
+        return receipt(saved,L.saved,"\n"+L.switchTo+L.divider+line(next))
+    }
+    return receipt(saved,isPause?L.paused:L.saved,isPause?"\n"+L.resumeHint:"")
+}
+async function runHours(selection) {
+    let op
+    try {
+        audit(CFG.events.opened)
+        const prefs=new Preferences(CFG.identifier)
+        const ctx=readBook(prefs)
+        const task=currentTarget(selection)
+        const menu=optionsFor(ctx.book,task,nowTick())
+        op=await choose(menu.title,L.pick,menu.items)
+        const now=nowTick()
+        if(CFG.reportActions.includes(op)) {
+            await showReport(op,readBook(prefs).book,now)
+            return
+        }
+        const result=await perform(op,ctx.book,task,now)
+        if(!result) return
+        persist(prefs,ctx,op)
+        await show(result.title,result.text)
+    } catch(error) {
+        if(error && (error.causedByUserCancelling || /cancelled|canceled/i.test(String(error.message)))) {
+            audit(CFG.events.cancelled,op)
+            return
+        }
+        audit(CFG.events.failed,op)
+        await show(L.errorTitle,error instanceof UserIssue?error.message:ERR.unavailable)
+    }
+}
+const action=new PlugIn.Action(async function(selection,sender) { await runHours(selection) })
+action.validate=function() {return true}
+
+return action;
+})();

@@ -37,6 +37,27 @@ class Signing(OfflineCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bundle.check_identity(dict(product.info, **{field: value}), product.policy)
 
+    def test_timer_resource_and_declared_action_must_match(self):
+        info = bundle.Product().info
+        timer = info["PaperIsleOmniTimer"]
+        resources = bundle.ROOT / "Resources"
+        bundle.check_timer(resources, info)
+        for field, value in (("file", "../" + timer["file"]), ("file", None),
+                             ("identifier", "example.other"), ("version", "99.0"), ("sha256", "a" * 64)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bundle.check_timer(resources, {"PaperIsleOmniTimer": dict(timer, **{field: value})})
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            payload = directory / timer["file"]
+            payload.symlink_to(resources / timer["file"])
+            with self.assertRaises(ValueError):
+                bundle.check_timer(directory, info)
+            payload.unlink()
+            payload.write_bytes(b'/*{"type": "action", "targets": ["other"]}*/')
+            wrong = dict(timer, sha256=bundle.sha256(payload))
+            with self.assertRaises(ValueError):
+                bundle.check_timer(directory, {"PaperIsleOmniTimer": wrong})
+
     def test_no_implicit_team_or_ambiguous_identity(self):
         valid = f'  1) {KEY} "Developer ID Application: Example ({TEAM})"'
         self.assertEqual(dist.select_identity(valid, TEAM), KEY)

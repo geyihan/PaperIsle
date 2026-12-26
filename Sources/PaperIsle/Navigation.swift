@@ -28,17 +28,15 @@ enum PlainSidebarLayout {
     static let badgeLimit = 99
     static let more = "更多选项"
     static let moreSymbol = "ellipsis"
-    static let moreHelp = "草稿箱、我的摘录、模板中心和订阅更新"
+    static let moreHelp = "草稿箱、我的摘录、模板中心、订阅更新和回收站"
     static let separator = " · "
 }
 
 enum SidebarAction {
     static let drafts = "草稿箱", draftIcon = "doc.badge.clock"
     static let updates = "订阅更新", updateIcon = "tray"
-    static let importTitle = "导入资料", importIcon = "square.and.arrow.down"
-    static let importHelp = "选择文件，可批量导入 ⌘O"
-    static let footerGap: CGFloat = 8
-    static let footerInset: CGFloat = 5
+    static let recovery = "回收站…"
+    static let refresh = "刷新知识库"
 }
 
 /// Keep the two counters distinct when their actions are in the menu.
@@ -177,6 +175,12 @@ struct Sidebar: View {
                     model.requestSearch = nil
                 }
             }
+            if let status = model.indexStatus.notice {
+                Label(status, systemImage: model.indexStatus == .working ? "hourglass" : "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(Ink.secondary)
+                    .padding(.horizontal, SidebarLayout.inset)
+                    .padding(.bottom, SidebarLayout.sectionGap)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: plain ? PlainSidebarLayout.rowSpacing : SidebarLayout.rowSpacing) {
                     row(.all, icon: .all)
@@ -193,10 +197,6 @@ struct Sidebar: View {
                         }.buttonStyle(.plain).disabled(model.inProgress).help(OmniTodayUI.hint)
                             .contextMenu { PlaceIconButton(model: model, target: .sidebar(.today)) }
                     }
-                    Button { model.panel = .checklist(nil) } label: {
-                        navigationLabel(.checklist)
-                    }.buttonStyle(.plain).disabled(model.inProgress).help(Workbench.checklistHelp)
-                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.checklist)) }
                     if plain { moreMenu } else { otherButtons }
                     PinnedFolders(model: model)
                     HeaderLabel(title: "知识库") {
@@ -236,7 +236,6 @@ struct Sidebar: View {
                     TagSidebar(model: model)
                 }
             }
-            footer
         }
         .padding(.horizontal, outerInset).padding(.bottom, outerInset)
         .frame(maxHeight: .infinity).background { MistSidebar() }
@@ -247,6 +246,8 @@ struct Sidebar: View {
         return Menu {
             draftButton
             otherButtons
+            Button(SidebarAction.recovery) { model.panel = .recovery }
+                .disabled(model.inProgress || model.panel != nil)
             Divider()
             PlaceIconButton(model: model, target: .sidebar(.more))
         } label: {
@@ -288,30 +289,6 @@ struct Sidebar: View {
             }.buttonStyle(.plain)
                 .contextMenu { PlaceIconButton(model: model, target: .sidebar(icon)) }
         }
-    }
-
-    @ViewBuilder private var footer: some View {
-        Divider().padding(.vertical, SidebarAction.footerGap)
-        if !plain {
-            Button { model.browseFiles() } label: {
-                SidebarLabel(title: SidebarAction.importTitle, symbol: SidebarAction.importIcon)
-            }.buttonStyle(.plain).help(SidebarAction.importHelp)
-        }
-        HStack(spacing: .zero) {
-            if plain {
-                IconButton(SidebarAction.importIcon, SidebarAction.importTitle + PlainSidebarLayout.separator + SidebarAction.importHelp) {
-                    model.browseFiles()
-                }
-            }
-            IconButton("gearshape", "设置 ⌘,") { model.panel = .settings }
-            IconButton("arrow.clockwise", "刷新 ⌘R") { model.refresh() }.disabled(model.inProgress)
-            IconButton("trash", "回收站") { model.panel = .recovery }
-            Spacer(minLength: .zero)
-            Text(model.indexStatus.rawValue).font(.caption).foregroundStyle(Ink.secondary).fixedSize()
-            if !plain {
-                Image(systemName: "internaldrive").foregroundStyle(Ink.secondary).padding(.horizontal, MistLayout.gap)
-            }
-        }.padding(.top, plain ? .zero : SidebarAction.footerInset)
     }
 
     private func navigationLabel(_ icon: SidebarIcon, active: Bool = false, count: Int? = nil,

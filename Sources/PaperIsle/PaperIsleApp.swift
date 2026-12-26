@@ -4,13 +4,11 @@ import IsleStorage
 
 enum Workbench {
     static let quickKey: KeyEquivalent = "p"
-    static let checklistKey: KeyEquivalent = "j"
     static let boardKey: KeyEquivalent = "b"
     static let modifiers: EventModifiers = [.shift, .command]
     static let quickSymbol = "doc.text.magnifyingglass"
     static let quickHelp = "快速打开文档、文件夹或知识库 ⇧⌘P"
     static let checklistSymbol = "checklist"
-    static let checklistHelp = "查看所有文档中的任务 ⇧⌘J"
     static let boardSymbol = "rectangle.split.3x1"
     static let boardHelp = "按状态查看当前目录和所有子文件夹的文档 ⇧⌘B"
 }
@@ -75,7 +73,8 @@ struct PaperIsleApp: App {
                 Button("导出知识库副本…") {
                     if let library = model.commandLibrary?.library { model.panel = .export(library) }
                 }.disabled(model.panel != nil || model.inProgress || model.commandLibrary == nil)
-                Button("回收站…") { model.panel = .recovery }
+                Button(SidebarAction.recovery) { model.panel = .recovery }
+                    .disabled(model.panel != nil || model.inProgress)
                 Button("新建智能文件夹…") { model.panel = .smart(SmartRule()) }
                 Button("跳转文件夹…") { model.panel = .jump }.keyboardShortcut("p")
                     .disabled(model.panel != nil)
@@ -95,8 +94,13 @@ struct PaperIsleApp: App {
                     .disabled(model.inProgress || model.panel != nil)
             }
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { model.panel = .settings }.keyboardShortcut(",")
-                    .disabled(model.panel != nil || model.inProgress)
+                Button("设置…") {
+                    if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
+                        delegate.reopen?()
+                    }
+                    model.showPreferences()
+                }.keyboardShortcut(",")
+                    .disabled(!model.canShowPreferences)
             }
             CommandMenu("知识库") {
                 Button(TrailDirection.back.title) { model.travel(.back) }
@@ -114,8 +118,7 @@ struct PaperIsleApp: App {
                     Button(OmniTodayUI.title) { model.showPlans(startToday: true) }
                         .disabled(model.panel != nil || model.inProgress)
                 }
-                Button("任务清单…") { model.panel = .checklist(nil) }
-                    .keyboardShortcut(Workbench.checklistKey, modifiers: Workbench.modifiers)
+                Button(SidebarAction.refresh) { model.refresh() }.keyboardShortcut("r")
                     .disabled(model.panel != nil || model.inProgress)
                 Button(TopicUI.entry) { model.showTopic() }
                     .disabled(!model.canOpenTopic)
@@ -214,7 +217,6 @@ struct PaperIsleApp: App {
                 Button("保存当前搜索…") { model.panel = .saveSearch }
                     .disabled(!model.hasConditions || model.busySearching || model.queryIssue != nil || model.panel != nil)
                 Button("最近访问") { model.showRecent() }.keyboardShortcut("3").disabled(model.panel != nil)
-                Button("刷新知识库") { model.refresh() }.keyboardShortcut("r")
                 Button("文内查找") { model.readingActions.send(.find) }.keyboardShortcut("f")
                     .disabled(readerUnavailable)
                 Button("查找下一处") { model.readingActions.send(.next) }.keyboardShortcut("g")
@@ -370,6 +372,10 @@ struct RootView: View {
             model.receive(urls)
             return true
         } isTargeted: { targeted = $0 }
+        .onChange(of: model.panel?.id) { _, panel in
+            if panel != nil { model.preferencesWindow.mainPanelOpened() }
+        }
+        .onDisappear { model.preferencesWindow.close() }
         .sheet(item: $model.panel) { panel in
             sheet(panel).paperPanel(model.appearance.style).environmentObject(model)
                 .preferredColorScheme(model.appearance.tone.scheme)
@@ -433,14 +439,12 @@ struct RootView: View {
             let restored = model.planner.returnFilter
             PlanCenter(model: model, seed: seed, filter: restored ?? PlanFilter(), startToday: today)
                 .onAppear { model.planner.returnFilter = nil }
-        case .checklist(let key): ChecklistCenter(model: model, startingAt: key)
         case let .board(shelf, folder): BoardSheet(model: model, shelf: shelf, folderID: folder)
         case .templates(let source): TemplateCenter(model: model, source: source)
         case .health(let shelf): LibraryHealthSheet(model: model, shelf: shelf)
         case .duplicates(let shelf): DuplicateSheet(model: model, shelf: shelf)
         case .audit(let shelf): AuditSheet(root: shelf.library.root, expectedID: shelf.id, revision: shelf.library.revision)
         case let .auditFolder(root, id): AuditSheet(root: root, expectedID: id, revision: nil)
-        case .settings: Preferences()
         case .mcp: MCPPanel(model: model)
         case .advancedSearch: SearchSheet(model: model)
         case .saveSearch: SaveSearchSheet(model: model)
@@ -620,8 +624,6 @@ private struct ReaderTools: View {
             IconButton("magnifyingglass", "文内查找 ⌘F") { model.readingActions.send(.find) }
             if !model.focus && !plain {
                 IconButton("link", "属性与双向链接") { model.panel = .relations(entry) }
-                IconButton(Workbench.checklistSymbol, "查看本文任务") { model.panel = .checklist(entry.id) }
-                    .disabled(model.inProgress)
                 IconButton("highlighter", "查看本文摘录") { model.panel = .clippings(entry.id) }
             }
         }
@@ -671,7 +673,6 @@ private struct ReaderTools: View {
         Menu {
             if model.focus || plain {
                 Button("属性与双向链接…") { model.panel = .relations(entry) }
-                Button("查看本文任务…") { model.panel = .checklist(entry.id) }.disabled(model.inProgress)
                 Button("查看本文摘录…") { model.panel = .clippings(entry.id) }
                 Divider()
             }
@@ -692,7 +693,6 @@ private struct ReaderTools: View {
             Divider()
             Button("分享文档或知识库…") { model.panel = .export(entry.library, selected: entry.doc.id) }
             Button("在访达中显示知识库") { NSWorkspace.shared.activateFileViewerSelecting([entry.library.root]) }
-            Button("设置…") { model.panel = .settings }
             if entry.mode.writable {
                 Divider()
                 Button("移除文档…", role: .destructive) { model.removal = entry }

@@ -9,10 +9,9 @@ enum Panel: Identifiable {
     case drafts(EntryKey?)
     case tags(Shelf)
     case quickOpen
-    case checklist(EntryKey?)
     case planner(PlanItem?, startToday: Bool = false)
     case board(Shelf, UUID?)
-    case settings, advancedSearch, saveSearch
+    case advancedSearch, saveSearch
     case mcp
     case recovery
     case backup(Shelf?)
@@ -54,12 +53,10 @@ enum Panel: Identifiable {
         case .drafts: return "drafts"
         case .tags: return "tags"
         case .quickOpen: return "quickOpen"
-        case .checklist: return "checklist"
         case .planner: return "planner"
         case .board: return "board"
         case .advancedSearch: return "advancedSearch"
         case .saveSearch: return "saveSearch"
-        case .settings: return "settings"
         case .mcp: return "mcp"
         case .recovery: return "recovery"
         case .backup: return "backup"
@@ -178,6 +175,7 @@ private struct Boot {
 
 @MainActor
 final class Workspace: ObservableObject {
+    let preferencesWindow = PreferencesWindow()
     let editors = WorkspaceEditors()
     let files: WorkspaceFiles
     let selection: WorkspaceSelection
@@ -902,6 +900,10 @@ final class Workspace: ObservableObject {
 
     func toggleWrite(_ mount: Mount) throws {
         guard !inProgress else { throw Problem("正在处理其他操作。") }
+        if mount.mode == .editor,
+           editorTabs.contains(where: { !$0.isReadOnly && $0.input.libraryID == mount.id }) {
+            throw TabPolicy.inUse
+        }
         if mount.mode == .readOnly, publications?.items.contains(where: { $0.id == mount.id && $0.path == mount.path }) == true {
             throw Problem("本机发布的共享库仅供查阅，请在原知识库中编辑后重新发布。")
         }

@@ -247,9 +247,7 @@ struct AppearanceSettings: View {
             }.navigationSegments().frame(width: PaperLayout.styleWidth)
                 .help(PaperStyle.explanation)
             Spacer()
-            if model.appearance.style == .plain {
-                Toggle(PaperStyle.outline, isOn: $model.appearance.outline)
-            } else {
+            if model.appearance.style == .mist {
                 Toggle(MistLayout.glass, isOn: $model.appearance.glass)
                     .help(reduced || contrast == .increased ? MistLayout.reduced : MistLayout.help)
             }
@@ -266,6 +264,5 @@ struct AppearanceSettings: View {
                 Text(MistLayout.systemSolid).font(.caption).foregroundStyle(Ink.secondary).help(MistLayout.reduced)
             }
         }
-        DocumentThemeSetting(model: model)
     }
 }

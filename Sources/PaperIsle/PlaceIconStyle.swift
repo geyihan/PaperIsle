@@ -9,7 +9,9 @@ enum PlaceIconTarget: Hashable, Codable, Sendable {
 
 /// Recent documents and all documents share a browsing scope, but not an icon.
 enum SidebarIcon: String, Codable, CaseIterable, Sendable {
-    case all, recent, saved, plans, today, checklist, more, drafts, clippings, templates, updates, publications
+    case all, recent, saved, plans, today, more, drafts, clippings, templates, updates, publications
+    // Keep old per-place customization decodable without adding a navigation destination.
+    case legacyChecklist = "checklist"
 
     var item: (title: String, symbol: String) {
         switch self {
@@ -18,7 +20,7 @@ enum SidebarIcon: String, Codable, CaseIterable, Sendable {
         case .saved: ("我的收藏", "bookmark")
         case .plans: (PlanPolicy.groupLabel, PlanPolicy.symbol)
         case .today: (OmniTodayUI.shortTitle, OmniTodayUI.icon)
-        case .checklist: ("任务清单", Workbench.checklistSymbol)
+        case .legacyChecklist: ("旧版文档待办", Workbench.checklistSymbol)
         case .more: (PlainSidebarLayout.more, PlainSidebarLayout.moreSymbol)
         case .drafts: (SidebarAction.drafts, SidebarAction.draftIcon)
         case .clippings: ("我的摘录", "highlighter")

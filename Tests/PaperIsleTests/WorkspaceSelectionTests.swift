@@ -71,6 +71,23 @@ struct WorkspaceSelectionTests {
         try await test(f)
     }
 
+    @Test("后台标签仍在编辑时，设置不能把来源库改成只读")
+    func permissionChangePreservesOpenEditor() async throws {
+        try await isolated { f in
+            let model = f.model
+            let mount = try #require(model.local.mounts.first { $0.id == f.right.id })
+            let tab = EditorSession(library: f.right, document: Sample.original, files: [])
+            model.tabState.open(tab)
+            model.tabState.select(nil)
+            let bytes = try Data(contentsOf: model.files.settings)
+            #expect(throws: (any Error).self) { try model.toggleWrite(mount) }
+            #expect(model.local.mounts.contains(mount))
+            #expect(model.shelves.first(where: { $0.id == f.right.id })?.mode == .editor)
+            #expect(!tab.sourceChanged)
+            #expect(try Data(contentsOf: model.files.settings) == bytes)
+        }
+    }
+
     @Test("切库立即清空旧行与多选，取消回车，索引保留两库同 ID 的笔记")
     func switchLibrary() async throws {
         try await isolated { f in

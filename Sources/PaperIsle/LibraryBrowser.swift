@@ -373,7 +373,7 @@ struct LibraryBrowser: View {
             } else if case .smart(let id) = model.scope, let rule = model.local.rules?.first(where: { $0.id == id }) {
                 Button("编辑规则…") { model.panel = .smart(rule) }
             } else {
-                Button("管理知识库…") { model.panel = .settings }
+                Button("管理知识库…") { model.showPreferences(.libraries) }
             }
         }.disabled(model.inProgress)
     }

@@ -158,59 +158,54 @@ struct FolderSheet: View {
 }
 
 struct Preferences: View {
-    @EnvironmentObject private var workspace: Workspace
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var workspace: Workspace
+    @ObservedObject var navigation: PreferencesNavigation
     @UIState private var error = ""
     @UIState private var removal: Mount?
     @UIState private var grant: Mount?
 
-    @UIState private var page: PreferencesPage
-
-    init(page: PreferencesPage = .general) {
-        _page = State(initialValue: page)
-    }
+    private typealias UI = PreferencesLayout
+    private var page: PreferencesPage { navigation.page }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: MistLayout.toolbarInset) {
-            HStack {
-                Text(PreferencesPage.title)
-                    .font(workspace.appearance.style == .plain ? PaperLayout.heading : .title2.weight(.semibold))
-                Spacer()
-                Picker(PreferencesPage.title, selection: $page) {
-                    ForEach(PreferencesPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.navigationSegments().frame(width: PreferencesPage.switchWidth)
-            }
-            switch page {
-            case .general:
-                general
-                if !error.isEmpty { Text(error).foregroundStyle(.red) }
-            case .extensions: ExtensionSettings(model: workspace)
-            }
-            HStack {
-                if page == .general {
-                    Button("挂载文件夹…") {
-                        guard let url = FilePanels.directory(FolderOpeningUI.mountPicker, action: FolderOpeningUI.mountAction) else { return }
-                        Task { do { try await workspace.addLibrary(url: url) } catch { self.error = error.localizedDescription } }
+        GeometryReader { geometry in
+            HStack(spacing: .zero) {
+                PreferencesSidebar(navigation: navigation)
+                    .frame(width: geometry.size.width < UI.compactWidth ? UI.compactSidebar : UI.sidebar)
+                Divider()
+                VStack(alignment: .leading, spacing: UI.gap) {
+                    HStack {
+                        Text(page.info.group.rawValue).foregroundStyle(.secondary)
+                        Image(systemName: PreferencesLabel.separator).font(.caption).foregroundStyle(.secondary)
+                        Text(page.info.title).fontWeight(.semibold)
+                        Spacer()
+                        Button(UI.done) { workspace.preferencesWindow.close() }.keyboardShortcut(.cancelAction)
                     }
-                } else {
-                    Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
+                    Divider()
+                    detail
+                    if !error.isEmpty { Text(error).foregroundStyle(.red) }
                 }
-                Spacer()
-                if page == .extensions && workspace.omniEnabled {
-                    Button(PreferencesPage.open) {
-                        workspace.plans.reload()
-                        workspace.panel = .planner(nil)
-                    }
-                }
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                .padding(UI.inset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .padding(PreferencesPage.padding).frame(width: Desktop.sheetWidth, height: PaperLayout.settingsHeight)
-        .disabled(workspace.inProgress)
+        .frame(minWidth: UI.minimum.width, idealWidth: UI.ideal.width,
+               minHeight: UI.minimum.height, idealHeight: UI.ideal.height)
+        .paperPanel(workspace.appearance.style)
+        .preferredColorScheme(workspace.appearance.tone.scheme)
+        .environmentObject(workspace)
+        .disabled(!workspace.canShowPreferences)
+        .onChange(of: page) { old, _ in
+            if old == .omniFocus { workspace.preferencesWindow.timer.cancelPending() }
+            error = ""
+        }
         .confirmationDialog("移除挂载并撤回该库的 MCP 授权？原文件仍保留在磁盘。", isPresented: isPresent($removal),
                             titleVisibility: .visible, presenting: removal) { item in
             Button("移除挂载", role: .destructive) {
-                do { try workspace.remove(item.id) } catch { self.error = error.localizedDescription }
+                do {
+                    guard workspace.canShowPreferences, workspace.local.mounts.contains(item) else { throw MCPPermission.stale }
+                    try workspace.remove(item.id)
+                } catch { self.error = error.localizedDescription }
             }
             Button("取消", role: .cancel) {}
         }
@@ -221,42 +216,82 @@ struct Preferences: View {
         }
     }
 
-    @ViewBuilder private var general: some View {
-        HStack {
-            Toggle(Desktop.showSample, isOn: Binding(get: { workspace.local.examples }, set: { _ in workspace.toggleExamples() }))
-            Spacer()
-            Picker("正文字号", selection: Binding(get: { workspace.local.size }, set: { value in workspace.update { $0.size = value } })) {
-                ForEach(ReadingSize.allCases, id: \.self) { size in Text("\(size.rawValue) pt").tag(size) }
-            }.fixedSize()
+    @ViewBuilder private var detail: some View {
+        switch page {
+        case .omniFocus, .appleIntelligence:
+            ExtensionSettings(model: workspace, item: page == .omniFocus ? .omniFocus : .appleIntelligence)
+                .id(page)
+            HStack {
+                Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
+                Spacer()
+                if page == .omniFocus && workspace.omniEnabled { Button(PreferencesPage.open) { workspace.showPlans() } }
+            }
+        case .libraries: libraries
+        default:
+            ScrollView {
+                VStack(alignment: .leading, spacing: UI.inset) {
+                    switch page {
+                    case .general:
+                        PreferencesBlock(PreferencesLabel.startup) {
+                            Toggle(EditorRestorePolicy.label, isOn: Binding(get: { workspace.local.restoresEditors },
+                                                                            set: { workspace.setRestoreEditors($0) }))
+                            Text(EditorRestorePolicy.help).font(.callout).foregroundStyle(.secondary)
+                        }
+                    case .appearance:
+                        PreferencesBlock(PreferencesLabel.colors) { AppearanceSettings(model: workspace) }
+                    case .reading:
+                        PreferencesBlock(PreferencesLabel.document) {
+                            Picker(PreferencesLabel.size, selection: Binding(get: { workspace.local.size },
+                                                             set: { value in workspace.update { $0.size = value } })) {
+                                ForEach(ReadingSize.allCases, id: \.self) { size in Text("\(size.rawValue) pt").tag(size) }
+                            }.fixedSize()
+                            DocumentThemeSetting(model: workspace)
+                            Divider()
+                            Toggle(PreferencesLabel.focus, isOn: Binding(get: { workspace.local.prefersFocus },
+                                                                        set: { workspace.preferFocus($0) }))
+                                .help(PreferencesLabel.focusHint)
+                            if workspace.appearance.style == .plain {
+                                Toggle(PaperStyle.outline, isOn: $workspace.appearance.outline)
+                            }
+                        }
+                    case .planner: PlannerPreferences(model: workspace)
+                    case .backup:
+                        PreferencesBlock(PreferencesLabel.backup) {
+                            Text(PreferencesLabel.backupHint).foregroundStyle(.secondary)
+                            Button(PreferencesLabel.restore) { workspace.panel = .backup(nil) }
+                        }
+                    case .mcp:
+                        PreferencesBlock(PreferencesLabel.permissions) {
+                            Text(PreferencesLabel.accessHint)
+                                .foregroundStyle(.secondary)
+                            Button(MCPPanel.menu) { workspace.panel = .mcp }
+                        }
+                    case .omniFocus, .appleIntelligence, .libraries: EmptyView()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        AppearanceSettings(model: workspace)
+    }
+
+    @ViewBuilder private var libraries: some View {
+        Toggle(Desktop.showSample, isOn: Binding(get: { workspace.local.examples }, set: { _ in workspace.toggleExamples() }))
         HStack {
-            Toggle("打开文档时进入专注阅读", isOn: Binding(get: { workspace.local.prefersFocus },
-                                                       set: { workspace.preferFocus($0) }))
-                .help("阅读时按 ⇧⌘F 切换布局，也会记住选择。")
+            Text(PreferencesLabel.mounts).font(.headline)
             Spacer()
-            Toggle(EditorRestorePolicy.label, isOn: Binding(get: { workspace.local.restoresEditors },
-                                                            set: { workspace.setRestoreEditors($0) }))
-                .help(EditorRestorePolicy.help)
-        }
-        Divider()
-        HStack {
-            Text("已挂载的文件夹").font(.headline)
-            Spacer()
-            Button(MCPPanel.menu) { workspace.panel = .mcp }
-            Button("从备份恢复…") { workspace.panel = .backup(nil) }.disabled(workspace.inProgress)
+            Button(PreferencesLabel.mount, action: mountFolder)
         }
         ScrollView {
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: UI.gap) {
                 if let local = workspace.shelves.first(where: { $0.mode == .local }) {
                     HStack {
                         folder(local.library.name, path: local.library.root, detail: "本机默认库")
-                        Button("校验") { workspace.panel = .audit(local) }
+                        Button(PreferencesLabel.verify) { workspace.panel = .audit(local) }
                     }
                 } else {
                     HStack {
-                        folder(Desktop.myName, path: Desktop.myLibrary, detail: "未连接")
-                        Button("校验") { workspace.panel = .auditFolder(Desktop.myLibrary, nil) }
+                        folder(Desktop.myName, path: workspace.files.myLibrary, detail: PreferencesLabel.offline)
+                        Button(PreferencesLabel.verify) { workspace.panel = .auditFolder(workspace.files.myLibrary, nil) }
                     }
                 }
                 ForEach(workspace.local.mounts) { mount in
@@ -264,8 +299,8 @@ struct Preferences: View {
                     Divider()
                     HStack {
                         folder(loaded?.displayName ?? mount.url.lastPathComponent,
-                               path: mount.url, detail: loaded == nil ? "未连接" : mount.mode.label)
-                        Button("校验") {
+                               path: mount.url, detail: loaded == nil ? PreferencesLabel.offline : mount.mode.label)
+                        Button(PreferencesLabel.verify) {
                             if let loaded { workspace.panel = .audit(loaded) }
                             else { workspace.panel = .auditFolder(mount.url, mount.id) }
                         }
@@ -295,7 +330,17 @@ struct Preferences: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func mountFolder() {
+        guard let url = FilePanels.directory(FolderOpeningUI.mountPicker, action: FolderOpeningUI.mountAction) else { return }
+        Task {
+            guard workspace.canShowPreferences else { return }
+            do { try await workspace.addLibrary(url: url) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func setMode(_ mount: Mount) {
+        guard workspace.canShowPreferences else { return }
         do { try workspace.toggleWrite(mount) } catch { self.error = error.localizedDescription }
     }
     private func isPresent(_ binding: Binding<Mount?>) -> Binding<Bool> {

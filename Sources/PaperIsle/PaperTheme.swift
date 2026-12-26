@@ -69,7 +69,6 @@ enum PaperLayout {
     static let shadow = 0.055
     static let shadowRadius: CGFloat = 7
     static let cornerRadius: CGFloat = 10
-    static let settingsHeight: CGFloat = 506
     static let optionLabel: CGFloat = 58
     static let styleWidth: CGFloat = 154
     static let brand = Font.system(size: 17, weight: .semibold)

@@ -154,11 +154,11 @@ struct PlanTagSettings: View {
     @UIState private var problem: String?
     @Environment(\.dismiss) private var dismiss
 
-    init(store: PlanStore, tree: PlanTagTree) {
+    init(store: PlanStore, tree: PlanTagTree, version: UUID? = nil) {
         self.store = store
         self.tree = tree
         _draft = SwiftUI.State(initialValue: store.preferences)
-        _openingGeneration = SwiftUI.State(initialValue: store.generation)
+        _openingGeneration = SwiftUI.State(initialValue: version ?? store.generation)
     }
 
     var body: some View {

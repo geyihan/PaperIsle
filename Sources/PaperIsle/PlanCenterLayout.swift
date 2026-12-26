@@ -68,7 +68,7 @@ enum PlannerLayout {
     static let projectIcon = "folder"
     static let back = "返回日历"
     static let backIcon = "chevron.left"
-    static let empty = "按日期新建，或从文档和任务清单加入计划。"
+    static let empty = "按日期新建，或从文档加入计划。"
     static let compactHint = "完成率不含取消项和临时工作"
     static let calendarHint = compactHint + " · 多选按任务去重"
     static let showCancelled = "显示已取消任务"

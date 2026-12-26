@@ -229,7 +229,7 @@
 
 ## 重新打开上次的笔记
 
-「设置 → 知识库与阅读 → 启动时恢复笔记标签」默认开启。正常关闭主窗口或退出时，纸屿记下仍打开的笔记。下次按原顺序打开，回到上次选中的笔记。离开时若在「知识库」，启动后仍停在知识库。关闭此选项只停用标签恢复，草稿照常保留。
+「设置 → 通用 → 启动时恢复笔记标签」默认开启。正常关闭主窗口或退出时，纸屿记下仍打开的笔记。下次按原顺序打开，回到上次选中的笔记。离开时若在「知识库」，启动后仍停在知识库。关闭此选项只停用标签恢复，草稿照常保留。
 
 ![设置中的启动时恢复笔记标签选项](Images/Resume-settings.png)
 
@@ -265,7 +265,7 @@
 | 单独成行的本篇图片链接 | 直接显示图片，点图片可编辑标记。远程链接不下载 |
 | 方括号中的文字后紧接圆括号地址 | 链接文字带下划线，移入后可修改地址。编辑器不请求网址或执行脚本 |
 
-续写列表、任务和引用时，在空项按一次退格或再按一次回车可以退出当前层。勾选、换行和退出各自可撤销。草稿和正式文档分开保存，点任务框不会立即改动已保存文档、全库清单或计划。⌘S 正式保存后，任务清单才会读取新状态。只有标题时可暂存草稿，正式保存还需要正文或至少一份资料。
+续写列表、任务和引用时，在空项按一次退格或再按一次回车可以退出当前层。勾选、换行和退出各自可撤销。草稿和正式文档分开保存，点击复选框只修改当前草稿，⌘S 正式保存后生效。已有计划保留独立进度。只有标题时可暂存草稿，正式保存还需要正文或至少一份资料。
 
 公式和图片没有专用的可视化编辑控件。图片标记保留原文，本地图片可用「添加资料」保存为原件。未闭合的格式可以继续输入。为限制异常嵌套的处理量，单个行内格式跨度超过 8,192 个 UTF-16 单元时保留原标记，解析栈超过 32 层时该行停止行内排版。两种情况都不截断文字。
 
@@ -333,4 +333,4 @@
 
 [表格解析](../Sources/PaperIsle/MarkdownTable.swift)按行判断围栏、列数和对齐，记录每行的 UTF-16 位置。[表格草稿](../Sources/PaperIsle/MarkdownTableDraft.swift)将编辑结果写成一次替换，再解析验证行列、对齐和文字。[网格](../Sources/PaperIsle/MarkdownGrid.swift)使用同一行的位置绘制并判断点击。表格日志只记操作类型和行列数量。
 
-运行 `Scripts/test.sh --filter 'Editor|Markdown|Checklist|WritingTextSelection|DocumentTheme|Reading'` 可复核[语法范围](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[代码块补齐与退出](../Tests/PaperIsleTests/MarkdownFenceInputTests.swift)、[列表续写与删除](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)与[原生文字排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)，并一起检查任务清单、文档主题和写作选区。
+运行 `Scripts/test.sh --filter 'Editor|Markdown|Checklist|WritingTextSelection|DocumentTheme|Reading'` 可复核[语法范围](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[代码块补齐与退出](../Tests/PaperIsleTests/MarkdownFenceInputTests.swift)、[列表续写与删除](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)与[原生文字排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)，并一起检查旧版待办定位、文档主题和写作选区。
