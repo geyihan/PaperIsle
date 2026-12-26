@@ -162,6 +162,10 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var capacitySettings: PlanCapacitySettings? = nil
     var weeklyFocus: [String: [UUID]]? = nil
     var collapseDaySummary: Bool? = nil
+    // IDs only. A missing preference leaves every existing task untouched.
+    var quadrantConfig: PlanQuadrantConfig? = nil
+    // Local task tags have no separate directory. Retain bound names when the last task leaves.
+    var quadrantLocalTags: [PlanFacet]? = nil
     var workScope: PlanWorkScope {
         get { workRules ?? .init() }
         set { workRules = newValue.active ? newValue : nil }
@@ -187,6 +191,15 @@ struct PlanPreferences: Codable, Equatable, Sendable {
         try OmniSavedCustomer.validate(savedCustomers ?? [])
         try workRules?.validate()
         try capacitySettings?.validate()
+        try quadrantConfig?.validate()
+        if let quadrantLocalTags {
+            guard let quadrantConfig, quadrantLocalTags.count <= PlanQuadrant.allCases.count,
+                  Set(quadrantLocalTags.map(\.id)).count == quadrantLocalTags.count else { throw PlanPolicy.invalid }
+            for tag in quadrantLocalTags {
+                guard quadrantConfig.tagIDs.values.contains(tag.id), try PlanFacet.local(tag.name) == tag
+                else { throw PlanPolicy.invalid }
+            }
+        }
         if let weeklyFocus {
             guard weeklyFocus.count <= WeekPolicy.maxWeeks else { throw PlanPolicy.invalid }
             for (key, ids) in weeklyFocus {

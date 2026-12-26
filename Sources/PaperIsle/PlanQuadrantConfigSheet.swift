@@ -1,0 +1,212 @@
+import SwiftUI
+import IsleCore
+
+private struct QuadrantTagPicker: View {
+    let title: String
+    let choices: [PlanFacet]
+    let selected: String?
+    let directory: PlanQuadrantDirectory
+    let change: (String?) -> Void
+    @UIState private var open = false
+
+    var body: some View {
+        let value = selected.flatMap { directory.byID[$0] }
+        HStack {
+            Button { open = true } label: {
+                HStack {
+                    Text(value?.fullName ?? (selected == nil ? "选择标签" : "标签已失效"))
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down").font(.caption)
+                }
+            }.accessibilityLabel(title).accessibilityValue(value?.fullName ?? "未绑定")
+                .popover(isPresented: $open) {
+                    OmniFacetPopover(options: choices, selected: Binding(
+                        get: { selected.map { [$0] } ?? [] },
+                        set: { change($0.first); open = false }),
+                        single: true, limit: TaskFacetSelection.projectLimit, close: { open = false },
+                        filters: .init(all: "解除绑定", unassigned: nil, onlyUnassigned: false, selectUnassigned: {}))
+                }
+            if let selected {
+                if let reason = directory.issue(selected) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help(reason)
+                }
+                IconButton("xmark.circle", "解除绑定") { change(nil) }
+            }
+        }
+    }
+}
+
+struct PlanQuadrantConfigSheet: View {
+    private typealias UI = PlanQuadrantUI
+    let page: PlanQuadrantPage
+    let canBuild: Bool
+    let catalog: OmniCatalog?
+    let save: (PlanQuadrantConfig?) throws -> Void
+    let submit: (OmniTagPlan) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @UIState private var draft: PlanQuadrantConfig
+    @UIState private var creating: Bool
+    @UIState private var name = OmniTagPlan.defaultParent
+    @UIState private var names = PlanQuadrant.allCases.map(\.title)
+    @UIState private var exclusive = true
+    @UIState private var preview: OmniTagPlan?
+    @UIState private var busy = false
+    @UIState private var issue: String?
+    private var directory: PlanQuadrantDirectory { page.directory }
+
+    init(page: PlanQuadrantPage, createGroup: Bool, canBuild: Bool, catalog: OmniCatalog?,
+         save: @escaping (PlanQuadrantConfig?) throws -> Void,
+         submit: @escaping (OmniTagPlan) async throws -> Void) {
+        self.page = page
+        self.canBuild = canBuild
+        self.catalog = catalog
+        self.save = save
+        self.submit = submit
+        _draft = SwiftUI.State(initialValue: page.input.config ?? page.directory.suggestions.first ?? .init())
+        _creating = .init(initialValue: createGroup)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: PlannerLayout.gap) {
+            Text(creating ? "OmniFocus 四象限标签组" : UI.settings).font(.title3.weight(.semibold))
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: PlannerLayout.gap) {
+                    if let preview { confirmation(preview) }
+                    else if creating { creation }
+                    else { bindingForm }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(MistLayout.gap)
+            }
+            if let issue { Text(issue).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            Divider()
+            HStack {
+                if creating {
+                    Button("返回") {
+                        if preview == nil { creating = false }
+                        preview = nil
+                        issue = nil
+                    }
+                } else if page.input.config != nil {
+                    Button("恢复默认") { commit(nil) }.help("清除绑定和视图选项，保留任务原有标签")
+                }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                if let preview {
+                    Button(preview.additions == .zero && !preview.enableExclusive ? "核对并绑定" : "确认写入 OmniFocus") {
+                        confirm(preview)
+                    }.disabled(!canBuild).themedPrimary()
+                } else if creating {
+                    Button("预览变更") {
+                        do {
+                            preview = try OmniTagPlan(parent: name, names: names, exclusive: exclusive,
+                                version: page.input.request.version, catalog: catalog)
+                            issue = nil
+                        } catch { issue = error.localizedDescription }
+                    }.disabled(!canBuild).themedPrimary()
+                } else {
+                    Button("保存绑定") { commit(draft) }.disabled(draft.tagIDs.isEmpty).themedPrimary()
+                }
+            }
+        }
+        .padding(PlannerLayout.margin).frame(width: UI.sheet, height: UI.sheetHeight)
+        .disabled(busy).interactiveDismissDisabled(busy).mistSheet().foregroundStyle(Ink.primary)
+    }
+
+    private var bindingForm: some View {
+        Group {
+            HStack {
+                Button(UI.local) { draft = draft.replacingBindings(with: directory.defaults); issue = nil }
+                if canBuild { Button(UI.newGroup) { creating = true; issue = nil } }
+            }
+            if !canBuild && page.input.request.omniEnabled {
+                Text("完整刷新 OmniFocus 后可补建标签组。").foregroundStyle(Ink.secondary)
+            }
+            HStack {
+                Text("父标签组").frame(width: UI.choiceWidth, alignment: .leading)
+                QuadrantTagPicker(title: "父标签组", choices: directory.groups, selected: draft.parentTagID,
+                                  directory: directory) { id in
+                    if let id { draft = draft.replacingBindings(with: directory.group(id)) }
+                    else { draft.parentTagID = nil }
+                }
+            }
+            if let parent = draft.parentTagID, !directory.exclusive.contains(parent) {
+                Text("未检测到互斥。多个象限标签并存时按 I 至 IV 取首项并标记冲突。")
+                    .foregroundStyle(Ink.secondary).font(.callout)
+            }
+            ForEach(PlanQuadrant.allCases) { q in
+                HStack {
+                    Text(q.numeral + "  " + q.title).foregroundStyle(q.tint)
+                        .frame(width: UI.choiceWidth, alignment: .leading)
+                    QuadrantTagPicker(title: q.title, choices: directory.choices, selected: draft.tagIDs[q],
+                                      directory: directory) { value in
+                        let old = draft.tagIDs[q]
+                        if let value, let other = draft.tagIDs.first(where: { $0.value == value })?.key {
+                            draft.tagIDs[other] = old
+                        }
+                        draft.tagIDs[q] = value
+                    }
+                }
+            }
+            Text("选中已绑定的标签会交换位置。换标会移除所选父标签和其他象限标签，保留其余标签。")
+                .font(.callout).foregroundStyle(Ink.secondary)
+            Divider()
+            HStack {
+                Picker("分组", selection: $draft.groupMode) {
+                    ForEach(PlanQuadrantGroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                Picker("日期范围", selection: $draft.horizon) {
+                    ForEach(PlanQuadrantHorizon.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            }
+            HStack {
+                Toggle("显示已完成", isOn: $draft.showCompleted)
+                Toggle("隐藏不可用任务", isOn: $draft.hideUnavailable)
+                Toggle("显示未分级", isOn: $draft.showUnassignedRail)
+            }
+        }
+    }
+
+    private var creation: some View {
+        Group {
+            Text("只检查顶层同名组及直属子标签。预览前不会访问 OmniFocus。")
+                .foregroundStyle(Ink.secondary)
+            LabeledContent("父标签") { TextField("父标签名称", text: $name) }
+            ForEach(Array(PlanQuadrant.allCases.enumerated()), id: \.element) { index, q in
+                LabeledContent(q.numeral) { TextField(q.title, text: $names[index]) }
+            }
+            Toggle("在支持的版本尝试启用子标签互斥", isOn: $exclusive)
+            Text("已有其他子标签时保留原组设置。完成后使用回读的四个标签替换当前绑定。")
+                .font(.callout).foregroundStyle(Ink.secondary)
+        }
+    }
+
+    private func confirmation(_ plan: OmniTagPlan) -> some View {
+        VStack(alignment: .leading, spacing: PlannerLayout.gap) {
+            Text("将新增 \(plan.additions) 个标签，现有任务保持不变。").font(.headline)
+            ForEach(Array(([plan.parent] + plan.children).enumerated()), id: \.offset) { _, node in
+                LabeledContent(node.name, value: node.existing == nil ? "新增" : "复用")
+            }
+            if plan.wasExclusive { Text("保留现有互斥设置。") }
+            else if plan.enableExclusive {
+                Text("将尝试为「\(plan.parent.name)」开启子标签互斥。若不支持，纸屿仍会在换标时保留单个象限。")
+            } else { Text("保留组设置，纸屿在换标时保留单个象限。") }
+            Text("完成后会重新读取计划并核对标签，再替换本机四象限绑定。")
+                .foregroundStyle(Ink.secondary)
+        }
+    }
+
+    private func commit(_ value: PlanQuadrantConfig?) {
+        do { try save(value) } catch { issue = error.localizedDescription }
+    }
+
+    private func confirm(_ value: OmniTagPlan) {
+        guard !busy, canBuild else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do { try await submit(value) } catch { issue = error.localizedDescription; preview = nil }
+        }
+    }
+}

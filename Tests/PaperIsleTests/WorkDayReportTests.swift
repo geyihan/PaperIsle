@@ -80,6 +80,11 @@ struct WorkDayReportTests {
         let body = try report.make(options: options).body
         #expect(body.contains(a.link) && body.components(separatedBy: b.link).count == 2)
         #expect(try !report.writingMaterial(options: options).contains(S.secret))
+        let layout = ReportLayout(name: S.document, title: S.document, audience: .team,
+                                  blocks: [.init(field: .materials, heading: "资料")])
+        let links = try report.make(options: options, layout: layout).body
+        #expect(links.contains(a.link) && links.components(separatedBy: b.link).count == 2)
+        #expect(!links.contains(S.first) && !links.contains(S.note))
     }
 
     @Test("整份日报素材沿用可见任务范围、跨周末排期与去重，不包含客户、备注、链接和原文")
@@ -101,6 +106,12 @@ struct WorkDayReportTests {
         var options = WorkDayOptions(includeLinks: true, includeNotes: true, includePending: true,
                                      includeUpcoming: true, excludedUpcoming: [excluded.id], upcomingNote: S.manualLines)
         let preview = try input.make(options: options)
+        let layout = ReportLayout(name: "摘要", title: "日报", audience: .team,
+                                  blocks: [.init(field: .summary, heading: "概述")])
+        let brief = try input.make(options: options, layout: layout)
+        #expect(brief.body.contains(S.summary))
+        #expect(!brief.body.contains(S.note) && !brief.body.contains(key.link))
+        #expect(!brief.body.contains(S.first) && !brief.body.contains(S.manual))
         let text = try input.writingMaterial(options: options)
         #expect(preview.body.contains(S.note) && preview.body.contains(key.link))
         #expect(text.hasPrefix(S.title))
@@ -400,6 +411,13 @@ struct WorkDayReportTests {
         let url = try #require(URL(string: key.link))
         let input = WorkDayReport(day: day, documents: [key: .init(title: S.document, url: url)], summary: "")
         let remoteID = try #require(linked.remoteID)
+        for field in [ReportLayout.Field.results, .materials] {
+            let layout = ReportLayout(name: "工作", title: "日报", audience: .team,
+                                      blocks: [.init(field: field, heading: field.label)])
+            let selected = try input.make(options: .init(includeLinks: true), layout: layout)
+            #expect(selected.body.contains(key.link) == (field == .materials))
+            #expect(selected.body.contains(linked.title) == (field == .results))
+        }
         for links in [true, false] {
             for notes in [true, false] {
                 let report = try input.make(options: .init(includeLinks: links, includeNotes: notes))

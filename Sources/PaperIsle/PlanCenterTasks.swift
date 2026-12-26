@@ -10,12 +10,18 @@ extension PlanCenter {
     }
 
     func insert(_ anchor: PlanItem, kind: PlanInsertion) {
+        let source = viewingQuadrants ? store.preferences.quadrantConfig?.classify(anchor.tags).quadrant : nil
+        insert(anchor, kind: kind, quadrant: source)
+    }
+
+    func insert(_ anchor: PlanItem, kind: PlanInsertion, quadrant: PlanQuadrant?) {
         guard !associationFailed else { return }
         guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
               insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
+        if viewingQuadrants { quadrantInsertion = quadrant }
         if supportsInline && dialog == nil {
             startInline(.init(version: store.generation, day: anchor.planned,
-                              filter: viewingCalendar ? filter : PlanFilter(),
+                              filter: viewingCalendar || viewingQuadrants ? filter : PlanFilter(),
                               insertion: LocalInsertion(anchor: anchor, kind: kind)))
         } else if anchor.origin == .omniFocus {
             compose(kind == .child ? .child(anchor) : .sibling(anchor))
@@ -109,9 +115,13 @@ extension PlanCenter {
                 finishCreation(saved, nil)
                 // A read-back can reorder rows or move one outside the active filter.
                 // Follow the confirmed identity only. Never submit the previous draft again.
-                if more && (createdID == saved.id || createdToday == saved.id) {
+                if more && viewingQuadrants, draft.anchor == nil, let quadrantInsertion {
+                    startInline(.init(version: store.generation, day: nil, filter: filter,
+                                      projectID: saved.project?.id, preferOmni: draft.useOmni,
+                                      quadrant: quadrantInsertion), continuing: true)
+                } else if more && (createdID == saved.id || createdToday == saved.id) {
                     startInline(.init(version: store.generation, day: saved.planned,
-                                      filter: viewingCalendar ? filter : PlanFilter(),
+                                      filter: viewingCalendar || viewingQuadrants ? filter : PlanFilter(),
                                       insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
                 }
             } catch {
@@ -166,7 +176,7 @@ extension PlanCenter {
             guard sources.includes(item.origin) else { feedback = PlanCreationUI.localOnly; return }
             if viewingToday { createdToday = item.id }
             else { createdID = item.id }
-        } else if viewingGantt {
+        } else if viewingGantt || viewingQuadrants {
             createdID = item.id
         } else {
             do {

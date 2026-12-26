@@ -14,6 +14,7 @@ struct PlanCreationRequest: Identifiable, Sendable {
     var preferOmni = false
     var seed: PlanItem?
     var insertion: LocalInsertion?
+    var quadrant: PlanQuadrant?
 
     private static let inbox = GanttProjection.unassignedKey(for: .omniFocus)
     private static let unassigned = GanttProjection.unassignedKey(for: .local)
@@ -98,7 +99,8 @@ struct PlanCreationRequest: Identifiable, Sendable {
         item.planned = day.map(PlanPolicy.calendar.startOfDay(for:))
         if allowed != nil, !multiple, limited.count == OmniWritePolicy.one { item.project = limited.first }
         let labels = choices.count <= PlanPolicy.maxItems ? try PlanProjectLabels(projects: choices, display: .full) : nil
-        var local = PlanForm(item, choices: items, catalogTags: tags, projectChoices: limited,
+        let localTags = quadrant == nil ? [] : preferences.quadrantLocalTags ?? []
+        var local = PlanForm(item, choices: items, catalogTags: localTags + tags, projectChoices: limited,
                              requiresProject: allowed != nil, projectLabels: labels)
         var tagIDs = [String]()
         if let tag = customer?.tagID { tagIDs.append(tag) }
@@ -111,6 +113,18 @@ struct PlanCreationRequest: Identifiable, Sendable {
                 tagIDs.append(id)
             }
         }
+        if let quadrant {
+            guard seed == nil, filter.source != .markdown, let config = preferences.quadrantConfig,
+                  let id = config.tagIDs[quadrant] else { throw OmniWritePolicy.invalidChoice }
+            let current = try PlanQuadrantDirectory(items: items, preferences: preferences,
+                                                     catalog: directory, filter: filter)
+            _ = try current.checked(id)
+            guard !tagIDs.contains(where: { config.managed.contains($0) && $0 != id }) else {
+                throw Problem("当前标签筛选与新任务的象限冲突，请先清除筛选。")
+            }
+            if !tagIDs.contains(id) { tagIDs.append(id) }
+            try directory?.checkLocalTagChanges(tagIDs)
+        }
         for id in tagIDs {
             guard let tag = local.labels.first(where: { $0.id == id }) else { throw OmniWritePolicy.invalidChoice }
             if !local.item.tags.contains(where: { $0.id == id }) {
@@ -119,10 +133,11 @@ struct PlanCreationRequest: Identifiable, Sendable {
             }
         }
         try Task.checkCancellation()
-        let preferExternal = preferOmni || filter.source == .omniFocus || customer != nil || ganttProjects == [Self.inbox]
+        let externalOnly = filter.source == .omniFocus || customer?.sources == .omni
+        let preferExternal = preferOmni || externalOnly || (customer != nil && quadrant == nil) || ganttProjects == [Self.inbox]
         var draft = PlanCreationDraft(local: local, useOmni: preferExternal, clock: now)
         do {
-            guard enabled else { throw ExtensionPreferences.unavailable }
+            guard enabled, quadrant == nil || filter.source != .local else { throw ExtensionPreferences.unavailable }
             guard !pending else { throw OmniWritePolicy.pending }
             guard directory?.supportsWriting == true else { throw OmniWritePolicy.refresh }
             let remoteTags = Set(tags.map(\.id))

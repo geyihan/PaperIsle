@@ -158,9 +158,16 @@ struct WorkWeekReport: Sendable {
         return hasContent(draft, hasFocus: hasFocus)
     }
 
-    func make(_ draft: WorkWeekDraft) throws -> PlanReport {
+    func make(_ original: WorkWeekDraft, layout: ReportLayout? = nil) throws -> PlanReport {
+        var draft = original
+        if let layout {
+            draft.includeLinks = draft.includeLinks && layout.contains(.materials)
+            draft.includeOverdue = draft.includeOverdue && layout.contains(.overdue)
+            draft.includeUpcoming = draft.includeUpcoming && layout.contains(.next)
+        }
         var output = Output(writing: false, draft: draft)
-        let title = try render(draft, to: &output)
+        output.report = PlanReport.Writer(overflow: Copy.large, layout: layout)
+        let title = try render(draft, to: &output, layout: layout)
         return try output.report.finish(title: title)
     }
 
@@ -170,7 +177,9 @@ struct WorkWeekReport: Sendable {
         return try output.material.finish()
     }
 
-    private func render(_ draft: WorkWeekDraft, to output: inout Output) throws -> String {
+    private func render(_ draft: WorkWeekDraft, to output: inout Output, layout: ReportLayout? = nil) throws -> String {
+        let custom = layout != nil
+        let showResults = layout?.contains(.results) != false
         try Task.checkCancellation()
         try Self.validateSummary(draft.summary)
         try WeekPolicy.validate(draft.start)
@@ -188,6 +197,7 @@ struct WorkWeekReport: Sendable {
             try output.append(title)
         } else {
             try PlanPolicy.check(week.scope, Copy.scope, limit: Format.maxCustomer)
+            if custom { try output.append(title) }
             try output.append(output.literal(week.scope))
         }
         try output.append(Copy.totals(actual: week.completed.count, customers: customerCount,
@@ -195,13 +205,15 @@ struct WorkWeekReport: Sendable {
         try output.append(Copy.distribution(week))
         try output.append(Copy.plan(week.stats))
         if !draft.summary.clean.isEmpty {
-            try output.append(Copy.summary, as: .section)
+            output.report.begin(.summary)
+            if !custom { try output.append(Copy.summary, as: .section) }
             let lines = draft.summary.clean.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             try output.append(lines.map { output.literal(String($0)) }
                 .joined(separator: output.writing ? Format.newline : Copy.hardBreak))
         }
-        if !focus.isEmpty {
-            try output.append(Copy.focus, as: .section)
+        output.report.begin(.results)
+        if showResults && !focus.isEmpty {
+            try output.append(Copy.focus, as: custom ? .subsection : .section)
             for item in focus {
                 try PlanPolicy.check(item.title, Copy.task, limit: PlanPolicy.maxTitle)
                 let line = [item.status.label, output.literal(item.title)].joined(separator: Format.separator)
@@ -209,12 +221,15 @@ struct WorkWeekReport: Sendable {
             }
         }
         if !week.completed.isEmpty {
-            let total = week.completed.count
-            let count = draft.highlights?.count ?? total
-            let heading = count == total ? Copy.completed : Copy.highlights(count, of: total)
-            try output.append(heading, as: groups.isEmpty ? nil : .section)
-            try completed(groups, to: &output)
+            if showResults {
+                let total = week.completed.count
+                let count = draft.highlights?.count ?? total
+                let heading = count == total ? Copy.completed : Copy.highlights(count, of: total)
+                try output.append(heading, as: groups.isEmpty ? nil : (custom ? .subsection : .section))
+                try completed(groups, to: &output)
+            }
             if draft.includeLinks && !output.writing {
+                output.report.begin(.materials)
                 var emitted = Set<EntryKey>()
                 for group in groups {
                     for project in group.projects {
@@ -233,13 +248,15 @@ struct WorkWeekReport: Sendable {
         let overlap = draft.includeOverdue && draft.includeUpcoming
             ? Set(week.overdue.map(\.id)).intersection(week.upcoming.map(\.id)) : []
         if draft.includeOverdue {
-            try output.append(Copy.count(Copy.overdue, week.overdue.count), as: .section)
+            output.report.begin(.overdue)
+            try output.append(Copy.count(Copy.overdue, week.overdue.count), as: custom ? nil : .section)
             for item in week.overdue {
                 try write(item, section: .overdue(alsoUpcoming: overlap.contains(item.id)), to: &output)
             }
         }
         if draft.includeUpcoming {
-            try output.append(Copy.count(Copy.upcoming, week.upcoming.count), as: .section)
+            output.report.begin(.next)
+            try output.append(Copy.count(Copy.upcoming, week.upcoming.count), as: custom ? nil : .section)
             if !overlap.isEmpty { try output.append(Copy.overlap(overlap.count)) }
             for item in week.upcoming where !overlap.contains(item.id) {
                 try write(item, section: .upcoming, to: &output)

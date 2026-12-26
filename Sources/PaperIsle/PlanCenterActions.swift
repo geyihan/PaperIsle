@@ -58,6 +58,8 @@ extension PlanCenter {
                 showWorkDay(.init(customer: scope))
             case .workWeek:
                 showWorkWeek(.init(customer: scope))
+            case .period:
+                showPeriod(.init(customer: scope))
             }
         }
     }
@@ -68,6 +70,18 @@ extension PlanCenter {
                 throw WorkDayInput.unavailable
             }
             dialog = .workDay(try WorkDayInput(store: store, filter: selection, shelves: model.shelves))
+        }
+    }
+
+    func showPeriod(_ selection: OmniTodayIndex.Filter, kind: ReportContext.Kind = .month) {
+        perform {
+            guard dialog == nil, model.omniEnabled, !importing, !writes.busy, !sync.requiresRefresh,
+                  store.issue == nil, let unit = kind.periodUnit else { throw WorkWeekInput.unavailable }
+            let input = try WorkWeekInput(store: store, filter: selection)
+            let start = try ReportPeriod(unit: unit, focus: input.opened, now: input.opened).start
+            let scope = ReportContext(kind: kind, date: start, filter: selection)
+            try scope.validate()
+            dialog = .period(input, scope, nil)
         }
     }
 

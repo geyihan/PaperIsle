@@ -73,9 +73,13 @@ extension PlanCenter {
             Button { showWorkDay(todayFilter) } label: {
                 Label(WorkDayUI.entry, systemImage: Layout.reportIcon)
             }.help(ready && !sync.requiresRefresh ? WorkDayUI.entryHelp : WorkDayInput.unavailable.message)
-            Button { showWorkWeek(todayFilter) } label: {
-                Label(WorkWeekUI.entry, systemImage: WorkWeekUI.symbol)
-            }.help(ready && !sync.requiresRefresh ? WorkWeekUI.entryHelp : WorkWeekInput.unavailable.message)
+            Menu {
+                Button(WorkWeekUI.entry) { showWorkWeek(todayFilter) }
+                Button(PeriodUI.month) { showPeriod(todayFilter) }
+                Button(PeriodUI.quarter) { showPeriod(todayFilter, kind: .quarter) }
+            } label: {
+                Label(PeriodUI.reports, systemImage: WorkWeekUI.symbol)
+            }.help(ready && !sync.requiresRefresh ? PeriodUI.hint : WorkWeekInput.unavailable.message)
         }
         .fixedSize()
         .disabled(!ready || importing || writes.busy || sync.requiresRefresh || store.issue != nil)
@@ -113,6 +117,8 @@ extension PlanCenter {
                 Text(Layout.refreshPaused)
             } else if viewingProjects {
                 Text(Layout.projectHint)
+            } else if viewingQuadrants {
+                Text(PlanQuadrantUI.hint).lineLimit(1).help(PlanQuadrantUI.hint)
             } else if viewingGantt {
                 Text(GanttUI.hint).help(GanttUI.progressHint)
             } else if viewingToday {
@@ -136,6 +142,15 @@ extension PlanCenter {
                 }
             }
             Spacer(minLength: .zero)
+            if viewingQuadrants, let undo = quadrantUndo, undo.version == store.generation {
+                Button("撤销换标") {
+                    perform {
+                        try undo.restore(in: store)
+                        quadrantUndo = nil
+                        feedback = "已恢复原标签。"
+                    }
+                }.disabled(importing || writes.busy)
+            }
             if workUndo?.version == store.generation {
                 Button(action: restoreWork) {
                     ViewThatFits(in: .horizontal) {
@@ -202,7 +217,7 @@ extension PlanCenter {
                 }
                 if model.omniEnabled {
                     Button(OmniSyncUI.title) { dialog = .syncDetails }
-                    if !viewingProjects && !viewingGantt {
+                    if !viewingProjects && !viewingGantt && !viewingQuadrants {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
                             .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)

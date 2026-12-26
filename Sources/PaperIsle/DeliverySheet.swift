@@ -49,6 +49,14 @@ struct DeliverySheet: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: UI.gap) {
                             Text(verbatim: page.name).font(.title3.bold())
+                            if !preview {
+                                ReportLayoutPicker(home: store.reportHome, audience: draft.audience,
+                                                   layout: Binding(get: { draft.selection.layout }, set: { layout in
+                                    var next = draft
+                                    next.selection.layout = layout
+                                    update(next)
+                                })).id(draft.audience)
+                            }
                             Text(input.context.filter.sources.label + PlanReport.Format.separator +
                                  UI.status + PlanReport.Format.date(input.synced, time: true)).font(.caption)
                             DeliveryMetrics(page: page)
@@ -166,15 +174,15 @@ struct DeliverySheet: View {
     }
 
     private func verifyHistory(_ item: ReportEntry) throws {
-        guard valid, item.context == input.context else { throw ReportPolicy.stale }
+        guard valid, item.context == input.context, item.deliveryAudience == draft.audience else { throw ReportPolicy.stale }
         try item.source.check(store: store, shelves: model.shelves)
         if item.source != input.source { try check() }
     }
 
     private func restore(_ item: ReportEntry) throws {
         try verifyHistory(item)
-        guard case .delivery(let saved) = item.content else { throw ReportPolicy.invalid }
-        _ = try session.restore(item.id)
+        let restored = try session.restore(item.id)
+        guard case .delivery(let saved) = restored.content else { throw ReportPolicy.invalid }
         if draft != saved { output = nil }
         draft = saved
         preview = false
@@ -213,13 +221,15 @@ struct DeliverySheet: View {
         guard let before = checked(),
               let file = MarkdownExport.destination(named: MarkdownExport.filename(before.filename)),
               let report = checked(), report.markdown == before.markdown else { return }
-        let excluded = model.shelves.map(\.library.root) + [Desktop.home]
         pin()
+        guard session.canExportText else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
+                guard preview, approved, output?.markdown == report.markdown else { throw ReportPolicy.stale }
                 try check()
+                let excluded = model.shelves.map(\.library.root) + [Desktop.home]
                 try await Task.detached(priority: .userInitiated) {
                     try MarkdownExport.report.write(report.markdown, to: file, excluding: excluded)
                 }.value

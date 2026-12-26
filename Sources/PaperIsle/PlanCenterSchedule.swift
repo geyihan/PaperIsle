@@ -40,6 +40,7 @@ extension PlanCenter {
               store.issue == nil else { return .ignored }
         if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
 
+        if viewingQuadrants { return .ignored }
         if press.modifiers == .command {
             if press.characters == "[" { shift(-1); return .handled }
             if press.characters == "]" { shift(1); return .handled }

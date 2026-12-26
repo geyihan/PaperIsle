@@ -18,11 +18,27 @@ enum ReportHistoryUI {
 }
 
 extension ReportEntry {
+    private var visibleManual: String {
+        if case .delivery(let draft) = content {
+            return draft.selection.layout?.contains(.summary) == false ? "" : manual
+        }
+        if case .daily(let draft) = content {
+            return [layout?.contains(.summary) != false && !draft.derivedSummary ? draft.summary : "",
+                    layout?.contains(.next) != false && draft.options.includeUpcoming ? draft.options.upcomingNote : ""]
+                .filter { !$0.isEmpty }.joined(separator: PlanReport.Format.paragraph)
+        }
+        return layout?.contains(.summary) == false ? "" : manual
+    }
+
     func compared(to entry: Self) -> HistoryComparison {
+        guard deliveryAudience == entry.deliveryAudience else {
+            return HistoryComparison(previous: Document(title: ReportHistoryUI.title, body: ""),
+                                     current: Document(title: ReportHistoryUI.title, body: ""))
+        }
         func document(_ value: Self) -> Document {
-            var text = value.snapshot ?? value.composition ?? value.manual
-            if value.snapshot != nil && self.snapshot == entry.snapshot && self.manual != entry.manual {
-                text += PlanReport.Format.paragraph + ReportHistoryUI.manual + PlanReport.Format.paragraph + value.manual
+            var text = value.snapshot ?? value.composition ?? value.visibleManual
+            if value.snapshot != nil && self.snapshot == entry.snapshot && self.visibleManual != entry.visibleManual {
+                text += PlanReport.Format.paragraph + ReportHistoryUI.manual + PlanReport.Format.paragraph + value.visibleManual
             }
             return Document(title: ReportHistoryUI.title, body: text)
         }
@@ -49,16 +65,21 @@ struct ReportHistory: View {
         self.book = book
         self.verify = verify
         self.restore = restore
-        _left = UIState(initialValue: book.history.last?.id ?? book.current.id)
+        _left = UIState(initialValue: book.visibleHistory.last?.id ?? book.current.id)
         _right = UIState(initialValue: book.current.id)
     }
 
-    private var versions: [ReportEntry] { [book.current] + book.history.reversed() }
+    private var versions: [ReportEntry] { [book.current] + book.visibleHistory.reversed() }
 
     private var incomplete: Bool {
         guard let a = versions.first(where: { $0.id == left }),
               let b = versions.first(where: { $0.id == right }) else { return false }
-        return (a.snapshot == nil || b.snapshot == nil) && (a.content != b.content || a.composition != b.composition)
+        guard a.snapshot == nil || b.snapshot == nil else { return false }
+        if a.layout != b.layout || a.composition != b.composition { return true }
+        if case .delivery(let left) = a.content, case .delivery(let right) = b.content {
+            return left.selection != right.selection
+        }
+        return a.content != b.content
     }
 
     private func picker(_ label: String, _ selection: Binding<UUID>) -> some View {

@@ -118,7 +118,8 @@ struct WorkDay: Sendable {
         throw PlanPolicy.invalid
     }
 
-    static func scope(for filter: OmniTodayIndex.Filter, in page: OmniTodayIndex.Selection) throws -> String {
+    static func scope(for filter: OmniTodayIndex.Filter, in page: OmniTodayIndex.Selection,
+                      exportFolders: [String: String]? = nil) throws -> String {
         // Picker labels can include raw identifiers for duplicate paths.
         // The external scope exposes only names and the presence of a query.
         guard !page.unavailable else { throw Rules.unavailable }
@@ -126,14 +127,17 @@ struct WorkDay: Sendable {
         if page.workScoped { parts.append(PlanReport.Format.workScope) }
         if let folder = page.folderLabel {
             parts.append(filter.sources.label)
-            parts.append(Rules.folder + PlanReport.Format.space + folder)
+            if let exportFolders {
+                guard let id = filter.folderID, let label = exportFolders[id] else { throw Rules.unavailable }
+                parts.append(Rules.folder + PlanReport.Format.space + label)
+            } else { parts.append(Rules.folder + PlanReport.Format.space + folder) }
         }
         switch filter.project {
         case .all: parts.append(OmniTodayUI.allProjects)
         case .inbox: parts.append(OmniSyncUI.inbox)
         case .project(let id):
             guard let project = page.projects.first(where: { $0.id == id }) else { throw Rules.unavailable }
-            let label = page.reportOwners == nil ? project.fullName : project.name
+            let label = page.reportOwners == nil && exportFolders == nil ? project.fullName : project.name
             parts.append(PlanGroup.project.label + PlanReport.Format.space + label)
         }
         switch filter.tag {
@@ -141,7 +145,7 @@ struct WorkDay: Sendable {
         case .untagged: parts.append(PlanGroup.tag.unassigned)
         case .tag(let id):
             guard let tag = page.tags.first(where: { $0.id == id }) else { throw Rules.unavailable }
-            let label = page.reportOwners == nil ? tag.fullName : tag.name
+            let label = page.reportOwners == nil && exportFolders == nil ? tag.fullName : tag.name
             parts.append(PlanGroup.tag.label + PlanReport.Format.space + label)
         }
         if !filter.query.clean.isEmpty { parts.append(Rules.keyword) }

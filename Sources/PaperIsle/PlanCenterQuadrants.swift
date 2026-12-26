@@ -1,0 +1,202 @@
+import SwiftUI
+import IsleCore
+import OSLog
+
+enum PlanQuadrantUI {
+    static let inheritanceHint = "这项任务随上级分级，没有可移除的自身标签。可直接选择其他象限。"
+    static let followed = "已清除自身分级，随上级显示在 "
+    static let onboarding = "通过标签区分轻重缓急。没有独立分级的子任务随上级显示，其他待办保留在「未分级」。"
+    static let title = "四象限", icon = "square.grid.2x2"
+    static let views = "四象限与甘特图", hint = "拖动或用任务菜单换标，计划日和截止日保持不变。"
+    static let shortcut = "四象限 ⌥⌘4", key: KeyEquivalent = "4"
+    static let settings = "配置四象限标签", unassigned = "未分级"
+    static let newGroup = "在 OmniFocus 新建四象限标签组…"
+    static let local = "创建本机四象限标签"
+    static let inherited = "随上级", subtask = "子任务"
+    static let inheritedHint = "沿用上级任务分级", subtaskHint = "隶属上级任务的子任务"
+    static let remove = "移出四象限", clearToParent = "清除自身分级，跟随上级"
+    static let width: CGFloat = 720, height: CGFloat = 364, railWidth: CGFloat = 268
+    static let sheet: CGFloat = 530, sheetHeight: CGFloat = 510, choiceWidth: CGFloat = 134
+    static let settle = Duration.milliseconds(160)
+}
+
+@MainActor
+struct PlanQuadrantRowActions {
+    let item: PlanItem
+    let row: PlanQuadrantProjection.Row
+    let source: PlanQuadrant?
+    let conflict: Bool
+    let page: PlanQuadrantPage
+    let unavailable: String?
+    let move: (PlanQuadrant?) -> Void
+
+    var details: some View {
+        let tags = item.tags.filter { !page.config.managed.contains($0.id) }.map(\.name).joined(separator: "、")
+        return HStack(spacing: MistLayout.gap) {
+            if row.parentID != nil {
+                let text = row.inherited ? PlanQuadrantUI.inherited : PlanQuadrantUI.subtask
+                let note = row.inherited ? PlanQuadrantUI.inheritedHint : PlanQuadrantUI.subtaskHint
+                Text(text).lineLimit(1).truncationMode(.tail).help(note).accessibilityLabel(note)
+            }
+            Text(item.origin.label).lineLimit(1).help(item.origin.label)
+            if let due = item.due {
+                Text(due.formatted(Desktop.dateFormat) + " 截止")
+                    .foregroundStyle(due < page.input.request.today && item.status != .done ? Color.red : Ink.secondary)
+                    .fixedSize()
+            }
+            if let day = item.planned {
+                Text(day.formatted(Desktop.dateFormat) + " 计划").lineLimit(1)
+            }
+            if !tags.isEmpty { Text(verbatim: tags).lineLimit(1).help(tags) }
+            if page.focus.contains(item.id) { Image(systemName: "star.fill").accessibilityLabel("本周重点") }
+        }.foregroundStyle(Ink.secondary).font(.caption)
+    }
+
+    @ViewBuilder private var choices: some View {
+        if let unavailable { Text(unavailable) }
+        else {
+            if conflict, let source {
+                Button("清理冲突，保留" + source.numeral) { move(source) }
+                    .disabled(page.directory.issue(page.config.tagIDs[source]) != nil)
+                Divider()
+            }
+            ForEach(PlanQuadrant.allCases) { q in
+                let id = page.config.tagIDs[q]
+                let invalid = page.directory.issue(id) != nil
+                let localOnly = item.origin == .omniFocus && !(id.map(page.directory.remote.contains) ?? false)
+                Button(q.numeral + "  " + q.title + (localOnly && !invalid ? "（仅本机）" : "")) { move(q) }
+                    .disabled(invalid || localOnly)
+            }
+            Button(row.fallback != nil ? PlanQuadrantUI.clearToParent : PlanQuadrantUI.remove) { move(nil) }
+                .disabled(!item.tags.contains { page.config.managed.contains($0.id) })
+        }
+    }
+    var context: some View { Menu("移至象限") { choices } }
+    var menu: some View {
+        Menu {
+            choices
+            Divider()
+            PlanInsertionButtons(item: item)
+        } label: {
+            Image(systemName: conflict ? "exclamationmark.triangle.fill" : "ellipsis.circle")
+                .foregroundStyle(conflict ? Color.orange : Ink.secondary)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel(conflict ? "含多优先级标签，移至象限" : "移至象限")
+        .help(unavailable ?? (conflict ? "含多优先级标签，点击清理" : "移至象限"))
+    }
+}
+
+extension PlanCenter {
+    func openQuadrants() {
+        guard !entering, !importing, !writes.busy, store.issue == nil, dialog == nil else { return }
+        clearFeedback()
+        section = .quadrants
+    }
+
+    var canBuildGroup: Bool {
+        model.omniEnabled && store.catalog?.supportsWriting == true && store.catalog?.droppedTagIDs != nil
+            && store.catalog?.mutuallyExclusiveTagIDs != nil && !sync.requiresRefresh && !writes.busy && !importing
+    }
+
+    var quadrantBoard: some View {
+        PlanQuadrantView(store: store, request: request, requiresRefresh: sync.requiresRefresh,
+            canBuildGroup: canBuildGroup, insertion: quadrantInsertion, entering: entering,
+            settingsRevision: quadrantSettingsRevision,
+            clearSelection: { filter.selected.removeAll() },
+            settings: { page, create in dialog = .quadrantSettings(page, createGroup: create) },
+            save: { page, config in
+                perform {
+                    guard !entering, request == page.input.request else { throw PlanArchivePolicy.stale }
+                    try store.updateQuadrantConfig(config, directory: page.directory, version: request.version)
+                }
+            },
+            create: { page, q in
+                guard request == page.input.request, !entering else { return }
+                quadrantInsertion = q
+                create(.init(version: store.generation, day: nil, filter: filter, quadrant: q))
+            }, row: { page, row, source in
+                AnyView(quadrantRow(page, row: row, source: source))
+            }, move: moveQuadrant, createdID: createdID, checkCreated: creationVisibility)
+            .safeAreaInset(edge: .bottom) {
+                if let toast = quickMoveToast {
+                    WeekQuickMoveToast(message: toast.message, canEditReason: toast.canEditReason,
+                        onUndo: undoQuickMove, onUpdateReason: updateQuickMoveReason,
+                        onDismiss: { quickMoveToast = nil })
+                }
+            }
+    }
+
+    @ViewBuilder private func quadrantRow(_ page: PlanQuadrantPage, row: PlanQuadrantProjection.Row,
+                                          source: PlanQuadrant?) -> some View {
+        let item = row.item
+        let payload = PlanDragPayload(sessionID: dragSession, storeGeneration: page.input.request.version,
+                                      taskID: item.id, fromBacklog: source == nil)
+        let reason = quadrantRestriction(item, page)
+        let options = PlanQuadrantRowActions(item: item, row: row, source: source, conflict: row.conflict, page: page,
+            unavailable: reason, move: { _ = moveQuadrant(page, payload, $0) })
+        let content = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
+            review: false, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+            omniEnabled: model.omniEnabled, completion: page.completion, justCreated: item.id == createdID,
+            availability: row.availability, isWeeklyFocus: page.focus.contains(item.id),
+            toggleWeeklyFocus: {
+                guard viewingQuadrants, request == page.input.request, !entering, !importing,
+                      dialog == nil, store.items.contains(item) else { problem = PlanArchivePolicy.stale.message; return }
+                toggleWeeklyFocus(item, weekStart: page.week)
+            },
+            enterFocus: { startFocus(item) },
+            quickReschedule: { handleQuickReschedule(item, to: $0, reason: $1) }, quadrant: options)
+            .padding(.vertical, MistLayout.buttonInset)
+            .environment(\.planInsertion, PlanInsertionAction(external: insertionAction.external) { anchor, kind in
+                guard request == page.input.request, page.rows[anchor.id] == anchor else {
+                    problem = PlanArchivePolicy.stale.message
+                    return
+                }
+                insert(anchor, kind: kind, quadrant: source)
+            })
+            .disabled(entering)
+        if reason == nil && !entering {
+            content.draggable(PlanQuadrantTransfer(quadrantTask: payload)) {
+                Text(verbatim: item.title).lineLimit(1).padding(MistLayout.gap)
+            }
+        } else { content }
+    }
+
+    private func quadrantRestriction(_ item: PlanItem, _ page: PlanQuadrantPage) -> String? {
+        if item.origin == .omniFocus {
+            guard let id = item.remoteID, model.omniEnabled else { return OmniWritePolicy.unavailable.message }
+            if page.protected.contains(id) { return OmniWritePolicy.protectedTitle.message }
+            if sync.requiresRefresh { return OmniWritePolicy.pending.message }
+            if store.catalog?.supportsWriting != true { return OmniWritePolicy.refresh.message }
+        }
+        return nil
+    }
+
+    private func moveQuadrant(_ page: PlanQuadrantPage, _ payload: PlanDragPayload, _ target: PlanQuadrant?) -> Bool {
+        guard viewingQuadrants, !entering, !importing, !writes.busy, dialog == nil, !model.inProgress else { return false }
+        do {
+            guard request == page.input.request else { throw PlanArchivePolicy.stale }
+            let item = try page.resolve(payload, session: dragSession, version: store.generation)
+            if let reason = quadrantRestriction(item, page) { throw Problem(reason) }
+            let fallback = target == nil ? page.fallbacks[item.id] : nil
+            if fallback != nil && !item.tags.contains(where: { page.config.managed.contains($0.id) }) {
+                throw Problem(PlanQuadrantUI.inheritanceHint)
+            }
+            let move = try PlanQuadrantMove(item: item, version: store.generation, config: page.config,
+                directory: page.directory, target: target, milestone: store.preferences.effectiveCapacity.milestoneTagID)
+            clearFeedback()
+            if item.origin == .omniFocus {
+                let draft = try move.remoteDraft(in: store, enabled: model.omniEnabled)
+                dialog = .quadrantMove(move, draft)
+            } else {
+                quadrantUndo = try move.applyLocal(in: store, enabled: model.omniEnabled)
+                if let fallback { feedback = PlanQuadrantUI.followed + fallback.numeral + " " + fallback.title }
+                else { feedback = "已移至" + (target.map { $0.numeral + " " + $0.title } ?? PlanQuadrantUI.unassigned) }
+            }
+            return true
+        } catch {
+            problem = error.localizedDescription
+            return false
+        }
+    }
+}

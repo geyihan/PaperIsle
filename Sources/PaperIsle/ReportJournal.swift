@@ -3,13 +3,14 @@ import Foundation
 internal enum ReportPolicy: Error, Equatable, Sendable {
     case invalid
 
-    static let schema: Int = 1
+    static let legacy = 1
+    static let schema = 2
     static let maxHistory: Int = 32
 }
 
 internal struct ReportJournal: Codable, Sendable, Identifiable {
-    let schema: Int
-    let id: UUID
+    private(set) var schema: Int
+    private(set) var id: UUID
     // The persisted UUID is retained for schema compatibility. Optimistic writes
     // also compare the exact bytes that produced the editor or listing.
     struct Revision: Equatable, Sendable {
@@ -30,7 +31,7 @@ internal struct ReportJournal: Codable, Sendable, Identifiable {
     var history: [ReportEntry]
 
     init(id: UUID, current: ReportEntry) throws {
-        self.schema = ReportPolicy.schema
+        self.schema = current.requiresCurrentSchema ? ReportPolicy.schema : ReportPolicy.legacy
         self.id = id
         self.token = UUID()
         self.current = current
@@ -39,7 +40,8 @@ internal struct ReportJournal: Codable, Sendable, Identifiable {
     }
 
     func validate() throws {
-        guard schema == ReportPolicy.schema else {
+        guard schema == ReportPolicy.schema || (schema == ReportPolicy.legacy &&
+            !current.requiresCurrentSchema && !history.contains(where: \.requiresCurrentSchema)) else {
             throw ReportPolicy.invalid
         }
         guard history.count <= ReportPolicy.maxHistory else {
@@ -75,6 +77,12 @@ internal struct ReportJournal: Codable, Sendable, Identifiable {
             }
         }
         candidate.current = next
+        if next.requiresCurrentSchema && candidate.schema == ReportPolicy.legacy {
+            // Leave the original readable by 0.67.0, even when a template is
+            // applied to a report that already has checkpoints.
+            candidate.id = UUID()
+            candidate.schema = ReportPolicy.schema
+        }
         candidate.token = UUID()
         candidate.digest = Data()
         try candidate.validate()

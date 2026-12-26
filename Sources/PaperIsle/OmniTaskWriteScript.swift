@@ -290,7 +290,11 @@ enum OmniTaskWriteScript {
     }
     """#
 
-    static let source = #"""
+    static let source = program(expression)
+
+    // Only static programs are passed here. User input stays on standard input.
+    static func program(_ expression: String) -> String {
+        #"""
     ObjC.import('Foundation')
     function run() {
         let sent = false
@@ -309,4 +313,5 @@ enum OmniTaskWriteScript {
         }
     }
     """#
+    }
 }

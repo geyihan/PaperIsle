@@ -26,6 +26,8 @@ enum PlanDialog: Identifiable {
     case move(GanttMove, project: String)
     case weekOmniMove(WeekDragProposal)
     case dayOmniTime(DayTimelineTimeProposal)
+    case quadrantSettings(PlanQuadrantPage, createGroup: Bool)
+    case quadrantMove(PlanQuadrantMove, OmniEditDraft)
     case dayMorning
     case dayEvening
     case creation(PlanCreationRequest)
@@ -38,6 +40,8 @@ enum PlanDialog: Identifiable {
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workload(WorkloadInput)
     case delivery(DeliveryInput, ReportJournal?)
+    case period(WorkWeekInput, ReportContext, ReportJournal?)
+    case resumeReview(ReviewInput)
     case drafts
     case resumeDay(WorkDayInput, ReportJournal)
     case resumeWeek(WorkWeekInput, ReportJournal)
@@ -51,6 +55,8 @@ enum PlanDialog: Identifiable {
         case .move(let move, _): move.id.uuidString
         case .weekOmniMove(let proposal): "week-omni-move-" + proposal.id.uuidString
         case .dayOmniTime(let proposal): "day-omni-time-" + proposal.id.uuidString
+        case .quadrantSettings(let page, _): "quadrant-settings-" + page.input.request.version.uuidString
+        case .quadrantMove(let move, _): "quadrant-move-" + move.item.id.uuidString
         case .dayMorning: "day-morning"
         case .dayEvening: "day-evening"
         case .creation(let request): request.id.uuidString
@@ -63,6 +69,8 @@ enum PlanDialog: Identifiable {
         case .report: "plan-report"
         case .workload(let input): input.id.uuidString
         case .delivery: DeliveryUI.title
+        case .period: PeriodUI.entry
+        case .resumeReview(let input): input.id.uuidString
         case .drafts: ReportDraftUI.title
         case .resumeDay(_, let book), .resumeWeek(_, let book): book.id.uuidString
         case .workDay: WorkDayUI.dialog
@@ -106,6 +114,10 @@ extension PlanCenter {
                 dialog = nil
                 openRemoteTimeBlock(proposal, syncDuration: syncDuration)
             })
+        case .quadrantSettings(let page, let createGroup):
+            quadrantSettings(page, createGroup: createGroup)
+        case .quadrantMove(let move, let draft):
+            quadrantConfirmation(move, draft: draft)
         case .dayMorning:
             DayMorningSheet(store: store, today: filter.focus, filter: filter,
                             catalog: model.omniEnabled ? store.catalog : nil, busy: busySpans) { msg in
@@ -202,6 +214,10 @@ extension PlanCenter {
                             version: input.version, onNote: acceptReportDraft)
         case let .delivery(input, book):
             DeliverySheet(model: model, input: input, book: book, onNote: acceptReportDraft)
+        case let .period(input, scope, book):
+            PeriodSheet(model: model, input: .work(input), scope: scope, book: book, onNote: acceptReportDraft)
+        case .resumeReview(let input):
+            WeekCenter(model: model, focus: input.context.date, review: input, onNote: acceptReportDraft)
         case .drafts:
             ReportBrowser(model: model, sync: sync) { dialog = $0 }
         case let .resumeDay(input, book):

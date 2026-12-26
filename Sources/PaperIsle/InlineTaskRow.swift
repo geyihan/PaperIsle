@@ -130,7 +130,10 @@ struct InlineTaskRow: View {
         VStack(alignment: .leading, spacing: MistLayout.compact) {
             InlineTaskField(token: entry.focus, title: $entry.draft.title, note: $entry.draft.note,
                             planned: Binding(get: { draft.planned }, set: { entry.draft.setSchedule($0) }),
-                            due: $entry.draft.due, tagIDs: $entry.draft.tagIDs,
+                            due: $entry.draft.due, tagIDs: Binding(get: { entry.draft.tagIDs }, set: { ids in
+                                let value = entry.draft
+                                entry.draft.tagIDs = value.external?.selectingTag(ids, replacing: value.tagIDs) ?? ids
+                            }),
                             tags: draft.tags, origin: draft.origin, context: label,
                             canIndent: draft.canIndent || draft.permitsPrevious(previous), canOutdent: draft.canOutdent,
                             busy: entry.busy, issue: entry.issue,

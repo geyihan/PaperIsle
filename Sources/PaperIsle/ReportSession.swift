@@ -26,6 +26,10 @@ enum ReportDraftUI {
     private static var composing: Bool {
         (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
     }
+    // A separate Markdown export can preserve the verified preview even when
+    // the draft store is full or another window won the save.
+    var canExportText: Bool { !Self.composing }
+
     static func flushAll() -> Bool {
         let results = sessions.allObjects.map { $0.flush() }
         return !results.contains(false)
@@ -135,7 +139,11 @@ enum ReportDraftUI {
 
     func restore(_ target: UUID) throws -> ReportEntry {
         guard pending == nil, running == nil, let book,
-              var next = book.history.first(where: { $0.id == target }) else { throw ReportPolicy.stale }
+              var next = book.visibleHistory.first(where: { $0.id == target }) else { throw ReportPolicy.stale }
+        if case .delivery(let selected) = next.content, case .delivery(var current) = book.current.content {
+            current.selection = selected.selection
+            next.content = .delivery(current)
+        }
         next.id = UUID()
         next.saved = .now
         self.book = try archive.save(next, id: book.id, expected: book.revision, checkpoint: true)
@@ -187,7 +195,7 @@ struct ReportSaveBar: View {
                 if session.book != nil {
                     Button(ReportHistoryUI.title) {
                         if session.flush(pin: true) { history = session.book }
-                    }.disabled(!valid || session.book?.history.isEmpty != false)
+                    }.disabled(!valid || session.book?.visibleHistory.isEmpty != false)
                 }
             }
             Spacer()

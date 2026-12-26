@@ -10,8 +10,10 @@ struct DeliveryDraft: Codable, Equatable, Sendable {
         var records = Set<UUID>()
         var materials = Set<EntryKey>()
         var showProject = false
+        var layout: ReportLayout?
 
         func validate() throws {
+            try layout?.validate()
             try PlanPolicy.check(summary, DeliveryUI.summary, limit: PlanPolicy.maxNote, lines: true, empty: true)
             guard records.count <= PlanPolicy.maxItems, materials.count <= PlanArchivePolicy.maxProjectDocuments
             else { throw ReportPolicy.invalid }
@@ -21,6 +23,9 @@ struct DeliveryDraft: Codable, Equatable, Sendable {
     func validate() throws {
         try external.validate()
         try team.validate()
+        guard external.layout?.audience != .team, team.layout?.audience != .external else {
+            throw ReportLayout.Labels.invalid
+        }
     }
 
     var audience = Audience.external
@@ -78,10 +83,13 @@ extension ProjectDelivery {
         let selected = draft.selection
         try draft.validate()
         let internalUse = draft.audience == .team
-        var writer = PlanReport.Writer()
+        let layout = selected.layout
+        var writer = PlanReport.Writer(layout: layout, audience: draft.audience)
+        if !internalUse { writer.begin(.summary) }
         if selected.showProject { try writer.append(ClippingMarkdown.literal(name) + F.paragraph) }
         if internalUse {
-            try writer.append(UI.heading + UI.overview + F.paragraph + UI.boundary + F.paragraph)
+            if layout == nil { try writer.append(UI.heading + UI.overview + F.paragraph) }
+            try writer.append(UI.boundary + F.paragraph)
             try writer.append(UI.progress(totals) + F.paragraph)
             try writer.append(UI.coverage(UI.actual, totals.actualMinutes, totals.actualCount, totals.count) + F.separator)
             try writer.append(UI.coverage(UI.estimate, totals.estimatedMinutes, totals.estimatedCount, totals.count) + F.paragraph)
@@ -89,7 +97,8 @@ extension ProjectDelivery {
             throw UI.empty
         }
         if !selected.summary.clean.isEmpty {
-            try writer.append(UI.heading + UI.summary + F.paragraph)
+            writer.begin(.summary)
+            if layout == nil { try writer.append(UI.heading + UI.summary + F.paragraph) }
             for line in selected.summary.components(separatedBy: F.newline) {
                 try writer.append(ClippingMarkdown.literal(line) + F.newline)
             }
@@ -97,7 +106,8 @@ extension ProjectDelivery {
         }
         var remaining = selected.records
         if !remaining.isEmpty {
-            try writer.append(UI.heading + UI.results + F.paragraph)
+            writer.begin(.results)
+            if layout == nil { try writer.append(UI.heading + UI.results + F.paragraph) }
             for row in records {
                 try Task.checkCancellation()
                 if remaining.isEmpty { break }
@@ -121,7 +131,8 @@ extension ProjectDelivery {
         }
         var keys = selected.materials
         if !keys.isEmpty {
-            try writer.append(UI.heading + UI.sources + F.paragraph)
+            writer.begin(.materials)
+            if layout == nil { try writer.append(UI.heading + UI.sources + F.paragraph) }
             for material in materials {
                 try Task.checkCancellation()
                 if keys.isEmpty { break }

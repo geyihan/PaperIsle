@@ -16,6 +16,23 @@ struct ReportArchiveTests {
         try work(ReportArchive(home: home), UUID(), entry)
     }
 
+    @Test func recheckRefusesChangedAndRemovedSources() throws {
+        try isolated { archive, id, initial in
+            let prior = try archive.save(initial, id: id, expected: nil, checkpoint: false)
+            let plan = ReportSourceStamp.digest(Data([1]))
+            let copy = try archive.recheck(id: id, expected: prior.revision, plan: plan)
+            #expect(copy.id != id && copy.current.manual == initial.manual && copy.current.source.plan == plan)
+            var edited = initial
+            edited.id = UUID()
+            edited.content = .daily(.init(date: initial.context.date, summary: "另一份总结"))
+            let updated = try archive.save(edited, id: id, expected: prior.revision, checkpoint: true)
+            #expect(throws: (any Error).self) { try archive.recheck(id: id, expected: prior.revision, plan: plan) }
+            try archive.remove(id: id, expected: updated.revision)
+            #expect(throws: (any Error).self) { try archive.recheck(id: id, expected: updated.revision, plan: plan) }
+            #expect(try archive.list().entries.map(\.id) == [copy.id])
+        }
+    }
+
     @MainActor @Test func sessionRestartConflictAndFork() throws {
         try isolated { archive, _, initial in
             let first = ReportSession(home: archive.home)
@@ -33,6 +50,7 @@ struct ReportArchiveTests {
             edited.composition = "另一窗口"
             second.stage(edited)
             #expect(!second.flush())
+            #expect(second.canExportText)
             #expect(second.pending?.composition == edited.composition)
             second.fork()
             #expect(second.pending == nil)
@@ -186,6 +204,33 @@ struct ReportArchiveTests {
             try unknown.write(to: file)
             #expect(throws: ReportPolicy.self) { try store.remove(id: id, expected: book.revision) }
             #expect(try Data(contentsOf: file) == unknown)
+        }
+    }
+
+    @Test func fullArchiveRejectsForkButSupportsExistingDraftAndRemoval() throws {
+        try isolated { store, id, initial in
+            let first = try store.save(initial, id: id, expected: nil, checkpoint: false)
+            var last = first
+            for _ in 1..<ReportPolicy.maxReports {
+                last = try store.save(initial, id: UUID(), expected: nil, checkpoint: false)
+            }
+            let listing = try store.list()
+            #expect(listing.entries.count == ReportPolicy.maxReports && listing.unreadable == 0)
+            #expect(try store.list().entries.count == ReportPolicy.maxReports)
+            var edited = initial
+            edited.id = UUID()
+            let preset = try #require(ReportLayout.presets.first)
+            edited.layout = preset
+            #expect(throws: Problem.self) { try store.save(edited, id: id, expected: first.revision, checkpoint: true) }
+            #expect(try store.read(id).revision == first.revision)
+            var legacy = initial
+            legacy.id = UUID()
+            let revised = try store.save(legacy, id: id, expected: first.revision, checkpoint: true)
+            #expect(revised.history.count == 1)
+            try store.remove(id: last.id, expected: last.revision)
+            let fork = try store.save(edited, id: id, expected: revised.revision, checkpoint: true)
+            #expect(fork.id != id && fork.history.count == 2)
+            #expect(try store.read(id).revision == revised.revision)
         }
     }
 

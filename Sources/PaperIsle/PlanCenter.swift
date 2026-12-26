@@ -4,7 +4,7 @@ import IsleCore
 import OSLog
 
 struct PlanCenter: View {
-    enum Section { case calendar, gantt, projects, today }
+    enum Section { case calendar, gantt, projects, today, quadrants }
     typealias Layout = PlannerLayout
     @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
@@ -21,7 +21,7 @@ struct PlanCenter: View {
     @UIState var inlinePreparation: UUID?
     var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
     var supportsInline: Bool {
-        viewingProjects || viewingToday || (viewingCalendar && filter.scope != .month && filter.scope != .review)
+        viewingProjects || viewingToday || viewingQuadrants || (viewingCalendar && filter.scope != .month && filter.scope != .review)
     }
     private var inlineAccess: InlineTaskAccess? {
         inlineEntry.map { InlineTaskAccess(entry: $0, submit: submitInline, cancel: cancelInline) }
@@ -81,11 +81,15 @@ struct PlanCenter: View {
     }
     var viewingProjects: Bool { section == .projects && model.omniEnabled }
     var viewingToday: Bool { section == .today && model.omniEnabled }
+    @UIState var quadrantUndo: PlanQuadrantMove.Undo?
+    @UIState var quadrantInsertion: PlanQuadrant?
+    @UIState var quadrantSettingsRevision = UUID()
+    var viewingQuadrants: Bool { section == .quadrants }
     var viewingGantt: Bool { section == .gantt }
     var ganttContext: PlanWorkScope.GanttContext? {
         viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
     }
-    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt }
+    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
          startToday: Bool = false,
@@ -150,6 +154,8 @@ struct PlanCenter: View {
                 BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
                 Button("重新载入") { store.reload() }
             }
+        } else if viewingQuadrants {
+            quadrantBoard.disabled(importing)
         } else if viewingGantt {
             GanttView(store: store, filter: $filter, zoom: $ganttZoom, selection: $ganttSelection,
                       omniEnabled: model.omniEnabled, protectedRoots: { model.shelves.map(\.library.root) + [Desktop.home] }, edit: edit, workAction: ganttWork,
@@ -230,6 +236,7 @@ struct PlanCenter: View {
         }
         .onChange(of: store.generation) { _, version in
             if workUndo?.version != version { workUndo = nil }
+            if quadrantUndo?.version != version { quadrantUndo = nil }
             if quickMoveToast?.token.version != version { quickMoveToast = nil }
             activeDraggedItem = nil
             dragSession = UUID()
@@ -247,6 +254,8 @@ struct PlanCenter: View {
         .onChange(of: section) { _, current in
             createdID = nil
             if current != .today { createdToday = nil }
+            if current != .quadrants { quadrantUndo = nil; quadrantInsertion = nil }
+            dragSession = UUID()
             if current != .gantt {
                 ganttZoom = .day
                 ganttSelection = GanttSelection()
@@ -257,7 +266,7 @@ struct PlanCenter: View {
             if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
-                if !viewingGantt { section = .calendar }
+                if !viewingGantt && !viewingQuadrants { section = .calendar }
                 todayFilter = .init()
                 todayScope = .all
                 revealTask = nil
@@ -265,6 +274,8 @@ struct PlanCenter: View {
                 projectSources = .omni
                 if filter.customer != nil { setCustomer(nil) }
                 if case .customer = dialog { dialog = nil }
+                if case .quadrantMove = dialog { dialog = nil }
+                if case .quadrantSettings = dialog { dialog = nil }
                 confirmSync = false
                 confirmClear = false
                 if case .syncDetails = dialog { dialog = nil }

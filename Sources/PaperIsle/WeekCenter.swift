@@ -124,6 +124,7 @@ struct WeekCenter: View {
     @UIState private var refreshID = UUID()
     @UIState private var showingArchive = false
     @UIState private var report: Report?
+    @UIState private var review: ReviewInput?
     @UIState private var reportDraft: ReportTransfer?
     @UIState private var choice = WeekFollowSelection()
     @UIState private var category = WeekReviewView.Category.all
@@ -132,12 +133,13 @@ struct WeekCenter: View {
     @UIState private var taskIssue: String?
     @UIState private var taskNotice: String?
 
-    init(model: Workspace, focus: Date, tab: Tab = .review, onNote: @escaping (ReportTransfer) -> Void) {
+    init(model: Workspace, focus: Date, tab: Tab = .review, review: ReviewInput? = nil, onNote: @escaping (ReportTransfer) -> Void) {
         let date = (try? PlanPolicy.validateDate(focus)) == nil ? Date.now : focus
         let monday = PlanFilter(scope: .week, focus: date).interval.start
         let store = model.plans
         self.model = model
         self.onNote = onNote
+        _review = UIState(initialValue: review)
         self.store = store
         _start = UIState(initialValue: monday)
         _version = UIState(initialValue: store.generation)
@@ -196,6 +198,13 @@ struct WeekCenter: View {
                               isCurrent: { isCurrent(session) }, apply: { try applyWriting($0, to: session) })
         }
         .onChange(of: appleWritingEnabled) { _, enabled in if !enabled { writing = nil } }
+        .sheet(item: $review, onDismiss: forwardDraft) { input in
+            PeriodSheet(model: model, input: .review(input), scope: input.context, book: input.book,
+                        onStage: { try receive($0, input: input) }) { draft in
+                reportDraft = draft
+                review = nil
+            }.paperTint()
+        }
         .sheet(item: $report, onDismiss: forwardDraft) { request in
             PlanReportSheet(model: model, week: request.input, version: request.id) { draft in
                 reportDraft = draft
@@ -321,6 +330,8 @@ struct WeekCenter: View {
                                 .foregroundStyle(Ink.secondary)
                         }
                         Spacer()
+                        Button(ReviewUI.title, action: openReview)
+                            .disabled(dirty || stale || start > Date.now)
                         if saved == nil || edited {
                             Button(saved == nil ? Layout.save : Layout.update) { save() }
                                 .themedPrimary().fixedSize()
@@ -391,6 +402,30 @@ struct WeekCenter: View {
         notice = nil
         problem = nil
         Desktop.log.info("Weekly writing result applied to draft")
+    }
+
+    private func openReview() {
+        guard !stale, !dirty, review == nil, report == nil else { return }
+        do {
+            review = try ReviewInput(model: model, start: start)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func receive(_ draft: WeekScheduleDraft, input: ReviewInput) throws {
+        guard !dirty, !stale, review?.id == input.id, version == input.version,
+              start == input.context.date, input.context.zone == TimeZone.current.identifier,
+              !input.requiresOmni || (model.omniEnabled && !model.omniRefresh.requiresRefresh),
+              !draft.selected.isEmpty, draft.changes.isEmpty else { throw ReportPolicy.stale }
+        try store.checkRevision(version)
+        let board = try WeekSchedule(items: store.items, start: start, workScope: store.preferences.workScope,
+                                     catalog: model.omniEnabled ? store.catalog : nil)
+        let preview = try board.preview(draft)
+        guard let first = board.days.first, Date.now < first,
+              !preview.waiting.contains(where: { draft.selected.contains($0.id) && $0.conflicts(on: first) })
+        else { throw ReportPolicy.stale }
+        schedule = draft
+        tab = .schedule
+        review = nil
     }
 
     private func openReport() {

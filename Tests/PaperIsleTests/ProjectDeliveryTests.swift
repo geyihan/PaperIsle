@@ -21,6 +21,82 @@ struct ProjectDeliveryTests {
                     taskIDs: tasks.filter { !$0.missing }.compactMap(\.remoteID), parents: parents)
     }
 
+    @Test func customerBranchesDoNotDoubleCountOrExposeExcludedDetails() throws {
+        let cal = PlanPolicy.calendar
+        let month = try #require(cal.date(from: DateComponents(year: 2024, month: 4, day: 1)))
+        let now = try #require(cal.date(byAdding: .month, value: 1, to: month))
+        let catalog = OmniCatalog(folders: [.init(id: "a", name: "同名", parentID: nil),
+                                             .init(id: "b", name: "同名", parentID: nil),
+                                             .init(id: "c", name: "子组", parentID: "a")],
+                                  projects: ["a", "b", "c"].map { .init(id: "p" + $0, name: "交付", folderID: $0) },
+                                  taskIDs: ["a", "b", "c"], parents: [:])
+        let items = ["a", "b", "c"].map { key in
+            var result = task(key)
+            result.project = .init(id: "p" + key, path: key == "c" ? ["同名", "子组", "交付"] : ["同名", "交付"])
+            result.status = .done
+            result.title = "成果" + key
+            result.completed = month
+            return result
+        }
+        let scope = ReportContext(kind: .month, date: month, filter: .init(), folders: ["a", "b", "c"])
+        let index = try OmniTodayIndex(catalog: catalog, items: items, workScope: .init(excludedProjects: ["pb"]))
+        let page = try PeriodPage(index: index, context: scope, now: now)
+        let counts = Dictionary(uniqueKeysWithValues: page.trends.map { ($0.id, $0.rows.last?.completed.count ?? -1) })
+        #expect(counts == ["a": 1, "b": 0, "c": 1])
+        #expect(Set(page.trends.map(\.label)).count == counts.count)
+        let report = try page.report(draft: .init(includeTrend: true), layout: nil)
+        #expect(!report.body.contains("成果b") && report.body.contains(PeriodUI.comparison))
+        let plain = try page.report(draft: .init(), layout: nil)
+        #expect(!plain.body.contains(PeriodUI.comparison))
+        let revoked = try OmniTodayIndex(catalog: catalog, items: items, workScope: .init(excludedFolders: ["b"]))
+        #expect(throws: (any Error).self) { try PeriodPage(index: revoked, context: scope, now: now) }
+        let all = try PeriodPage(index: index, context: .init(kind: .month, date: month, filter: .init()), now: now)
+        #expect(all.trends.isEmpty)
+        #expect(throws: (any Error).self) { try all.report(draft: .init(includeTrend: true), layout: nil) }
+    }
+
+    @Test func reconcileMonthlyDeliveryAndQuarterlyPlan() throws {
+        let cal = PlanPolicy.calendar
+        func first(_ month: Int) throws -> Date {
+            try #require(cal.date(from: DateComponents(year: 2024, month: month, day: 1)))
+        }
+        let jan = try first(1), feb = try first(2), apr = try first(4)
+        var group = task("parent")
+        group.title = "阶段"
+        group.status = .done
+        group.planned = jan
+        group.completed = feb
+        var child = task("child")
+        child.title = "核对明细"
+        child.status = .done
+        child.completed = jan
+        child.actualMinutes = 45
+        var hidden = task("otherCustomer")
+        hidden.title = "隐藏成果"
+        hidden.project = PlanFacet(id: "other", path: project.path)
+        hidden.status = .done
+        hidden.completed = feb
+        let items = [group, child, hidden]
+        let index = try OmniTodayIndex(catalog: catalog(items, parents: ["child": "parent"]), items: items,
+                                       workScope: .init(excludedProjects: ["other"]))
+        let scope = ReportContext(kind: .quarter, date: jan, filter: .init(folderID: "f"))
+        let page = try PeriodPage(index: index, context: scope, now: apr)
+        #expect(page.months.map { $0.completed.count } == [1, 1, 0])
+        #expect(page.months.map(\.finished) == [0, 0, 0])
+        #expect(page.facts.planned == 1 && page.facts.finished == 1)
+        #expect(page.facts.completed.count == 2 && page.facts.leaf == 1)
+        #expect(page.facts.recorded == 1 && page.facts.minutes == 45)
+        let draft = PeriodDraft(highlights: [child.reviewIdentity])
+        let result = try page.report(draft: draft, layout: nil)
+        #expect(result.body.contains(child.title) && !result.body.contains(hidden.title))
+        #expect(result.body.contains("1/2") && result.body.contains(page.facts.rate))
+        #expect(throws: (any Error).self) {
+            try page.report(draft: .init(highlights: [hidden.reviewIdentity]), layout: nil)
+        }
+        let partial = try PeriodPage(index: index, context: scope, now: feb)
+        #expect(partial.months.count == 2)
+    }
+
     @Test func hierarchyAndMaterials() throws {
         var parent = task("group")
         parent.actualMinutes = 120
@@ -72,6 +148,24 @@ struct ProjectDeliveryTests {
         #expect(result.count == 2 && result.undated == 2 && result.completed == 0 && result.actualCount == 0)
         second.reviewID = first.reviewIdentity
         #expect(throws: (any Error).self) { try DeliveryTotals(items: [first, second], now: date) }
+    }
+
+    @Test func templateCannotPromoteAccess() throws {
+        let record = task("example")
+        let page = try ProjectDelivery(context: context, catalog: catalog([record]), items: [record],
+                                       documents: [], now: date)
+        var draft = DeliveryDraft()
+        draft.team.summary = "内部保密"
+        draft.external.summary = "对外成果"
+        draft.external.records.insert(record.reviewIdentity)
+        draft.external.layout = ReportLayout(name: "交付", title: "结果", audience: .external,
+                                              blocks: [.init(field: .summary, heading: "对外摘要")])
+        let report = try page.report(draft, asOf: date)
+        #expect(report.title == "结果")
+        #expect(report.body.contains(draft.external.summary))
+        #expect(!report.body.contains(record.title) && !report.body.contains(draft.team.summary))
+        draft.external.layout?.audience = .team
+        #expect(throws: (any Error).self) { try page.report(draft, asOf: date) }
     }
 
     @Test func deliveryOutputBoundaries() throws {

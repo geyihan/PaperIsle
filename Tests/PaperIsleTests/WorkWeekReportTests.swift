@@ -64,6 +64,63 @@ struct WorkWeekReportTests {
         return WorkWeekReport(week: week)
     }
 
+    @Test func periodExportKeepsDirectoryPathsInsideThePicker() throws {
+        let now = try day()
+        let first = task(S.first, completed: now, extra: true)
+        let second = task(S.first, completed: now, project: S.second)
+        let pending = task(S.later, due: try day(-1), extra: true)
+        let items = [first, second, pending]
+        let catalog = OmniCatalog(folders: [S.parent, S.client, S.twin], projects: [S.project, S.other],
+                                  taskIDs: items.compactMap(\.remoteID), parents: [:], tags: [S.tag],
+                                  plannedDates: [:], displayOnly: [])
+        let index = try OmniTodayIndex(catalog: catalog, items: items)
+        let start = try ReportPeriod(unit: .month, focus: now, now: now).start
+        let single = ReportContext(kind: .month, date: start, filter: .init(folderID: S.client.id))
+        let multiple = ReportContext(kind: .month, date: start, filter: .init(), folders: [S.client.id, S.twin.id])
+        for scope in [single, multiple] {
+            let page = try PeriodPage(index: index, context: scope, now: now)
+            let report = try page.report(draft: .init(includeTrend: true), layout: nil)
+            #expect(report.markdown.contains(S.client.name))
+            #expect(!report.markdown.contains(S.parent.name) && !report.markdown.contains(S.client.id))
+            #expect(page.pickerPaths[S.project.id]?.contains(S.parent.name) == true)
+            #expect(page.facts.extra == 1)
+            let layout = ReportLayout(name: S.later, title: S.later, audience: .team,
+                                      blocks: [.init(field: .overdue, heading: "逾期")])
+            let limited = try page.report(draft: .init(includeOverdue: true), layout: layout)
+            #expect(limited.body.contains(PlanReport.Format.temporary) && !limited.body.contains(PeriodUI.extra))
+            #expect(!limited.body.contains(S.parent.name))
+            #expect(throws: (any Error).self) {
+                try page.report(draft: .init(highlights: [UUID()], includeOverdue: true), layout: layout)
+            }
+            if scope.folders != nil {
+                #expect(page.pickerPaths[S.project.id] != page.pickerPaths[S.other.id])
+                #expect(Set(page.trends.map(\.label)).count == 2)
+            }
+        }
+    }
+
+    @Test func hiddenResultsDoNotReserveVisibleNumbers() throws {
+        let date = try day()
+        let source = try report([task(S.first, completed: date), task(S.later, due: date, project: S.second)])
+        let layout = ReportLayout(name: S.later, title: S.later, audience: .team,
+                                  blocks: [.init(field: .overdue, heading: "逾期")])
+        let text = try source.make(.init(start: date, includeOverdue: true), layout: layout).body
+        #expect(text.contains(S.later) && text.contains("客户 1") && text.contains("项目 1"))
+        #expect(!text.contains(S.first) && !text.contains("客户 2") && !text.contains("项目 2"))
+    }
+
+    @Test func layoutRecalculatesOverlapBeforeRendering() throws {
+        let shared = task(S.later, planned: try day(S.next), due: try day())
+        let source = try report([shared])
+        let options = WorkWeekDraft(start: try day(), includeOverdue: true, includeUpcoming: true)
+        let nextOnly = ReportLayout(name: S.later, title: S.later, audience: .team,
+                                    blocks: [.init(field: .next, heading: "安排")])
+        let report = try source.make(options, layout: nextOnly)
+        #expect(report.body.contains(S.later))
+        #expect(!report.body.contains(S.start))
+        #expect(report.body.contains(S.following))
+    }
+
     private enum Focus {
         static let heading = "本周重点进展"
         static let completed = "本周实际完成"
@@ -199,6 +256,13 @@ struct WorkWeekReportTests {
         draft.highlights = [other.id]
         let subset = try input.make(draft).body
         #expect(!subset.contains(a.link) && subset.contains(b.link))
+        for field in [ReportLayout.Field.results, .materials] {
+            let layout = ReportLayout(name: "工作", title: "周报", audience: .team,
+                                      blocks: [.init(field: field, heading: field.label)])
+            let selected = try input.make(draft, layout: layout).body
+            #expect(selected.contains(b.link) == (field == .materials))
+            #expect(!selected.contains(a.link))
+        }
     }
 
     @Test("只精选部分成果时全周统计不变，客户和项目只计列出的明细，写作和笔记同步")

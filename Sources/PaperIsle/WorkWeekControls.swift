@@ -6,8 +6,8 @@ enum WorkWeekUI {
     static let title = "工作周报", entry = "工作周报…", dialog = "work-week", symbol = "calendar.badge.clock"
     static let entryHelp = "按实际完成时间整理工作周报，可切换周次、合并客户并精选成果。"
     static let search = "关键词"
-    static let scope = "报告范围", change = "调整筛选…", all = "全部文件夹", filter = "筛选工作周报"
-    static let rule = "仅影响这份周报。选中文件夹后，子目录合并为同一客户。"
+    static let scope = "报告范围", change = "调整筛选…", all = "全部文件夹", filter = "筛选工作报告"
+    static let rule = "仅影响这份报告。选中文件夹后，子目录合并为同一客户。"
     static let sourceRule = "选择客户文件夹后可切换为全部来源。"
     static let prior = "上一周", next = "下一周", last = "上周", current = "本周", date = "选择周内日期"
     static let actual = "实际完成", clients = "涉及客户", projects = "涉及项目", extras = "临时完成"
@@ -139,7 +139,7 @@ struct WorkWeekControls: View {
 
 /// Changing a filter here must not write planner preferences or broaden the
 /// scope of the parent view. Apply the full validated choice in one step.
-private struct WorkWeekFilterSheet: View {
+struct WorkWeekFilterSheet: View {
     private typealias UI = WorkWeekUI
     private typealias Filter = OmniTodayIndex.Filter
     private enum Mode: String, CaseIterable {
@@ -149,7 +149,7 @@ private struct WorkWeekFilterSheet: View {
         static let mode = "客户选择方式", reset = "重置", breadth = "客户范围"
         static let choose = "请至少勾选一个客户文件夹。"
         static let merge = "含子文件夹。父子文件夹同时选中时，任务归入最近的已选客户，只统计一次。"
-        static let local = "仅影响这份周报。更改客户会重置项目筛选。"
+        static let local = "仅影响这份报告。更改客户会重置项目筛选。"
         static let modeWidth: CGFloat = 184, mergedHeight: CGFloat = 438, folderWidth: CGFloat = 340
         static func count(_ value: Int) -> String { "已选 \(value) 个客户" }
         static func projects(_ value: Int) -> String { "可选 \(value) 个项目" }

@@ -450,6 +450,10 @@ struct PlanEditor: View {
         perform {
             let checked = try form.checked()
             let next = try creation?.prepare(checked) ?? checked
+            if next.origin != .omniFocus {
+                try model.plans.preferences.checkEditedTags(next.tags, replacing: original?.tags ?? [],
+                                                            catalog: model.omniEnabled ? model.plans.catalog : nil)
+            }
             try model.validateMaterialChoices(next, picked: pickedMaterials)
             try model.plans.save(next, replacing: original, reason: form.reason)
             // Use the normalized archive row, including its original date and
@@ -683,6 +687,16 @@ struct PlanEditor: View {
                                         form.project = choice.fullName
                                         form.item.project = choice
                                     } else if !item.tags.contains(where: { $0.id == choice.id }) {
+                                        let previous = item.tags.map(\.id)
+                                        if model.omniEnabled, let catalog = model.plans.catalog {
+                                            let next = Set(catalog.selectingTag(previous + [choice.id], replacing: previous))
+                                            guard next.contains(choice.id) else {
+                                                error = OmniWritePolicy.invalidChoice.localizedDescription
+                                                picker = nil
+                                                return
+                                            }
+                                            form.item.tags.removeAll { !next.contains($0.id) }
+                                        }
                                         form.item.tags.append(choice)
                                     }
                                     picker = nil

@@ -41,6 +41,32 @@ struct ReportRegressionTests {
         #expect(!output.markdown.contains(page.records[2].title))
     }
 
+    @Test @MainActor func periodAndTrendLayout() throws {
+        let day = try #require(PlanPolicy.calendar.date(from: DateComponents(year: 2024, month: 4, day: 1)))
+        let project = PlanFacet(id: Sample.id, path: [Sample.name])
+        let items = [PlanItem(title: Sample.name, status: .done, completed: day, project: project)]
+        let period = try ReportPeriod(unit: .month, focus: day, now: day)
+        let trends = try CustomerTrend.build(period: period, items: items, parents: [],
+                                              labels: [Sample.id: Sample.name], owners: [Sample.id: Sample.id])
+        let facts = try #require(trends.first?.rows.last)
+        let insights = try WeekInsights(start: day, now: day, items: items, saved: nil, workScope: .init(), catalog: nil)
+        for mode in [ColorScheme.light, .dark] {
+            let panel = NSHostingView(rootView: PeriodControls(facts: facts, draft: .constant(.init()))
+                .environment(\.colorScheme, mode).frame(width: PeriodUI.panel, height: Sample.height))
+            panel.layoutSubtreeIfNeeded()
+            #expect(panel.fittingSize.width == PeriodUI.panel)
+            let review = NSHostingView(rootView: PeriodControls(facts: insights.facts,
+                draft: .constant(.init(highlights: [])), insights: insights)
+                .environment(\.colorScheme, mode).frame(width: PeriodUI.panel, height: Sample.height))
+            review.layoutSubtreeIfNeeded()
+            #expect(review.fittingSize.height == Sample.height)
+            let graph = NSHostingView(rootView: CustomerTrendView(series: trends).environment(\.colorScheme, mode))
+            graph.layoutSubtreeIfNeeded()
+            #expect(graph.fittingSize.height > .zero && graph.fittingSize.height.isFinite)
+            #expect(graph.fittingSize.width > .zero && graph.fittingSize.width.isFinite)
+        }
+    }
+
     @Test @MainActor func narrowLightAndDarkComponents() throws {
         let (context, page) = try fixture(count: 3)
         let entry = ReportArchive.Listing(id: UUID(), revision: .init(id: UUID(), digest: Data()), context: context, saved: .now, versions: 3)

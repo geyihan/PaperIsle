@@ -1,7 +1,7 @@
 import Foundation
 import IsleCore
 
-enum OmniFolderDestination { case calendar, gantt, today, report, workWeek }
+enum OmniFolderDestination { case calendar, gantt, today, report, workWeek, period }
 
 /// Folder membership always comes from the current directory. This choice
 /// controls which records may participate, never where an edit will be saved.

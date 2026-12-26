@@ -279,13 +279,17 @@ struct OmniTodayIndex: Sendable {
         // A customer only owns tasks linked by an exact live project ID.
         // Never infer membership from a stored path or a matching title.
         let directory = Dictionary(uniqueKeysWithValues: folders.projects.map { ($0.id, $0) })
+        let localParents = Set(items.lazy.filter {
+            $0.origin == .local && !$0.missing && $0.status.countsAsWork && work.includes($0)
+        }.compactMap(\.localParentID))
         for item in items where item.origin != .omniFocus {
             try Task.checkCancellation()
             guard let id = item.project?.id, let project = directory[id] else { continue }
             try item.validate()
             guard ids.insert(item.id).inserted else { throw PlanArchivePolicy.invalidSync }
             let plan = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
-            rows.append(Entry(item: item, project: project, parentTitle: nil, hasChildren: false, schedule: plan))
+            rows.append(Entry(item: item, project: project, parentTitle: nil,
+                              hasChildren: localParents.contains(item.id), schedule: plan))
         }
         entries = rows
     }
@@ -331,6 +335,13 @@ struct OmniTodayIndex: Sendable {
     /// the same snapshot. No day grouping or inherited plan becomes an input.
     func visitReportItems(filter: Filter, reportFolders: Set<String>? = nil,
                           _ visit: (PlanItem) -> Void) throws -> Selection {
+        try visitReportRows(filter: filter, reportFolders: reportFolders) { item, _ in
+            visit(item)
+        }
+    }
+
+    func visitReportRows(filter: Filter, reportFolders: Set<String>? = nil,
+                         _ visit: (PlanItem, Bool) -> Void) throws -> Selection {
         let selection = try selection(for: filter, reportFolders: reportFolders)
         guard !selection.unavailable else { throw OmniFolderIndex.unavailable }
         for entry in entries {
@@ -339,7 +350,7 @@ struct OmniTodayIndex: Sendable {
             guard !item.missing, item.status.countsAsWork, selection.includesSource(item),
                   selection.matches(item, parentTitle: entry.parentTitle) else { continue }
             item.project = entry.project
-            visit(item)
+            visit(item, entry.hasChildren)
         }
         return selection
     }

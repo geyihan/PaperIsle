@@ -640,6 +640,7 @@ struct OmniProjectsView: View {
         folderAction(UI.folderToday, icon: UI.todayIcon, folder: id, destination: .today, open: open)
         folderAction(UI.folderReport, icon: UI.reportIcon, folder: id, destination: .report, open: open)
         folderAction(WorkWeekUI.title, icon: WorkWeekUI.symbol, folder: id, destination: .workWeek, open: open)
+        folderAction(PeriodUI.customers, icon: PeriodUI.symbol, folder: id, destination: .period, open: open)
     }
 
     private func folderAction(_ title: String, icon: String, folder: String, destination: OmniFolderDestination,

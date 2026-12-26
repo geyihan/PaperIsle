@@ -101,24 +101,60 @@ struct PlanReport: Sendable {
         private var text = ""
         private var count = 0
         private let overflow: Problem
+        private let layout: ReportLayout?
+        private let audience: DeliveryDraft.Audience
+        private var field = ReportLayout.Field.overview
+        private var parts = [ReportLayout.Field: String]()
+        private var byteCount = 0
 
-        init(overflow: Problem = Format.large) {
+        init(overflow: Problem = Format.large, layout: ReportLayout? = nil,
+             audience: DeliveryDraft.Audience = .team) {
             self.overflow = overflow
+            self.layout = layout
+            self.audience = audience
+        }
+
+        mutating func begin(_ field: ReportLayout.Field) {
+            self.field = field
         }
 
         mutating func append(_ value: String) throws {
+            if let layout, !layout.contains(field) { return }
             count += value.count
-            guard count <= Policy.maxNote, text.utf8.count + value.utf8.count <= Policy.maxRecord else {
+            byteCount += value.utf8.count
+            guard count <= Policy.maxNote, byteCount <= Policy.maxRecord else {
                 throw overflow
             }
-            text.append(value)
+            if layout != nil { parts[field, default: ""].append(value) }
+            else { text.append(value) }
         }
 
         func finish(title: String) throws -> PlanReport {
             try Task.checkCancellation()
+            if let layout {
+                try layout.validate()
+                guard layout.audience == audience else { throw ReportLayout.Labels.invalid }
+                var result = Writer(overflow: overflow)
+                for block in layout.blocks {
+                    try Task.checkCancellation()
+                    guard let content = parts[block.field]?.clean, !content.isEmpty else { continue }
+                    try result.append(MarkdownFormat.section.rawValue + ClippingMarkdown.literal(block.heading) + Format.paragraph)
+                    if !block.note.clean.isEmpty {
+                        try result.append(ClippingMarkdown.literal(block.note) + Format.paragraph)
+                    }
+                    try result.append(content + Format.paragraph)
+                }
+                guard !result.text.isEmpty else { throw Format.empty }
+                return try result.finish(title: layout.title, markdownTitle: ClippingMarkdown.literal(layout.title))
+            }
+            return try finish(title: title, markdownTitle: title)
+        }
+
+        private func finish(title: String, markdownTitle: String) throws -> PlanReport {
+            try Task.checkCancellation()
             try PlanPolicy.check(title, "报告标题", limit: Policy.maxName)
             let body = text.clean
-            let markdown = Format.heading + title + Format.paragraph + body
+            let markdown = Format.heading + markdownTitle + Format.paragraph + body
             guard markdown.count <= Policy.maxNote, markdown.utf8.count <= Policy.maxRecord else { throw overflow }
             try MarkdownPolicy.validate(markdown)
             return PlanReport(title: title, body: body, markdown: markdown)

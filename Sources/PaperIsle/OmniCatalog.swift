@@ -140,6 +140,8 @@ struct OmniCatalog: Codable, Equatable, Sendable {
     var completionStates: [String: CompletionState]? = nil
     /// Extended per-task metadata (duration, defer date, flag, availability, sequential).
     var taskMeta: [String: TaskMeta]? = nil
+    var mutuallyExclusiveTagIDs: Set<String>? = nil
+    var droppedTagIDs: Set<String>? = nil
 
     var hasExtendedMetadata: Bool {
         taskMeta != nil || projects.contains { $0.status != nil || $0.dueDate != nil || $0.sequential != nil }
@@ -242,6 +244,14 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         let ids = Set(taskIDs)
         guard ids.count == taskIDs.count, ids.isSuperset(of: parents.keys) else { throw invalid }
         if let displayOnly { guard displayOnly.isSubset(of: ids) else { throw invalid } }
+        if let mutuallyExclusiveTagIDs {
+            guard let knownTags, mutuallyExclusiveTagIDs.count <= knownTags.count,
+                  mutuallyExclusiveTagIDs.isSubset(of: knownTags.keys) else { throw invalid }
+        }
+        if let droppedTagIDs {
+            guard let knownTags, droppedTagIDs.count <= knownTags.count,
+                  droppedTagIDs.isSubset(of: knownTags.keys) else { throw invalid }
+        }
         if let completionStates {
             guard tags != nil, completionStates.count == ids.count,
                   ids.isSuperset(of: completionStates.keys) else { throw invalid }

@@ -176,17 +176,23 @@ final class OmniRefreshController: ObservableObject {
 
     /// An explicit task edit already performs its own verified full read-back.
     func wroteTask(_ outcome: OmniWriteback.Outcome) {
-        guard !stopped else { return }
-        lastAttempt = now()
         switch outcome {
-        case .saved:
-            requiresRefresh = false
-            failure = nil
-            lastFailure = nil
-            paused = false
+        case .saved: wroteVerified()
         case .needsRefresh(let reason):
+            guard !stopped else { return }
+            lastAttempt = now()
             requireVerification(reason)
+            check()
         }
+    }
+
+    func wroteVerified() {
+        guard !stopped, !requiresRefresh else { return }
+        lastAttempt = now()
+        requiresRefresh = false
+        failure = nil
+        lastFailure = nil
+        paused = false
         check()
     }
 

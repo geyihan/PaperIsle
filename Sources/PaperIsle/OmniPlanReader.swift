@@ -89,7 +89,10 @@ struct OmniPlanReader: Sendable {
     /// A partial import could incorrectly mark existing tasks as missing. Check
     /// the whole response before handing any records to the plan store.
     private struct Reply: Decodable {
-        private enum CodingKeys: CodingKey { case failure, count, items, folderCount, folders, projectCount, projects, tagCount, tags }
+        private enum CodingKeys: CodingKey {
+            case failure, count, items, folderCount, folders, projectCount, projects, tagCount, tags,
+                 mutuallyExclusiveTagIDs, droppedTagIDs
+        }
         private enum RowKey: CodingKey {
             case project, planned, due, completed, parentID, folderID, displayOnly, completionState, taskMeta
         }
@@ -123,8 +126,28 @@ struct OmniPlanReader: Sendable {
                                         parent: .parentID, limit: OmniCatalog.maxFolders)
             let directoryProjects = try directory(OmniCatalog.Project.self, key: .projects, total: .projectCount,
                                                   parent: .folderID, limit: OmniCatalog.maxProjects)
+            func tagIDSet(forKey key: CodingKeys, limit: Int) throws -> Set<String>? {
+                guard fields.contains(key) else { return nil }
+                guard try !fields.decodeNil(forKey: key) else { throw Failure.invalid }
+                var container = try fields.nestedUnkeyedContainer(forKey: key)
+                var values = Set<String>()
+                if let total = container.count {
+                    guard (0...limit).contains(total) else { throw Failure.invalid }
+                    values.reserveCapacity(total)
+                }
+                while !container.isAtEnd {
+                    try Task.checkCancellation()
+                    guard values.count < limit else { throw Failure.invalid }
+                    guard try !container.decodeNil() else { throw Failure.invalid }
+                    let id = try container.decode(String.self)
+                    guard values.insert(id).inserted else { throw Failure.invalid }
+                }
+                return values
+            }
             let directoryTags = try directory(PlanFacet.self, key: .tags, total: .tagCount, limit: OmniCatalog.maxTags)
             let tagPaths = try OmniCatalog.tagPaths(directoryTags)
+            let mutuallyExclusiveTagIDs = try tagIDSet(forKey: .mutuallyExclusiveTagIDs, limit: directoryTags.count)
+            let droppedTagIDs = try tagIDSet(forKey: .droppedTagIDs, limit: directoryTags.count)
             let count = try fields.decode(Int.self, forKey: .count)
             guard (0...PlanPolicy.maxRemote).contains(count) else { throw Failure.limit }
             var rows = try fields.nestedUnkeyedContainer(forKey: .items)
@@ -173,7 +196,9 @@ struct OmniPlanReader: Sendable {
                                       taskIDs: records.map(\.id), parents: parents,
                                       tags: directoryTags, plannedDates: plannedDates, displayOnly: displayOnly,
                                       completionStates: completionStates.isEmpty && !records.isEmpty ? nil : completionStates,
-                                      taskMeta: taskMeta.isEmpty ? nil : taskMeta)
+                                      taskMeta: taskMeta.isEmpty ? nil : taskMeta,
+                                      mutuallyExclusiveTagIDs: mutuallyExclusiveTagIDs,
+                                      droppedTagIDs: droppedTagIDs)
             try catalog.validate(records: records)
             snapshot = OmniSnapshot(items: records, catalog: catalog)
         }

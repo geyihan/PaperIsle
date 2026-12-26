@@ -4,7 +4,7 @@ import IsleCore
 
 /// A saved scope never inherits a new mount or falls back to all customers.
 struct ReportContext: Codable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case day, week, project }
+    enum Kind: String, Codable, Sendable { case day, week, project, month, quarter, retrospective }
     let kind: Kind
     let date: Date
     let filter: OmniTodayIndex.Filter
@@ -17,9 +17,14 @@ struct ReportContext: Codable, Equatable, Sendable {
         var cal = PlanPolicy.calendar
         cal.timeZone = tz
         guard cal.startOfDay(for: date) == date,
-              kind == .week || folders == nil,
+              kind == .week || kind == .month || kind == .quarter || folders == nil,
+              kind != .retrospective || filter == .init(),
               kind != .week || cal.component(.weekday, from: date) == PlanPolicy.monday,
               kind != .project || (filter.projectID != nil && filter.query.isEmpty && filter.tag == .all) else { throw PlanPolicy.invalid }
+        if let unit = kind.periodUnit {
+            let interval = try ReportPeriod(unit: unit, focus: date, now: date, zone: tz)
+            guard interval.start == date else { throw ReportPolicy.invalid }
+        }
         try WorkWeekInput.validate(filter, reportFolders: folders)
     }
 }

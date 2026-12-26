@@ -157,8 +157,10 @@ struct OmniTaskEditor: View {
                     }.disabled(form.hasChildren)
                     field(UI.parent) { parentPicker }.disabled(form.hasChildren || form.needsProjectSelection)
                     field(UI.tags) {
-                        OmniFacetPicker(options: form.tags, selected: $form.values.tagIDs,
-                                        kind: .tag, limit: PlanPolicy.maxTags)
+                        OmniFacetPicker(options: form.tags, selected: Binding(
+                            get: { form.values.tagIDs },
+                            set: { form.values.tagIDs = form.selectingTag($0, replacing: form.values.tagIDs) }
+                        ), kind: .tag, limit: PlanPolicy.maxTags)
                     }
                     Divider()
                     date(.planned, $form.values.planned, original: form.before?.planned,

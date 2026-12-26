@@ -316,6 +316,10 @@ struct OmniEditDraft {
         values = next
     }
 
+    func selectingTag(_ next: [String], replacing previous: [String]) -> [String] {
+        catalog.selectingTag(next, replacing: previous)
+    }
+
     func change(direct: Bool = false) throws -> OmniTaskChange {
         guard !isHistorical else { throw OmniCompletionAccess.history }
         guard !needsProjectSelection else { throw Rule.missingProject }
@@ -356,6 +360,9 @@ struct OmniEditDraft {
         try change.validate()
         if let project = values.projectID, !projects.contains(where: { $0.id == project }) { throw Rule.invalidChoice }
         guard Set(values.tagIDs).isSubset(of: Set(tags.map(\.id))) else { throw Rule.invalidChoice }
+        if Set(before?.tagIDs ?? []) != Set(values.tagIDs) {
+            try catalog.checkTagSelection(values.tagIDs)
+        }
         if let before {
             if before.projectID != values.projectID || before.parentID != values.parentID {
                 if hasChildren { throw Rule.group }

@@ -187,25 +187,48 @@ struct WorkDayReport: Sendable {
         return fields
     }
 
-    func make(options: WorkDayOptions) throws -> PlanReport {
+    func make(options original: WorkDayOptions, layout: ReportLayout? = nil) throws -> PlanReport {
         try Task.checkCancellation()
+        var options = original
+        if let layout {
+            options.includeLinks = options.includeLinks && layout.contains(.materials)
+            options.includePending = options.includePending && layout.contains(.overdue)
+            options.includeUpcoming = options.includeUpcoming && layout.contains(.next)
+        }
         try Self.validateSummary(summary)
         try PlanPolicy.check(day.scope, Copy.scope, limit: Format.maxCustomer)
         let (hasSummary, upcoming, overlaps) = try selection(options)
         let unfinished = options.includePending ? day.overdue + day.pending : []
-        let labels = try projectLabels(day.completed + unfinished + upcoming)
-        var writer = Writer(overflow: Copy.large)
+        let showResults = layout?.contains(.results) != false
+        let visibleResults = showResults ? day.completed : []
+        let labels = try projectLabels(visibleResults + unfinished + upcoming)
+        var writer = Writer(overflow: Copy.large, layout: layout)
+        if layout != nil { try writer.append(Format.date(day.date) + Format.separator) }
         try writer.append(ClippingMarkdown.literal(day.scope))
         try writer.append(Format.paragraph + Copy.totals(day.completed, options: options))
         if hasSummary {
-            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.summary)
+            writer.begin(.summary)
+            if layout == nil { try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.summary) }
             try writer.append(Format.paragraph + Copy.text(summary))
         }
-        if !day.completed.isEmpty {
-            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.completed)
+        if showResults && !day.completed.isEmpty {
+            writer.begin(.results)
+            if layout == nil { try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.completed) }
             try write(day.completed, section: .completed, labels: labels, options: options, to: &writer)
+        } else if options.includeLinks {
+            // A materials-only template must not reveal hidden project names or notes.
+            writer.begin(.materials)
+            var emitted = Set<EntryKey>()
+            for item in day.completed {
+                try Task.checkCancellation()
+                for key in item.documentKeys where emitted.insert(key).inserted {
+                    guard let document = documents[key] else { continue }
+                    try writer.append(Format.paragraph + Self.documentLink(document, key: key))
+                }
+            }
         }
         if options.includePending {
+            writer.begin(.overdue)
             try writer.append(Copy.heading(Copy.overdue, count: day.overdue.count))
             try writer.append(Format.paragraph + Copy.pendingHint(day))
             try write(day.overdue, section: .pending, labels: labels, options: options, to: &writer)
@@ -213,7 +236,8 @@ struct WorkDayReport: Sendable {
             try write(day.pending, section: .pending, labels: labels, options: options, to: &writer)
         }
         if options.includeUpcoming {
-            try writer.append(Format.paragraph + MarkdownFormat.section.rawValue + Copy.upcoming +
+            writer.begin(.next)
+            try writer.append(Format.paragraph + (layout == nil ? MarkdownFormat.section.rawValue : "") + Copy.upcoming +
                               Format.separator + Format.date(day.nextDate))
             if overlaps { try writer.append(Format.paragraph + Copy.repeated) }
             try write(upcoming, section: .upcoming, labels: labels, options: options, to: &writer)
@@ -306,11 +330,13 @@ struct WorkDayReport: Sendable {
                                       Copy.text(item.note, separator: Copy.continuation))
                 }
                 if options.includeLinks {
+                    writer.begin(.materials)
                     for key in item.documentKeys where emitted.insert(key).inserted {
                         guard let document = documents[key] else { continue }
                         try writer.append(Format.paragraph + Self.documentLink(document, key: key))
                         divider = Format.paragraph
                     }
+                    writer.begin(.results)
                 }
             }
         }

@@ -337,6 +337,7 @@ extension InlineTaskDraft {
         let checked = try checkedLocal()
         let work = try store.preferences.workScope.resolve(catalog: enabled ? store.catalog : nil)
         guard !work.unavailable, work.includes(checked) else { throw PlanWorkScope.outside }
+        try store.preferences.checkEditedTags(checked.tags, replacing: [], catalog: enabled ? store.catalog : nil)
         try store.save(checked, replacing: nil)
         return store.items.first(where: { $0.id == checked.id }) ?? checked
     }

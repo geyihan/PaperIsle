@@ -112,11 +112,11 @@ struct WorkDayPage: Sendable {
         documents = try ReportMaterials.references(day.completed, shelves: shelves)
     }
 
-    func report(for draft: WorkDayDraft) throws -> PlanReport {
+    func report(for draft: WorkDayDraft, layout: ReportLayout? = nil) throws -> PlanReport {
         guard day.date == draft.date else { throw PlanReport.Format.stale }
         let input = WorkDayReport(day: day, documents: draft.options.includeLinks ? documents : [:],
                                   summary: draft.summary)
-        return try input.make(options: draft.options)
+        return try input.make(options: draft.options, layout: layout)
     }
 
     func writingMaterial(for draft: WorkDayDraft) throws -> String {

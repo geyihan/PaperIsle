@@ -82,6 +82,22 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         directory = fd
     }
 
+    // The report fork must share the directory protected by the source lock.
+    // Reopening the path here could target a replacement directory.
+    private init(pinnedDirectory: Int32, path: String, record: UUID) throws {
+        let fd = fcntl(pinnedDirectory, F_DUPFD_CLOEXEC, Int32.zero)
+        guard fd >= .zero else { throw Settings.unavailable }
+        directory = fd
+        self.path = path
+        filename = record.uuidString + Settings.file
+    }
+
+    func forkLocked(_ data: Data, record: UUID, baseline: Data) throws where Settings == ReportPolicy {
+        guard owns(directory, in: AT_FDCWD, name: path), try read() == baseline else { throw Settings.stale }
+        let copy = try LocalArchiveFile(pinnedDirectory: directory, path: path, record: record)
+        try copy.replaceLocked(data, replacing: nil)
+    }
+
     deinit { close(directory) }
 
     func read() throws -> Data? {

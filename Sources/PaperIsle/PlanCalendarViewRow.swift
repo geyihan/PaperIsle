@@ -155,6 +155,7 @@ struct PlanCalendarTaskRow: View {
     var toggleWeeklyFocus: (() -> Void)? = nil
     var enterFocus: (() -> Void)? = nil
     var quickReschedule: ((Date?, String) -> Void)? = nil
+    var quadrant: PlanQuadrantRowActions? = nil
     private var canReveal: Bool { mark.canReveal && (!item.documentKeys.isEmpty || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
@@ -175,7 +176,9 @@ struct PlanCalendarTaskRow: View {
                         .strikethrough(item.status == .cancelled && !item.missing)
                         .lineLimit(Layout.titleLines)
                         .fixedSize(horizontal: false, vertical: true)
-                    if compact { compactLabels }
+                    if let quadrant {
+                        quadrant.details
+                    } else if compact { compactLabels }
                     else { listLabels }
                 }
                 .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
@@ -184,7 +187,9 @@ struct PlanCalendarTaskRow: View {
             .buttonStyle(.plain)
             .accessibilityValue(justCreated ? Layout.created : "")
             .help(rowHelp)
-            if !compact || hovered {
+            if let quadrant {
+                quadrant.menu
+            } else if !compact || hovered {
                 PlanChildButton(item: item)
             }
             if !compact {
@@ -205,6 +210,7 @@ struct PlanCalendarTaskRow: View {
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu {
+            if let quadrant { quadrant.context }
             PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)
             if mark.canToggle { Button(mark.toggleLabel, action: toggle) }

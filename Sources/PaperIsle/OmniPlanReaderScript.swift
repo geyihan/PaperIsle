@@ -135,6 +135,7 @@ enum OmniPlanReaderScript {
             const projectCount = count(allProjects, maxProjects)
             const directoryTagCount = count(allTags, maxDirectoryTags)
             const folders = [], projects = [], directoryTags = []
+            const mutuallyExclusiveTagIDs = [], droppedTagIDs = []
             const projectIDs = new Set()
             for (let i = 0; i < folderCount; ++i) {
                 const node = allFolders[i]
@@ -154,7 +155,15 @@ enum OmniPlanReaderScript {
                 projects.push(encode(projectRow))
             }
             for (let i = 0; i < directoryTagCount; ++i) {
-                directoryTags.push(encode(facet(allTags[i], false)))
+                const tag = allTags[i]
+                directoryTags.push(encode(facet(tag, false)))
+                const isExclusive = tag.childrenAreMutuallyExclusive === true
+                const isDropped = typeof Tag !== 'undefined' && Tag.Status && Tag.Status.Dropped != null && tag.status === Tag.Status.Dropped
+                if (isExclusive || isDropped) {
+                    const tagID = encode(identifier(tag))
+                    if (isExclusive) mutuallyExclusiveTagIDs.push(tagID)
+                    if (isDropped) droppedTagIDs.push(tagID)
+                }
             }
             const tasks = flattenedTasks
             const taskCount = count(tasks, maxCount + projectCount)
@@ -236,6 +245,8 @@ enum OmniPlanReaderScript {
             return '{"folderCount":' + folderCount + ',"folders":[' + folders.join(',') +
                    '],"projectCount":' + projectCount + ',"projects":[' + projects.join(',') +
                    '],"tagCount":' + directoryTagCount + ',"tags":[' + directoryTags.join(',') +
+                   '],"mutuallyExclusiveTagIDs":[' + mutuallyExclusiveTagIDs.join(',') +
+                   '],"droppedTagIDs":[' + droppedTagIDs.join(',') +
                    '],"count":' + items.length + ',"items":[' + items.join(',') + ']}'
         } catch (error) {
             return failure(error === 'limit' ? 'limit' : 'invalid')
