@@ -186,6 +186,8 @@ struct OmniTaskEditor: View {
                     }
                     if let id = form.id, !form.isHistorical,
                        let current = model.plans.items.first(where: { $0.remoteID == id && !$0.missing }) {
+                        AwaitButton(model: model, item: current) { finish(.saved($0)) }
+                            .disabled(form.changed || form.version != model.plans.generation)
                         OmniActionControl(model: model, item: current) { finish(.saved($0)) }
                             .disabled(form.changed || form.version != model.plans.generation)
                     }

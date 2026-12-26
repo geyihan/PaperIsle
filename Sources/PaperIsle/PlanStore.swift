@@ -822,6 +822,7 @@ final class PlanStore: ObservableObject {
             let lease = try OmniWriteCheckpoint(home: home).acquire()
             defer { withExtendedLifetime(lease) {} }
             guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+            guard try AwaitJournal(home: home).read().pending == nil else { throw AwaitJournal.Policy.stale }
             let data = try encoded(updated)
             let file = try File(home: home)
             // Link writers use this same directory lock. Keep their final
@@ -842,8 +843,14 @@ final class PlanStore: ObservableObject {
         }
     }
 
-    func clearRemote() throws {
+    @discardableResult
+    func clearRemote() throws -> Bool {
         guard issue == nil else { throw Config.unavailable }
+        let lease = try OmniWriteCheckpoint(home: home).acquire()
+        defer { withExtendedLifetime(lease) {} }
+        guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+        let journal = AwaitJournal(home: home)
+        guard try journal.read().pending == nil else { throw AwaitJournal.Policy.stale }
         let removedIDs = Set(items.lazy.filter { $0.origin == .omniFocus }.map(\.id))
         let next = items.filter { $0.origin != .omniFocus }
         let sanitized = weeks.map { $0.removingRemote() }
@@ -860,6 +867,13 @@ final class PlanStore: ObservableObject {
         try publish(.init(items: next, preferences: retained, weeks: sanitized, catalog: nil,
                           dependencies: nextDependencies), operation: .clearRemote)
         syncActivity.clear()
+        // The plan transaction has already committed. Report a separate
+        // history failure so clients can still drop their stale selection.
+        do { try journal.clearHistory(); return true }
+        catch {
+            Config.log.error("Remote cache cleared, waiting history cleanup failed")
+            return false
+        }
     }
 
     func setCustomerDirectories(_ folders: [CustomerDirectory], customer: String, version: UUID) throws {
@@ -1013,6 +1027,9 @@ final class PlanStore: ObservableObject {
                 next[index].original = nil
                 next[index].moves = []
             } else if catalog != nil, arrivals.contains(id) {
+                // Ambiguous history cannot be charged to a fresh instance.
+                // Keep the last coherent archive until the source is reconciled.
+                try OmniSafety.checkAmbiguousTime(next[index])
                 next[index].reviewID = UUID()
                 uncertain += 1
             }

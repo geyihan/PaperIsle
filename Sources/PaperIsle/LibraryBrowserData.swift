@@ -83,12 +83,19 @@ struct LibraryIndex {
     let counts: [UUID: Int]
     let directCounts: [UUID: Int]
     let directPositions: [UUID: [Int]]
+    private let documentPositions: [UUID: Int]
     private let libraryID: UUID
     private let revision: UUID
     private let root: URL
 
     func matches(_ library: Library) -> Bool {
         libraryID == library.id && revision == library.revision && root == library.root
+    }
+
+    func document(_ id: UUID, in library: Library) -> Document? {
+        guard matches(library), let offset = documentPositions[id],
+              library.documents.indices.contains(offset), library.documents[offset].id == id else { return nil }
+        return library.documents[offset]
     }
 
     let tags: [LibraryTagCount]
@@ -108,10 +115,12 @@ struct LibraryIndex {
         }
         let map = Dictionary(library.folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         byID = map
+        var documents = [UUID: Int]()
         var positions = [UUID: [Int]]()
         var tagCounts = [String: LibraryTagCount]()
         var sources = Set<String>()
         for (offset, doc) in library.documents.enumerated() {
+            if documents[doc.id] == nil { documents[doc.id] = offset }
             if let folder = doc.folderID { positions[folder, default: []].append(offset) }
             sources.formUnion(doc.sources.map(\.digest))
             for tag in doc.tags {
@@ -119,6 +128,7 @@ struct LibraryIndex {
                 tagCounts[key, default: LibraryTagCount(name: tag, id: key, count: 0)].count += 1
             }
         }
+        documentPositions = documents
         directPositions = positions
         directCounts = positions.mapValues(\.count)
         var tally = directCounts

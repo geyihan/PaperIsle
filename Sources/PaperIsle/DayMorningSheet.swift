@@ -228,7 +228,7 @@ struct DayMorningSheet: View {
                 Spacer()
                 Picker("步骤", selection: $step) {
                     Text("1. 清理昨日遗留 (\(carryover.count))").tag(1)
-                    Text("2. 精选今日重点 (\(suggestions.count))").tag(2)
+                    Text("2. 今日聚焦与排期 (\(suggestions.count))").tag(2)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
@@ -241,6 +241,9 @@ struct DayMorningSheet: View {
                         if step == 1 {
                             carryoverSection(carryover)
                         } else {
+                            if PlanPolicy.calendar.isDateInToday(today) {
+                                DailyFocusPanel(model: model, store: store, scope: .morning(filter))
+                            }
                             suggestionsSection(suggestions)
                         }
                     }
@@ -341,8 +344,9 @@ struct DayMorningSheet: View {
 
     @ViewBuilder
     private func suggestionsSection(_ suggestions: [DayRoutineModel.MorningSuggestion]) -> some View {
+        Text("手动排期 · 今日解冻、临近截止或旗标任务").font(.headline)
         if suggestions.isEmpty {
-            BlankState(symbol: "sun.max", title: "暂无推荐加入项", detail: "当前范围内没有今日解冻、48 小时内截止或旗标待办。")
+            BlankState(symbol: "sun.max", title: "暂无待排期项", detail: "当前范围内没有今日解冻、48 小时内截止或旗标待办。")
         } else {
             ForEach(suggestions) { suggestion in
                 let item = suggestion.item

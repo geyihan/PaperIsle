@@ -103,6 +103,8 @@ struct FocusSplitRail: View {
                     }
                     if let item {
                         taskHeader(item)
+                        AwaitButton(model: model, item: item)
+                            .disabled(session.running || session.hasPendingDraft)
                         timerCard(item)
                         documentSection(item)
                         if !subtasks.isEmpty { subtasksSection }

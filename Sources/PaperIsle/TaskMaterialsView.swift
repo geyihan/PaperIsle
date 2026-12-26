@@ -3,8 +3,12 @@ import IsleCore
 
 extension Workspace {
     func materialEntry(_ key: EntryKey) -> Entry? {
-        guard let shelf = shelves.first(where: { $0.id == key.library }),
-              let doc = shelf.library.documents.first(where: { $0.id == key.document }) else { return nil }
+        guard let shelf = shelves.first(where: { $0.id == key.library }) else { return nil }
+        let index = indexes[key.library]
+        let doc = index?.matches(shelf.library) == true
+            ? index?.document(key.document, in: shelf.library)
+            : shelf.library.documents.first(where: { $0.id == key.document })
+        guard let doc else { return nil }
         return Entry(library: shelf.library, mode: shelf.mode, doc: doc)
     }
 

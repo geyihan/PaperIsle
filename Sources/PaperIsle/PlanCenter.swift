@@ -33,6 +33,7 @@ struct PlanCenter: View {
     @AppStorage(GanttVisibility.storageKey) var ganttHidden = ""
     @UIState var reportDraft: ReportTransfer?
     @UIState var openedSeed = false
+    @UIState private var awaitItem: PlanItem?
     @UIState var problem: String?
     @UIState var feedback: String?
     @UIState var associationFailed = false
@@ -171,7 +172,7 @@ struct PlanCenter: View {
                           completion: completion,
                           edit: edit, toggle: toggle, write: compose, locate: locate,
                           read: { confirmSync = true }, open: openInOmni, reveal: reveal,
-                          createdOutside: { creationOutside() })
+                          workspace: model, createdOutside: { creationOutside() })
                 .disabled(importing)
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
@@ -203,7 +204,15 @@ struct PlanCenter: View {
                                  open: { showProjects(activeCustomer.folderID) }, switchSources: switchSources)
                     .disabled(entering || importing || store.issue != nil)
             }
+            if model.omniEnabled {
+                AwaitRecoveryBar(model: model, store: store, sync: model.omniRefresh)
+            }
             sectionContent
+            .environment(\.requestAwait, { item in
+                guard !entering, !importing, dialog == nil, store.items.contains(item) else { return }
+                awaitItem = item
+            })
+            .sheet(item: $awaitItem) { item in AwaitPanel(model: model, item: item) }
             .environment(\.inlineTask, inlineAccess)
             .disabled(inlinePreparation != nil)
             .environment(\.planInsertion, insertionAction)
@@ -359,8 +368,9 @@ struct PlanCenter: View {
             Button("清除副本", role: .destructive) {
                 perform {
                     guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+                    guard try model.awaitOperation.journal.read().pending == nil else { throw AwaitJournal.Policy.stale }
                     try model.configureExtensions { try $0.setRefresh(.manual) }
-                    try store.clearRemote()
+                    let historyCleared = try store.clearRemote()
                     filter.customer = nil
                     projectEntry = nil
                     projectSources = .omni
@@ -369,7 +379,8 @@ struct PlanCenter: View {
                     todayScope = .all
                     filter.source = nil
                     filter.selected.removeAll()
-                    feedback = "已清除本机 OmniFocus 计划副本。"
+                    if historyCleared { feedback = "已清除本机 OmniFocus 计划副本。" }
+                    else { problem = "已清除计划副本，等待来源记录未能清除。请核对本机存储后重试。" }
                 }
             }
         } message: {

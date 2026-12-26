@@ -501,6 +501,10 @@ struct OmniPlanReaderTests {
     private static let extendedSetup = """
         const Task = {Status:{Available:{}}}, Tag = {Status:{OnHold:{},Active:{},Dropped:{}}}
         const Perspective = {Custom:{all:[{identifier:'view1', name:'优先处理'}]}}
+        project.added = planned.plannedDate
+        project.modified = planned.dueDate
+        project.markReviewed = () => { throw Error() }
+        project.repetitionRule = null
         project.reviewInterval = {steps:2, unit:'weeks'}
         project.completedByChildren = true
         project.lastReviewDate = planned.plannedDate
@@ -535,6 +539,10 @@ struct OmniPlanReaderTests {
         #expect(first.completedByChildren == false)
         #expect(catalog.tagMeta?["tag1"]?.status == .onHold)
         #expect(catalog.tagMeta?["tag1"]?.allowsNextAction == false)
+        #expect(catalog.projects.first?.nativeReview == true)
+        #expect(catalog.projects.first?.repeating == false)
+        #expect(catalog.projects.first?.addedAt == Fixture.planned)
+        #expect(catalog.projects.first?.revisionDate == Fixture.due)
         #expect(catalog.projects.first?.reviewInterval == .init(steps: 2, unit: .weeks))
         #expect(catalog.projects.first?.nextReviewDate == Fixture.due)
         #expect(catalog.perspectives?.first?.id == "view1")

@@ -113,6 +113,26 @@ struct WeekOccurrenceTests {
         }
     }
 
+    @Test("重复实例工时不唯一时保留原档案，唯一匹配后可正常同步")
+    func preserveAmbiguousTime() throws {
+        try isolated { store, home, _, sunday, monday in
+            let prior = try #require(store.items.first)
+            var timed = prior
+            timed.actualMinutes = 35
+            try store.save(timed, replacing: prior)
+            let version = store.generation
+            let records = [Fixture.prior: sunday, Fixture.second: sunday]
+            #expect(throws: Problem.self) {
+                try store.mergeSnapshot(snapshot(monday, history: records), links: [])
+            }
+            #expect(store.generation == version)
+            #expect(PlanStore(home: home).items == [timed])
+            try store.mergeSnapshot(snapshot(monday, history: [Fixture.prior: sunday]), links: [])
+            #expect(store.items.first { $0.remoteID == Fixture.prior }?.actualMinutes == timed.actualMinutes)
+            #expect(store.items.first { $0.remoteID == Fixture.source }?.actualMinutes == nil)
+        }
+    }
+
     @Test("两个符合条件的历史实例不猜测，保留快照但禁止误改下一次")
     func ambiguousCopies() throws {
         try isolated { store, home, week, sunday, monday in

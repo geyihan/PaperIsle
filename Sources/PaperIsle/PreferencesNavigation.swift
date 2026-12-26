@@ -58,7 +58,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .appearance: (.app, "外观", "circle.lefthalf.filled", "跟随系统 浅色 深色 界面 风格 简白 雾青 玻璃 透明")
         case .reading: (.app, "阅读与编辑", "book", "正文 字号 文档主题 专注 目录")
         case .libraries: (.workspace, "知识库", "books.vertical", "文件夹 挂载 只读 校验 示例 编辑 移除")
-        case .planner: (.workspace, "计划中心", "calendar", "任务 每日容量 工作时段 日历 标签显示 四象限 项目显示 负荷")
+        case .planner: (.workspace, "计划中心", "calendar", "任务 每日容量 工作时段 日历 标签显示 四象限 项目显示 负荷 今日聚焦 项目检查 停滞 积压 改期")
         case .backup: (.workspace, "备份与恢复", "clock.arrow.circlepath", "恢复 还原 知识库")
         case .mcp: (.privacy, "MCP 访问", "lock.shield", "授权 客户端 助手 权限")
         case .omniFocus: (.extensions, BuiltInExtension.omniFocus.title, BuiltInExtension.omniFocus.symbol,
@@ -80,7 +80,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .planner: [PlanProjectDisplay.label, PlannerSettingsRoute.title] + PlannerSettingsRoute.allCases.map(\.rawValue)
         case .backup: [Label.backup, Label.restore]
         case .mcp: [Label.permissions]
-        case .omniFocus: [Label.sync, Label.refresh, Label.install]
+        case .omniFocus: [Label.sync, Label.refresh, Label.install, "等待回复设置", "项目回顾"]
         case .appleIntelligence: ["系统写作工具", "设备端模型", "重新检测"]
         }
     }

@@ -176,6 +176,10 @@ enum OmniPlanReaderScript {
                 const pSeq = projectSequential(node)
                 if (pSeq !== null) projectRow.sequential = pSeq
                 projectRow.deferDate = optionalDate(node, 'deferDate')
+                projectRow.addedAt = optionalDate(node, 'added') ?? optionalDate(observe(() => node.task) || {}, 'added')
+                projectRow.revisionDate = optionalDate(node, 'modified') ?? optionalDate(observe(() => node.task) || {}, 'modified')
+                projectRow.nativeReview = observe(() => 'markReviewed' in node ? typeof node.markReviewed === 'function' : undefined)
+                projectRow.repeating = observe(() => 'repetitionRule' in node ? node.repetitionRule != null : undefined)
                 projectRow.nextReviewDate = optionalDate(node, 'nextReviewDate')
                 projectRow.lastReviewDate = optionalDate(node, 'lastReviewDate')
                 projectRow.completedByChildren = observe(() => node.completedByChildren)

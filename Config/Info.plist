@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
 <key>CFBundleExecutable</key><string>PaperIsle</string>
 <key>CFBundleIconFile</key><string>PaperIsle</string>
-<key>CFBundleShortVersionString</key><string>0.70.0</string>
-<key>CFBundleVersion</key><string>92</string>
+<key>CFBundleShortVersionString</key><string>0.71.0</string>
+<key>CFBundleVersion</key><string>93</string>
 <key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
 <key>PaperIsleOmniTimer</key><dict>
 <key>file</key><string>客户工时.omnifocusjs</string>

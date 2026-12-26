@@ -306,6 +306,9 @@ struct WeekCenter: View {
                 .id(version)
             } else {
                 VStack(spacing: .zero) {
+                    if model.omniEnabled {
+                        ProjectReviewButton(model: model).disabled(edited || schedule.dirty)
+                    }
                     WeekReviewView(week: comparison.week, previous: comparison.previous,
                                    previousSaved: comparison.previousSaved, notes: $notes,
                                    category: $category, anchor: choice.id, write: openWriting) { id in

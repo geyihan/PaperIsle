@@ -14,6 +14,7 @@ final class WorkspacePlanner {
     private let home: URL
     private let read: OmniRefreshController.Read
     private let canAccess: @MainActor () -> Bool
+    @ObservationIgnored private(set) lazy var actions = ActionPreferences(home: home)
     let omniWrites = OmniWriteback()
     @ObservationIgnored private(set) lazy var plans = PlanStore(home: home)
     var taskLinks: TaskLinkStore { plans.taskLinks }

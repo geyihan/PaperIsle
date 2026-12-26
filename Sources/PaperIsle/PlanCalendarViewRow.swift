@@ -131,6 +131,7 @@ struct PlanTaskStatusButton: View {
 }
 
 struct PlanCalendarTaskRow: View {
+    @Environment(\.requestAwait) private var requestAwait
     private typealias Layout = PlanCalendarLayout
     @Environment(\.paperStyle) private var paperStyle
     let item: PlanItem
@@ -210,6 +211,9 @@ struct PlanCalendarTaskRow: View {
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu {
+            if let requestAwait, item.origin == .omniFocus, mark.canToggle, item.status != .done {
+                Button(AwaitButton.label) { requestAwait(item) }
+            }
             if let quadrant { quadrant.context }
             PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)

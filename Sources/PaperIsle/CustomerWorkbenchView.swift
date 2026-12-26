@@ -78,6 +78,7 @@ struct CustomerWorkbenchView: View {
                 Text(verbatim: actionError).font(.callout).foregroundStyle(.red)
             }
             if pane == .overview {
+                ProjectReviewButton(model: model, folder: key.folderID).disabled(!current)
                 let request = documentRequest
                 GeometryReader { geometry in
                     let height = max(.zero, geometry.size.height - MistLayout.interval) / UI.bands

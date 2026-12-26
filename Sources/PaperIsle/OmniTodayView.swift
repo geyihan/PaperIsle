@@ -112,6 +112,8 @@ struct OmniTodayView: View {
     let read: () -> Void
     let open: (PlanItem) -> Void
     let reveal: (PlanItem) -> Void
+    @Environment(\.requestAwait) private var requestAwait
+    var workspace: Workspace? = nil
     var createdOutside: (() -> Void)? = nil
 
     private struct Request: Hashable, Sendable {
@@ -152,6 +154,9 @@ struct OmniTodayView: View {
                 Spacer()
             } else {
                 toolbar.disabled(inline != nil)
+                if let workspace, scope != .completed, inline == nil {
+                    DailyFocusPanel(model: workspace, store: store, scope: .today(filter), edit: edit)
+                }
                 Divider()
                 ScrollViewReader { proxy in
                     results(input).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -443,6 +448,9 @@ struct OmniTodayView: View {
         if mark.marker != .past { PlanInsertionButtons(item: item) }
         if !item.documentKeys.isEmpty { Button(UI.openDocument) { reveal(item) } }
         if row.canOpenOmniFocus {
+            if let requestAwait, mark.canToggle, item.status != .done {
+                Button(AwaitButton.label) { requestAwait(item) }
+            }
             if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }
             Divider()
             Button(OmniSyncUI.locate) { locate(item.id) }

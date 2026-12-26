@@ -107,6 +107,7 @@ struct PlannerPreferences: View {
         .sheet(item: $ready) { snapshot in
             editor(snapshot).paperPanel(model.appearance.style)
         }
+        ActionSettings(model: model, waiting: false)
         Button(PreferencesPage.open) { model.showPlans() }
             .disabled(pending != nil)
     }

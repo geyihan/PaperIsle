@@ -7,6 +7,7 @@ enum OmniMissingCleanup {
     static let empty = Problem("请选择要清理的失联副本。")
 
     enum Protection: String, Sendable {
+        case time = "本机工时"
         case note = "本机备注", extra = "临时工作", schedule = "本机排期", moves = "改期记录"
         case linked = "文档关联", week = "周快照", series = "重复任务", abnormal = "数据异常"
     }
@@ -131,6 +132,7 @@ enum OmniMissingCleanup {
                 return .series
             }
             if !item.documentKeys.isEmpty || linked.contains(remote) { return .linked }
+            if item.actualMinutes != nil { return .time }
             if !item.note.isEmpty { return .note }
             if item.extra { return .extra }
             if !item.moves.isEmpty { return .moves }

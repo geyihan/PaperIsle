@@ -34,6 +34,17 @@ struct OmniMissingCleanupTests {
         try Review(items: items, weeks: weeks, links: links, version: UUID())
     }
 
+    @Test("仅有累计工时也保护，重复实例不明确时不允许挪用")
+    func protectTime() throws {
+        var item = task()
+        try OmniSafety.checkAmbiguousTime(item)
+        item.actualMinutes = 25
+        let result = try review([item])
+        #expect(result.rows.first?.protection == .time)
+        #expect(throws: Problem.self) { try result.preview(selection: [item.id]) }
+        #expect(throws: Problem.self) { try OmniSafety.checkAmbiguousTime(item) }
+    }
+
     @Test("只列失联副本，同名任务按本机标识选择，预览保留底层顺序及版本")
     func exactSelection() throws {
         let local = PlanItem(title: S.title)

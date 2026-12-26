@@ -51,6 +51,7 @@ struct ExtensionSettings: View {
                             if model.omniEnabled {
                                 Divider()
                                 refreshOptions
+                                ActionSettings(model: model, waiting: true)
                             }
                         case .appleIntelligence:
                             if model.appleWritingEnabled {

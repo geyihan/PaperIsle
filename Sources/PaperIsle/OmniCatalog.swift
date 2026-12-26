@@ -84,6 +84,10 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         var reviewInterval: ReviewInterval?
         var nextReviewDate: Date?
         var lastReviewDate: Date?
+        var addedAt: Date?
+        var revisionDate: Date?
+        var nativeReview: Bool?
+        var repeating: Bool?
 
         init(id: String, name: String, folderID: String?,
              status: ProjectStatus? = nil, dueDate: Date? = nil, sequential: Bool? = nil) {
@@ -246,6 +250,8 @@ struct OmniCatalog: Codable, Equatable, Sendable {
             try PlanPolicy.check(project.name, "项目名称", limit: PlanPolicy.maxFacet)
             try PlanPolicy.validateDate(project.dueDate)
             try PlanPolicy.validateDate(project.deferDate)
+            try PlanPolicy.validateDate(project.addedAt)
+            try PlanPolicy.validateDate(project.revisionDate)
             try PlanPolicy.validateDate(project.nextReviewDate)
             try PlanPolicy.validateDate(project.lastReviewDate)
             if let interval = project.reviewInterval, !ReviewInterval.range.contains(interval.steps) { throw invalid }
