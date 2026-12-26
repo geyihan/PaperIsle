@@ -2,6 +2,19 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.65.0 写作交互回归
+
+在独立临时库中准备同名标签、未保存的修改、包含中文和 Go 代码的笔记、表格与配图。用下面的命令复核布局、标签命中、列表操作、图片保存和表格选区。发布前再单独运行不带筛选的全套测试。
+
+```sh
+Scripts/test.sh --filter 'WritingInteraction|WritingWorkspace|MarkdownLineMove|MarkdownListIndent|ImagePaste|MarkdownInlineTable|NavigationTarget|WritingPaneLayout'
+```
+
+- 保持正文选区，切换写作目录、文档信息、大纲、参考文章和专注模式。窗口缩至最小时仍可保存。还原宽度后检查目录偏好和正文选区。
+- 在目录或表格内进行输入法组词。候选文字确认前，不能因切换文章或换格而丢失文字。检查同名标签两端、标签间隙和未保存确认。
+- 从代码标题栏复制代码，核对结果不含标记。列表中间插入后检查连续编号和手动跳号。表格末格按 Tab 后撤销，确认正文与结构一并回退。
+- 拖动配图右下角后撤销、重做、保存并重开，核对原图只保留一份。拖动期间更改正文，再松手时不能套用旧的范围。
+
 ## 从干净检出开始
 
 在 Apple Silicon Mac 的仓库根目录运行。需要支持 Swift 6 的 macOS 工具链、Swift Testing、macOS SDK 和 Python 3。可用 `swift --version` 和 `xcode-select -p` 确认当前环境。

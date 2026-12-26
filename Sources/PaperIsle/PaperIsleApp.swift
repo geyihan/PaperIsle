@@ -171,6 +171,25 @@ struct PaperIsleApp: App {
                     }
                 }.disabled(model.panel != nil || model.inProgress)
             }
+            CommandMenu("写作") {
+                ForEach(Array(TabPolicy.numberKeys.indices), id: \.self) { index in
+                    if model.editorTabs.indices.contains(index) {
+                        let tab = model.editorTabs[index]
+                        Button("切换到「\(tab.tabName)」") { model.activateEditor(tab.id) }
+                            .keyboardShortcut(KeyEquivalent(TabPolicy.numberKeys[index]), modifiers: [.command, .option])
+                            .disabled(model.panel != nil)
+                    }
+                }
+                Divider()
+                Button(WritingSidebarStyle.toggle) { model.toggleWritingDirectory() }
+                    .keyboardShortcut(WritingPanelStyle.sidebarKey, modifiers: [.command, .option])
+                    .disabled(model.panel != nil || model.activeEditor == nil || model.activeEditor?.panels.state.focused == true)
+                Button("文档信息") {
+                    if model.canSwitchEditor { model.activeEditor?.commands.send(.inspector) }
+                }
+                .keyboardShortcut(WritingPanelStyle.inspectorKey, modifiers: [.command, .option])
+                .disabled(model.panel != nil || model.activeEditor?.isReadOnly != false)
+            }
             CommandMenu("阅读") {
                 let readerUnavailable = model.panel != nil || model.activeReader == nil
                 Button("知识库目录") { model.showDirectory() }.keyboardShortcut("1").disabled(model.panel != nil)

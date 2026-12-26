@@ -100,7 +100,7 @@ struct ImportPreview: View {
             Picker("导入方式", selection: $combined) {
                 Text("每份一篇").tag(false)
                 Text("合并为专题").tag(true)
-            }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(scan == nil)
+            }.navigationSegments().fixedSize().disabled(scan == nil)
         }
     }
 

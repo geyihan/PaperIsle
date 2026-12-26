@@ -216,7 +216,7 @@ struct PlanEditor: View {
                                 perform { form.item = try PlanWorkflow.updating(item, status: value) }
                             })) {
                                 ForEach(PlanStatus.allCases) { Text($0.label).tag($0) }
-                            }.labelsHidden().pickerStyle(.segmented)
+                            }.navigationSegments()
                         }
                         Spacer(minLength: MistLayout.gap)
                         Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")

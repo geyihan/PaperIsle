@@ -2,9 +2,9 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.64.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.64.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.65.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.65.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
-![在多个笔记标签之间切换，回到知识库查看文件夹与文章卡片](Documentation/Images/Navigation-Library-Light.png)
+![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
 
 ## 安装与第一次使用
 
@@ -16,11 +16,11 @@
 
 **可选的 Markdown 库**　新建知识库时可勾选「以 Markdown 文件为准（实验性）」。挂载后会自动刷新 `Wiki` 中的外部修改，改名时保留文档头的 `paperisle-id`。两边同时修改时保留磁盘原文和本机草稿。外部新增文件和目录可在知识库菜单中确认身份。此选项默认关闭，已有库可从「…」选择[迁移到 Markdown 库](Documentation/Storage.md#迁移与回退)。切换前先备份并核验，旧版无法打开迁移后的库。[存储格式](Documentation/Checks.md#阶段-05-的-markdown-库与身份) · [自动刷新与冲突处理](Documentation/Checks.md#阶段-06-的自动刷新与冲突保护)
 
-**[写作工作区](Documentation/MarkdownEditor.md#写作工作区)**　写作时从侧栏查找笔记与草稿，按 ⌥⌘S 分库保存已改标签。可拖入单张图片、调整显示宽度、直接编辑表格，导出当前文章为 HTML、PDF 或打印。
+**[写作工作区](Documentation/MarkdownEditor.md#写作工作区)**　从左侧目录找到笔记与草稿，在右侧切换文档信息和大纲。点代码块标题栏切换语言或复制代码。可拖动配图、编辑表格，按 ⌥⌘S 分库保存所有已修改的标签。
 
 本地笔记与[计划中心](Documentation/Planner.md)可独立使用。[OmniFocus 扩展](Documentation/OmniFocus.md)按需启用，访问外部应用时按系统提示授予自动化权限。
 
-**0.64.0 的导航与外观**　[文档标题与关闭按钮](Documentation/Appearance.md)各有独立的点击区域。标签过多时可以横向滚动。文件夹展开箭头和计划中心的视图切换按钮也更大了。选择简白后，启动时直接显示简白背景。
+**[多文档导航](Documentation/Appearance.md#多文档导航)**　按 ⌥⌘1 到 ⌥⌘9 切换到对应的笔记。左侧目录、右侧信息栏与参考文章按窗口宽度调整，窄窗口可临时打开目录，选中笔记后继续写作。
 
 本版沿用 0.62.0 的计划格式。从更早版本升级时，保存新字段或同步 OmniFocus 扩展信息可能升级本机计划。首次升级会留存旧计划，[回退说明](Documentation/Planner.md)列出了备份范围。
 

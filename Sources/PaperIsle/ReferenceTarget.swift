@@ -24,7 +24,7 @@ enum ReferencePolicy {
     static let mainSymbol = "doc.text"
     static let initialFraction: CGFloat = 0.37
     static let compactBelow: CGFloat = 720
-    static let leftMinimum: CGFloat = 560
+    static let leftMinimum = WritingPaneLayout.minimumEditor
     static let rightMinimum: CGFloat = 282
     static let divider: CGFloat = 9
     static let grip: CGFloat = 3
@@ -32,10 +32,11 @@ enum ReferencePolicy {
     static let step: CGFloat = 32
     static let precision: CGFloat = 1
 
-    static func width(total: CGFloat, preferred: CGFloat?) -> CGFloat {
+    static func width(total: CGFloat, preferred: CGFloat?, split: Bool = false) -> CGFloat {
         guard total.isFinite, total > divider else { return .zero }
         let available = total - divider
-        let maximum = min(available, max(rightMinimum, available - leftMinimum))
+        let reserved = split ? WritingPaneLayout.minimumSplit : leftMinimum
+        let maximum = min(available, max(rightMinimum, available - reserved))
         let value = preferred.flatMap { $0.isFinite ? $0 : nil } ?? (available * initialFraction)
         return min(maximum, max(rightMinimum, value))
     }

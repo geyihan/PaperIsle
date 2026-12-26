@@ -36,13 +36,18 @@ struct ReferenceSplit<Content: View>: View {
     private typealias Style = ReferencePolicy
     @ObservedObject var model: Workspace
     @ViewBuilder let content: () -> Content
-    @UIState private var preferred: CGFloat?
+    @AppStorage(WritingPanelStyle.referenceKey) private var savedWidth = Double.zero
+    private var preferred: CGFloat? {
+        get { savedWidth.isFinite && savedWidth > .zero ? savedWidth : nil }
+        nonmutating set { savedWidth = newValue ?? .zero }
+    }
     @UIState private var start: CGFloat?
 
     var body: some View {
         GeometryReader { proxy in
-            let entry = model.referenceEntry
-            let width = Style.width(total: proxy.size.width, preferred: preferred)
+            let panels = model.activeEditor?.panels.state
+            let entry = panels?.focused == true ? nil : model.referenceEntry
+            let width = Style.width(total: proxy.size.width, preferred: preferred, split: panels?.split == true)
             let extra = entry == nil ? .zero : width + Style.divider
             let mainWidth = max(.zero, proxy.size.width - extra)
             HStack(spacing: .zero) {

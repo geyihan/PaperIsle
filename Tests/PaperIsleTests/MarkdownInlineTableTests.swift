@@ -124,6 +124,41 @@ struct MarkdownInlineTableTests {
         #expect(page.text.contains("学习"))
     }
 
+    @Test("末格 Tab 同步写入并追加空行，撤销恢复原表")
+    func appendLast() throws {
+        let page = Page()
+        let field = try page.begin()
+        field.stringValue = "已完成"
+        #expect(page.controller.control(field, textView: page.view, doCommandBy: #selector(NSResponder.insertTab(_:))))
+        let table = try #require(try MarkdownTable.parse(page.text).first)
+        #expect(table.rows.count == 3 && table.rows[1][1] == "已完成")
+        #expect(table.rows.last == ["", ""])
+        #expect(page.controller.active)
+        #expect(page.controller.finish())
+        page.view.performHistory(redo: false)
+        #expect(page.text == Example.note)
+    }
+
+    @Test("上下键按列定位，行列选区排除对齐线和转义竖线")
+    func verticalSelection() throws {
+        let page = Page()
+        let field = try page.begin()
+        field.stringValue = "进度|一半"
+        #expect(page.controller.control(field, textView: page.view, doCommandBy: #selector(NSResponder.moveUp(_:))))
+        let next = try #require(page.view.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(next.stringValue == "进度")
+        #expect(page.controller.finish())
+        let table = try #require(try MarkdownTable.parse(page.text).first)
+        let source = page.text as NSString
+        let column = table.selection(at: Example.field, column: true, in: page.text)
+        #expect(column.map { source.substring(with: $0) } == ["进度", "进度\\|一半"])
+        let row = table.selection(at: Example.field, column: false, in: page.text)
+        #expect(row.map { source.substring(with: $0) } == ["| 阅读 | 进度\\|一半 |"])
+        let menu = try #require(page.controller.menu(at: page.hit(), in: page.view))
+        page.controller.performItem(try #require(menu.item(withTitle: "选中此列")))
+        #expect(page.view.selectedRanges.map(\.rangeValue) == column)
+    }
+
     @Test("输出长表时保留末行，不扩大正文编辑限制")
     func longTable() throws {
         let rows = (1...MarkdownTablePolicy.maxRows).map { "| 行 \($0) |" }

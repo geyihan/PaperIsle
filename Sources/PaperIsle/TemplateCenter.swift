@@ -301,7 +301,7 @@ private struct TemplateForm: View {
                 Picker("视图", selection: $preview) {
                     Text("编辑").tag(false)
                     Text("预览").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }.navigationSegments().fixedSize()
             }
             Text(input.copiedDocument ? TemplateLayout.copied : TemplateLayout.notice)
                 .font(.callout).foregroundStyle(Ink.secondary)

@@ -10,9 +10,9 @@ enum MarkdownWikiPolicy {
     static let changed = Problem("关联目标或光标已变化，请重新选择文档。")
     static let tooMany = Problem("单篇文档最多关联 \(Policy.maxReferences) 个标题。")
     static let action = "插入文档链接"
-    static let hint = "输入 [[ 搜索并插入本库文档链接"
+    static let hint = "输入 [[ 按标题、标签或文件夹搜索本库文档"
     static let symbol = "link"
-    static let instructions = "本库文档    ↑↓ 选择    ↩ 插入    Esc 取消"
+    static let instructions = "↑↓ 选择    Tab / ↩ 插入    Esc 取消"
     static let noResults = "没有唯一匹配的可关联文档"
     static let blocked = Problem("请在普通正文中选择单行标题，或将光标移到需要插入链接的位置。")
     static let noBody = "这篇文档只有附件"
@@ -83,9 +83,10 @@ struct MarkdownWiki: Sendable {
         let id: UUID
         let title: String
         let owner: Identity
+        var context: String = ""
     }
     private typealias Rule = MarkdownWikiPolicy
-    private enum Match: Int { case exact, prefix, substring }
+    private enum Match: Int { case exact, prefix, substring, tag, folder }
     let identity: Identity
     let library: Library
     private let original: Document
@@ -106,12 +107,34 @@ struct MarkdownWiki: Sendable {
         guard (try? MarkdownPolicy.field(query)) != nil else { return [] }
         let term = Organization.key(query)
         let counts = DocumentAddition.titleCounts(in: library, excluding: original.id)
+        let folders = Dictionary(library.folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var paths = [UUID: String]()
+        func path(_ document: Document) -> String {
+            guard let id = document.folderID else { return "" }
+            if let cached = paths[id] { return cached }
+            var next: UUID? = id
+            var seen = Set<UUID>()
+            var components = [String]()
+            while let current = next, seen.insert(current).inserted, let folder = folders[current] {
+                components.append(folder.name)
+                next = folder.parentID
+            }
+            let value = components.reversed().joined(separator: " / ")
+            paths[id] = value
+            return value
+        }
         var ranked = [(Match, Document)]()
         for doc in library.documents where doc.id != original.id {
             if Task.isCancelled { return [] }
             let key = Organization.key(doc.title)
-            guard term.isEmpty || key.contains(term), counts[key] == 1 else { continue }
-            let match: Match = key == term ? .exact : (key.hasPrefix(term) ? .prefix : .substring)
+            guard counts[key] == 1 else { continue }
+            let match: Match
+            if key == term { match = .exact }
+            else if term.isEmpty || key.hasPrefix(term) { match = .prefix }
+            else if key.contains(term) { match = .substring }
+            else if doc.tags.contains(where: { Organization.key($0).contains(term) }) { match = .tag }
+            else if Organization.key(path(doc)).contains(term) { match = .folder }
+            else { continue }
             ranked.append((match, doc))
         }
         ranked.sort {
@@ -120,9 +143,10 @@ struct MarkdownWiki: Sendable {
             return $0.1.id.uuidString < $1.1.id.uuidString
         }
         var rows = [Item]()
-        for (_, doc) in ranked {
+        for (match, doc) in ranked {
             guard DocumentAddition.linkIssue(doc, from: original, counts: counts) == nil else { continue }
-            rows.append(Item(id: doc.id, title: doc.title, owner: identity))
+            let note = match == .tag ? doc.tags.first(where: { Organization.key($0).contains(term) }) : nil
+            rows.append(Item(id: doc.id, title: doc.title, owner: identity, context: note.map { "#" + $0 } ?? path(doc)))
             if rows.count == Rule.maximum { break }
         }
         return rows

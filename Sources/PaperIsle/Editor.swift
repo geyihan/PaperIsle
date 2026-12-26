@@ -3,7 +3,6 @@ import IsleCore
 
 enum WritingLayout {
     static let columnWidth: CGFloat = 870
-    static let outlineWidth: CGFloat = 204
     static let outlineSymbol = "list.bullet.indent"
     static let focusSymbol = "arrow.up.left.and.arrow.down.right"
     static let unfocusSymbol = "arrow.down.right.and.arrow.up.left"
@@ -16,10 +15,8 @@ enum WritingLayout {
     static let compact: CGFloat = 6
     static let pointSize: CGFloat = 15
     static let lineSpacing: CGFloat = 4
-    static let stripHeight: CGFloat = 24
     static let titleSize: CGFloat = 27
     static let pageMargin: CGFloat = 24
-    static let libraryWidth: CGFloat = 202
     static let liveHint = "开始写作，输入 # 加空格创建标题，或选中文字设置格式…"
     static let sourceHint = "输入 Markdown 正文…"
     static let titleHint = "输入标题"
@@ -34,6 +31,9 @@ enum WritingLayout {
 struct EditorPane: View {
     @EnvironmentObject private var workspace: Workspace
     @Environment(\.compactMainPane) private var compact
+    @Environment(\.writingPanePlan) private var plan
+    @UIState private var information = false
+    @UIState private var temporary = false
     @StateObject private var markdown: MarkdownSession
     @ObservedObject var session: EditorSession
     let active: Bool
@@ -72,32 +72,37 @@ struct EditorPane: View {
         return mode == .live ? WritingLayout.liveHint : WritingLayout.sourceHint
     }
 
+    private var outlineVisible: Bool { showingOutline && mode != .preview }
+    private var panelState: WritingPanels.State {
+        .init(focused: focused, split: mode == .split, inspector: information || outlineVisible)
+    }
+    private var splitVisible: Bool { mode == .split && plan.canSplit }
+    private var usingPopover: Bool { active && !focused && plan.temporaryInspector && temporary }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: WritingLayout.gap) {
-            header
-            // Keep the sheet presenters mounted for table and writing actions
-            // even when the formatting strip is visually collapsed.
-            let collapsed = focused && !markdown.finding && markdown.issue == nil
-            controls.frame(height: collapsed ? .zero : nil).clipped()
-                .opacity(collapsed ? 0 : 1).allowsHitTesting(!collapsed)
-                .accessibilityHidden(collapsed)
-            HStack(spacing: WritingLayout.gap) {
-                // Leave the canvas mounted when the outline or focus mode changes.
+        HStack(spacing: .zero) {
+            VStack(alignment: .leading, spacing: WritingLayout.compact) {
+                // The canvas and sheet presenters keep the same identity in every layout.
+                controls
                 page.frame(maxWidth: wide || mode == .split ? .infinity : WritingLayout.columnWidth)
                     .frame(maxWidth: .infinity)
-                if showingOutline && !focused && mode != .preview {
-                    WritingOutline(text: session.input.body, markdown: markdown)
-                        .frame(width: WritingLayout.outlineWidth)
-                }
+                feedback
+                actions
             }
-            if !focused {
-                destination
-                if !session.input.files.isEmpty || !session.original.sources.isEmpty { attachments }
+            .padding(.horizontal, compact ? WritingLayout.gap : WritingLayout.inset)
+            .padding(.vertical, WritingLayout.compact)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if active && plan.inspector > .zero && !focused && panelState.inspector {
+                inspector.frame(width: plan.inspector)
             }
-            feedback
-            actions
         }
-        .padding(.horizontal, compact ? WritingLayout.gap : WritingLayout.inset).padding(.vertical, WritingLayout.gap)
+        .onChange(of: panelState, initial: true) { _, value in
+            session.panels.state = value
+            if value.focused || !value.inspector { temporary = false }
+        }
+        .onChange(of: plan.temporaryInspector) { _, needed in
+            if !needed { temporary = false }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
         .disabled(busy || !active)
@@ -117,6 +122,7 @@ struct EditorPane: View {
             switch command {
             case .focus: toggleFocus()
             case .outline: toggleOutline()
+            case .inspector: toggleInformation()
             }
         }
         .onChange(of: active) { wasActive, nowActive in
@@ -124,6 +130,7 @@ struct EditorPane: View {
                 titleFocused = naming
                 naming = false
                 reviewingFiles = false
+                temporary = false
             }
             if nowActive { restoreFocus() }
         }
@@ -142,13 +149,7 @@ struct EditorPane: View {
     }
 
     private var controls: some View {
-        MarkdownControls(session: markdown, active: active && mode != .preview) {
-            if let target {
-                EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
-                    try append($0, in: target)
-                }
-            }
-        }
+        MarkdownControls(session: markdown, active: active && mode != .preview) { header }
     }
 
     private func restoreFocus() {
@@ -179,65 +180,154 @@ struct EditorPane: View {
         focusBody()
     }
 
+    private var inspectorNeedsPopover: Bool {
+        WritingPaneLayout(width: plan.editor + plan.sidebar + plan.inspector,
+                          preferred: plan.sidebar, directory: false, inspector: true,
+                          split: mode == .split, focused: false).temporaryInspector
+    }
+
     private func toggleOutline() {
-        if mode == .preview || focused {
-            if mode == .preview { markdown.mode = .live }
-            markdown.focused = false
-            markdown.showingOutline = true
-        } else { markdown.showingOutline.toggle() }
+        guard workspace.canSwitchEditor else { return }
+        let show = !outlineVisible || focused || (plan.temporaryInspector && !temporary)
+        if mode == .preview { markdown.mode = .live }
+        markdown.focused = false
+        information = false
+        markdown.showingOutline = show
+        temporary = show && inspectorNeedsPopover
+    }
+
+    private func toggleInformation() {
+        guard workspace.canSwitchEditor else { return }
+        let show = !information || focused || (plan.temporaryInspector && !temporary)
+        markdown.focused = false
+        markdown.showingOutline = false
+        information = show
+        temporary = show && inspectorNeedsPopover
+    }
+
+    private func closeInspector() {
+        temporary = false
+        information = false
+        markdown.showingOutline = false
+    }
+
+    private var modeBinding: Binding<WritingMode> {
+        Binding(get: { markdown.mode }, set: { value in
+            guard markdown.view?.inlineTable.finish() != false, !markdown.hasPendingInput,
+                  workspace.canSwitchEditor else { return }
+            markdown.mode = value
+        })
     }
 
     private var header: some View {
-        HStack(spacing: compact ? WritingLayout.compact : WritingLayout.gap) {
-            Text(heading).font(.headline).lineLimit(1)
-            if session.draftIssue.isEmpty {
-                Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
-                    .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
-            }
-            Spacer()
+        HStack(spacing: WritingLayout.compact) {
             if !focused {
-                Picker("视图", selection: Binding(get: { markdown.mode }, set: { value in
-                    guard markdown.view?.inlineTable.finish() != false, !markdown.hasPendingInput else { return }
-                    markdown.mode = value
-                })) {
-                    ForEach(WritingMode.allCases, id: \.self) { Text($0.label).tag($0) }
-                }.navigationSegments().fixedSize().help(WritingLayout.modeHint)
+                if plan.editor < ReferencePolicy.compactBelow {
+                    Menu {
+                        modePicker.pickerStyle(.inline)
+                    } label: {
+                        Text(mode.label).navigationTarget()
+                    }.menuStyle(.borderlessButton).fixedSize().help(WritingLayout.modeHint)
+                } else {
+                    modePicker.navigationSegments().fixedSize().help(WritingLayout.modeHint)
+                }
                 WritingOutputMenu(session: session, library: target)
                 DocumentThemeMenu(model: workspace)
-                IconButton(WritingLayout.outlineSymbol,
-                           WritingLayout.outlineHint, active: showingOutline && mode != .preview) {
-                    toggleOutline()
-                }
                 IconButton(wide ? WritingLayout.narrowSymbol : WritingLayout.wideSymbol,
                            wide ? "使用舒适行宽" : "铺满写作区", active: wide) { markdown.wide.toggle() }
                     .disabled(mode == .split)
+                IconButton(WritingLayout.outlineSymbol, WritingLayout.outlineHint,
+                           active: outlineVisible && (plan.inspector > .zero || usingPopover)) { toggleOutline() }
+                IconButton(WritingPanelStyle.inspectorIcon, WritingPanelStyle.inspectorHint,
+                           active: information && (plan.inspector > .zero || usingPopover)) { toggleInformation() }
+                    .popover(isPresented: Binding(get: { usingPopover }, set: { next in
+                        if !next && usingPopover { closeInspector() }
+                    }), arrowEdge: .bottom) {
+                        inspector.frame(width: WritingPaneLayout.inspectorWidth, height: WritingPanelStyle.height)
+                    }
             }
             IconButton(focused ? WritingLayout.unfocusSymbol : WritingLayout.focusSymbol,
                        WritingLayout.focusHint, active: focused) {
-                toggleFocus()
+                if workspace.canSwitchEditor { toggleFocus() }
             }
         }
+    }
+
+    private var modePicker: some View {
+        Picker("视图", selection: modeBinding) {
+            ForEach(WritingMode.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+    }
+
+    private var inspector: some View {
+        VStack(spacing: .zero) {
+            HStack {
+                Picker("检查器", selection: Binding(get: { outlineVisible }, set: { outline in
+                    guard workspace.canSwitchEditor else { return }
+                    if outline && mode == .preview { markdown.mode = .live }
+                    markdown.showingOutline = outline
+                    information = !outline
+                })) {
+                    Text("文档").tag(false)
+                    Text("大纲").tag(true)
+                }.navigationSegments()
+                IconButton("xmark", "关闭检查器") { closeInspector() }
+            }.padding(WritingLayout.gap)
+            Divider()
+            if outlineVisible {
+                WritingOutline(text: session.input.body, markdown: markdown) {
+                    if usingPopover { closeInspector() }
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: WritingLayout.gap) {
+                        destination
+                        Divider()
+                        if let target {
+                            EditorDetailsBar(library: target, original: session.original, rows: $session.input.attributes) {
+                                try append($0, in: target)
+                            }
+                            .labelStyle(.titleAndIcon)
+                        }
+                        Divider()
+                        HStack {
+                            Text("资料 \(session.attachmentCount) / \(Policy.maxFiles)").font(.headline)
+                            Spacer()
+                            IconButton("paperclip", "添加资料") { append(FilePanels.documents()) }
+                                .disabled(session.available <= .zero)
+                        }
+                        attachments
+                        if session.existing, let shelf = workspace.writable.first(where: { session.acceptsCommandTarget($0.library) }) {
+                            WritingBacklinks(shelf: shelf, documentID: session.original.id) { entry in
+                                if usingPopover { closeInspector() }
+                                workspace.openReference(entry)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(WritingLayout.gap)
+                }
+            }
+        }
+        .background(Ink.sidebar)
+        .overlay(alignment: .leading) { Divider() }
     }
 
     @ViewBuilder private var destination: some View {
         if let target {
-            HStack(spacing: WritingLayout.gap) {
-                if session.existing {
-                    Label(target.name, systemImage: "books.vertical").lineLimit(1)
-                        .frame(maxWidth: WritingLayout.libraryWidth, alignment: .leading)
-                } else {
-                    Picker("保存到", selection: $session.input.libraryID) {
-                        ForEach(workspace.writable) { shelf in Text(shelf.displayName).lineLimit(1).tag(shelf.id) }
-                    }.frame(maxWidth: WritingLayout.libraryWidth)
+            Text(heading).font(.headline)
+            if session.existing {
+                Label(target.name, systemImage: "books.vertical").lineLimit(1).help(target.name)
+            } else {
+                Picker("保存到", selection: $session.input.libraryID) {
+                    ForEach(workspace.writable) { shelf in Text(shelf.displayName).lineLimit(1).tag(shelf.id) }
                 }
-                FolderPicker(library: target, selection: $session.input.folderID)
-                TagField(text: $session.input.tags)
-                MCPDestinationNotice(library: target, folderID: session.input.folderID)
             }
+            FolderPicker(library: target, selection: $session.input.folderID)
+            TagField(text: $session.input.tags)
+            MCPDestinationNotice(library: target, folderID: session.input.folderID)
             if let notice {
-                Text(notice).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1).help(notice)
+                Text(notice).font(.caption).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
             }
-        }
+        } else { Text(WritingPolicy.stale.message).foregroundStyle(.red) }
     }
 
     private var notice: String? {
@@ -294,8 +384,8 @@ struct EditorPane: View {
                 .frame(width: mode == .preview ? .zero : nil)
                 .opacity(mode == .preview ? 0 : 1).clipped()
                 .accessibilityHidden(mode == .preview).allowsHitTesting(mode != .preview)
-            if mode == .split { Divider().padding(.horizontal, WritingLayout.gap) }
-            if mode == .split || mode == .preview {
+            if splitVisible { Divider().padding(.horizontal, WritingLayout.gap) }
+            if splitVisible || mode == .preview {
                 WritingPreview(text: session.input.body, live: mode == .split,
                                theme: workspace.appearance.documentTheme, serif: workspace.serif, pictures: gallery)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -304,17 +394,16 @@ struct EditorPane: View {
     }
 
     private var attachments: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: WritingLayout.gap) {
-                ForEach(session.original.sources) { storedAttachment($0) }
-                ForEach(session.input.files, id: \.self) { file in
-                    Button {
-                        session.input.files.removeAll { $0 == file }
-                    } label: { Label(file.lastPathComponent, systemImage: "xmark.circle") }
-                    .buttonStyle(.plain).help("移除此待导入文件")
-                }
-            }.font(.callout)
-        }.frame(height: WritingLayout.stripHeight)
+        VStack(alignment: .leading, spacing: WritingLayout.gap) {
+            ForEach(session.original.sources) { storedAttachment($0) }
+            ForEach(session.input.files, id: \.self) { file in
+                Button {
+                    session.input.files.removeAll { $0 == file }
+                } label: {
+                    Label(file.lastPathComponent, systemImage: "xmark.circle").lineLimit(1).navigationTarget()
+                }.buttonStyle(.plain).help("移除此待导入文件")
+            }
+        }.font(.callout)
     }
 
     private func storedAttachment(_ source: Source) -> some View {
@@ -330,7 +419,7 @@ struct EditorPane: View {
                 else if let path = NoteImage.path(for: source), NoteImage.used(path, in: session.input.body) {
                     workspace.notify(NoteImage.inUse.localizedDescription)
                 } else { session.input.removedIDs.insert(source.id) }
-            } label: { Image(systemName: removed ? "arrow.uturn.backward.circle" : "xmark.circle") }
+            } label: { Image(systemName: removed ? "arrow.uturn.backward.circle" : "xmark.circle").navigationTarget() }
                 .disabled(removed && session.available <= 0)
                 .help(removed ? "撤销移除" : "保存时从文档移除")
                 .accessibilityLabel((removed ? "撤销移除" : "移除") + source.name)
@@ -399,25 +488,46 @@ struct EditorPane: View {
         }.padding(WritingLayout.inset).frame(width: WritingLayout.reviewWidth)
     }
 
+    private var savePath: String {
+        guard let target else { return heading }
+        guard let folder = session.input.folderID else { return target.name }
+        let location = workspace.indexes[target.id]?.compactPath(to: folder)
+        let path = location.flatMap { $0.isEmpty ? nil : $0 } ?? target.folderPath(folder)
+        return target.name + QuickOpenPolicy.breadcrumb + path
+    }
+
     private var actions: some View {
-        HStack {
+        HStack(spacing: WritingLayout.compact) {
             if !focused {
-                Button { append(FilePanels.documents()) } label: { Label("添加资料", systemImage: "paperclip") }
-                    .disabled(session.available <= 0)
-                Text("资料 \(session.attachmentCount) / \(Policy.maxFiles)")
-                    .font(.caption).foregroundStyle(.secondary).help(AttachmentFormat.supported)
+                Button { toggleInformation() } label: {
+                    Label(savePath, systemImage: "folder")
+                        .lineLimit(1).truncationMode(.middle).navigationTarget()
+                }.buttonStyle(.plain).help(savePath + " · " + WritingPanelStyle.inspectorHint)
+                Button { append(FilePanels.documents()) } label: {
+                    Label(String(session.attachmentCount), systemImage: "paperclip").navigationTarget()
+                }.buttonStyle(.plain).disabled(session.available <= 0)
+                    .accessibilityLabel("添加资料，已有 \(session.attachmentCount) 份").help(AttachmentFormat.supported)
             }
-            Spacer()
+            if mode == .split && !splitVisible {
+                Text("预览已收起").font(.caption).foregroundStyle(Ink.accent).help("加宽窗口或关闭参考栏可恢复分栏预览")
+            } else if session.draftIssue.isEmpty {
+                Text(session.draftStatus).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
+                    .help("暂停输入后自动写入本机草稿箱，正式保存后清除对应草稿。")
+            }
+            Spacer(minLength: .zero)
+            if !focused, let target, plan.editor >= ReferencePolicy.compactBelow {
+                MCPDestinationNotice(library: target, folderID: session.input.folderID)
+            }
             let count = session.input.body.count
             Text("\(count) / \(Policy.maxNote)").font(.caption.monospacedDigit())
                 .foregroundStyle(count > Policy.maxNote ? Color.red : Ink.secondary)
                 .help("Markdown 原文字符数，包含格式标记")
             if busy { ProgressView().controlSize(.small) }
             if !focused {
-                Button(TabPolicy.draftClose) { finish(.keep) }.disabled(!session.canKeep)
+                Button(TabPolicy.draftClose) { finish(.keep) }.disabled(!session.canKeep).fixedSize()
                     .help(WritingPolicy.newAttachment)
             }
-            Button("保存") { finish(.save) }.themedPrimary()
+            Button("保存") { finish(.save) }.themedPrimary().fixedSize().layoutPriority(1)
                 .keyboardShortcut(active ? KeyboardShortcut(KeyEquivalent(Character(TabPolicy.saveKey))) : nil)
                 .disabled(!session.ready || target == nil)
         }

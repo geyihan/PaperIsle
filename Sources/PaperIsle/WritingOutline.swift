@@ -107,6 +107,7 @@ struct WritingOutline: View {
 
     let text: String
     @ObservedObject var markdown: MarkdownSession
+    var didJump: () -> Void = {}
     @UIState private var result: (editor: ObjectIdentifier, index: WritingOutlineIndex)?
     @UIState private var failed: Request?
     @UIState private var selected: Int?
@@ -169,7 +170,10 @@ struct WritingOutline: View {
                     ForEach(index.entries) { entry in
                         let active = selected == entry.id
                         Button {
-                            if index.jump(to: entry.id, in: markdown) { selected = entry.id }
+                            if index.jump(to: entry.id, in: markdown) {
+                                selected = entry.id
+                                didJump()
+                            }
                         } label: {
                             HStack(alignment: .firstTextBaseline, spacing: MistLayout.gap) {
                                 Text(Layout.level(entry.level)).font(.caption.monospacedDigit())

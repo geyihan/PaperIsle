@@ -166,7 +166,7 @@ struct ClippingNotebook: View {
                 Picker("范围", selection: $localOnly) {
                     Text("全部").tag(false)
                     Text("当前文档").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(current == nil)
+                }.navigationSegments().fixedSize().disabled(current == nil)
                 TextField("搜索引文、批注、出处", text: $query)
                     .textFieldStyle(.roundedBorder).frame(width: 185)
                 Button("整理导出…") {

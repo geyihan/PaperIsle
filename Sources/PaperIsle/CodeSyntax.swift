@@ -27,7 +27,7 @@ enum CodeSyntax {
             "in", "interface", "internal", "is", "lambda", "let", "match", "new", "nil", "none", "null", "of",
             "package", "pass", "private", "protocol", "public", "raise", "return", "self", "static", "struct",
             "switch", "then", "this", "throw", "throws", "true", "try", "type", "undefined", "var", "void",
-            "while", "with", "yield", "select", "order", "by", "group", "having", "where", "join", "insert",
+            "chan", "fallthrough", "goto", "map", "range", "while", "with", "yield", "select", "order", "by", "group", "having", "where", "join", "insert",
             "into", "create", "table", "delete", "values", "and", "or", "not", "end", "update", "set", "limit"
         ]
         static let shellSeparators: Set<String> = ["|", ";", "&&", "||"]

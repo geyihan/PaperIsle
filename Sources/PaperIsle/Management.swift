@@ -43,7 +43,7 @@ struct FolderSheet: View {
                     Picker("分享范围", selection: $full) {
                         Text("选定文档").tag(false)
                         Text("整库副本").tag(true)
-                    }.pickerStyle(.segmented).labelsHidden()
+                    }.navigationSegments()
                 }
                 if !full && !emptyBranch {
                     ScrollView {

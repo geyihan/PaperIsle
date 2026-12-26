@@ -6,12 +6,15 @@ import IsleCore
 /// draft queue with reload and organization, even while a write is suspended.
 @MainActor @Observable
 final class WorkspaceEditors {
+    let tabHits = EditorTabHit.Registry()
     var tabState = EditorTabState()
     var recentlyClosed = ClosedEditors()
     var closingEditor: EditorSession?
     var leavingEditors = false
     var batchTarget: EditorSession?
     var showsWritingSidebar = false
+    var directoryFits = true
+    var directoryPopover = false
 
     func permitsSave(_ editor: EditorSession) -> Bool {
         (batchTarget ?? tabState.active) === editor && tabState.editor(for: editor.key) === editor

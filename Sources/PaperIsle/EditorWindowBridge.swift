@@ -32,7 +32,7 @@ struct EditorWindowBridge: NSViewRepresentable {
             owner = window
             original = window.delegate
             window.delegate = self
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self] event in
                 self?.handle(event) == true ? nil : event
             }
         }
@@ -57,6 +57,13 @@ struct EditorWindowBridge: NSViewRepresentable {
         private func handle(_ event: NSEvent) -> Bool {
             guard let model, let owner, event.window === owner, owner.attachedSheet == nil,
                   model.panel == nil, model.closingEditor == nil else { return false }
+            if event.type == .otherMouseDown {
+                guard event.buttonNumber == TabPolicy.middleButton, owner.isKeyWindow,
+                      let id = model.editors.tabHits.tab(at: event.locationInWindow, in: owner),
+                      let session = model.editorTabs.first(where: { $0.id == id }) else { return false }
+                if model.canSwitchEditor { model.closeEditor(session) }
+                return true
+            }
             if model.referenceFocus.command(event, in: owner, model: model) { return true }
             let flags = event.modifierFlags.intersection(TabPolicy.keys)
             if event.keyCode == TabPolicy.tabCode && (flags == .control || flags == TabPolicy.cycleKeys) {

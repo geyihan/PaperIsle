@@ -39,6 +39,20 @@ enum MarkdownFenceInput {
         }
     }
 
+    static func isCode(in text: String, selection: NSRange) throws -> Bool {
+        try MarkdownPolicy.check(selection, in: text)
+        let source = text as NSString
+        var state = Fences()
+        var offset = Int.zero
+        while offset < source.length && offset <= selection.location {
+            let row = try Row(source, at: offset)
+            let block = row.consume(&state)
+            if row.end > selection.location { return block == .code && row.quoted == nil }
+            offset = row.end
+        }
+        return false
+    }
+
     static func edit(in text: String, selection: NSRange) throws -> MarkdownEdit? {
         try MarkdownPolicy.validate(text)
         guard selection.length == .zero, (try? MarkdownPolicy.check(selection, in: text)) != nil else { return nil }

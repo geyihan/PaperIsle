@@ -123,7 +123,7 @@ struct PlanCreationView: View {
                 Text(PlanOrigin.local.label).tag(false)
                 Text(PlanOrigin.omniFocus.label).tag(true).disabled(state.omni == nil)
             }
-            .labelsHidden().pickerStyle(.segmented).frame(width: Layout.pickerWidth)
+            .navigationSegments().frame(width: Layout.pickerWidth)
             .help(state.unavailable ?? UI.shared)
     }
 

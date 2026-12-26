@@ -28,6 +28,7 @@ enum LiveWritingMetrics {
     private var hidden = IndexSet()
     private var formulas = [Int: FormulaGlyph]()
     private var folded = Set<Int>()
+    func isFolded(_ line: NSRange) -> Bool { folded.contains(line.location) }
     private var blocks = [LiveMarkdown.Line]()
     private var pending: Task<Void, Never>?
     private var rendering = false
@@ -79,6 +80,7 @@ enum LiveWritingMetrics {
             guard !Task.isCancelled, let self, let view, self.live,
                   !view.hasMarkedText(), !view.updatingMark, body.utf8.elementsEqual(view.string.utf8) else { return }
             self.paint(result, in: view)
+            view.inlineTable.resume(in: view)
         }
     }
 

@@ -44,7 +44,7 @@ struct DocumentHistorySheet: View {
                 if comparison != nil {
                     Picker("显示", selection: $mode) {
                         ForEach(Mode.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }.navigationSegments().fixedSize()
                 }
             }
             Divider()

@@ -95,6 +95,8 @@ enum ControlLayout {
     static let height: CGFloat = 28
     static let radius: CGFloat = 6
     static let iconSize: CGFloat = 14
+    static let disabledOpacity = 0.46
+    static let pressedOpacity = 0.75
     static let emptyIconSize: CGFloat = 25
     static let emptyIconFrame: CGFloat = 48
     static let emptyInset: CGFloat = 18
@@ -122,6 +124,18 @@ extension View {
     }
 }
 
+/// Press feedback must not change the size or the hit area of icon-only
+/// controls. In particular, pointer hover is not keyboard selection.
+struct NavigationPressStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(!enabled ? ControlLayout.disabledOpacity : configuration.isPressed ? ControlLayout.pressedOpacity : 1)
+            .background(enabled && configuration.isPressed ? Ink.selected : .clear,
+                        in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+    }
+}
+
 struct IconButton: View {
     let symbol: String
     let label: String
@@ -146,7 +160,8 @@ struct IconButton: View {
                 .background(active ? Ink.selected : (highlighted ? Ink.wash : .clear),
                             in: RoundedRectangle(cornerRadius: ControlLayout.radius))
         }
-        .buttonStyle(.plain).help(label).accessibilityLabel(label)
+        .buttonStyle(NavigationPressStyle()).help(label).accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
         .onHover { hover = $0 }
     }
 }

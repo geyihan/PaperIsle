@@ -216,7 +216,7 @@ private struct SubscriptionDetail: View {
             ForEach(Change.Kind.allCases, id: \.self) { category in
                 Text("\(category.rawValue) \(report.rows(category).count)").tag(Optional(category))
             }
-        }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, Layout.inset)
+        }.navigationSegments().padding(.horizontal, Layout.inset)
         if visible.isEmpty {
             blank("此类更新已读完", detail: "切换到“全部”查看其余未读更新。")
         } else {

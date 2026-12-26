@@ -244,7 +244,7 @@ struct AppearanceSettings: View {
                 ForEach(PaperStyle.allCases, id: \.self) { style in
                     Text(style.title).tag(style)
                 }
-            }.labelsHidden().pickerStyle(.segmented).frame(width: PaperLayout.styleWidth)
+            }.navigationSegments().frame(width: PaperLayout.styleWidth)
                 .help(PaperStyle.explanation)
             Spacer()
             if model.appearance.style == .plain {
@@ -260,7 +260,7 @@ struct AppearanceSettings: View {
                 ForEach(MistAppearance.Tone.allCases, id: \.self) { tone in
                     Text(tone.title).tag(tone)
                 }
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }.navigationSegments().fixedSize()
             Spacer()
             if model.appearance.style == .mist, reduced || contrast == .increased {
                 Text(MistLayout.systemSolid).font(.caption).foregroundStyle(Ink.secondary).help(MistLayout.reduced)

@@ -125,7 +125,8 @@ struct MarkdownPicture {
                             .font: NSFont.systemFont(ofSize: GridMetrics.line)], range: line)
     }
 
-    @MainActor static func draw(_ items: [Self], in view: NSTextView, dirty: NSRect, hit: NSPoint? = nil) -> NSRange? {
+    @MainActor static func draw(_ items: [Self], in view: NSTextView, dirty: NSRect, hit: NSPoint? = nil,
+                                hitFrame: ((NSRect) -> Void)? = nil) -> NSRange? {
         guard !items.isEmpty, let manager = view.layoutManager, let container = view.textContainer,
               let storage = view.textStorage else { return nil }
         let origin = view.textContainerOrigin
@@ -143,9 +144,10 @@ struct MarkdownPicture {
             let rect = NSRect(x: origin.x + inset, y: origin.y + fragment.midY - size.height * Layout.center,
                               width: size.width, height: size.height)
             if let hit {
-                if rect.contains(hit) { return item.range }
+                if rect.contains(hit) { hitFrame?(rect); return item.range }
             } else if rect.intersects(dirty) {
                 item.image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                if view is MarkdownTextView, view.isEditable { PictureDrag.drawHandle(rect) }
             }
         }
         return nil

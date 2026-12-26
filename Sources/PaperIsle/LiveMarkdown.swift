@@ -100,7 +100,7 @@ struct LiveMarkdown: Sendable {
                     let code = NSRange(NSMaxRange(start.range)..<offset)
                     blocks.append(LiveCodeBlock(opening: start.range, closing: range, language: start.language,
                                                 tokens: CodeSyntax.tokens(in: text, range: code, language: start.language)))
-                    spaces.append(.init(range: start.range, kind: start.language == nil ? .edge : .header))
+                    spaces.append(.init(range: start.range, kind: .header))
                     spaces.append(.init(range: range, kind: .edge))
                     opener = nil
                 }

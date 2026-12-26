@@ -3,7 +3,7 @@ import OSLog
 import IsleCore
 
 enum MarkdownInlineTableAction {
-    case replace(String), insertRow, insertColumn, removeRow, removeColumn
+    case replace(String), append(String), insertRow, insertColumn, removeRow, removeColumn
 
     func edit(in source: String, table: MarkdownTable, at cell: MarkdownCell) throws -> MarkdownEdit? {
         var draft = MarkdownTableDraft(table: table)
@@ -11,6 +11,9 @@ enum MarkdownInlineTableAction {
               draft.alignments.indices.contains(cell.column) else { throw TableEditorPolicy.stale }
         switch self {
         case .replace(let value): draft.rows[cell.row][cell.column] = value
+        case .append(let value):
+            draft.rows[cell.row][cell.column] = value
+            try draft.insertRow(after: cell.row)
         case .insertRow: try draft.insertRow(after: cell.row)
         case .insertColumn: try draft.insertColumn(after: cell.column)
         case .removeRow: try draft.removeRow(at: cell.row)
@@ -26,14 +29,15 @@ enum MarkdownInlineTableAction {
         static let sheet = "编辑整张表格…"
         static let insertRow = "在下方插入行", insertColumn = "在右侧插入列"
         static let removeRow = "删除当前行", removeColumn = "删除当前列"
-        static let hint = "回车确认，Tab 切换单元格，Esc 取消"
+        static let row = "选中此行", column = "选中此列"
+        static let hint = "回车确认，上下键跨行，Tab 切换单元格，末格 Tab 新增一行，Esc 取消"
         static func position(_ cell: MarkdownCell) -> String {
             "第 \(cell.row + 1) 行，第 \(cell.column + 1) 列"
         }
     }
 
     private enum Choice {
-        case edit, sheet, change(MarkdownInlineTableAction)
+        case edit, sheet, row, column, change(MarkdownInlineTableAction)
     }
 
     private struct MenuItem {
@@ -45,6 +49,7 @@ enum MarkdownInlineTableAction {
     private var request: MarkdownTableRequest?
     private var field: NSTextField?
     private var committing = false
+    private var pending: (revision: UUID, selection: NSRange, start: Int, cell: MarkdownCell)?
     var active: Bool { field != nil }
 
     private func capture(_ hit: MarkdownGrid.Hit, in view: MarkdownTextView) -> MarkdownTableRequest? {
@@ -185,19 +190,39 @@ enum MarkdownInlineTableAction {
         }
         let forward = selector == #selector(NSResponder.insertTab(_:))
         let backward = selector == #selector(NSResponder.insertBacktab(_:))
-        guard forward || backward || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        guard finish() else { return true }
+        let up = selector == #selector(NSResponder.moveUp(_:))
+        let down = selector == #selector(NSResponder.moveDown(_:))
+        guard forward || backward || up || down || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        let width = table.alignments.count
+        let count = table.rows.count * width
+        let delta = forward ? 1 : backward ? -1 : up ? -width : width
+        let index = request.cell.row * width + request.cell.column + delta
+        let append = forward && index == count && table.rows.count < MarkdownTablePolicy.maxRows
+        if append {
+            guard let field, apply(.append(field.currentEditor()?.string ?? field.stringValue), to: request)
+                else { return true }
+            close()
+        } else if !finish() { return true }
         view.window?.makeFirstResponder(view)
-        if forward || backward {
-            let width = table.alignments.count
-            let index = request.cell.row * width + request.cell.column + (forward ? 1 : -1)
-            if index >= .zero, index < table.rows.count * width,
-               let grid = view.typography.grids.first(where: { $0.range.location == table.range.location }) {
-                let next = MarkdownCell(row: index / width, column: index % width)
-                begin(.init(range: grid.range, cell: next), in: view)
-            }
+        if forward || backward || up || down, index >= .zero, (index < count || append),
+           let session = view.delegate as? MarkdownSession {
+            pending = (session.writingRevision, view.selectedRange(), table.range.location,
+                       MarkdownCell(row: index / width, column: index % width))
+            resume(in: view)
         }
         return true
+    }
+
+    /// Long notes are reflowed asynchronously. Do not steal focus if the
+    /// user clicks elsewhere, switches tabs, or starts composing meanwhile.
+    func resume(in view: MarkdownTextView) {
+        guard let next = pending, view.typography.plan != nil else { return }
+        pending = nil
+        guard !active, view.isEditable, view.window == nil || view.window?.firstResponder === view,
+              (view.delegate as? MarkdownSession)?.writingRevision == next.revision,
+              view.selectedRange() == next.selection,
+              let grid = view.typography.grids.first(where: { $0.range.location == next.start }) else { return }
+        begin(.init(range: grid.range, cell: next.cell), in: view)
     }
 
     func menu(for event: NSEvent, in view: MarkdownTextView) -> NSMenu? {
@@ -220,6 +245,8 @@ enum MarkdownInlineTableAction {
         }
         add(Labels.edit, .edit)
         add(Labels.sheet, .sheet)
+        add(Labels.row, .row)
+        add(Labels.column, .column)
         menu.addItem(.separator())
         add(Labels.insertRow, .change(.insertRow), enabled: table.rows.count < MarkdownTablePolicy.maxRows)
         add(Labels.insertColumn, .change(.insertColumn), enabled: table.alignments.count < MarkdownTablePolicy.maxColumns)
@@ -237,8 +264,38 @@ enum MarkdownInlineTableAction {
         case .change(let action):
             view.window?.makeFirstResponder(view)
             _ = apply(action, to: item.request)
+        case .row, .column:
+            let column: Bool
+            if case .column = item.choice { column = true } else { column = false }
+            let ranges = table.selection(at: hit.cell, column: column, in: view.string)
+            guard let first = ranges.first else { return }
+            view.window?.makeFirstResponder(view)
+            view.setSelectedRanges(ranges.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+            view.scrollRangeToVisible(first)
         case .edit: begin(hit, in: view)
         case .sheet: session.openTable(at: hit)
         }
+    }
+}
+
+extension MarkdownTable {
+    /// TextKit owns the actual selection. Exclude the alignment row and
+    /// separators from a column, including pipes escaped inside a cell.
+    func selection(at cell: MarkdownCell, column: Bool, in source: String) -> [NSRange] {
+        guard rows.indices.contains(cell.row), alignments.indices.contains(cell.column),
+              lineRanges.count == rows.count + GridMetrics.delimiter else { return [] }
+        var ranges = [NSRange]()
+        for row in rows.indices where column || row == cell.row {
+            let line = lineRanges[row == .zero ? row : row + GridMetrics.delimiter]
+            guard (try? MarkdownPolicy.check(line, in: source)) != nil else { return [] }
+            if !column { return [line] }
+            let value = (source as NSString).substring(with: line)
+            guard let fields = Self.fields(in: value), fields.indices.contains(cell.column) else { return [] }
+            let field = fields[cell.column]
+            if field.length > .zero {
+                ranges.append(NSRange(location: line.location + field.location, length: field.length))
+            }
+        }
+        return ranges
     }
 }

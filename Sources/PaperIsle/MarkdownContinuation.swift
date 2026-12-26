@@ -53,7 +53,8 @@ enum MarkdownContinuation {
             change = replacing(NSRange(start..<selection.location), with: prefix.outer)
         } else {
             guard let next = prefix.next else { return nil }
-            change = replacing(selection, with: ending() + next)
+            let insertion = replacing(selection, with: ending() + next)
+            change = renumber(in: source, from: end, expected: prefix.successor, after: insertion)
         }
         _ = try change.applying(to: text)
         return change
@@ -64,12 +65,38 @@ enum MarkdownContinuation {
         return MarkdownEdit(range: range, replacement: replacement, selection: caret)
     }
 
+    // Only shift the exact same-level sequence displaced by this Return.
+    // A restarted number, different punctuation, indentation or a blank ends it.
+    private static func renumber(in source: NSString, from end: Int, expected: String?,
+                                 after insertion: MarkdownEdit) -> MarkdownEdit {
+        var expected = expected
+        var offset = end
+        var copied = insertion.range.location
+        var replacement = insertion.replacement
+        while let marker = expected, offset < source.length {
+            var next = offset, content = offset
+            source.getLineStart(nil, end: &next, contentsEnd: &content, for: NSRange(location: offset, length: .zero))
+            guard next > offset else { break }
+            let row = source.substring(with: NSRange(offset..<content))
+            guard row.hasPrefix(marker), let prefix = Prefix(row[...]), prefix.number == marker,
+                  let successor = prefix.successor else { break }
+            replacement += source.substring(with: NSRange(copied..<offset)) + successor
+            copied = offset + marker.utf16.count
+            offset = next
+            expected = successor
+        }
+        return MarkdownEdit(range: NSRange(insertion.range.location..<copied),
+                            replacement: replacement, selection: insertion.selection)
+    }
+
     private struct Prefix {
         let width: Int
         let empty: Bool
         let next: String?
         let outer: String
         private(set) var digitsEnd: Int?
+        private(set) var number: String?
+        private(set) var successor: String?
 
         // Older edits could leave "4." without a space. Only recover an
         // exact continuation of the preceding item, including indentation.
@@ -104,6 +131,8 @@ enum MarkdownContinuation {
                 marker = number.count <= LiveMarkdown.maxOrderedDigits ? padding + number + String(punctuation) : nil
                 tail = item[digits.endIndex...].dropFirst()
                 digitsEnd = line[..<digits.endIndex].utf16.count
+                self.number = String(lead) + String(digits) + String(punctuation)
+                successor = marker.map { String(lead) + $0 }
             } else {
                 guard quoted != nil, let symbol = stripped.first, let last = lead.lastIndex(of: symbol) else { return nil }
                 width = lead.utf16.count

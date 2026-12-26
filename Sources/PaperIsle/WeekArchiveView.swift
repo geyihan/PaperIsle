@@ -49,7 +49,7 @@ struct WeekArchiveView: View {
             search
             Picker(Layout.filter, selection: $request.filter) {
                 ForEach(WeekArchive.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
+            }.navigationSegments()
             Divider()
             results.frame(maxWidth: .infinity, maxHeight: .infinity)
         }

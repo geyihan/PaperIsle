@@ -151,6 +151,7 @@ extension Workspace {
 
     func openWritingTarget(_ target: WritingTarget) {
         guard panel == nil, canSwitchEditor, activeEditorID != nil else { return }
+        editors.directoryPopover = false
         switch target {
         case let .place(mount, folder):
             guard let shelf = writable.first(where: { $0.mount == mount }),

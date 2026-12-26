@@ -117,6 +117,15 @@ struct NavigationTargetTests {
         let area = try viewport()
         let left = area.minX + TabLayout.rule
         let split = left + TabLayout.width(available: area.width, count: tabs.count) - TabLayout.close
+        #expect(model.editors.tabHits.tab(at: CGPoint(x: left + Sample.edge, y: area.midY), in: window) == first.id)
+        #expect(model.editors.tabHits.tab(at: CGPoint(x: split + Sample.edge, y: area.midY), in: window) == first.id)
+        #expect(model.editors.tabHits.tab(at: CGPoint(x: area.minX - Sample.edge, y: area.midY), in: window) == nil)
+        let stride = TabLayout.width(available: area.width, count: tabs.count) + TabLayout.gap
+        for (index, tab) in tabs.enumerated() {
+            let origin = left + CGFloat(index) * stride
+            #expect(model.editors.tabHits.tab(at: CGPoint(x: origin + Sample.edge, y: area.midY), in: window) == tab.id)
+            #expect(model.editors.tabHits.tab(at: CGPoint(x: origin - Sample.edge, y: area.midY), in: window) == nil)
+        }
         try click(left + Sample.edge, area.minY + Sample.edge)
         #expect(model.activeEditorID == first.id)
         model.activateEditor(nil)

@@ -17,6 +17,26 @@ enum PictureEditing {
         return board.availableType(from: ImagePaste.fileTypes) != nil
     }
 
+    static func move(in source: String, range: NSRange, before offset: Int) throws -> MarkdownEdit? {
+        try MarkdownPolicy.validate(source)
+        try MarkdownPolicy.check(range, in: source)
+        let line = (source as NSString).substring(with: range)
+        guard NoteImage.destination(line) != nil else { throw NoteImage.invalid }
+        guard let edit = try MarkdownLineMove.edit(in: source, line: range, before: offset) else { return nil }
+        let moved = try edit.applying(to: source)
+        let end = edit.selection.location
+        guard end >= range.length else { throw MarkdownPolicy.stale }
+        let destination = NSRange(location: end - range.length, length: range.length)
+        try MarkdownPolicy.check(destination, in: moved)
+        let layout = try LiveMarkdown(moved)
+        guard (moved as NSString).substring(with: destination).utf8.elementsEqual(line.utf8),
+              layout.lines.contains(where: { $0.range.location == destination.location && $0.block == .body }),
+              !layout.tables.contains(where: { NSIntersectionRange($0.range, destination).length > .zero }),
+              try MarkdownTable.parse(source).map(\.rows) == layout.tables.map(\.rows)
+        else { throw Problem("请将图片拖到代码块和表格外的段落之间。") }
+        return edit
+    }
+
     struct Request {
         let revision: UUID
         let range: NSRange

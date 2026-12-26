@@ -140,7 +140,7 @@ struct MCPPanel: View {
                     Text("连接客户端").tag(Page.connect)
                     Text(accessTitle).tag(Page.access)
                     Text("访问记录").tag(Page.activity)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }.navigationSegments().fixedSize()
                     .onChange(of: page) { _, value in
                         if value == .activity { refresh() }
                         else if value == .connect { message = nil }

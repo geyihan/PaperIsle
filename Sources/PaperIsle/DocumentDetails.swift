@@ -183,7 +183,7 @@ struct EditorDetailsBar: View {
 
     private func button(_ item: DocumentTool, title: String? = nil) -> some View {
         Button { tool = item } label: {
-            Label(title ?? item.rawValue, systemImage: item.symbol).fixedSize()
+            Label(title ?? item.rawValue, systemImage: item.symbol).fixedSize().navigationTarget()
         }
         .help(item == .link ? "追加库内文档链接，也可手写 [[标题]]" : item.rawValue)
     }
@@ -278,7 +278,7 @@ private struct AdditionPicker: View {
             } else {
                 Picker("模板来源", selection: $origin) {
                     ForEach(Origin.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented)
+                }.navigationSegments()
                 Text(origin.hint)
                     .font(.callout).foregroundStyle(.secondary)
             }

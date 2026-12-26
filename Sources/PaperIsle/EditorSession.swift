@@ -116,7 +116,8 @@ final class EditorSession: ObservableObject, Identifiable {
     let id: UUID
     private var resumed: Bool
     private weak var workspace: Workspace?
-    enum Command { case focus, outline }
+    let panels = WritingPanels()
+    enum Command { case focus, outline, inspector }
     let commands = PassthroughSubject<Command, Never>()
     weak var markdown: MarkdownSession?
     var resumePosition: EditorPosition?

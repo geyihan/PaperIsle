@@ -14,6 +14,9 @@ enum TabPolicy {
     static let discard = "放弃修改并删除本次草稿"
     static let previous = -1, next = 1
     static let closeKey = "w", saveKey = "s", newKey = "n"
+    static let numberKeys = Array("123456789")
+    static let middleButton = 2
+    static let showTabsKey: KeyEquivalent = "\\"
     static let tabCode: UInt16 = 48
     static let keys: NSEvent.ModifierFlags = [.command, .control, .shift, .option]
     static let outlineKey: KeyEquivalent = "t", focusKey: KeyEquivalent = "f"

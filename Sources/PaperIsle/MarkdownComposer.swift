@@ -44,7 +44,7 @@ struct MarkdownControls<Details: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Layout.gap) {
             HStack {
-                if active { controls } else { Spacer() }
+                if active && !session.focused { controls } else { Spacer() }
                 details().labelStyle(PaneActionLabel(compact: compact))
             }
             if active {
@@ -100,29 +100,48 @@ struct MarkdownControls<Details: View>: View {
                 Divider()
                 Button("高亮文字") { session.format(.highlight) }
                 Button("行内公式") { session.format(.formula) }
+                if session.mode == .live {
+                    Divider()
+                    Button("复制当前代码块") { session.performCodeAction(.copy) }
+                    Menu("设置代码语言") {
+                        Button(MarkdownCodeAction.plain) { session.performCodeAction(.language("")) }
+                        ForEach(MarkdownCodeAction.languages, id: \.self) { name in
+                            Button(name) { session.performCodeAction(.language(name)) }
+                        }
+                    }
+                }
                 if compact {
+                    Divider()
+                    Button("删除线") { session.format(.strike) }
+                    Button("行内代码") { session.format(.code) }
+                    Button("引用") { session.format(.quote) }
+                    Button("无序列表") { session.format(.list) }
+                    Button("任务列表") { session.format(.task) }
+                    Button(TableEditorPolicy.title) { session.openTable() }
+                    Button(MarkdownWikiPolicy.hint) { session.startWiki() }
+                        .disabled(session.finding || session.hasPendingInput)
                     Divider()
                     Button("撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
                     Button("重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
                 }
-            } label: { Text("标题") }
+            } label: { Text("格式").navigationTarget() }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("设置当前行或所选行的标题层级，再选同一项可取消")
             Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
             inline(.bold).keyboardShortcut(Layout.bold)
             inline(.italic).keyboardShortcut(Layout.italic)
-            inline(.strike)
-            inline(.code)
-            Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
-            IconButton("text.quote", "引用") { session.format(.quote) }
-            IconButton("list.bullet", "无序列表") { session.format(.list) }
-            IconButton(Workbench.checklistSymbol, "将当前行或所选行设为任务，保留已有勾选状态") {
-                session.format(.task)
-            }
-            IconButton(TableEditorPolicy.symbol, TableEditorPolicy.title) { session.openTable() }
-            IconButton(MarkdownWikiPolicy.symbol, MarkdownWikiPolicy.hint) { session.startWiki() }
-                .disabled(session.finding || session.hasPendingInput)
             if !compact {
+                inline(.strike)
+                inline(.code)
+                Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
+                IconButton("text.quote", "引用") { session.format(.quote) }
+                IconButton("list.bullet", "无序列表") { session.format(.list) }
+                IconButton(Workbench.checklistSymbol, "将当前行或所选行设为任务，保留已有勾选状态") {
+                    session.format(.task)
+                }
+                IconButton(TableEditorPolicy.symbol, TableEditorPolicy.title) { session.openTable() }
+                IconButton(MarkdownWikiPolicy.symbol, MarkdownWikiPolicy.hint) { session.startWiki() }
+                    .disabled(session.finding || session.hasPendingInput)
                 Divider().frame(height: Layout.dividerHeight).padding(.horizontal, Layout.gap)
                 IconButton("arrow.uturn.backward", "撤销正文修改 ⌘Z") { session.view?.performHistory(redo: false) }
                 IconButton("arrow.uturn.forward", "重做正文修改 ⇧⌘Z") { session.view?.performHistory(redo: true) }
@@ -190,6 +209,7 @@ struct MarkdownControls<Details: View>: View {
 @MainActor final class MarkdownTextView: NSTextView {
     let typography = MarkdownTypesetter()
     let inlineTable = MarkdownInlineTable()
+    private var pictureDrag: PictureDrag?
     var pictures = PictureSet.empty
     let selectionTools = WritingSelectionTools()
     let wiki = MarkdownWikiOverlay()
@@ -237,6 +257,7 @@ struct MarkdownControls<Details: View>: View {
 
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
+        cancelPictureDrag()
         selectionTools.dismiss()
         wiki.dismiss()
         return true
@@ -304,6 +325,7 @@ struct MarkdownControls<Details: View>: View {
         super.draw(dirtyRect)
         _ = MarkdownGrid.draw(typography.grids, in: self, dirty: dirtyRect, theme: theme)
         _ = MarkdownPicture.draw(typography.pictures, in: self, dirty: dirtyRect)
+        pictureDrag?.draw(in: visibleRect)
     }
 
     override func layout() {
@@ -312,15 +334,26 @@ struct MarkdownControls<Details: View>: View {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        pictureMenu(for: event) ?? inlineTable.menu(for: event, in: self) ?? super.menu(for: event)
+        pictureMenu(for: event) ?? inlineTable.menu(for: event, in: self)
+            ?? codeMenu(for: event, headerOnly: false) ?? super.menu(for: event)
     }
 
     override func mouseDown(with event: NSEvent) {
         guard inlineTable.finish() else { return }
-        if isEditable, !hasMarkedText(), let hit = MarkdownPicture.draw(typography.pictures, in: self,
-             dirty: visibleRect, hit: convert(event.locationInWindow, from: nil)) {
+        if event.clickCount == 1, let menu = codeMenu(for: event, headerOnly: true) {
+            if menu.numberOfItems == 1, let copy = menu.items.first { codeAction(copy) }
+            else { NSMenu.popUpContextMenu(menu, with: event, for: self) }
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        var frame = NSRect.zero
+        if let session = delegate as? MarkdownSession, session.writingTarget === self, !session.hasPendingInput,
+           let hit = MarkdownPicture.draw(typography.pictures, in: self, dirty: visibleRect, hit: point,
+                                          hitFrame: { frame = $0 }) {
             window?.makeFirstResponder(self)
-            setSelectedRange(hit)
+            wiki.dismiss()
+            selectionTools.dismiss()
+            pictureDrag = PictureDrag(revision: session.writingRevision, range: hit, frame: frame, start: point)
             return
         }
         selectionTools.dismiss()
@@ -339,6 +372,31 @@ struct MarkdownControls<Details: View>: View {
             return
         }
         super.mouseDown(with: event)
+    }
+
+    private func cancelPictureDrag() {
+        guard pictureDrag != nil else { return }
+        pictureDrag = nil
+        setNeedsDisplay(visibleRect)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var drag = pictureDrag else { super.mouseDragged(with: event); return }
+        _ = autoscroll(with: event)
+        drag.update(at: convert(event.locationInWindow, from: nil), in: self)
+        pictureDrag = drag
+        setNeedsDisplay(visibleRect)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let drag = pictureDrag else { super.mouseUp(with: event); return }
+        cancelPictureDrag()
+        (delegate as? MarkdownSession)?.finishPictureDrag(drag)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if pictureDrag != nil { cancelPictureDrag(); return }
+        super.cancelOperation(sender)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -368,6 +426,16 @@ struct MarkdownControls<Details: View>: View {
     override func deleteBackward(_ sender: Any?) {
         if (delegate as? MarkdownSession)?.continueLine(.backspace) == true { return }
         super.deleteBackward(sender)
+    }
+
+    override func insertTab(_ sender: Any?) {
+        if (delegate as? MarkdownSession)?.indentList(outdent: false) == true { return }
+        super.insertTab(sender)
+    }
+
+    override func insertBacktab(_ sender: Any?) {
+        if (delegate as? MarkdownSession)?.indentList(outdent: true) == true { return }
+        super.insertBacktab(sender)
     }
 
     override func insertNewline(_ sender: Any?) {
@@ -662,6 +730,63 @@ struct MarkdownCanvas: NSViewRepresentable {
         return true
     }
 
+    func performCodeAction(_ action: MarkdownCodeAction.Action) {
+        guard let view = writingTarget, !hasPendingInput, !finding, requestedLive,
+              let block = view.typography.plan?.codeBlocks.first(where: {
+                  NSLocationInRange(view.selectedRange().location, $0.range)
+              }) else {
+            wikiWorkspace?.notify("请先将光标放在完整的代码块内。")
+            return
+        }
+        editCode(.init(revision: writingRevision, opening: block.opening, action: action))
+    }
+
+    func editCode(_ request: MarkdownCodeAction.Request, pasteboard: NSPasteboard = .general) {
+        do {
+            guard let view = writingTarget, !hasPendingInput, requestedLive, !finding,
+                  writingRevision == request.revision,
+                  let block = try LiveMarkdown(view.string).codeBlocks.first(where: { $0.opening == request.opening })
+            else { throw MarkdownPolicy.stale }
+            switch request.action {
+            case .copy:
+                let value = try MarkdownCodeAction.body(in: view.string, block: block)
+                guard !value.isEmpty else { return }
+                pasteboard.clearContents()
+                guard pasteboard.setString(value, forType: .string) else { throw Problem("未能复制代码。") }
+                wikiWorkspace?.notify("已复制代码")
+            case .language(let language):
+                guard language != (block.language ?? "") else { return }
+                let edit = try MarkdownCodeAction.change(in: view.string, block: block, to: language,
+                                                         selection: view.selectedRange())
+                try apply(edit, label: MarkdownCodeAction.choose, revealSelection: false)
+            }
+            issue = nil
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected stale or invalid code action")
+        }
+    }
+
+    func finishPictureDrag(_ drag: PictureDrag) {
+        guard let view = writingTarget, !hasPendingInput, requestedLive, !finding, writingRevision == drag.revision,
+              view.typography.pictures.contains(where: { $0.range == drag.range }) else { return }
+        do {
+            try MarkdownPolicy.check(drag.range, in: view.string)
+            switch drag.operation {
+            case .select: view.setSelectedRange(drag.range)
+            case .width(let width):
+                resizePicture(.init(revision: drag.revision, range: drag.range, width: width))
+            case .move(let offset, _):
+                guard let edit = try PictureEditing.move(in: view.string, range: drag.range, before: offset) else { return }
+                try apply(edit, label: PictureDrag.move)
+                MarkdownLayout.log.info("Moved inline picture")
+            }
+        } catch {
+            issue = error.localizedDescription
+            MarkdownLayout.log.info("Rejected picture move")
+        }
+    }
+
     func resizePicture(_ request: PictureEditing.Request) {
         do {
             guard let view = writingTarget, !hasPendingInput,
@@ -820,6 +945,29 @@ struct MarkdownCanvas: NSViewRepresentable {
         }
     }
 
+    func indentList(outdent: Bool) -> Bool {
+        guard requestedLive, !hasPendingInput, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
+        do {
+            let selection = view.selectedRange()
+            guard let edit = try MarkdownListIndent.edit(in: view.string, selection: selection, outdent: outdent)
+            else {
+                // A native Tab would replace a mixed multiline selection with a single tab.
+                guard selection.length > .zero else { return false }
+                let value = (view.string as NSString).substring(with: selection)
+                if value.contains(where: \.isNewline) {
+                    wikiWorkspace?.notify("请只选中连续列表项后调整缩进。")
+                    return true
+                }
+                return false
+            }
+            try apply(edit, label: outdent ? "减少列表缩进" : "增加列表缩进")
+            MarkdownLayout.log.debug("Changed list indentation")
+        } catch {
+            issue = error.localizedDescription
+        }
+        return true
+    }
+
     func continueLine(_ action: MarkdownContinuation.Action = .newline) -> Bool {
         guard requestedLive, !hasPendingInput, let view = writingTarget, view.selectedRanges.count == 1 else { return false }
         let selection = view.selectedRange()
@@ -828,6 +976,11 @@ struct MarkdownCanvas: NSViewRepresentable {
                 try apply(edit, label: MarkdownLayout.startCodeName)
                 view.rememberCaret(edit.selection, restoreOnUndo: false)
                 MarkdownLayout.log.debug("Inserted Markdown code line")
+                return true
+            }
+            if action == .newline, let edit = try MarkdownCodeAction.newline(in: view.string, selection: selection),
+               try MarkdownFenceInput.isCode(in: view.string, selection: selection) {
+                try apply(edit, label: MarkdownLayout.lineBreakName)
                 return true
             }
             guard let edit = try MarkdownContinuation.edit(in: view.string, selection: selection, action: action)

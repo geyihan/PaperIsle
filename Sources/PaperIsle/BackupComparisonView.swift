@@ -60,7 +60,7 @@ private struct ComparisonContents: View {
                         Text("\(key.rawValue) \(comparison.rows(kind, key).count)").tag(key)
                     }
                 }
-            }.pickerStyle(.segmented).labelsHidden()
+            }.navigationSegments()
             let rows = comparison.rows(kind, status)
             if rows.isEmpty {
                 Text("此分类下没有\(kind.rawValue)").font(.callout).foregroundStyle(Ink.secondary)

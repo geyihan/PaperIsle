@@ -77,6 +77,33 @@ struct WritingWorkspaceTests {
         try await f.wait()
     }
 
+    @Test("临时目录选择当前文章即收起，输入法组词时不切换或关闭")
+    func transientDirectory() async throws {
+        try await isolated { fixture in
+            let model = fixture.model
+            let tab = try #require(model.activeEditor)
+            model.editors.directoryFits = false
+            model.toggleWritingDirectory()
+            #expect(model.editors.directoryPopover && !model.editors.showsWritingSidebar)
+            let markdown = MarkdownSession()
+            let view = MarkdownTextView()
+            tab.markdown = markdown
+            markdown.view = view
+            view.updatingMark = true
+            model.openWritingTarget(.tab(tab.id))
+            #expect(model.editors.directoryPopover)
+            view.updatingMark = false
+            model.openWritingTarget(.tab(tab.id))
+            #expect(!model.editors.directoryPopover)
+            #expect(model.activeEditor === tab)
+            model.editors.directoryFits = true
+            model.toggleWritingDirectory()
+            #expect(model.editors.showsWritingSidebar && !model.editors.directoryPopover)
+            model.openWritingTarget(.tab(tab.id))
+            #expect(model.editors.showsWritingSidebar)
+        }
+    }
+
     @Test("拖入图片按落点插入，修改显示宽度可撤销，保存重开仍只有一份原图")
     func droppedImage() async throws {
         try await isolated { f in
@@ -110,7 +137,14 @@ struct WritingWorkspaceTests {
             view.pictures = await PictureSet.load(request, in: f.first.library, pasted: [image])
             session.update(binding: binding, active: true, theme: .standard, live: true)
             let picture = try #require(view.typography.pictures.first)
-            session.resizePicture(.init(revision: session.writingRevision, range: picture.range, width: 320))
+            let frame = NSRect(x: 0, y: 0, width: 200, height: 120)
+            var drag = PictureDrag(revision: session.writingRevision, range: picture.range,
+                                   frame: frame, start: NSPoint(x: frame.maxX, y: frame.maxY))
+            drag.update(at: NSPoint(x: 320, y: frame.maxY), in: view)
+            #expect(tab.input.body == raw)
+            session.finishPictureDrag(drag)
+            drag.update(at: NSPoint(x: 480, y: frame.maxY), in: view)
+            session.finishPictureDrag(drag) // stale mouse-up must not change the applied width
             #expect(tab.input.body.contains(NoteImage.title(width: 320)))
             view.performHistory(redo: false)
             #expect(tab.input.body == raw)

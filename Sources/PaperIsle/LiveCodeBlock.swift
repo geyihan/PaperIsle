@@ -35,16 +35,28 @@ struct LiveCodeBlock: Sendable {
     var range: NSRange { NSRange(opening.location..<NSMaxRange(closing)) }
 
     @MainActor func draw(in view: MarkdownTextView, visible: NSRange, folded: Set<Int>) {
-        guard NSIntersectionRange(range, visible).length > .zero, let manager = view.layoutManager,
-              let container = view.textContainer, NSMaxRange(range) <= manager.textStorage?.length ?? .zero else { return }
+        guard NSIntersectionRange(range, visible).length > .zero, let rect = bounds(in: view) else { return }
+        let header = folded.contains(opening.location)
+        let label = header ? (language ?? MarkdownCodeAction.plain) + " ▾" : nil
+        CodeSurface.draw(rect, label: label, palette: view.theme.palette)
+        if header && rect.width > MarkdownCodeAction.copyWidth * 2 {
+            let at = NSPoint(x: rect.maxX - MarkdownCodeAction.copyWidth + CodeSurface.inset,
+                             y: rect.minY + CodeSurface.inset)
+            (MarkdownCodeAction.copy as NSString).draw(at: at, withAttributes: [
+                .font: NSFont.systemFont(ofSize: CodeSurface.labelSize),
+                .foregroundColor: view.theme.palette?.secondary ?? NSColor.secondaryLabelColor])
+        }
+    }
+
+    @MainActor func bounds(in view: MarkdownTextView) -> NSRect? {
+        guard let manager = view.layoutManager, let container = view.textContainer,
+              NSMaxRange(range) <= manager.textStorage?.length ?? .zero else { return nil }
         let first = manager.glyphIndexForCharacter(at: opening.location)
         let last = manager.glyphIndexForCharacter(at: NSMaxRange(closing) - 1)
         let top = manager.lineFragmentRect(forGlyphAt: first, effectiveRange: nil).minY
         let bottom = manager.lineFragmentRect(forGlyphAt: last, effectiveRange: nil).maxY
         let origin = view.textContainerOrigin
-        let rect = NSRect(x: origin.x, y: origin.y + top, width: container.size.width, height: bottom - top)
-        let label = folded.contains(opening.location) ? language : nil
-        CodeSurface.draw(rect, label: label, palette: view.theme.palette)
+        return NSRect(x: origin.x, y: origin.y + top, width: container.size.width, height: bottom - top)
     }
 }
 

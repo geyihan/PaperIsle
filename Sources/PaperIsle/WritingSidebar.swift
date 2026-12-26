@@ -6,7 +6,7 @@ enum WritingSidebarStyle {
     static let locateHint = "定位当前笔记", search = "搜索标题、正文和草稿", create = "在此新建笔记"
     static let folder = "folder", library = "books.vertical", opened = "doc.text.fill", note = "doc.text"
     static let draft = "square.and.pencil", add = "plus", expand = "chevron.right", collapse = "chevron.down"
-    static let width: CGFloat = 230, gap: CGFloat = 6, inset: CGFloat = 10, line: CGFloat = 29
+    static let gap: CGFloat = 6, inset: CGFloat = 10, line: CGFloat = 29
     static let indent: CGFloat = 12, levelCap = 7, icon: CGFloat = 15, rule: CGFloat = 1
     static let idle = "没有找到匹配笔记"
     static let limit = "最多显示 \(QuickOpenPolicy.rowLimit) 条，标题匹配优先"
@@ -26,7 +26,10 @@ struct WritingSidebar: View {
                 Text(Style.toggle).font(.headline)
                 Spacer()
                 IconButton(Style.locate, Style.locateHint) { reveal.toggle() }
-                IconButton(Style.close, Style.toggle) { model.editors.showsWritingSidebar = false }
+                IconButton(Style.close, "关闭写作目录") {
+                    if model.editors.directoryPopover { model.editors.directoryPopover = false }
+                    else { model.editors.showsWritingSidebar = false }
+                }
             }.padding(.horizontal, Style.inset)
             TextField(Style.search, text: $query).textFieldStyle(.roundedBorder)
                 .padding(.horizontal, Style.inset)

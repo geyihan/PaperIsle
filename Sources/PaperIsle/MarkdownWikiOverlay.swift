@@ -115,7 +115,8 @@ private enum WikiLayout {
         heading.lineBreakMode = .byTruncatingTail
         box.addSubview(heading)
         for (index, item) in items.enumerated() {
-            let button = NSButton(title: item.title, target: self, action: #selector(insert(_:)))
+            let caption = item.context.isEmpty ? item.title : item.title + "  ·  " + item.context
+            let button = NSButton(title: caption, target: self, action: #selector(insert(_:)))
             button.frame = NSRect(x: Layout.inset, y: Layout.inset + CGFloat(items.count - index - 1) * Layout.row,
                                   width: box.bounds.width - Layout.inset * 2, height: Layout.row)
             button.tag = index
@@ -125,7 +126,7 @@ private enum WikiLayout {
             button.cell?.lineBreakMode = .byTruncatingMiddle
             button.wantsLayer = true
             button.layer?.cornerRadius = ControlLayout.radius
-            button.toolTip = item.title
+            button.toolTip = caption
             box.addSubview(button)
         }
         highlight()

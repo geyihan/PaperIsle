@@ -106,6 +106,25 @@ struct ImagePasteTests {
         }
     }
 
+    @Test("原位拖动只移动独立图片行，拒绝代码块和表格内部")
+    func movePicture() throws {
+        let image = try NoteImage(bytes: pixels(), name: Sample.file)
+        let markup = try NoteImage.resizing(image.markdown, to: 320)
+        let table = "| 项目 |\r\n| --- |\r\n| 阅读 |"
+        let text = ["前言", markup, "中间文字", "", table, "", "~~~go", "main()", "~~~"].joined(separator: "\r\n")
+        let range = (text as NSString).range(of: markup)
+        let change = try #require(try PictureEditing.move(in: text, range: range, before: text.utf16.count))
+        let output = try change.applying(to: text)
+        #expect(output.hasSuffix("~~~\r\n" + markup))
+        #expect(output.hasPrefix("前言\r\n中间文字"))
+        #expect(try MarkdownTable.parse(output).count == 1)
+        for target in ["main()", "| --- |"] {
+            let offset = (text as NSString).range(of: target).location
+            #expect(throws: (any Error).self) { try PictureEditing.move(in: text, range: range, before: offset) }
+        }
+        #expect(try PictureEditing.move(in: text, range: range, before: range.location) == nil)
+    }
+
     @Test("拖入按 UTF-16 落点插入，拒绝路径文本、混合文件、失效菜单和非法宽度")
     func dropAndResize() throws {
         let board = NSPasteboard.withUniqueName()
