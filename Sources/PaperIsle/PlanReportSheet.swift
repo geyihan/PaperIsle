@@ -86,6 +86,7 @@ struct PlanReportSheet: View {
     }
 
     private struct Options: Equatable, Sendable {
+        var restored: UUID?
         var reasons = false
         var week = WeekReportOptions()
         var daily = WorkDayDraft(date: .distantPast)
@@ -183,9 +184,10 @@ struct PlanReportSheet: View {
 
     @ObservedObject private var model: Workspace
     @ObservedObject private var store: PlanStore
+    @ObservedObject private var sync: OmniRefreshController
     private let version: UUID
     private let source: Source
-    private let onNote: (Document) -> Void
+    private let onNote: (ReportTransfer) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var showSource: Bool
@@ -207,32 +209,48 @@ struct PlanReportSheet: View {
     @UIState private var reportWriting: ReportWritingRequest?
     @UIState private var composition: Preview?
     @UIState private var savedComposition: UUID?
+    @StateObject private var session: ReportSession
+    @UIState private var stamp: ReportSourceStamp?
+    @UIState private var resumeText: String?
 
-    init(model: Workspace, workDay: WorkDayInput, onNote: @escaping (Document) -> Void) {
-        self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, onNote: onNote)
+    init(model: Workspace, workDay: WorkDayInput, book: ReportJournal? = nil, onNote: @escaping (ReportTransfer) -> Void) {
+        self.init(model: model, source: .workDay(workDay), version: workDay.version, showSource: false, book: book, onNote: onNote)
+        if case .daily(let draft) = book?.current.content {
+            _options = UIState(initialValue: Options(daily: draft))
+            return
+        }
         _options = UIState(initialValue: Options(daily: WorkDayDraft(date: PlanPolicy.calendar.startOfDay(for: workDay.opened))))
     }
 
-    init(model: Workspace, workWeek: WorkWeekInput, onNote: @escaping (Document) -> Void) {
+    init(model: Workspace, workWeek: WorkWeekInput, book: ReportJournal? = nil, onNote: @escaping (ReportTransfer) -> Void) {
         self.init(model: model, source: .workWeek(workWeek), version: workWeek.version,
-                  showSource: false, onNote: onNote)
+                  showSource: false, book: book, onNote: onNote)
+        if case .weekly(var draft) = book?.current.content {
+            draft.includeNames = false
+            _options = UIState(initialValue: Options(work: draft, workFilter: workWeek.filter))
+            return
+        }
         _options = UIState(initialValue: Options(work: WorkWeekDraft(start: workWeek.start),
                                                 workFilter: workWeek.filter))
     }
 
     init(model: Workspace, page: PlanProjection, filter: PlanFilter, group: PlanGroup, version: UUID,
-         showSource: Bool = false, onNote: @escaping (Document) -> Void) {
+         showSource: Bool = false, onNote: @escaping (ReportTransfer) -> Void) {
         self.init(model: model, source: .calendar(page, filter, group), version: version,
                   showSource: showSource, onNote: onNote)
     }
 
-    init(model: Workspace, week: WeekReportInput, version: UUID, onNote: @escaping (Document) -> Void) {
+    init(model: Workspace, week: WeekReportInput, version: UUID, onNote: @escaping (ReportTransfer) -> Void) {
         self.init(model: model, source: .week(week), version: version, showSource: false, onNote: onNote)
     }
 
-    private init(model: Workspace, source: Source, version: UUID, showSource: Bool, onNote: @escaping (Document) -> Void) {
+    private init(model: Workspace, source: Source, version: UUID, showSource: Bool,
+                 book: ReportJournal? = nil, onNote: @escaping (ReportTransfer) -> Void) {
+        _session = StateObject(wrappedValue: ReportSession(home: model.plans.reportHome, book: book))
+        _resumeText = UIState(initialValue: book?.current.composition)
         self.model = model
         self.store = model.plans
+        self.sync = model.omniRefresh
         self.source = source
         self.version = version
         self.onNote = onNote
@@ -252,7 +270,16 @@ struct PlanReportSheet: View {
     private var customerSources: CustomerSources? { source.sources(options) }
     private var hasNavigation: Bool { daily != nil || workWeek != nil }
 
+    private var requiresOmni: Bool {
+        switch source {
+        case .calendar(let page, _, _): page.workNeedsCatalog || customerSources != nil
+        case .week(let input): options.week.includeNextWeek && input.workScope.requiresCatalog
+        case .workDay, .workWeek: true
+        }
+    }
+
     private var stale: Bool {
+        if requiresOmni && sync.requiresRefresh { return true }
         if invalidated || store.generation != version || store.issue != nil { return true }
         if case .week(let input) = source, options.week.includeNextWeek {
             return !input.canReadSchedule(omniEnabled: model.omniEnabled)
@@ -315,12 +342,13 @@ struct PlanReportSheet: View {
                     WorkDayControls(draft: dailyBinding, day: page?.day, linkIssue: store.taskLinks.issue,
                                     canWrite: available != nil, write: openWriting)
                         .id(options.daily.date)
-                        .disabled(page == nil)
+                        .disabled(page == nil || resumeText != nil)
                     Divider()
                 }
                 if let workWeek, !stale, composition == nil {
                     WorkWeekControls(input: workWeek, filter: options.workFilter, page: weekPage,
                                      draft: workBinding, select: selectFilter)
+                        .disabled(resumeText != nil)
                     Divider()
                 }
                 VStack(spacing: .zero) {
@@ -338,10 +366,17 @@ struct PlanReportSheet: View {
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .disabled(saving || preparing != nil)
-        .interactiveDismissDisabled(writing != nil || reportWriting != nil || preparing != nil || saving || edited)
+        .onAppear {
+            if hasNavigation && stamp == nil {
+                stamp = ReportSourceStamp.capture(store: store, shelves: model.shelves)
+            }
+        }
+        .onDisappear { session.flush() }
+        .interactiveDismissDisabled(hasNavigation || writing != nil || reportWriting != nil || preparing != nil || saving || edited)
         .sheet(item: $writing) { request in
             AppleWritingSheet(context: request.mode == .summary ? .dailySummary : .dailyReport,
                               text: request.text, isCurrent: { isCurrent(request) },
+                              verifySource: { guard isCurrent(request), checkedReport() != nil else { throw AppleWritingUI.stale } },
                               apply: { try applyWriting($0, to: request) })
         }
         .sheet(item: $reportWriting) { request in
@@ -350,7 +385,11 @@ struct PlanReportSheet: View {
                               verifySource: { _ = try verifiedOriginal(request) },
                               apply: { try applyReport($0, to: request) })
         }
+        .onChange(of: sync.requiresRefresh) { _, required in
+            if required && requiresOmni { invalidateSources() }
+        }
         .onChange(of: model.omniEnabled) { _, enabled in
+            if !enabled && hasNavigation { invalidateSources(); return }
             guard case .week(let input) = source, options.week.includeNextWeek,
                   !input.canReadSchedule(omniEnabled: enabled), composition == nil else { return }
             preparing = nil
@@ -378,20 +417,28 @@ struct PlanReportSheet: View {
                    (stale ? WorkDayUI.stay : WorkDayUI.keep), role: .cancel) {}
         } message: { _ in Text(exitPrompt.detail) }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
-            if source.writingScope != nil { invalidated = true; preview = nil; preparing = nil }
+            if source.writingScope != nil { invalidateSources() }
         }
         .task(id: options) { await generate(options) }
         .task {
-            guard workWeek != nil, !stale else { return }
+            guard !stale else { return }
             do { try await store.monitorRevision(version) }
             catch {
                 guard !Task.isCancelled else { return }
-                invalidated = true
-                preview = nil
-                preparing = nil
-                reportWriting = nil
-                consent.set(false, for: nil)
-                Layout.log.warning("Weekly report invalidated after archive revision check")
+                invalidateSources()
+            }
+        }
+        .task(id: watchesLinks) {
+            guard watchesLinks, !stale else { return }
+            do { try await store.taskLinks.monitorRevision() }
+            catch {
+                guard !Task.isCancelled else { return }
+                invalidateSources()
+            }
+        }
+        .onChange(of: model.shelves.map(CustomerWorkbenchDocuments.Revision.init)) { _, _ in
+            if watchesLinks, !stale, active != nil {
+                do { try verifySource() } catch { invalidateSources() }
             }
         }
         .task(id: preparing?.id) { if let preparing { await prepareWriting(preparing) } }
@@ -431,18 +478,22 @@ struct PlanReportSheet: View {
 
     private var dailyBinding: Binding<WorkDayDraft> {
         Binding(get: { options.daily }, set: { next in
-            guard !stale, !saving, composition == nil, next != options.daily else { return }
+            guard !stale, !saving, composition == nil, resumeText == nil,
+                  next.date == options.daily.date, next != options.daily else { return }
             if !next.options.includeLinks { verifiedLinks = false }
             preview = nil
             consent.set(false, for: nil)
             resetFeedback()
-            options.daily = next
+            var value = next
+            if value.summary.isEmpty { value.derivedSummary = false }
+            options.daily = value
+            stageDraft()
         })
     }
 
     private var workBinding: Binding<WorkWeekDraft> {
         Binding(get: { options.work }, set: { next in
-            guard !stale, !saving, composition == nil, next.start == options.work.start,
+            guard !stale, !saving, composition == nil, resumeText == nil, next.start == options.work.start,
                   next.reportFolders == options.work.reportFolders,
                   !next.includeNames || appleWritingEnabled, next != options.work else { return }
             if next.highlights != options.work.highlights, let weekPage {
@@ -453,6 +504,7 @@ struct PlanReportSheet: View {
             consent.set(false, for: nil)
             resetFeedback()
             options.work = next
+            stageDraft()
         })
     }
 
@@ -480,7 +532,59 @@ struct PlanReportSheet: View {
         request(.changeDay(date))
     }
 
+    private func stageDraft() {
+        guard let stamp else { return }
+        let source = stamp.usingLinks(watchesLinks).restricted(to: page?.libraries ?? weekPage?.libraries)
+        let text = composition?.writingText ?? resumeText
+        let snapshot = active?.report.markdown
+        if let daily {
+            let context = ReportContext(kind: .day, date: options.daily.date, filter: daily.filter)
+            session.stage(ReportEntry(context: context, source: source, content: .daily(options.daily),
+                                      composition: text, snapshot: snapshot))
+        } else if workWeek != nil {
+            let context = ReportContext(kind: .week, date: options.work.start, filter: options.workFilter,
+                                        folders: options.work.reportFolders)
+            session.stage(ReportEntry(context: context, source: source, content: .weekly(options.work),
+                                      composition: text, snapshot: snapshot))
+        }
+    }
+
+    private func checkHistory(_ entry: ReportEntry) throws {
+        guard !stale, !saving, entry.context.zone == TimeZone.current.identifier else { throw ReportPolicy.stale }
+        try entry.source.check(store: store, shelves: model.shelves)
+    }
+
+    private func restoreHistory(_ entry: ReportEntry) throws {
+        try checkHistory(entry)
+        var next = options
+        switch entry.content {
+        case .delivery: throw ReportPolicy.invalid
+        case .daily(let draft): next.daily = draft
+        case .weekly(var draft):
+            draft.includeNames = false
+            next.work = draft
+        }
+        let restored = try session.restore(entry.id)
+        next.restored = restored.id
+        composition = nil
+        resumeText = restored.composition
+        preview = nil
+        verifiedLinks = false
+        resetOutput()
+        options = next
+    }
+
+    private func pinDraft() {
+        guard hasNavigation, !stale else { return }
+        if session.book == nil && session.pending == nil { stageDraft() }
+        session.flush(pin: true)
+    }
+
     private func request(_ action: Exit) {
+        if hasNavigation {
+            if session.flush(pin: true) { proceed(action) }
+            return
+        }
         if case .restore = action, !unsavedComposition { proceed(action); return }
         if edited { pendingExit = action } else { proceed(action) }
     }
@@ -492,15 +596,24 @@ struct PlanReportSheet: View {
         case .note: makeNote()
         case .restore:
             composition = nil
+            resumeText = nil
+            stageDraft()
             savedComposition = nil
             resetOutput()
             Layout.log.info("Restored original report")
         case .changeDay(let date):
+            session.reset()
+            resumeText = nil
             page = nil
             savedEdits = nil
-            dailyBinding.wrappedValue = options.daily.moving(to: date)
+            preview = nil
+            resetOutput()
+            verifiedLinks = false
+            options.daily = options.daily.moving(to: date)
         case .changeWeek(let start, let filter, let folders):
             guard !stale, !saving, composition == nil else { return }
+            session.reset()
+            resumeText = nil
             weekPage = nil
             preview = nil
             savedWeekEdits = nil
@@ -560,6 +673,10 @@ struct PlanReportSheet: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: Layout.gap) {
+            if hasNavigation {
+                ReportSaveBar(session: session, pin: pinDraft, close: { dismiss() }, model: model, valid: !stale,
+                              verify: checkHistory, restore: restoreHistory)
+            }
             if !stale {
                 HStack(spacing: Layout.gap) {
                     if customerSources == .all {
@@ -676,10 +793,6 @@ struct PlanReportSheet: View {
             if page?.day.completed.isEmpty == true, input.daily.summary.clean.isEmpty { return }
             // Avoid rereading the link file on every keystroke. All output
             // paths perform a second, unconditional revision check.
-            if let workWeek, let weekPage, input.work.includeLinks {
-                try workWeek.verifyOutput(store: store, page: weekPage, draft: input.work,
-                                          filter: input.workFilter, current: model.shelves)
-            }
             if !verifiedLinks, let daily, input.daily.options.includeLinks, let day = page?.day {
                 try daily.verifyLinks(store: store, day: day, current: model.shelves)
                 verifiedLinks = true
@@ -692,7 +805,18 @@ struct PlanReportSheet: View {
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
                                                             onCancel: { work.cancel() })
             guard !Task.isCancelled, input == options, !stale else { return }
+            if watchesLinks {
+                if let workWeek, let weekPage { try workWeek.verifyMounts(page: weekPage, current: model.shelves) }
+                if let daily, let page { try daily.verifyMounts(day: page.day, current: model.shelves) }
+            }
+            if let text = resumeText {
+                try verifySource()
+                composition = Preview(try ReportWritingRequest.render(text, to: next.report), writingText: text)
+                resumeText = nil
+            }
             preview = next
+            if session.pending != nil { stageDraft() }
+            else if let active { session.completeSnapshot(active.report.markdown) }
             if !hasNavigation {
                 Layout.log.info("Report prepared for \(source.title, privacy: .public)")
             } else {
@@ -705,25 +829,42 @@ struct PlanReportSheet: View {
         }
     }
 
+    private var watchesLinks: Bool {
+        if case .calendar(_, _, .library) = source { return true }
+        return options.daily.options.includeLinks || options.work.includeLinks
+    }
+
+    private func invalidateSources() {
+        invalidated = true
+        preview = nil
+        preparing = nil
+        reportWriting = nil
+        writing = nil
+        consent.set(false, for: nil)
+        resetFeedback()
+        Layout.log.warning("Report source changed")
+    }
+
+    private func verifySource() throws {
+        if let daily {
+            guard let page else { throw PlanReport.Format.stale }
+            try daily.verifyOutput(store: store, page: page, draft: options.daily, current: model.shelves)
+        } else if let workWeek {
+            guard let weekPage else { throw PlanReport.Format.stale }
+            try workWeek.verifyOutput(store: store, page: weekPage, draft: options.work, filter: options.workFilter, current: model.shelves)
+        } else {
+            try store.checkRevision(version)
+            if case .calendar(_, _, .library) = source { try store.taskLinks.checkRevision() }
+        }
+    }
+
     private func checkedReport() -> PlanReport? {
         guard let report = available else { return nil }
         do {
-            if let daily {
-                guard let page else { throw PlanReport.Format.stale }
-                try daily.verifyOutput(store: store, page: page, draft: options.daily, current: model.shelves)
-            } else if let workWeek {
-                guard let weekPage else { throw PlanReport.Format.stale }
-                try workWeek.verifyOutput(store: store, page: weekPage, draft: options.work, filter: options.workFilter, current: model.shelves)
-            } else {
-                try store.checkRevision(version)
-                if case .calendar(_, _, .library) = source { try store.taskLinks.checkRevision() }
-            }
+            try verifySource()
             return report
         } catch {
-            invalidated = true
-            preview = nil
-            resetFeedback()
-            Layout.log.warning("Plan archive could not be verified before report output")
+            invalidateSources()
             return nil
         }
     }
@@ -795,7 +936,12 @@ struct PlanReportSheet: View {
         let current = try verifiedOriginal(request)
         let result = try request.applying(text, to: current, preview: active?.id,
                                           sources: customerSources, consent: consent)
+        if hasNavigation {
+            pinDraft()
+            guard session.pending == nil else { throw ReportPolicy.unavailable }
+        }
         composition = Preview(result, writingText: text)
+        stageDraft()
         resetOutput()
         Layout.log.info("Confirmed writing draft opened as a separate report")
     }
@@ -821,8 +967,11 @@ struct PlanReportSheet: View {
 
     private func applyWriting(_ text: String, to request: WorkDayWriting) throws {
         guard isCurrent(request), let page, checkedReport() != nil else { throw AppleWritingUI.stale }
-        dailyBinding.wrappedValue = try request.applying(text, draft: options.daily, page: page,
-                                                        preview: preview?.id, consent: consent)
+        let updated = try request.applying(text, draft: options.daily, page: page,
+                                           preview: preview?.id, consent: consent)
+        pinDraft()
+        guard session.pending == nil else { throw ReportPolicy.unavailable }
+        dailyBinding.wrappedValue = updated
         Layout.log.info("Daily writing result applied to draft")
     }
 
@@ -842,13 +991,22 @@ struct PlanReportSheet: View {
 
     private func makeNote() {
         guard let report = checkedReport() else { return }
-        guard !model.inProgress, model.writable.contains(where: { $0.mode == .local }) else {
+        guard model.canSwitchEditor, model.writable.contains(where: { $0.mode == .local }) else {
             issue = PlannerLayout.noteUnavailable
             Layout.log.warning("Report retained because the personal library is unavailable")
             return
         }
         do {
-            onNote(try report.draft())
+            if hasNavigation {
+                pinDraft()
+                guard session.pending == nil else { return }
+            }
+            let captured = stamp ?? ReportSourceStamp.capture(store: store, shelves: model.shelves)
+            let proof = captured.usingLinks(watchesLinks).restricted(to: page?.libraries ?? weekPage?.libraries ?? [])
+            let transfer = ReportTransfer(document: try report.draft(), source: proof, requiresOmni: requiresOmni)
+            try transfer.check(store: store, shelves: model.shelves, enabled: model.omniEnabled,
+                               needsRefresh: sync.requiresRefresh)
+            onNote(transfer)
             Layout.log.info("Report transferred to note editor")
         } catch {
             issue = error.localizedDescription
@@ -861,6 +1019,7 @@ struct PlanReportSheet: View {
         let name = MarkdownExport.filename(initial.filename)
         guard let file = MarkdownExport.destination(named: name), let report = checkedReport(),
               initial.markdown == report.markdown else { return }
+        pinDraft()
         let protected = model.shelves.map(\.library.root) + [Desktop.home]
         resetFeedback()
         saving = true

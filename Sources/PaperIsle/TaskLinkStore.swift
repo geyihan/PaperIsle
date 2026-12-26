@@ -109,7 +109,16 @@ final class TaskLinkStore: ObservableObject {
     }
 
     private let home: URL
-    private var baseline: Data?
+    private var baseline: Data? {
+        didSet { cachedReportDigest = nil }
+    }
+    private var cachedReportDigest: Data?
+    var reportDigest: Data {
+        if let cachedReportDigest { return cachedReportDigest }
+        let value = ReportSourceStamp.digest(baseline)
+        cachedReportDigest = value
+        return value
+    }
     @Published private(set) var items = [TaskLink]()
     @Published private(set) var issue: String?
 

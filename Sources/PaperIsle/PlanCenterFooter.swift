@@ -208,6 +208,10 @@ extension PlanCenter {
                             .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
                     }
                 }
+                Button(ReportDraftUI.title) { dialog = .drafts }
+                if reportDraft != nil {
+                    Button(ReportTransferUI.retry) { openReportDraft() }
+                }
                 Button(OmniSyncUI.reload) { clearFeedback(); store.reload() }
                 if model.omniEnabled {
                     Button("清除 OmniFocus 计划副本…", role: .destructive) { confirmClear = true }

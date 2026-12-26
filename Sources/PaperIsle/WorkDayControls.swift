@@ -59,7 +59,7 @@ struct WorkDayRecovery: View {
     let draft: WorkDayDraft
 
     var body: some View {
-        let hasSummary = !draft.summary.clean.isEmpty
+        let hasSummary = !draft.derivedSummary && !draft.summary.clean.isEmpty
         let hasPlan = !draft.options.upcomingNote.clean.isEmpty
         ScrollView {
             VStack(alignment: .leading, spacing: UI.inset) {

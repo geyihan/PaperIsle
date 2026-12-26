@@ -14,6 +14,7 @@ enum WorkWeekUI {
     static let countHelp = "按已记录的完成时间统计。临时工作已计入实际完成。其他工作不计入客户数，收件箱不计入项目数。"
     static let empty = "所选周没有可汇总的工作", emptyHint = "可调整筛选、选择附加内容或填写本周总结。"
     static let placeholder = "补充本周成果、问题或后续安排…"
+    static let openFocus = "未完成的本周重点"
     static let overdue = "逾期未完成", upcoming = "下周计划", names = "写作时附客户和项目名"
     static let lateHelp = "本周截至打开时，历史周截至当周末。仅按当前仍未完成的任务统计。"
     static let nextHelp = "按打开报告时的本机排期，列出下一周未完成的任务。"
@@ -111,6 +112,7 @@ struct WorkWeekControls: View {
                     Divider()
                     Text(WorkDayUI.optional).font(.headline)
                     Toggle(WorkDayUI.links, isOn: $draft.includeLinks).help(WorkDayUI.linkHint)
+                    Toggle(UI.openFocus, isOn: $draft.includeOpenFocus)
                     Toggle(UI.overdue, isOn: $draft.includeOverdue).help(UI.lateHelp)
                     Toggle(UI.upcoming, isOn: $draft.includeUpcoming).help(UI.nextHelp)
                     if writing {

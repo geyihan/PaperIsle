@@ -280,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = workspace else { return .terminateNow }
         if model.inProgress || model.omniWrites.busy { NSSound.beep(); return .terminateCancel }
+        guard ReportSession.flushAll() else { NSSound.beep(); return .terminateCancel }
         switch model.panel {
         case .taskLinks where model.taskTransfer.busy: NSSound.beep(); return .terminateCancel
         case .clippings where !model.writingClipping: break

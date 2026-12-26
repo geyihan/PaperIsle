@@ -31,7 +31,7 @@ struct PlanCenter: View {
     @UIState private var ganttZoom = GanttZoom.day
     @UIState private var ganttSelection = GanttSelection()
     @AppStorage(GanttVisibility.storageKey) var ganttHidden = ""
-    @UIState var reportDraft: Document?
+    @UIState var reportDraft: ReportTransfer?
     @UIState var openedSeed = false
     @UIState var problem: String?
     @UIState var feedback: String?
@@ -173,7 +173,7 @@ struct PlanCenter: View {
                              initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
                              createdID: createdID, creationVisibility: creationVisibility,
                              sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 },
-                             detailed: { compose($0, detailed: true) })
+                             detailed: { compose($0, detailed: true) }, deliver: openDelivery)
                 .disabled(importing)
         } else if let calendarPage, canShowSnapshot {
             content(calendarPage).disabled(importing || rendered != request)
@@ -304,7 +304,7 @@ struct PlanCenter: View {
         .onKeyPress(phases: .down) { press in
             handlePlannerKeyPress(press)
         }
-        .sheet(item: $dialog, onDismiss: openReportDraft) { active in
+        .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
             sheet(active).paperTint()
         }
         .alert(PlanCreationUI.partial, isPresented: $associationFailed) {

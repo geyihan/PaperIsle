@@ -10,10 +10,10 @@ struct OmniTodayIndex: Sendable {
         var label: String { rawValue }
     }
 
-    enum Project: Hashable, Sendable { case all, inbox, project(String) }
-    enum Tag: Hashable, Sendable { case all, untagged, tag(String) }
+    enum Project: Codable, Hashable, Sendable { case all, inbox, project(String) }
+    enum Tag: Codable, Hashable, Sendable { case all, untagged, tag(String) }
 
-    struct Filter: Hashable, Sendable {
+    struct Filter: Codable, Hashable, Sendable {
         var query = ""
         var project: Project = .all
         var tag: Tag = .all

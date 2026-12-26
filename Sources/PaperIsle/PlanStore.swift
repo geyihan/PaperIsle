@@ -275,7 +275,17 @@ final class PlanStore: ObservableObject {
     }
 
     private let home: URL
-    private var baseline: Data?
+    var reportHome: URL { home }
+    private var baseline: Data? {
+        didSet { cachedReportDigest = nil }
+    }
+    private var cachedReportDigest: Data?
+    var reportDigest: Data {
+        if let cachedReportDigest { return cachedReportDigest }
+        let value = ReportSourceStamp.digest(baseline)
+        cachedReportDigest = value
+        return value
+    }
     private var installedSchema = Config.legacy
     let taskLinks: TaskLinkStore
     let syncActivity = OmniSyncActivity()

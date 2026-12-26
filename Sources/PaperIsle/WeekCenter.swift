@@ -104,7 +104,7 @@ struct WeekCenter: View {
     private enum Exit { case close, move(Date, Tab, UUID? = nil) }
 
     @ObservedObject private var model: Workspace
-    private let onNote: (Document) -> Void
+    private let onNote: (ReportTransfer) -> Void
     @ObservedObject private var store: PlanStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
@@ -124,7 +124,7 @@ struct WeekCenter: View {
     @UIState private var refreshID = UUID()
     @UIState private var showingArchive = false
     @UIState private var report: Report?
-    @UIState private var reportDraft: Document?
+    @UIState private var reportDraft: ReportTransfer?
     @UIState private var choice = WeekFollowSelection()
     @UIState private var category = WeekReviewView.Category.all
     @UIState private var editing: PlanItem?
@@ -132,7 +132,7 @@ struct WeekCenter: View {
     @UIState private var taskIssue: String?
     @UIState private var taskNotice: String?
 
-    init(model: Workspace, focus: Date, tab: Tab = .review, onNote: @escaping (Document) -> Void) {
+    init(model: Workspace, focus: Date, tab: Tab = .review, onNote: @escaping (ReportTransfer) -> Void) {
         let date = (try? PlanPolicy.validateDate(focus)) == nil ? Date.now : focus
         let monday = PlanFilter(scope: .week, focus: date).interval.start
         let store = model.plans

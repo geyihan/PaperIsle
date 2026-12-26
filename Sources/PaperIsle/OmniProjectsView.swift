@@ -136,6 +136,7 @@ struct OmniProjectsView: View {
     var sourcesChanged: ((CustomerSources) -> Void)? = nil
     var folderChanged: ((String?) -> Void)? = nil
     var detailed: ((OmniEditTarget) -> Void)? = nil
+    var deliver: ((OmniTodayIndex.Filter) -> Void)? = nil
     @Environment(\.inlineTask) private var inline
     @UIState private var initialized = false
     @UIState private var clock = UUID()
@@ -459,6 +460,14 @@ struct OmniProjectsView: View {
                 }
                 Spacer(minLength: .zero)
                 progress(total: page.total, finished: page.finished)
+                if case .project(let id) = data.current?.id, let deliver {
+                    Button {
+                        guard selection == data.current?.id, rendered == request else { return }
+                        deliver(.init(project: .project(id), folderID: page.projectFolderID, sources: page.sources))
+                    } label: {
+                        Label(DeliveryUI.title, systemImage: DeliveryUI.icon)
+                    }.labelStyle(.iconOnly).help(DeliveryUI.title).disabled(model.omniRefresh.requiresRefresh)
+                }
                 if !inbox, page.progress == nil {
                     Button(pane == .documents ? UI.tasks : UI.documents) {
                         pane = pane == .documents ? .tasks : .documents

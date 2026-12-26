@@ -48,6 +48,10 @@ struct WorkDayInput: Sendable {
         }
     }
 
+    func verifyMounts(day: WorkDay, current: [Shelf]) throws {
+        try ReportMaterials.verifyMounts(day.completed, original: shelves, current: current)
+    }
+
     /// A rename, unmount or new mount cannot silently substitute titles when
     /// the user is about to copy the preview. Unrelated libraries are ignored.
     @MainActor func verifyLinks(store: PlanStore, day: WorkDay, current: [Shelf]) throws {
@@ -58,6 +62,10 @@ struct WorkDayInput: Sendable {
 enum ReportMaterials {
     @MainActor static func verify(_ tasks: [PlanItem], store: PlanStore, original shelves: [Shelf], current: [Shelf]) throws {
         try store.taskLinks.checkRevision()
+        try verifyMounts(tasks, original: shelves, current: current)
+    }
+
+    static func verifyMounts(_ tasks: [PlanItem], original shelves: [Shelf], current: [Shelf]) throws {
         let ids = Set(tasks.flatMap(\.documentKeys).map(\.library))
         for id in ids {
             let before = shelves.first { $0.id == id }
@@ -69,7 +77,10 @@ enum ReportMaterials {
     }
 
     static func references(_ tasks: [PlanItem], shelves: [Shelf]) throws -> [EntryKey: WorkDayReport.DocumentReference] {
-        let keys = Set(tasks.flatMap(\.documentKeys))
+        try references(keys: Set(tasks.flatMap(\.documentKeys)), shelves: shelves)
+    }
+
+    static func references(keys: Set<EntryKey>, shelves: [Shelf]) throws -> [EntryKey: WorkDayReport.DocumentReference] {
         let ids = Set(keys.map(\.library))
         var references = [EntryKey: WorkDayReport.DocumentReference]()
         for shelf in shelves where ids.contains(shelf.id) {
@@ -91,11 +102,13 @@ struct WorkDayPage: Sendable {
     let id = UUID()
     let day: WorkDay
     let version: UUID
+    let libraries: Set<UUID>
     let documents: [EntryKey: WorkDayReport.DocumentReference]
 
     init(day: WorkDay, shelves: [Shelf], version: UUID) throws {
         self.day = day
         self.version = version
+        libraries = Set(day.completed.flatMap(\.documentKeys).map(\.library))
         documents = try ReportMaterials.references(day.completed, shelves: shelves)
     }
 
@@ -113,10 +126,11 @@ struct WorkDayPage: Sendable {
     }
 }
 
-struct WorkDayDraft: Equatable, Sendable {
+struct WorkDayDraft: Codable, Equatable, Sendable {
     var date: Date
     var options = WorkDayOptions()
     var summary = ""
+    var derivedSummary = false
 
     struct Edits: Equatable {
         let summary: String
@@ -193,6 +207,7 @@ struct WorkDayWriting: Identifiable {
         guard result != original.summary, result != text else { throw AppleWritingUI.unchanged }
         var next = draft
         next.summary = result
+        next.derivedSummary = true
         // Markdown escaping and optional sections share the report's size limit.
         _ = try page.report(for: next)
         return next

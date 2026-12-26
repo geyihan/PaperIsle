@@ -63,6 +63,11 @@ struct ReportWritingRequest: Identifiable, Sendable {
         }
         try AppleWritingPolicy.validateResult(result, context: ticket.scope.context)
         guard !result.clean.utf8.elementsEqual(text.clean.utf8) else { throw AppleWritingUI.unchanged }
+        return try Self.render(result, to: original)
+    }
+
+    static func render(_ result: String, to original: PlanReport) throws -> PlanReport {
+        try AppleWritingPolicy.validateInput(result)
         var writer = PlanReport.Writer()
         var previousLine = false
         var hasBody = false

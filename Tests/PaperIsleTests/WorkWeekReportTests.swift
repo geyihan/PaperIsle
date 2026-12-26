@@ -55,13 +55,127 @@ struct WorkWeekReportTests {
     }
 
     private func report(_ items: [PlanItem], filter: OmniTodayIndex.Filter = .init(),
-                        folders: Set<String>? = nil) throws -> WorkWeekReport {
+                        folders: Set<String>? = nil, focusIDs: [UUID] = []) throws -> WorkWeekReport {
         let catalog = OmniCatalog(folders: [S.parent, S.client, S.twin], projects: [S.project, S.other, S.root],
                                   taskIDs: items.compactMap(\.remoteID), parents: [:], tags: [S.tag],
                                   plannedDates: [:], displayOnly: [])
         let week = try WorkWeek.make(items: items, catalog: catalog, filter: filter, start: day(),
-                                     now: day(S.next), reportFolders: folders)
+                                     now: day(S.next), reportFolders: folders, focusIDs: focusIDs)
         return WorkWeekReport(week: week)
+    }
+
+    private enum Focus {
+        static let heading = "本周重点进展"
+        static let completed = "本周实际完成"
+        static let highlightPrefix = "成果精选 · "
+        static let partial = "成果精选 · 列出 1 / 2 项"
+        static let none = "成果精选 · 列出 0 / 2 项"
+        static let counts = ["实际完成 2 项", "涉及 2 个客户", "涉及 2 个项目", "临时完成 0 项",
+                             "本周排期 1 项", "跨周完成 0 项", "未排期完成 1 项",
+                             "计划内完成 1/2 项", "计划完成率 50%"]
+
+        static func section(in text: String) -> String? {
+            guard let start = text.range(of: heading) else { return nil }
+            let rest = text[start.upperBound...]
+            let end = rest.range(of: completed)?.lowerBound
+                ?? rest.range(of: highlightPrefix)?.lowerBound
+                ?? rest.endIndex
+            return String(rest[..<end])
+        }
+    }
+
+    @Test("本周重点精选与未完成开关在 Markdown 和写作素材中保持一致")
+    func weeklyFocusSelectionAcrossOutputs() throws {
+        let done = task(S.first, planned: try day(), completed: try day())
+        let other = task(S.cross, completed: try day(), project: S.second)
+        let open = task(S.pending, planned: try day())
+        let weekReport = try report([done, other, open], focusIDs: [done.id, other.id, open.id])
+        let defaults = WorkWeekDraft(start: try day())
+        #expect(!defaults.includeOpenFocus)
+
+        struct Case {
+            let highlights: Set<UUID>?
+            let includeOpenFocus: Bool
+            let focusIncluded: [String]
+            let focusExcluded: [String]
+            let reportExcluded: [String]
+            let heading: String
+        }
+
+        let cases = [
+            Case(highlights: nil, includeOpenFocus: false,
+                 focusIncluded: [done.title, other.title], focusExcluded: [open.title],
+                 reportExcluded: [open.title], heading: Focus.completed),
+            Case(highlights: nil, includeOpenFocus: true,
+                 focusIncluded: [done.title, other.title, open.title], focusExcluded: [],
+                 reportExcluded: [], heading: Focus.completed),
+            Case(highlights: [done.id], includeOpenFocus: false,
+                 focusIncluded: [done.title], focusExcluded: [other.title, open.title],
+                 reportExcluded: [other.title, open.title], heading: Focus.partial),
+            Case(highlights: [done.id], includeOpenFocus: true,
+                 focusIncluded: [done.title, open.title], focusExcluded: [other.title],
+                 reportExcluded: [other.title], heading: Focus.partial),
+            Case(highlights: [], includeOpenFocus: false,
+                 focusIncluded: [], focusExcluded: [done.title, other.title, open.title],
+                 reportExcluded: [Focus.heading, done.title, other.title, open.title], heading: Focus.none),
+            Case(highlights: [], includeOpenFocus: true,
+                 focusIncluded: [open.title], focusExcluded: [done.title, other.title],
+                 reportExcluded: [done.title, other.title], heading: Focus.none)
+        ]
+
+        for entry in cases {
+            var draft = WorkWeekDraft(start: try day())
+            draft.highlights = entry.highlights
+            draft.includeOpenFocus = entry.includeOpenFocus
+            #expect(weekReport.hasContent(draft))
+            let outputs = [try weekReport.make(draft).markdown, try weekReport.writingMaterial(draft)]
+            for text in outputs {
+                #expect(text.contains(entry.heading))
+                for count in Focus.counts { #expect(text.contains(count)) }
+                for forbidden in entry.reportExcluded { #expect(!text.contains(forbidden)) }
+                if entry.focusIncluded.isEmpty {
+                    #expect(Focus.section(in: text) == nil)
+                } else {
+                    let section = try #require(Focus.section(in: text))
+                    for expected in entry.focusIncluded { #expect(section.contains(expected)) }
+                    for excluded in entry.focusExcluded { #expect(!section.contains(excluded)) }
+                }
+            }
+        }
+    }
+
+    @Test("仅包含未完成重点时由 includeOpenFocus 统一控制 hasContent 与空章节")
+    func openFocusControlsHasContentAndEmptySection() throws {
+        let open = task(S.pending)
+        let weekReport = try report([open], focusIDs: [open.id])
+        let base = WorkWeekDraft(start: try day())
+        for highlights: Set<UUID>? in [nil, []] {
+            var hidden = base
+            hidden.highlights = highlights
+            #expect(!weekReport.hasContent(hidden))
+            #expect(throws: Problem.self) { try weekReport.make(hidden) }
+            #expect(throws: Problem.self) { try weekReport.writingMaterial(hidden) }
+
+            var shown = hidden
+            shown.includeOpenFocus = true
+            #expect(weekReport.hasContent(shown))
+            for text in [try weekReport.make(shown).markdown, try weekReport.writingMaterial(shown)] {
+                #expect(text.contains(Focus.heading))
+                #expect(text.contains(open.title))
+            }
+        }
+
+        var summaryOnly = base
+        summaryOnly.summary = S.summary
+        #expect(weekReport.hasContent(summaryOnly))
+        let markdown = try weekReport.make(summaryOnly).markdown
+        let material = try weekReport.writingMaterial(summaryOnly)
+        #expect(markdown.contains(S.summaryMarkdown))
+        #expect(material.contains(S.summary))
+        for text in [markdown, material] {
+            #expect(!text.contains(Focus.heading))
+            #expect(!text.contains(open.title))
+        }
     }
 
     @Test("周报只给精选的完成项附可用链接，跨任务去重，写作素材永远不带链接")

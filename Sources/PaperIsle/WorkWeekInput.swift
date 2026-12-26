@@ -18,9 +18,10 @@ struct WorkWeekInput: Sendable {
     let start: Date
     let filter: OmniTodayIndex.Filter
 
-    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, shelves: [Shelf] = [], now: Date = .now) throws {
+    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, shelves: [Shelf] = [], now: Date = .now,
+                    reportFolders: Set<String>? = nil) throws {
         guard let catalog = store.catalog, let synced = store.lastSync else { throw Self.unavailable }
-        try Self.validate(filter)
+        try Self.validate(filter, reportFolders: reportFolders)
         try PlanPolicy.validateDate(synced)
         start = try Self.monday(containing: now, through: now)
         try store.checkRevision(store.generation)
@@ -64,6 +65,10 @@ struct WorkWeekInput: Sendable {
                                  focusIDs: weeklyFocus[WeekPolicy.key(start)] ?? [])
     }
 
+    func verifyMounts(page: WorkWeekPage, current: [Shelf]) throws {
+        try ReportMaterials.verifyMounts(page.week.completed, original: shelves, current: current)
+    }
+
     /// Keep the full directory out of the writing material and exported files.
     func choices() throws -> (OmniFolderIndex, OmniTodayIndex) {
         try Task.checkCancellation()
@@ -91,12 +96,14 @@ struct WorkWeekPage: Sendable {
     let customers: Int
     let projects: Int
     let extras: Int
+    let libraries: Set<UUID>
     private let documents: [EntryKey: WorkDayReport.DocumentReference]
 
     init(input: WorkWeekInput, start: Date, filter: OmniTodayIndex.Filter,
          reportFolders: Set<String>? = nil) throws {
         week = try input.load(start: start, filter: filter, reportFolders: reportFolders)
         version = input.version
+        libraries = Set(week.completed.flatMap(\.documentKeys).map(\.library))
         documents = try ReportMaterials.references(week.completed, shelves: input.shelves)
         let report = WorkWeekReport(week: week)
         customers = report.customerCount

@@ -56,7 +56,10 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     private let directory: Int32
     private let path: String
 
-    init(home: URL) throws {
+    private let filename: String
+
+    init(home: URL, record: UUID? = nil) throws {
+        filename = record.map { $0.uuidString + Settings.file } ?? Settings.file
         typealias Limits = ImportScan.Limits
         let raw = home.path
         guard home.isFileURL, home.host == nil || home.host == "" || home.host == Limits.allowedHost,
@@ -82,7 +85,7 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     deinit { close(directory) }
 
     func read() throws -> Data? {
-        let fd = openat(directory, Settings.file, Mode.readOnly)
+        let fd = openat(directory, filename, Mode.readOnly)
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Settings.unavailable }
         defer { close(fd) }
@@ -108,7 +111,7 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     /// The source owns its descriptor even after this archive is released.
     func observeChanges(allowMissing: Bool = false, _ notify: @escaping @Sendable () -> Void) throws
         -> DispatchSourceFileSystemObject {
-        let opened = openat(directory, Settings.file, Mode.readOnly)
+        let opened = openat(directory, filename, Mode.readOnly)
         let fd: Int32
         if opened < .zero {
             guard errno == ENOENT, allowMissing else { throw Settings.unavailable }
@@ -177,6 +180,11 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         return try work()
     }
 
+    func removeLocked(replacing baseline: Data) throws where Settings == ReportPolicy {
+        guard try read() == baseline, owns(directory, in: AT_FDCWD, name: path),
+              unlinkat(directory, filename, 0) == 0 else { throw Settings.stale }
+    }
+
     func replaceLocked(_ data: Data, replacing baseline: Data?) throws {
         guard !data.isEmpty, data.count <= Settings.maxBytes else { throw Settings.unavailable }
         let temp = ImportScan.Limits.dot + UUID().uuidString
@@ -193,7 +201,7 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         let flags = baseline == nil ? UInt32(RENAME_EXCL) : 0
         guard try read() == baseline, owns(directory, in: AT_FDCWD, name: path),
               owns(fd, in: directory, name: temp),
-              renameatx_np(directory, temp, directory, Settings.file, flags) == 0 else { throw Settings.stale }
+              renameatx_np(directory, temp, directory, filename, flags) == 0 else { throw Settings.stale }
         committed = true
     }
 }

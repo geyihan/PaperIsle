@@ -69,7 +69,9 @@ struct WorkDayTests {
                      S.task("cancelled", .cancelled, planned: friday),
                      PlanItem(title: "本机记录", status: .done, completed: friday)]
         let catalog = S.catalog(items)
-        let day = try report(items.reversed(), catalog: catalog, date: last, now: friday)
+        let day = try report(items.reversed(), catalog: catalog, date: last, now: last)
+        let earlyReport = try report(items, catalog: catalog, now: friday)
+        #expect(earlyReport.completed == [early])
         let today = try OmniTodayIndex(catalog: catalog, items: items).page(now: friday)
         #expect(day.date == friday && day.nextDate == monday)
         #expect(day.completed == today.rows(in: .completed).map(\.item))

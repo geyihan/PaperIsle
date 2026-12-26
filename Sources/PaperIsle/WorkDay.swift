@@ -46,7 +46,10 @@ struct WorkDay: Sendable {
         self.filter = filter
         let selected = try index.page(now: start, filter: filter)
         scope = try Self.scope(for: filter, in: selected.selection)
-        completed = selected.rows(in: .completed).map(\.reportItem)
+        completed = selected.rows(in: .completed).compactMap { row in
+            guard let instant = row.item.completed, instant <= now else { return nil }
+            return row.reportItem
+        }
 
         // The selected page was evaluated at local midnight. Its dueToday
         // rows fall strictly before the next midnight, so comparing with

@@ -1,0 +1,230 @@
+import SwiftUI
+import IsleCore
+
+struct DeliverySheet: View {
+    private typealias UI = DeliveryUI
+    @ObservedObject var model: Workspace
+    @ObservedObject private var store: PlanStore
+    @ObservedObject private var sync: OmniRefreshController
+    let input: DeliveryInput
+    let onNote: (ReportTransfer) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var session: ReportSession
+    @UIState private var page: ProjectDelivery?
+    @UIState private var draft = DeliveryDraft()
+    @UIState private var output: PlanReport?
+    @UIState private var preview = false
+    @UIState private var approved = false
+    @UIState private var invalid = false
+    @UIState private var busy = false
+    @UIState private var message: String?
+
+    init(model: Workspace, input: DeliveryInput, book: ReportJournal?, onNote: @escaping (ReportTransfer) -> Void) {
+        self.model = model
+        store = model.plans
+        sync = model.omniRefresh
+        self.input = input
+        self.onNote = onNote
+        _session = StateObject(wrappedValue: ReportSession(home: model.plans.reportHome, book: book))
+        if case .delivery(let saved) = book?.current.content { _draft = UIState(initialValue: saved) }
+    }
+
+    private var valid: Bool {
+        !invalid && model.omniEnabled && !sync.requiresRefresh && store.generation == input.version &&
+            store.issue == nil && input.context.zone == TimeZone.current.identifier
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: UI.gap) {
+            HStack {
+                Text(UI.title).font(.headline)
+                Spacer()
+                Button(UI.close) { if session.flush() { dismiss() } }.keyboardShortcut(.cancelAction)
+            }
+            if !valid {
+                Text(UI.stale).foregroundStyle(.secondary)
+                ScrollView { Text(verbatim: draft.selection.summary).textSelection(.enabled) }
+            } else if let page {
+                HStack(alignment: .top, spacing: UI.gap) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: UI.gap) {
+                            Text(verbatim: page.name).font(.title3.bold())
+                            Text(input.context.filter.sources.label + PlanReport.Format.separator +
+                                 UI.status + PlanReport.Format.date(input.synced, time: true)).font(.caption)
+                            DeliveryMetrics(page: page)
+                            Text(UI.boundary).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(width: UI.metricsWidth)
+                    Divider()
+                    if preview {
+                        previewPanel
+                    } else {
+                        DeliverySelection(page: page, draft: Binding(get: { draft }, set: { next in update(next) }))
+                    }
+                }
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if let message { Text(message).font(.caption).lineLimit(2).help(message) }
+            Divider()
+            ReportSaveBar(session: session, pin: pin, close: { dismiss() }, model: model,
+                          valid: valid && page != nil, verify: verifyHistory, restore: restore)
+            if valid, page != nil {
+                HStack {
+                    Button(preview ? UI.back : UI.preview) { preview.toggle(); approved = false }
+                    Spacer()
+                    Group {
+                        Button(UI.note) { transfer() }
+                        Button(UI.export) { export() }
+                        Button(UI.copy) { copy() }.themedPrimary()
+                    }.disabled(!preview || !approved || output == nil)
+                }
+            }
+        }
+        .padding().frame(width: UI.size.width, height: UI.size.height)
+        .interactiveDismissDisabled().disabled(busy)
+        .onDisappear { session.flush() }
+        .task { await load() }
+        .task(id: draft) { if let page { await render(page, draft) } }
+        .task {
+            do { try await store.monitorRevision(input.version) }
+            catch { if !Task.isCancelled { invalid = true } }
+        }
+        .task {
+            do { try await store.taskLinks.monitorRevision() }
+            catch { if !Task.isCancelled { invalid = true } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in invalid = true }
+        .onChange(of: model.shelves.map(CustomerWorkbenchDocuments.Revision.init)) { _, _ in
+            do { try check() } catch { invalid = true }
+        }
+        .onChange(of: valid) { _, valid in if !valid { approved = false; invalid = true } }
+    }
+
+    private var previewPanel: some View {
+        VStack(alignment: .leading, spacing: UI.gap) {
+            Text(draft.audience == .team ? UI.teamHint : UI.hint).font(.callout)
+            ScrollView {
+                Text(verbatim: output?.markdown ?? UI.noWork).textSelection(.disabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Toggle(input.context.filter.sources == .all ? UI.mixed : UI.confirm, isOn: $approved)
+                .toggleStyle(.checkbox).disabled(output == nil)
+        }
+    }
+
+    private func load() async {
+        do {
+            let task = Task.detached(priority: .userInitiated) { [input] in try input.load() }
+            let result = try await withTaskCancellationHandler(operation: { try await task.value },
+                                                                onCancel: { task.cancel() })
+            try Task.checkCancellation()
+            try check()
+            page = result
+            await render(result, draft)
+        } catch { if !Task.isCancelled { invalid = true } }
+    }
+
+    private func update(_ next: DeliveryDraft) {
+        guard valid, !busy, !preview, next != draft else { return }
+        do { try next.validate() }
+        catch { message = error.localizedDescription; return }
+        draft = next
+        approved = false
+        message = nil
+        output = nil
+        stage()
+    }
+
+    private func render(_ page: ProjectDelivery, _ value: DeliveryDraft) async {
+        guard valid else { return }
+        do {
+            let date = input.opened
+            let task = Task.detached { try page.report(value, asOf: date) }
+            let report = try await withTaskCancellationHandler(operation: { try await task.value },
+                                                                onCancel: { task.cancel() })
+            guard valid, !Task.isCancelled, value == draft else { return }
+            output = report
+            if session.pending != nil { stage() }
+            else { session.completeSnapshot(report.markdown) }
+        } catch {
+            if !Task.isCancelled && value == draft { message = error.localizedDescription }
+        }
+    }
+
+    private func stage() {
+        session.stage(.init(context: input.context, source: input.source,
+                            content: .delivery(draft), snapshot: output?.markdown))
+    }
+
+    private func pin() {
+        if session.pending == nil && session.book == nil { stage() }
+        session.flush(pin: true)
+    }
+
+    private func check() throws {
+        guard valid else { throw ReportPolicy.stale }
+        try input.source.check(store: store, shelves: model.shelves)
+    }
+
+    private func verifyHistory(_ item: ReportEntry) throws {
+        guard valid, item.context == input.context else { throw ReportPolicy.stale }
+        try item.source.check(store: store, shelves: model.shelves)
+        if item.source != input.source { try check() }
+    }
+
+    private func restore(_ item: ReportEntry) throws {
+        try verifyHistory(item)
+        guard case .delivery(let saved) = item.content else { throw ReportPolicy.invalid }
+        _ = try session.restore(item.id)
+        if draft != saved { output = nil }
+        draft = saved
+        preview = false
+        approved = false
+        message = nil
+    }
+
+    private func checked() -> PlanReport? {
+        guard preview, approved, !busy, let output else { return nil }
+        do { try check(); return output }
+        catch { invalid = true; return nil }
+    }
+
+    private func copy() {
+        guard let report = checked() else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        message = board.setString(report.markdown, forType: .string) ? UI.copied : UI.failure
+    }
+
+    private func transfer() {
+        guard let report = checked() else { return }
+        guard model.canSwitchEditor, model.writable.contains(where: { $0.mode == .local }) else {
+            message = PlannerLayout.noteUnavailable
+            return
+        }
+        pin()
+        guard session.pending == nil else { return }
+        do {
+            try check()
+            onNote(ReportTransfer(document: try report.draft(), source: input.source, requiresOmni: true))
+        } catch { message = error.localizedDescription }
+    }
+
+    private func export() {
+        guard let before = checked(),
+              let file = MarkdownExport.destination(named: MarkdownExport.filename(before.filename)),
+              let report = checked(), report.markdown == before.markdown else { return }
+        let excluded = model.shelves.map(\.library.root) + [Desktop.home]
+        pin()
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try check()
+                try await Task.detached(priority: .userInitiated) {
+                    try MarkdownExport.report.write(report.markdown, to: file, excluding: excluded)
+                }.value
+                message = UI.saved
+            } catch { message = UI.failure }
+        }
+    }
+}

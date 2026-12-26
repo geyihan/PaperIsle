@@ -1,12 +1,13 @@
 import Foundation
 import IsleCore
 
-struct WorkWeekDraft: Equatable, Sendable {
+struct WorkWeekDraft: Codable, Equatable, Sendable {
     var start: Date
     var includeOverdue = false
     var includeUpcoming = false
     var includeNames = false
     var includeLinks = false
+    var includeOpenFocus = false
     var summary = ""
     // nil keeps the original filter. An explicit folder selection cannot be empty.
     var reportFolders: Set<String>?
@@ -139,11 +140,22 @@ struct WorkWeekReport: Sendable {
         try PlanPolicy.check(value, Copy.summary, limit: summaryLimit, lines: true, empty: true)
     }
 
-    func hasContent(_ draft: WorkWeekDraft) -> Bool {
+    private func includesFocus(id: UUID, isDone: Bool, in draft: WorkWeekDraft) -> Bool {
+        isDone ? (draft.highlights ?? week.completedIDs).contains(id) : draft.includeOpenFocus
+    }
+
+    private func hasContent(_ draft: WorkWeekDraft, hasFocus: Bool) -> Bool {
         draft.start == week.start && draft.reportFolders == week.reportFolders &&
-            (!week.completed.isEmpty || week.stats.total > .zero || !week.weeklyFocus.isEmpty ||
+            (!week.completed.isEmpty || week.stats.total > .zero || hasFocus ||
             !draft.summary.clean.isEmpty || (draft.includeOverdue && !week.overdue.isEmpty) ||
             (draft.includeUpcoming && !week.upcoming.isEmpty))
+    }
+
+    func hasContent(_ draft: WorkWeekDraft) -> Bool {
+        let hasFocus = week.weeklyFocus.contains {
+            includesFocus(id: $0.id, isDone: $0.status == .done, in: draft)
+        }
+        return hasContent(draft, hasFocus: hasFocus)
     }
 
     func make(_ draft: WorkWeekDraft) throws -> PlanReport {
@@ -167,7 +179,10 @@ struct WorkWeekReport: Sendable {
               let last = WeekPolicy.calendar.date(byAdding: .day, value: WeekPolicy.prior, to: week.end)
         else { throw Format.stale }
         let groups = try week.highlightedGroups(draft.highlights)
-        guard hasContent(draft) else { throw Copy.empty }
+        let focus = week.weeklyFocus.filter {
+            includesFocus(id: $0.id, isDone: $0.status == .done, in: draft)
+        }
+        guard hasContent(draft, hasFocus: !focus.isEmpty) else { throw Copy.empty }
         let title = Copy.title + Format.separator + Format.date(week.start) + Copy.range + Format.date(last)
         if output.writing {
             try output.append(title)
@@ -185,9 +200,9 @@ struct WorkWeekReport: Sendable {
             try output.append(lines.map { output.literal(String($0)) }
                 .joined(separator: output.writing ? Format.newline : Copy.hardBreak))
         }
-        if !week.weeklyFocus.isEmpty {
+        if !focus.isEmpty {
             try output.append(Copy.focus, as: .section)
-            for item in week.weeklyFocus {
+            for item in focus {
                 try PlanPolicy.check(item.title, Copy.task, limit: PlanPolicy.maxTitle)
                 let line = [item.status.label, output.literal(item.title)].joined(separator: Format.separator)
                 try output.append(line, as: .list)

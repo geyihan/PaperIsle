@@ -1,7 +1,7 @@
 import Foundation
 import IsleCore
 
-struct WorkDayOptions: Equatable, Sendable {
+struct WorkDayOptions: Codable, Equatable, Sendable {
     var groupByProject = true
     var showTime = true
     var showExtra = true

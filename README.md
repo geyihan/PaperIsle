@@ -2,7 +2,7 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.66.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.66.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.67.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.67.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
 
@@ -23,6 +23,8 @@
 **[多文档导航](Documentation/Appearance.md#多文档导航)**　按 ⌥⌘1 到 ⌥⌘9 切换到对应的笔记。左侧目录、右侧信息栏与参考文章按窗口宽度调整，窄窗口可临时打开目录，选中笔记后继续写作。
 
 **[任务与资料](Documentation/Planner.md#任务与资料)**　把几篇笔记或摘录关联到同一任务，写作时可直接查看任务进度。客户工作台能按目录汇集资料，搜索文章、原件文字、任务和项目。日报和工作周报可选附文档链接。
+
+**[报告草稿](Documentation/Planner.md#报告草稿与版本历史)**　在计划中心的「…」菜单继续写工作日报、工作周报和项目交付报告。按 ⌘S 保留当前版本，可在后续编辑后对比并恢复。在[具体项目](Documentation/Planner.md#项目交付报告)中可选择任务与资料，分别整理内部稿和对外稿。
 
 首次给已有计划保存补充资料或客户目录时，纸屿会备份原计划并升级本机计划格式。旧版无法打开已升级的计划。[升级和回退](Documentation/Planner.md#计划升级和回退)说明了本机备份的位置和范围。
 

@@ -3,6 +3,25 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+struct ReportTransfer {
+    let document: Document
+    let source: ReportSourceStamp
+    let requiresOmni: Bool
+
+    @MainActor func check(store: PlanStore, shelves: [Shelf], enabled: Bool, needsRefresh: Bool) throws {
+        guard zone == TimeZone.current.identifier, !requiresOmni || (enabled && !needsRefresh) else {
+            throw PlanReport.Format.stale
+        }
+        try source.check(store: store, shelves: shelves)
+    }
+    let zone = TimeZone.current.identifier
+    var automatic = true
+}
+
+enum ReportTransferUI {
+    static let retry = "重新打开报告笔记"
+}
+
 enum PlanDialog: Identifiable {
     case move(GanttMove, project: String)
     case weekOmniMove(WeekDragProposal)
@@ -18,6 +37,10 @@ enum PlanDialog: Identifiable {
     case workScope(PlanWorkScope.Input, readOnly: Bool = false)
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workload(WorkloadInput)
+    case delivery(DeliveryInput, ReportJournal?)
+    case drafts
+    case resumeDay(WorkDayInput, ReportJournal)
+    case resumeWeek(WorkWeekInput, ReportJournal)
     case workDay(WorkDayInput)
     case workWeek(WorkWeekInput)
     case week(Date)
@@ -39,6 +62,9 @@ enum PlanDialog: Identifiable {
         case .workScope(let input, _): input.id.uuidString
         case .report: "plan-report"
         case .workload(let input): input.id.uuidString
+        case .delivery: DeliveryUI.title
+        case .drafts: ReportDraftUI.title
+        case .resumeDay(_, let book), .resumeWeek(_, let book): book.id.uuidString
         case .workDay: WorkDayUI.dialog
         case .workWeek: WorkWeekUI.dialog
         case .week: "week-center"
@@ -174,6 +200,14 @@ extension PlanCenter {
         case let .report(snapshot, input, grouping):
             PlanReportSheet(model: model, page: snapshot, filter: input.filter, group: grouping,
                             version: input.version, onNote: acceptReportDraft)
+        case let .delivery(input, book):
+            DeliverySheet(model: model, input: input, book: book, onNote: acceptReportDraft)
+        case .drafts:
+            ReportBrowser(model: model, sync: sync) { dialog = $0 }
+        case let .resumeDay(input, book):
+            PlanReportSheet(model: model, workDay: input, book: book, onNote: acceptReportDraft)
+        case let .resumeWeek(input, book):
+            PlanReportSheet(model: model, workWeek: input, book: book, onNote: acceptReportDraft)
         case .workDay(let input):
             PlanReportSheet(model: model, workDay: input, onNote: acceptReportDraft)
         case .workWeek(let input):
@@ -181,19 +215,40 @@ extension PlanCenter {
         }
     }
 
-    private func acceptReportDraft(_ draft: Document) {
+    func openDelivery(_ filter: OmniTodayIndex.Filter) {
+        guard dialog == nil, !importing, !writes.busy, model.omniEnabled, !sync.requiresRefresh else { return }
+        do {
+            let context = ReportContext(kind: .project, date: PlanPolicy.calendar.startOfDay(for: .now), filter: filter)
+            dialog = .delivery(try DeliveryInput(store: store, shelves: model.shelves, context: context), nil)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func acceptReportDraft(_ draft: ReportTransfer) {
         reportDraft = draft
         dialog = nil
     }
 
     func openReportDraft() {
-        guard let draft = reportDraft else { return }
-        reportDraft = nil
-        guard case .planner = model.panel, !model.inProgress,
+        guard let transfer = reportDraft, dialog == nil else { return }
+        reportDraft?.automatic = false
+        let draft = transfer.document
+        do {
+            try transfer.check(store: store, shelves: model.shelves, enabled: model.omniEnabled,
+                               needsRefresh: sync.requiresRefresh)
+        } catch {
+            problem = PlanReport.Format.stale.localizedDescription
+            return
+        }
+        guard case .planner = model.panel, model.canSwitchEditor,
               let personal = model.writable.first(where: { $0.mode == .local }) else {
             problem = Layout.noteUnavailable
             return
         }
         model.openEditor(personal.library, draft, [])
+        if model.editor(for: EntryKey(library: personal.id, document: draft.id)) != nil {
+            reportDraft = nil
+        } else {
+            problem = Layout.noteUnavailable
+        }
     }
 }
