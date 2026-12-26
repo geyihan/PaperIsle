@@ -392,6 +392,18 @@ struct OmniTaskWriterTests {
         #expect(try await writer(setup: setup, inspect: inspect).write(change).id == "child")
     }
 
+    @Test func routineRechecksRevisionAndAncestorsBeforeWriting() async throws {
+        var change = edit { $0.title = "已分拣" }
+        change.expectedModified = OmniActionFixture.revision
+        let initial = "item.modified = new Date(\(OmniActionFixture.revision));"
+        #expect(try await writer(setup: initial).write(change).id == "child")
+        for mutation in ["item.modified = new Date(0)", "item.hasChildren = true",
+                         "parent.repetitionRule = {}", "item.repetitionRule = {}"] {
+            let safe = writer(setup: initial + mutation, inspect: "if(item.name !== '子项') throw Error()")
+            await #expect(throws: TaskNotCreated.self) { try await safe.write(change) }
+        }
+    }
+
     @Test func staleAndUnsafeUpdatesStopBeforeMutation() async throws {
         let change = edit { $0.title = "即将提交"; $0.completed = true }
         for scenario in [

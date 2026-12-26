@@ -100,6 +100,7 @@ struct OmniTaskChange: Codable, Sendable {
     var completion: OmniCompletionIntent? = nil
     var reschedule: OmniCatalog.CompletionState? = nil
     var rescheduleMode: OmniRescheduleMode? = nil
+    var expectedModified: Int64? = nil
     private static func days(from start: Date, to end: Date) -> Int? {
         let calendar = PlanPolicy.calendar
         return calendar.dateComponents([.day], from: calendar.startOfDay(for: start),
@@ -110,6 +111,11 @@ struct OmniTaskChange: Codable, Sendable {
 
     func validate() throws {
         try after.validate()
+        if let expectedModified {
+            guard id != nil, completion == nil, reschedule == nil, before?.completed == false,
+                  before?.recurrence == nil else { throw PlanPolicy.invalid }
+            try OmniCatalog.CompletionState(repeating: false, past: false, modified: expectedModified).validate()
+        }
         // An existing rule may have no usable anchor on older databases.
         // A status click must not rewrite it or prevent a normal completion.
         if changesRecurrence {
@@ -226,11 +232,7 @@ struct OmniTaskWriter: Sendable {
         let log = OmniFocusScript.log
         log.info("Task write started \(trace, privacy: .public), create \(change.id == nil, privacy: .public), recurrence changed \(change.changesRecurrence, privacy: .public)")
         do {
-            let output: Data = try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try transport(data) })
-                }
-            }
+            let output = try await OmniAutomation.perform { try transport(data) }
             guard output.count <= OmniFocusScript.outputLimit,
                   let reply = try? JSONDecoder().decode(Reply.self, from: output) else { throw Self.uncertain }
             if let failure = reply.failure {

@@ -67,6 +67,7 @@ struct TaskLinkSheet: View {
     @UIState private var preparing = true
     @UIState private var byName = false
     @UIState private var selection = TaskFacetSelection()
+    @UIState private var attached: PlanItem?
 
     init(model: Workspace, entry: Entry, anchor: Clipping?) {
         self.model = model
@@ -112,6 +113,12 @@ struct TaskLinkSheet: View {
                     ExistingTaskPicker(plans: plans, store: store, key: entry.id, anchor: draft.anchor,
                                        reload: reload, attach: attach)
                 } else {
+                    if let attached, attached.key == entry.id {
+                        OmniActionControl(model: model, item: attached, linkOnly: true) { _ in
+                            self.attached = nil
+                            feedback = "回链已在 OmniFocus 中核对。"
+                        }
+                    }
                     associations
                 }
             }
@@ -352,7 +359,7 @@ struct TaskLinkSheet: View {
 
     private func attach(_ item: PlanItem, anchor: Clipping?, version: UUID) {
         perform {
-            _ = try model.attachExistingTask(item, to: entry, anchor: anchor, version: version)
+            attached = try model.attachExistingTask(item, to: entry, anchor: anchor, version: version)
             tab = .links
             feedback = Layout.linked
         }

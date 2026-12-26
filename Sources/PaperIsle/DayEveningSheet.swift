@@ -2,10 +2,12 @@ import SwiftUI
 import IsleCore
 
 struct DayEveningSheet: View {
+    let model: Workspace
     @ObservedObject var store: PlanStore
     let today: Date
     let filter: PlanFilter
-    let catalog: OmniCatalog?
+    private var catalog: OmniCatalog? { model.omniEnabled ? store.catalog : nil }
+    @UIState private var batch: OmniBatch?
     let canOpenWorkDay: Bool
     let openWorkDayReport: () -> Void
     let finish: (String) -> Void
@@ -13,6 +15,8 @@ struct DayEveningSheet: View {
 
     @UIState private var error: String?
     @UIState private var message: String?
+    @UIState private var completion: OmniEveningCompletion?
+    @UIState private var saving = false
 
     private var summary: DayRoutineModel.EveningSnapshot {
         (try? DayRoutineModel.eveningSummary(
@@ -45,7 +49,7 @@ struct DayEveningSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: MistLayout.interval) {
+                LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
                     // Completion & time summary card
                     HStack(spacing: PlannerLayout.gap) {
                         statBlock("今日已完成", "\(data.completedToday.count) 项", tone: Ink.completion)
@@ -61,9 +65,17 @@ struct DayEveningSheet: View {
                         HStack {
                             Text("今日剩余未完任务").font(.headline)
                             Spacer()
-                            Button("全部移至明天") { moveAllRemaining(to: tomorrow, reason: "今日收尾顺延至明天") }
-                            Button("全部移至下周一") { moveAllRemaining(to: nextMonday, reason: "今日收尾顺延至下周一") }
-                            Button("移回未排期") { moveAllRemaining(to: nil, reason: "今日收尾移回未排期") }
+                            Menu("仅本机批量调整") {
+                                Button("全部移至明天") { moveAllRemaining(to: tomorrow, reason: "今日收尾顺延至明天") }
+                                Button("全部移至下周一") { moveAllRemaining(to: nextMonday, reason: "今日收尾顺延至下周一") }
+                                Button("移回未排期") { moveAllRemaining(to: nil, reason: "今日收尾移回未排期") }
+                            }.fixedSize()
+                            if model.omniEnabled, data.remainingToday.contains(where: { $0.origin == .omniFocus }) {
+                                Menu("写回 OmniFocus…") {
+                                    Button("移至明天…") { preview(data.remainingToday, to: tomorrow) }
+                                    Button("移至下周一…") { preview(data.remainingToday, to: nextMonday) }
+                                }.fixedSize().disabled(model.omniRefresh.requiresRefresh)
+                            }
                         }
 
                         ForEach(data.remainingToday) { item in
@@ -75,6 +87,11 @@ struct DayEveningSheet: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help("标为已完成")
+                                } else if model.omniEnabled {
+                                    Button("外部完成…") {
+                                        completion = OmniEveningCompletion(item: item, version: store.generation,
+                                                                            day: today, filter: filter)
+                                    }.disabled(model.omniRefresh.requiresRefresh)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(verbatim: item.title).font(.callout.weight(.medium))
@@ -84,9 +101,9 @@ struct DayEveningSheet: View {
                                     }
                                 }
                                 Spacer()
-                                Button("移至明天") { moveSingle(item, to: tomorrow, reason: "今日收尾顺延") }
+                                Button("本机移至明天") { moveSingle(item, to: tomorrow, reason: "今日收尾顺延") }
                                     .disabled(tomorrowConflict)
-                                Button("未排期") { moveSingle(item, to: nil, reason: "今日收尾移回未排期") }
+                                Button("本机未排期") { moveSingle(item, to: nil, reason: "今日收尾移回未排期") }
                             }
                             .padding(MistLayout.gap)
                             .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
@@ -101,6 +118,7 @@ struct DayEveningSheet: View {
 
             Divider()
             HStack(spacing: MistLayout.interval) {
+                if saving { ProgressView().controlSize(.small) }
                 if let error {
                     Text(error).font(.callout).foregroundStyle(.red).lineLimit(2)
                 } else if let message {
@@ -121,6 +139,46 @@ struct DayEveningSheet: View {
         }
         .frame(width: 680, height: 480)
         .mistSheet().foregroundStyle(Ink.primary)
+        .disabled(saving).interactiveDismissDisabled(saving)
+        .sheet(item: $batch) { draft in
+            OmniBatchPreview(model: model, batch: draft) { result in
+                message = "已核实 \(result.verified) 项外部改期。"
+                error = result.complete ? nil : OmniBatch.Policy.unknown
+            }
+        }
+        .alert("在 OmniFocus 中标记完成？", isPresented: Binding(get: { completion != nil },
+            set: { if !$0 { completion = nil } }), presenting: completion) { request in
+                Button("取消", role: .cancel) {}
+                Button("确认完成") { complete(request) }
+        } message: { request in
+            Text(verbatim: request.item.title + "\n只提交此项的完成状态。OmniFocus 可能联动完成上级任务。")
+        }
+    }
+
+    private func preview(_ items: [PlanItem], to day: Date) {
+        error = nil
+        do {
+            let choices = items.filter { $0.origin == .omniFocus }.map { ($0, day) }
+            batch = try OmniBatch(choices: choices, filter: filter, store: store)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func complete(_ request: OmniEveningCompletion) {
+        guard !saving else { return }
+        saving = true
+        error = nil
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                let form = try request.draft(store: store)
+                let result = try await model.omniWrites.apply(form, store: store, sync: model.omniRefresh,
+                    preferences: { model.extensions }, writer: .init(), reader: .init(), links: model.verifiedOmniLinks)
+                switch result {
+                case .saved: message = "OmniFocus 已核实完成。"
+                case .needsRefresh(let warning): error = warning
+                }
+            } catch { self.error = error.localizedDescription }
+        }
     }
 
     private func statBlock(_ title: String, _ value: String, tone: Color) -> some View {

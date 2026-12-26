@@ -626,6 +626,7 @@ struct PlanEditor: View {
                         catch let failure { error = failure.localizedDescription }
                     }
                 }.disabled(item.missing)
+                OmniActionControl(model: model, item: item) { commit($0) }.disabled(unsaved)
                 if let date = item.remotePlan {
                     let exact = item.remoteID.flatMap { model.plans.catalog?.plannedDates?[$0] }
                     Text(UI.externalPlan + OmniPlanSchedule.own(day: date, external: date, instant: exact).label)

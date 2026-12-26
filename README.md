@@ -2,9 +2,11 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.68.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.68.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.69.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.69.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[OmniFocus 深度集成](Documentation/Planner.md#omnifocus-深度集成一期)**　晨晚规划可预览并确认批量改期，收件箱可逐项分拣。任务详情支持按需查看备注、追加回链和调整子任务联动。扩展默认关闭。
 
 **[四象限](Documentation/Planner.md#四象限)**　按 ⌥⌘4 查看任务和子任务。按标签分级，拖动换标时保留原来的排期。[工作报告](Documentation/Planner.md#选择报告模板)支持自定义模板、月报、季报、客户趋势和智能周复盘。
 

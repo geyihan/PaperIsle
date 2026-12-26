@@ -22,21 +22,46 @@ enum OmniPlanSync {
     }
 
     static func run(_ trigger: Trigger, store: PlanStore, preferences: () -> ExtensionPreferences,
-                    reader: OmniPlanReader, verifyingWrite: Bool = false, links: () throws -> [TaskLink]) async throws -> Result {
+                    reader: OmniPlanReader, verifyingWrite: Bool = false, permit: OmniAutomation.Permit = .init(),
+                    polling: OmniPollingWindow? = nil,
+                    probe: () async throws -> OmniPollingHint? = { try await OmniPollingHint.probe() },
+                    recheck: () throws -> Void = {}, validateReadback: (OmniSnapshot) throws -> Void = { _ in },
+                    links: () throws -> [TaskLink]) async throws -> Result {
         let initial = preferences()
         guard trigger.permitted(initial) else { throw ExtensionPreferences.unavailable }
         let version = store.generation
         try Task.checkCancellation()
         try store.checkRevision(version)
         Desktop.log.info("Planner import started (\(trigger.rawValue, privacy: .public))")
-        let snapshot = try await reader.readSnapshot()
+        let mayProbe = polling?.consume(version) == true
+        if mayProbe, trigger == .automatic, !verifyingWrite, initial.refresh == .five,
+           let catalog = store.catalog, !catalog.taskIDs.isEmpty {
+            let hint = try? await permit.scoped { try await probe() }
+            try Task.checkCancellation()
+            guard permit.current else { throw CancellationError() }
+            try recheck()
+            guard initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
+            try store.checkRevision(version)
+            let inbox = store.items.lazy.filter { $0.origin == .omniFocus && !$0.missing && $0.project == nil }.count
+            if hint?.matches(catalog, inboxCount: inbox) == true {
+                Desktop.log.info("Automatic OmniFocus probe matched, next poll requires full snapshot")
+                return Result(tasks: catalog.taskIDs.count, projects: catalog.projects.count, folders: catalog.folders.count)
+            }
+        }
+        let snapshot = try await permit.scoped { try await reader.readSnapshot() }
         try Task.checkCancellation()
+        guard permit.current else { throw CancellationError() }
         guard initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
         try store.checkRevision(version)
+        // A structurally valid reply may be for a different database. Do not
+        // turn a failed verification into a mass removal of local records.
+        try validateReadback(snapshot)
         let associations = try links()
         try Task.checkCancellation()
+        guard permit.current, initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
         let source: OmniSyncActivity.Source = verifyingWrite ? .verification : (trigger == .automatic ? .automatic : .manual)
         try store.mergeSnapshot(snapshot, links: associations, source: source)
+        if trigger == .automatic, !verifyingWrite { polling?.record(store.generation) }
         return Result(tasks: snapshot.items.count, projects: snapshot.catalog.projects.count,
                       folders: snapshot.catalog.folders.count)
     }

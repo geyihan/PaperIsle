@@ -13,6 +13,8 @@ final class OmniRefreshController: ObservableObject {
 
     private let now: () -> Date
     private let read: Read
+    let polling = OmniPollingWindow()
+    private(set) var permit = OmniAutomation.Permit()
     private let checkpoint: OmniWriteCheckpoint?
     private var writeLease: OmniWriteCheckpoint.Lease?
     private var reservation: Data?
@@ -56,6 +58,8 @@ final class OmniRefreshController: ObservableObject {
         self.foreground = foreground
         self.blocked = blocked
         if changed {
+            permit.invalidate()
+            permit = OmniAutomation.Permit()
             operation?.cancel()
             lastAttempt = nil
             if !Trigger.manual.permitted(prefs) { lastFailure = nil }
@@ -197,6 +201,7 @@ final class OmniRefreshController: ObservableObject {
     }
 
     func stop() {
+        permit.invalidate()
         stopped = true
         operation?.cancel()
         clearTimer()

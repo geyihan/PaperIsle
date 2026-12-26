@@ -89,6 +89,7 @@ struct OmniEditDraft {
     let before: OmniTaskValues?
     var values: OmniTaskValues
     var ganttMove: GanttMove?
+    var routineRevision: Int64?
     var ganttRescheduleMode: OmniRescheduleMode = .planOnly
     let projects: [PlanFacet]
     let requiresProject: Bool
@@ -332,6 +333,11 @@ struct OmniEditDraft {
             }
         }
         var change = OmniTaskChange(id: id, before: before, after: values, note: nil)
+        if let routineRevision {
+            guard !direct, !hasChildren, !isRepeating, !inheritsRecurrence, let id,
+                  catalog.completionStates?[id]?.modified == routineRevision else { throw PlanArchivePolicy.stale }
+            change.expectedModified = routineRevision
+        }
         if let move = ganttMove {
             guard !direct, let id, id == move.item.remoteID, version == move.version,
                   !hasChildren, !isRepeating, let state = catalog.completionStates?[id] else {
@@ -445,7 +451,7 @@ final class OmniWriteback: ObservableObject {
             sync.endWrite()
         }
         let outcome = try await writeAndVerify(change, version: draft.version, store: store,
-                                               access: access, preferences: preferences, writer: writer,
+                                               access: access, permit: sync.permit, preferences: preferences, writer: writer,
                                                reader: reader, links: links)
         // Record uncertainty immediately, even if the editor has not closed.
         sync.wroteTask(outcome)
@@ -453,12 +459,13 @@ final class OmniWriteback: ObservableObject {
     }
 
     private func writeAndVerify(_ change: OmniTaskChange, version: UUID, store: PlanStore,
-                                access: ExtensionPreferences, preferences: () -> ExtensionPreferences,
+                                access: ExtensionPreferences, permit: OmniAutomation.Permit,
+                                preferences: () -> ExtensionPreferences,
                                 writer: OmniTaskWriter, reader: OmniPlanReader,
                                 links: () throws -> [TaskLink]) async throws -> Outcome {
         let receipt: TaskReceipt
         do {
-            receipt = try await writer.write(change)
+            receipt = try await permit.scoped { try await writer.write(change) }
         } catch let failure as TaskNotCreated {
             throw failure
         } catch {
@@ -466,13 +473,15 @@ final class OmniWriteback: ObservableObject {
             return .needsRefresh(Rule.verify)
         }
         do {
-            guard preferences() == access else { throw ExtensionPreferences.unavailable }
+            guard permit.current, preferences() == access else { throw ExtensionPreferences.unavailable }
             guard change.id == receipt.id || !store.items.contains(where: { $0.remoteID == receipt.id }) else {
                 throw PlanArchivePolicy.invalidSync
             }
             try store.checkRevision(version)
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
-                                           verifyingWrite: true, links: links)
+                                           verifyingWrite: true, permit: permit, validateReadback: { snapshot in
+                guard snapshot.catalog.taskIDs.contains(receipt.id) else { throw Rule.unavailable }
+            }, links: links)
             guard let item = store.items.first(where: { $0.remoteID == receipt.id && !$0.missing }) else {
                 throw Rule.unavailable
             }

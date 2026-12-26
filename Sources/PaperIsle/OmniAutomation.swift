@@ -1,0 +1,128 @@
+import Foundation
+import os
+import IsleCore
+
+/// One queue across planner windows, task links, status reads and writes.
+/// Cancellation can withdraw a queued job but cannot interrupt a sent mutation.
+enum OmniAutomation {
+    private static let lane = DispatchQueue(label: Policy.subsystem + ".omni.automation", qos: .userInitiated)
+
+    // JS Date stores integral milliseconds. A round trip through Foundation
+    // can otherwise shift a value just below the original millisecond.
+    enum Clock {
+        private static let scale: TimeInterval = 1_000
+        static func normalized(_ date: Date) throws -> Date {
+            try PlanPolicy.validateDate(date)
+            return Date(timeIntervalSince1970: (date.timeIntervalSince1970 * scale).rounded() / scale)
+        }
+
+        static func encode<T: Encodable>(_ value: T, limitError: Problem = PlanPolicy.invalid) throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .custom { date, encoder in
+                try PlanPolicy.validateDate(date)
+                var field = encoder.singleValueContainer()
+                try field.encode(Int64((date.timeIntervalSince1970 * scale).rounded()))
+            }
+            let bytes = try encoder.encode(value)
+            guard bytes.count <= OmniFocusScript.inputLimit else { throw limitError }
+            return bytes
+        }
+    }
+
+    // A permission change invalidates already queued work even if the extension
+    // is immediately re-enabled. This token never grants access by itself.
+    struct Permit: Sendable {
+        private let valid = OSAllocatedUnfairLock(initialState: true)
+        var current: Bool { valid.withLock { $0 } }
+        func invalidate() { valid.withLock { $0 = false } }
+
+        @MainActor func scoped<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
+            try await OmniAutomation.$scope.withValue(self, operation: operation)
+        }
+    }
+
+    @TaskLocal private static var scope: Permit?
+
+    static func perform(_ operation: @escaping @Sendable () throws -> Data) async throws -> Data {
+        let permit = scope
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lane.async {
+                    if cancelled.withLock({ $0 }) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    guard permit?.current != false else {
+                        continuation.resume(throwing: TaskNotCreated("授权已变更，未发送请求。"))
+                        return
+                    }
+                    continuation.resume(with: Result { try operation() })
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+}
+
+/// A hit saves at most one automatic snapshot. IDs, titles, notes and grant
+/// state are never transmitted by the probe. A miss requires a full read.
+struct OmniPollingHint: Decodable, Equatable, Sendable {
+    let tasks, projects, folders, tags: Int
+    let modified: Int64
+    let inbox: Int
+
+    private enum Policy {
+        static let output = 1024
+        static let timeout = Duration.seconds(10)
+    }
+
+    func matches(_ catalog: OmniCatalog, inboxCount: Int) -> Bool {
+        guard tasks > .zero, tasks == catalog.taskIDs.count, projects == catalog.projects.count,
+              folders == catalog.folders.count, tags == catalog.tags?.count, inboxCount == inbox,
+              let states = catalog.completionStates, states.count == tasks,
+              states.values.allSatisfy({ $0.modified != nil }), modified > .zero,
+              modified == states.values.compactMap(\.modified).max() else { return false }
+        return true
+    }
+
+    static let query = #"""
+    (() => {
+        const list = flattenedTasks
+        if (list.length > \#(PlanPolicy.maxRemote + OmniCatalog.maxProjects)) return null
+        let modified = 0, tasks = 0, inbox = 0
+        for (let i = 0; i < list.length; i++) {
+            const row = list[i]
+            if (row.project != null) continue
+            if (!row.modified) return null
+            modified = Math.max(modified, row.modified.getTime())
+            tasks++
+            if (row.containingProject == null) inbox++
+        }
+        return JSON.stringify({tasks,projects:flattenedProjects.length,folders:flattenedFolders.length,
+            tags:flattenedTags.length,modified,inbox})
+    })()
+    """#
+    static func probe() async throws -> Self? {
+        let output = try await OmniAutomation.perform {
+            try OmniFocusScript.run(Data("{}".utf8), source: OmniPlanReaderScript.wrapper(query),
+                                    timeout: Policy.timeout, outputLimit: Policy.output)
+        }
+        return try? JSONDecoder().decode(Self.self, from: output)
+    }
+}
+
+@MainActor
+final class OmniPollingWindow {
+    private var baseline: UUID?
+
+    func record(_ generation: UUID) { baseline = generation }
+
+    /// Consume even on errors. A second poll, process restart or local edit
+    /// must force a full read regardless of fingerprint collisions.
+    func consume(_ generation: UUID) -> Bool {
+        defer { baseline = nil }
+        return generation == baseline
+    }
+}

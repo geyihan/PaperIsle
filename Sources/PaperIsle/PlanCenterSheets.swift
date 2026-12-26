@@ -28,6 +28,7 @@ enum PlanDialog: Identifiable {
     case dayOmniTime(DayTimelineTimeProposal)
     case quadrantSettings(PlanQuadrantPage, createGroup: Bool)
     case quadrantMove(PlanQuadrantMove, OmniEditDraft)
+    case inbox(OmniInboxQueue)
     case dayMorning
     case dayEvening
     case creation(PlanCreationRequest)
@@ -57,6 +58,7 @@ enum PlanDialog: Identifiable {
         case .dayOmniTime(let proposal): "day-omni-time-" + proposal.id.uuidString
         case .quadrantSettings(let page, _): "quadrant-settings-" + page.input.request.version.uuidString
         case .quadrantMove(let move, _): "quadrant-move-" + move.item.id.uuidString
+        case .inbox(let queue): queue.id.uuidString
         case .dayMorning: "day-morning"
         case .dayEvening: "day-evening"
         case .creation(let request): request.id.uuidString
@@ -118,16 +120,17 @@ extension PlanCenter {
             quadrantSettings(page, createGroup: createGroup)
         case .quadrantMove(let move, let draft):
             quadrantConfirmation(move, draft: draft)
+        case .inbox(let queue):
+            OmniInboxSheet(model: model, queue: queue)
         case .dayMorning:
-            DayMorningSheet(store: store, today: filter.focus, filter: filter,
-                            catalog: model.omniEnabled ? store.catalog : nil, busy: busySpans) { msg in
+            DayMorningSheet(model: model, store: store, today: filter.focus, filter: filter,
+                            busy: busySpans) { msg in
                 dialog = nil
                 feedback = msg
             }
         case .dayEvening:
             let canReport = model.omniEnabled && store.catalog != nil && store.lastSync != nil && !sync.requiresRefresh
-            DayEveningSheet(store: store, today: filter.focus, filter: filter,
-                            catalog: model.omniEnabled ? store.catalog : nil,
+            DayEveningSheet(model: model, store: store, today: filter.focus, filter: filter,
                             canOpenWorkDay: canReport, openWorkDayReport: {
                 showWorkDay(OmniTodayIndex.Filter(customer: filter.customer))
             }) { msg in

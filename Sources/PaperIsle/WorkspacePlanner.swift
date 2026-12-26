@@ -22,7 +22,8 @@ final class WorkspacePlanner {
     )
     @ObservationIgnored private(set) lazy var taskTransfer = TaskTransfer(
         store: taskLinks, destination: OmniFocusBridge(),
-        catalog: { [weak self] in self?.plans.catalog }, canAccess: canAccess
+        catalog: { [weak self] in self?.plans.catalog }, authorization: { [omniRefresh] in omniRefresh.permit },
+        canAccess: canAccess
     )
 
     init(home: URL, read: @escaping OmniRefreshController.Read, canAccess: @escaping @MainActor () -> Bool) {

@@ -184,6 +184,11 @@ struct OmniTaskEditor: View {
                             }.fixedSize()
                         } else { Text("未估时").foregroundStyle(Ink.secondary) }
                     }
+                    if let id = form.id, !form.isHistorical,
+                       let current = model.plans.items.first(where: { $0.remoteID == id && !$0.missing }) {
+                        OmniActionControl(model: model, item: current) { finish(.saved($0)) }
+                            .disabled(form.changed || form.version != model.plans.generation)
+                    }
                     field("标星") {
                         Toggle("标记此任务", isOn: Binding(
                             get: { form.values.flagged ?? false }, set: { form.values.flagged = $0 }
@@ -242,6 +247,7 @@ struct OmniTaskEditor: View {
                     }.menuStyle(.borderlessButton).fixedSize().disabled(!canSend)
                 }
                 Button(UI.submit) { prepare(then: nil) }.mistPrimaryAction().disabled(!canSend)
+                    .keyboardShortcut(.return, modifiers: .command)
             }
         }.padding(.horizontal, Layout.margin).frame(height: TaskPanelLayout.footerHeight)
     }

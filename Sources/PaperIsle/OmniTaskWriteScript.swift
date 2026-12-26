@@ -188,6 +188,10 @@ enum OmniTaskWriteScript {
                     return fail('stale')
                 }
                 if (past(task)) return fail('repeating')
+                if (request.expectedModified != null &&
+                    (task.hasChildren || task.repetitionRule != null || task.modified == null ||
+                     task.modified.getTime() !== request.expectedModified ||
+                     checkParent(task.parent, request.id, true))) return fail('stale')
                 if ((oldRule || ruleChange) && !sameRule(task.repetitionRule, oldRule)) return fail('stale')
                 if (reschedule && (task.hasChildren || task.repetitionRule != null || !sameTags(task.tags, after.tagIDs) ||
                     (task.modified == null ? null : task.modified.getTime()) !== reschedule.modified)) return fail('stale')

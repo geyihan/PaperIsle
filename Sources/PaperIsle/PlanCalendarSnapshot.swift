@@ -59,11 +59,15 @@ struct PlanCalendarSnapshot: Sendable {
             focus = []
             backlog = []
         }
-        carryover = filter.scope == .day ? try DayRoutineModel.carryover(in: items, today: filter.focus,
-            catalog: catalog, preferences: preferences, filter: filter) : []
-        urgent = filter.scope == .day && request.timeline ? try DayRoutineModel.morningSuggestions(
-            in: items, today: filter.focus, catalog: catalog, preferences: preferences, filter: filter
-        ).map(\.item) : []
+        if filter.scope == .day {
+            let day = try DayRoutineModel.morning(in: items, today: filter.focus, catalog: catalog,
+                preferences: preferences, filter: filter, timeline: request.timeline)
+            carryover = day.carryover
+            urgent = request.timeline ? day.suggestions.map(\.item) : []
+        } else {
+            carryover = []
+            urgent = []
+        }
     }
 
     func matching(_ query: String) -> [PlanItem] {

@@ -155,6 +155,8 @@ struct OmniProjectsView: View {
     @UIState private var showingProgress = false
     @UIState private var highlighted: UUID?
     @UIState private var located: UUID?
+    let triage: (OmniInboxQueue) -> Void
+    @UIState private var triageIssue: String?
 
     private var request: Request {
         Request(version: store.generation, selected: initialized ? selection : initialFolderID.map(Index.Key.folder),
@@ -231,6 +233,10 @@ struct OmniProjectsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
+        .alert("无法分拣收件箱", isPresented: Binding(get: { triageIssue != nil },
+            set: { if !$0 { triageIssue = nil } })) {
+                Button("关闭", role: .cancel) {}
+        } message: { Text(triageIssue ?? "") }
         .onChange(of: request.location, initial: true) { _, value in
             showingProgress = false
             folderChanged?(value.folderID)
@@ -460,6 +466,15 @@ struct OmniProjectsView: View {
                 }
                 Spacer(minLength: .zero)
                 progress(total: page.total, finished: page.finished)
+                if inbox, model.omniEnabled {
+                    Button("逐项分拣…") {
+                        guard rendered == request, selection == .inbox else { return }
+                        do {
+                            triage(try OmniInboxQueue(visible: page.rows.filter(\.editable).map(\.item),
+                                                      version: store.generation, store: store))
+                        } catch { triageIssue = error.localizedDescription }
+                    }.disabled(rendered != request || page.rows.isEmpty || model.omniRefresh.requiresRefresh)
+                }
                 if case .project(let id) = data.current?.id, let deliver {
                     Button {
                         guard selection == data.current?.id, rendered == request else { return }

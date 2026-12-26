@@ -60,7 +60,7 @@ enum PlannerLayout {
     static let reportIcon = "doc.text"
     static let noteUnavailable = "个人知识库暂不可用，未创建笔记。"
     static let upgrade = "首次写入新版排期或同步扩展信息时会保留旧计划备份。升级后的计划需用纸屿 0.62.0 或更高版本打开。"
-    static let refreshNotice = "读取默认数据库的文件夹、项目和全部任务，包括空项目、父子关系、全部标签、日期与状态。在本机保存明文副本，不读取备注或附件。最多 \(PlanPolicy.maxRemote) 项任务。外部计划日变化时更新本机排期。"
+    static let refreshNotice = "读取默认数据库的文件夹、项目、全部任务和标签，含层级、日期、状态、项目回顾和可用的自定义透视目录。在本机保存明文副本。此次读取不含备注或附件。最多 \(PlanPolicy.maxRemote) 项任务。外部计划日变化时更新本机排期。"
     static let clearNotice = "将停止自动刷新，移除本机项目目录、常用文件夹筛选、项目与文档的关联、外部任务副本及其排期、改期历史、备注和周快照条目。周统计随之更新。手写复盘、原始任务、任务与文档的本机关联和其他计划保留。"
     static let linked = "已在本机关联文档。", unlinked = "已解除本机关联。"
     static let projectTitle = "OmniFocus 项目"

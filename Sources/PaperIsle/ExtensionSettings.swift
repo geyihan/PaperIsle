@@ -19,7 +19,7 @@ struct ExtensionSettings: View {
         static let enabled = "已启用", disabled = "未启用", enable = "启用 "
         static let version = "需要 Mac 版 OmniFocus 4 Pro"
         static let read = "读取范围", create = "写入任务", cache = "本机副本"
-        static let readHint = "默认数据库中的文件夹、项目和全部任务。保留标签、日期和状态，不读取备注或附件。"
+        static let readHint = "同步文件夹、项目、任务、标签、项目回顾和自定义透视目录。仅主动查看或追加回链时读取单项备注，不读取附件。"
         static let writeHint = "勾选直接同步。父任务影响下级，重复任务只完成本次。新建、编辑和设置重复均需确认。本机计划不会自动上传。"
         static let cacheHint = "关闭扩展会停止读写。已保存的任务和复盘仍在本机显示并参与统计。"
         static let mode = "计划刷新"
@@ -30,7 +30,7 @@ struct ExtensionSettings: View {
         static let backgroundConfirm = "允许在后台读取 OmniFocus？"
         static let backgroundAllow = "开启后台自动同步"
         static let confirm = "允许自动读取 OmniFocus？"
-        static let details = "读取全部项目、标签和任务，在本机保存明文副本。不会自动上传本机计划。可能启动 OmniFocus，首次使用需要系统自动化授权。" + PlannerLayout.upgrade
+        static let details = "读取全部项目、标签、任务、项目回顾和自定义透视目录，在本机保存明文副本。不会自动上传本机计划。可能启动 OmniFocus，首次使用需要系统自动化授权。" + PlannerLayout.upgrade
         static let allow = "允许自动读取"
         static let privacy = "OmniFocus 使用说明"
     }

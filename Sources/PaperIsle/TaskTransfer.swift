@@ -11,12 +11,15 @@ final class TaskTransfer: ObservableObject {
     private let destination: any TaskDestination
     private let catalog: @MainActor () -> OmniCatalog?
     private let canAccess: @MainActor () -> Bool
+    private let authorization: @MainActor () -> OmniAutomation.Permit
     @Published private(set) var busy = false
     var editing = false
 
     init(store: TaskLinkStore, destination: any TaskDestination,
          catalog: @escaping @MainActor () -> OmniCatalog? = { nil },
+         authorization: @escaping @MainActor () -> OmniAutomation.Permit = { .init() },
          canAccess: @escaping @MainActor () -> Bool) {
+        self.authorization = authorization
         self.catalog = catalog
         self.canAccess = canAccess
         self.store = store
@@ -39,7 +42,7 @@ final class TaskTransfer: ObservableObject {
         try store.reserve(id: route.id, key: route.key, anchor: draft.anchor, title: request.title)
         let receipt: TaskReceipt
         do {
-            receipt = try await destination.create(request)
+            receipt = try await authorization().scoped { try await destination.create(request) }
         } catch let error as TaskNotCreated {
             do { try store.remove(id: route.id) }
             catch {
@@ -63,7 +66,9 @@ final class TaskTransfer: ObservableObject {
         defer { busy = false }
         let ids = store.items.filter { $0.key == key }.compactMap(\.remoteID)
         guard !ids.isEmpty else { throw Problem("本文还没有可刷新的任务。") }
-        let statuses = try await destination.statuses(ids)
+        let permit = authorization()
+        let statuses = try await permit.scoped { try await destination.statuses(ids) }
+        guard permit.current, canAccess() else { throw ExtensionPreferences.unavailable }
         try store.refresh(key: key, statuses: statuses)
     }
 
@@ -74,7 +79,9 @@ final class TaskTransfer: ObservableObject {
         let id = try TaskLinkPolicy.taskID(pasted)
         guard ExistingTaskLink.isCurrent(id, catalog: catalog()) else { throw OmniCompletionAccess.history }
         guard !store.items.contains(where: { $0.remoteID == id }) else { throw TaskLinkArchivePolicy.duplicateID }
-        let reply = try await destination.statuses([id])
+        let permit = authorization()
+        let reply = try await permit.scoped { try await destination.statuses([id]) }
+        guard permit.current, canAccess() else { throw ExtensionPreferences.unavailable }
         guard reply.count == 1, let status = reply[id], status != .missing else {
             throw Problem("未找到此任务，请核对链接和当前 OmniFocus 数据库。")
         }

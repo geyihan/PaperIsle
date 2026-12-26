@@ -30,11 +30,7 @@ struct OmniPlanReader: Sendable {
         Self.log.info("Plan snapshot started \(trace, privacy: .public)")
         do {
             try Task.checkCancellation()
-            let bytes: Data = try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try transport() })
-                }
-            }
+            let bytes = try await OmniAutomation.perform { try transport() }
             try Task.checkCancellation()
             guard bytes.count <= OmniPlanReaderScript.maxBytes else { throw Failure.limit }
             let decoder = JSONDecoder()
@@ -91,7 +87,7 @@ struct OmniPlanReader: Sendable {
     private struct Reply: Decodable {
         private enum CodingKeys: CodingKey {
             case failure, count, items, folderCount, folders, projectCount, projects, tagCount, tags,
-                 mutuallyExclusiveTagIDs, droppedTagIDs
+                 mutuallyExclusiveTagIDs, droppedTagIDs, capabilities, tagMeta, perspectives, perspectiveCount
         }
         private enum RowKey: CodingKey {
             case project, planned, due, completed, parentID, folderID, displayOnly, completionState, taskMeta
@@ -192,13 +188,19 @@ struct OmniPlanReader: Sendable {
                                      message: (error as? Problem)?.message ?? "字段缺失或类型有误。")
                 }
             }
+            guard fields.contains(.perspectives) == fields.contains(.perspectiveCount) else { throw Failure.invalid }
+            let views = fields.contains(.perspectives) ? try directory(OmniCatalog.Perspective.self,
+                key: .perspectives, total: .perspectiveCount, limit: OmniCatalog.maxPerspectives) : nil
+            let tagMeta = try fields.decodeIfPresent([String: OmniCatalog.TagMeta].self, forKey: .tagMeta)
             let catalog = OmniCatalog(folders: folders, projects: directoryProjects,
                                       taskIDs: records.map(\.id), parents: parents,
                                       tags: directoryTags, plannedDates: plannedDates, displayOnly: displayOnly,
                                       completionStates: completionStates.isEmpty && !records.isEmpty ? nil : completionStates,
                                       taskMeta: taskMeta.isEmpty ? nil : taskMeta,
                                       mutuallyExclusiveTagIDs: mutuallyExclusiveTagIDs,
-                                      droppedTagIDs: droppedTagIDs)
+                                      droppedTagIDs: droppedTagIDs,
+                                      capabilities: try fields.decodeIfPresent(OmniCapabilities.self, forKey: .capabilities),
+                                      tagMeta: tagMeta?.isEmpty == true ? nil : tagMeta, perspectives: views)
             try catalog.validate(records: records)
             snapshot = OmniSnapshot(items: records, catalog: catalog)
         }

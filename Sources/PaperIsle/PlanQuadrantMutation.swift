@@ -118,9 +118,10 @@ extension PlanStore {
         try sync.beginWrite(.editor)
         defer { sync.endWrite() }
         OmniWritePolicy.log.info("Confirmed tag group request, additions=\(plan.additions), exclusive=\(plan.enableExclusive)")
+        let permit = sync.permit
         let receipt: OmniTagPlan.Receipt
         do {
-            receipt = try await OmniTagWriteScript.send(plan, transport: transport)
+            receipt = try await permit.scoped { try await OmniTagWriteScript.send(plan, transport: transport) }
         } catch let rejection as TaskNotCreated {
             throw rejection
         } catch {
@@ -130,10 +131,12 @@ extension PlanStore {
         let binding: PlanQuadrantConfig
         do {
             try Task.checkCancellation()
-            guard access.sameOmniSettings(as: preferences()) else { throw ExtensionPreferences.unavailable }
+            guard permit.current, access.sameOmniSettings(as: preferences()) else { throw ExtensionPreferences.unavailable }
             try store.checkRevision(plan.version)
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
-                                           verifyingWrite: true, links: links)
+                                           verifyingWrite: true, permit: permit, validateReadback: { snapshot in
+                _ = try plan.binding(receipt: receipt, catalog: snapshot.catalog)
+            }, links: links)
             binding = try plan.binding(receipt: receipt, catalog: store.catalog)
             sync.wroteVerified()
         } catch {

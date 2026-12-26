@@ -105,11 +105,7 @@ struct OmniFocusBridge: TaskDestination {
         log.info("OmniFocus start \(trace, privacy: .public) operation=\(op, privacy: .public)")
         do {
             // Once sent, always collect the receipt, even if the panel closes.
-            let output: Data = try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try transport(data) })
-                }
-            }
+            let output = try await OmniAutomation.perform { try transport(data) }
             guard output.count <= OmniFocusScript.outputLimit,
                   let reply = try? JSONDecoder().decode(Reply.self, from: output),
                   reply.failure == nil || (reply.id == nil && reply.items == nil) else {

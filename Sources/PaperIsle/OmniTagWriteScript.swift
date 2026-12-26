@@ -129,11 +129,7 @@ enum OmniTagWriteScript {
     static func send(_ plan: OmniTagPlan, transport: @escaping OmniTaskWriter.Transport) async throws -> OmniTagPlan.Receipt {
         guard let data = try? JSONEncoder().encode(plan), data.count <= OmniFocusScript.inputLimit,
               !Task.isCancelled else { throw TaskNotCreated("标签请求已取消或超出容量。") }
-        let output: Data = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try transport(data) })
-            }
-        }
+        let output = try await OmniAutomation.perform { try transport(data) }
         guard output.count <= OmniFocusScript.outputLimit else { throw Problem(OmniTagPlan.uncertain) }
         let decoder = JSONDecoder()
         if let failure = try? decoder.decode(Failure.self, from: output) {

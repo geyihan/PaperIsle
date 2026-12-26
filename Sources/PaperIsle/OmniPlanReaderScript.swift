@@ -137,6 +137,29 @@ enum OmniPlanReaderScript {
             const folders = [], projects = [], directoryTags = []
             const mutuallyExclusiveTagIDs = [], droppedTagIDs = []
             const projectIDs = new Set()
+            const tagMeta = Object.create(null)
+            // Check presence only. Never read notes, attachments or API documentation.
+            function observe(probe) {
+                try { return probe() } catch (_) { return undefined }
+            }
+            const capabilities = {
+                declarations: observe(() => typeof app !== 'undefined' && typeof app.getTypeScriptDeclarations === 'function'),
+                perspectives: observe(() => typeof Perspective !== 'undefined' && !!Perspective.Custom)
+            }
+            let perspectiveHeader = ''
+            const custom = capabilities.perspectives ? observe(() => Perspective.Custom.all) : null
+            if (custom != null) {
+                const total = count(custom, \#(OmniCatalog.maxPerspectives)), views = []
+                for (let i = 0; i < total; ++i) {
+                    const view = custom[i]
+                    views.push(encode({id:view.identifier, name:view.name.trim()}))
+                }
+                perspectiveHeader = ',"perspectiveCount":' + total + ',"perspectives":[' + views.join(',') + ']'
+            }
+            function optionalDate(node, key) {
+                const value = observe(() => node[key])
+                return value == null ? undefined : date(value)
+            }
             for (let i = 0; i < folderCount; ++i) {
                 const node = allFolders[i]
                 folders.push(encode({id: identifier(node), name: node.name.trim(), parentID: reference(node.parent)}))
@@ -152,13 +175,30 @@ enum OmniPlanReaderScript {
                 if (pDue !== null) projectRow.dueDate = pDue
                 const pSeq = projectSequential(node)
                 if (pSeq !== null) projectRow.sequential = pSeq
+                projectRow.deferDate = optionalDate(node, 'deferDate')
+                projectRow.nextReviewDate = optionalDate(node, 'nextReviewDate')
+                projectRow.lastReviewDate = optionalDate(node, 'lastReviewDate')
+                projectRow.completedByChildren = observe(() => node.completedByChildren)
+                const interval = observe(() => node.reviewInterval)
+                if (interval != null) projectRow.reviewInterval = {steps:interval.steps, unit:interval.unit}
                 projects.push(encode(projectRow))
             }
             for (let i = 0; i < directoryTagCount; ++i) {
                 const tag = allTags[i]
                 directoryTags.push(encode(facet(tag, false)))
                 const isExclusive = tag.childrenAreMutuallyExclusive === true
+                if (!i) capabilities.exclusive = observe(() => typeof tag.childrenAreMutuallyExclusive === 'boolean')
                 const isDropped = typeof Tag !== 'undefined' && Tag.Status && Tag.Status.Dropped != null && tag.status === Tag.Status.Dropped
+                const state = observe(() => tag.status)
+                const states = typeof Tag !== 'undefined' && Tag.Status
+                const meta = {allowsNextAction:observe(() => tag.allowsNextAction)}
+                if (state != null && states) {
+                    if (isDropped) meta.status = 'dropped'
+                    else if (state === states.OnHold) meta.status = 'onHold'
+                    else if (state === states.Active) meta.status = 'active'
+                    else return failure('invalid')
+                }
+                if (meta.status != null || meta.allowsNextAction != null) tagMeta[identifier(tag)] = meta
                 if (isExclusive || isDropped) {
                     const tagID = encode(identifier(tag))
                     if (isExclusive) mutuallyExclusiveTagIDs.push(tagID)
@@ -188,6 +228,15 @@ enum OmniPlanReaderScript {
                     // Never substitute a defer or due date for a planned day.
                     const value = task.plannedDate
                     planned = value === undefined ? null : date(value)
+                    if (!items.length) {
+                        capabilities.planned = value !== undefined
+                        capabilities.deferred = observe(() => 'deferDate' in task)
+                        capabilities.sequential = observe(() => typeof task.sequential === 'boolean')
+                        capabilities.autoComplete = observe(() => typeof task.completedByChildren === 'boolean')
+                        capabilities.drop = observe(() => typeof task.drop === 'function')
+                        capabilities.notes = observe(() => 'note' in task)
+                        capabilities.append = observe(() => typeof task.appendStringToNote === 'function')
+                    }
                 } catch (_) { return failure('planned') }
                 const completed = task.completed
                 if (typeof completed !== 'boolean') return failure('invalid')
@@ -234,6 +283,10 @@ enum OmniPlanReaderScript {
                     if (typeof sequential !== 'boolean') return failure('invalid')
                     row.taskMeta = {
                         estimatedMinutes: estimated(task.estimatedMinutes),
+                        addedAt: optionalDate(task, 'added'),
+                        effectiveDeferDate: optionalDate(task, 'effectiveDeferDate'),
+                        effectiveDueDate: optionalDate(task, 'effectiveDueDate'),
+                        completedByChildren: observe(() => task.completedByChildren),
                         deferDate: task.deferDate == null ? null : date(task.deferDate),
                         flagged: flagged,
                         availability: availability,
@@ -242,7 +295,8 @@ enum OmniPlanReaderScript {
                 }
                 items.push(encode(row))
             }
-            return '{"folderCount":' + folderCount + ',"folders":[' + folders.join(',') +
+            return '{"capabilities":' + encode(capabilities) + perspectiveHeader + ',"tagMeta":' + encode(tagMeta) +
+                   ',"folderCount":' + folderCount + ',"folders":[' + folders.join(',') +
                    '],"projectCount":' + projectCount + ',"projects":[' + projects.join(',') +
                    '],"tagCount":' + directoryTagCount + ',"tags":[' + directoryTags.join(',') +
                    '],"mutuallyExclusiveTagIDs":[' + mutuallyExclusiveTagIDs.join(',') +
@@ -254,7 +308,9 @@ enum OmniPlanReaderScript {
     })()
     """#
 
-    static let source = #"""
+    static let source = wrapper(query)
+    static func wrapper(_ query: String) -> String {
+        #"""
     function run() {
         try {
             const app = Application('\#(OmniFocusScript.bundleID)')
@@ -265,6 +321,7 @@ enum OmniPlanReaderScript {
         }
     }
     """#
+    }
 
     static func run() throws -> Data {
         do { return try OmniFocusScript.run(input, source: source, outputLimit: maxBytes) }

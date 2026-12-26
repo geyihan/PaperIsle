@@ -87,6 +87,22 @@ struct OmniPlanReaderTests {
         }
     }
 
+    @Test("权限探测只观察接口，不读备注、附件或完整 API 定义，旧目录不能借用新权限")
+    func capabilitiesAreObservations() async throws {
+        let query = mock("""
+            const app = {getTypeScriptDeclarations() { throw Error() }}
+            planned.appendStringToNote = () => { throw Error() }
+            """)
+        let snapshot = try await query.readSnapshot()
+        let observed = try #require(snapshot.catalog.capabilities)
+        #expect(observed.planned == true && observed.declarations == true)
+        #expect(observed.canAppend && !observed.supports(.drop))
+        let empty = try await mock("flattenedTasks.length = 0").readSnapshot()
+        #expect(empty.catalog.capabilities?.planned == nil)
+        let legacy = try await OmniPlanReader { Data(Fixture.completionSnapshot.utf8) }.readSnapshot()
+        #expect(legacy.catalog.capabilities == nil)
+    }
+
     @Test("排除项目根任务，保持路径、日期、标签顺序及外部标识")
     func snapshot() async throws {
         let result = try await mock().read()
@@ -480,6 +496,61 @@ struct OmniPlanReaderTests {
         let items = try await mock("for(let i=0;i<\(count);++i)flattenedTasks.push(item('n'+i))").read()
         #expect(items.count == count + 3)
         #expect(items.last?.id == "n\(count - 1)")
+    }
+
+    private static let extendedSetup = """
+        const Task = {Status:{Available:{}}}, Tag = {Status:{OnHold:{},Active:{},Dropped:{}}}
+        const Perspective = {Custom:{all:[{identifier:'view1', name:'优先处理'}]}}
+        project.reviewInterval = {steps:2, unit:'weeks'}
+        project.completedByChildren = true
+        project.lastReviewDate = planned.plannedDate
+        project.nextReviewDate = planned.dueDate
+        tag.status = Tag.Status.OnHold
+        tag.allowsNextAction = false
+        function extended(node) {
+            Object.defineProperty(node,'deferDate',{value:null})
+            node.taskStatus = Task.Status.Available
+            node.added = planned.plannedDate
+            node.effectiveDueDate = planned.dueDate
+            node.effectiveDeferDate = planned.plannedDate
+            node.completedByChildren = false
+            return node
+        }
+        flattenedTasks.slice(1).forEach(extended)
+        """
+
+    @Test("万项扩展快照可读，继承截止日与延后日不覆盖自有日期")
+    func extendedRows() async throws {
+        let setup = Self.extendedSetup + "\n" + """
+        flattenedTasks.length = 1
+        for (let i=0; i<\(PlanPolicy.maxRemote); ++i) flattenedTasks.push(extended(item('n'+i)))
+        """
+        let result = try await mock(setup).readSnapshot()
+        let catalog = result.catalog
+        #expect(result.items.count == PlanPolicy.maxRemote)
+        #expect(result.items.first?.due == nil && result.items.first?.planned == nil)
+        let first = try #require(catalog.taskMeta?["n0"])
+        #expect(first.deferDate == nil && first.effectiveDeferDate == Fixture.planned)
+        #expect(first.addedAt == Fixture.planned && first.effectiveDueDate == Fixture.due)
+        #expect(first.completedByChildren == false)
+        #expect(catalog.tagMeta?["tag1"]?.status == .onHold)
+        #expect(catalog.tagMeta?["tag1"]?.allowsNextAction == false)
+        #expect(catalog.projects.first?.reviewInterval == .init(steps: 2, unit: .weeks))
+        #expect(catalog.projects.first?.nextReviewDate == Fixture.due)
+        #expect(catalog.perspectives?.first?.id == "view1")
+        let data = try JSONEncoder().encode(catalog)
+        #expect(try JSONDecoder().decode(OmniCatalog.self, from: data) == catalog)
+    }
+
+    @Test("未知回顾周期、损坏日期、标签状态与重复透视均拒绝")
+    func invalidExtendedRows() async {
+        for change in ["project.reviewInterval.unit='nonsense'", "project.reviewInterval.steps=0",
+                       "inbox.added = new Date(NaN)", "tag.status = {}",
+                       "Perspective.Custom.all.push(Perspective.Custom.all[0])"] {
+            await #expect(throws: Problem.self) {
+                try await mock(Self.extendedSetup + "\n" + change).readSnapshot()
+            }
+        }
     }
 
     @Test("路径循环、过多标签、数量上限和不可用日期均拒绝整批更新")

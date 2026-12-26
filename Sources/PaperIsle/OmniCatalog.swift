@@ -23,12 +23,34 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         case available, next, blocked, dueSoon, overdue, completed, dropped
     }
 
+    struct ReviewInterval: Codable, Equatable, Sendable {
+        enum Unit: String, Codable, Sendable { case days, weeks, months, years }
+        static let range = 1...Int(UInt16.max)
+        let steps: Int
+        let unit: Unit
+    }
+
+    struct TagMeta: Codable, Equatable, Sendable {
+        enum Status: String, Codable, Sendable { case active, onHold, dropped }
+        let status: Status?
+        let allowsNextAction: Bool?
+    }
+
+    struct Perspective: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        let name: String
+    }
+
     struct TaskMeta: Codable, Equatable, Sendable {
         let estimatedMinutes: Int?
         let deferDate: Date?
         let flagged: Bool
         let availability: OmniAvailability
         let sequential: Bool
+        var addedAt: Date?
+        var completedByChildren: Bool?
+        var effectiveDueDate: Date?
+        var effectiveDeferDate: Date?
 
         init(estimatedMinutes: Int? = nil, deferDate: Date? = nil, flagged: Bool = false,
              availability: OmniAvailability = .available, sequential: Bool = false) {
@@ -44,6 +66,9 @@ struct OmniCatalog: Codable, Equatable, Sendable {
                 throw PlanArchivePolicy.invalidSync
             }
             try PlanPolicy.validateDate(deferDate)
+            try PlanPolicy.validateDate(addedAt)
+            try PlanPolicy.validateDate(effectiveDueDate)
+            try PlanPolicy.validateDate(effectiveDeferDate)
         }
     }
 
@@ -54,6 +79,11 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         var status: ProjectStatus? = nil
         var dueDate: Date? = nil
         var sequential: Bool? = nil
+        var deferDate: Date?
+        var completedByChildren: Bool?
+        var reviewInterval: ReviewInterval?
+        var nextReviewDate: Date?
+        var lastReviewDate: Date?
 
         init(id: String, name: String, folderID: String?,
              status: ProjectStatus? = nil, dueDate: Date? = nil, sequential: Bool? = nil) {
@@ -142,6 +172,11 @@ struct OmniCatalog: Codable, Equatable, Sendable {
     var taskMeta: [String: TaskMeta]? = nil
     var mutuallyExclusiveTagIDs: Set<String>? = nil
     var droppedTagIDs: Set<String>? = nil
+    /// Reconstructible observations only. Older plan formats may omit them.
+    var capabilities: OmniCapabilities? = nil
+    var tagMeta: [String: TagMeta]? = nil
+    var perspectives: [Perspective]? = nil
+    static let maxPerspectives = PlanPolicy.maxRemote
 
     var hasExtendedMetadata: Bool {
         taskMeta != nil || projects.contains { $0.status != nil || $0.dueDate != nil || $0.sequential != nil }
@@ -210,6 +245,10 @@ struct OmniCatalog: Codable, Equatable, Sendable {
             guard TaskLinkPolicy.validID(project.id), projectIDs.insert(project.id).inserted else { throw invalid }
             try PlanPolicy.check(project.name, "项目名称", limit: PlanPolicy.maxFacet)
             try PlanPolicy.validateDate(project.dueDate)
+            try PlanPolicy.validateDate(project.deferDate)
+            try PlanPolicy.validateDate(project.nextReviewDate)
+            try PlanPolicy.validateDate(project.lastReviewDate)
+            if let interval = project.reviewInterval, !ReviewInterval.range.contains(interval.steps) { throw invalid }
             return PlanFacet(id: project.id, path: try path(project.folderID, suffix: [project.name]))
         }
         return (directory, choices)
@@ -240,6 +279,22 @@ struct OmniCatalog: Codable, Equatable, Sendable {
         let projects = try projectFacets()
         let paths = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.path) })
         let knownTags = try tags.map(Self.tagPaths)
+        if let tagMeta {
+            guard let knownTags, tagMeta.count <= knownTags.count else { throw invalid }
+            for (id, meta) in tagMeta {
+                guard knownTags[id] != nil, meta.status != nil || meta.allowsNextAction != nil else { throw invalid }
+                if let status = meta.status, let droppedTagIDs,
+                   droppedTagIDs.contains(id) != (status == .dropped) { throw invalid }
+            }
+        }
+        if let perspectives {
+            guard perspectives.count <= Self.maxPerspectives else { throw invalid }
+            var seen = Set<String>()
+            for row in perspectives {
+                guard TaskLinkPolicy.validID(row.id), seen.insert(row.id).inserted else { throw invalid }
+                try PlanPolicy.check(row.name, "透视名称", limit: PlanPolicy.maxFacet)
+            }
+        }
 
         let ids = Set(taskIDs)
         guard ids.count == taskIDs.count, ids.isSuperset(of: parents.keys) else { throw invalid }

@@ -26,7 +26,8 @@ extension Workspace {
         }
 
         try checkAccess()
-        return try await OmniPlanSync.run(trigger, store: plans, preferences: { extensions }, reader: reader) {
+        return try await OmniPlanSync.run(trigger, store: plans, preferences: { extensions }, reader: reader,
+                                          permit: omniRefresh.permit, polling: omniRefresh.polling, recheck: checkAccess) {
             try checkAccess()
             taskLinks.reload()
             if let issue = taskLinks.issue { throw Problem(issue) }

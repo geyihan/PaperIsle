@@ -179,7 +179,8 @@ struct PlanCenter: View {
                              initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
                              createdID: createdID, creationVisibility: creationVisibility,
                              sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 },
-                             detailed: { compose($0, detailed: true) }, deliver: openDelivery)
+                             detailed: { compose($0, detailed: true) }, deliver: openDelivery,
+                             triage: { dialog = .inbox($0) })
                 .disabled(importing)
         } else if let calendarPage, canShowSnapshot {
             content(calendarPage).disabled(importing || rendered != request)
@@ -274,6 +275,7 @@ struct PlanCenter: View {
                 projectSources = .omni
                 if filter.customer != nil { setCustomer(nil) }
                 if case .customer = dialog { dialog = nil }
+                if case .inbox = dialog { dialog = nil }
                 if case .quadrantMove = dialog { dialog = nil }
                 if case .quadrantSettings = dialog { dialog = nil }
                 confirmSync = false
