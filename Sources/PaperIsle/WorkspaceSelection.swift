@@ -15,7 +15,10 @@ final class WorkspaceSelection {
     var recentLibraryID: UUID?
     var browsing = false
     var focus = false
-    var current: EntryKey?
+    var materialResult: (key: EntryKey, hit: SearchHit)?
+    var current: EntryKey? {
+        didSet { if current != oldValue { materialResult = nil } }
+    }
     var scope: Scope = .all {
         didSet { if scope != oldValue { invalidateResults() } }
     }
@@ -165,7 +168,12 @@ extension Workspace {
     var indexStatus: IndexStatus { selection.indexStatus }
     var indexes: [UUID: LibraryIndex] { selection.indexes }
     var folderScrollMemory: FolderScrollMemory { selection.folderScrollMemory }
-    func searchHit(for key: EntryKey) -> SearchHit? { selection.catalogue.matches[key] }
+    func searchHit(for key: EntryKey) -> SearchHit? {
+        if let result = selection.materialResult, result.key == key, current == key, query.isEmpty {
+            return result.hit
+        }
+        return selection.catalogue.matches[key]
+    }
     var folderExpansion: FolderExpansionState {
         get { selection.folderExpansion }
         set { selection.folderExpansion = newValue }

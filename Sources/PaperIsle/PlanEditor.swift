@@ -126,6 +126,7 @@ struct PlanEditor: View {
     @UIState private var confirmReveal = false
     @UIState private var documentPicker: TaskDocumentSnapshot?
     @UIState private var detachVersion: UUID?
+    @UIState private var pickedMaterials = [EntryKey: CustomerWorkbenchDocuments.Revision]()
     @UIState private var picker: PlanGroup?
     @UIState private var query = ""
 
@@ -369,7 +370,13 @@ struct PlanEditor: View {
                     }
                     Divider()
                     classifications
-                    if let creation { creation.source } else { source }
+                    if let creation {
+                        creation.source
+                    } else {
+                        source
+                        TaskMaterialsView(model: model, item: $form.item, picked: $pickedMaterials,
+                                          canReveal: canReveal && !unsaved, canEdit: !remote || model.omniEnabled)
+                    }
                     field("本机备注") {
                         TextEditor(text: $form.item.note)
                             .scrollContentBackground(.hidden)
@@ -443,6 +450,7 @@ struct PlanEditor: View {
         perform {
             let checked = try form.checked()
             let next = try creation?.prepare(checked) ?? checked
+            try model.validateMaterialChoices(next, picked: pickedMaterials)
             try model.plans.save(next, replacing: original, reason: form.reason)
             // Use the normalized archive row, including its original date and
             // move log. A form draft is not a valid snapshot after commit.

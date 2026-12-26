@@ -371,7 +371,11 @@ struct OmniTodayView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).help([item.title, metadata].filter { !$0.isEmpty }.joined(separator: UI.separator))
-            if item.key != nil {
+            let count = item.documentKeys.count
+            if count > 1 {
+                Button("资料 \(count)", systemImage: "doc.on.doc") { edit(item) }
+                    .fixedSize().help("查看全部关联资料")
+            } else if count > .zero {
                 IconButton(UI.documentIcon, UI.openDocument) { reveal(item) }
             }
             let label = Text(verbatim: project).lineLimit(UI.line).truncationMode(.middle)
@@ -437,7 +441,7 @@ struct OmniTodayView: View {
         if mark.canToggle { Button(mark.toggleLabel) { toggle(item) } }
         Button(UI.local) { edit(item) }
         if mark.marker != .past { PlanInsertionButtons(item: item) }
-        if item.key != nil { Button(UI.openDocument) { reveal(item) } }
+        if !item.documentKeys.isEmpty { Button(UI.openDocument) { reveal(item) } }
         if row.canOpenOmniFocus {
             if mark.canToggle { Button(UI.edit) { write(.edit(item)) } }
             Divider()

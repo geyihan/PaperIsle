@@ -36,6 +36,39 @@ struct OCRCatalogueTests {
         }
     }
 
+    @Test("客户目录展开去重，单项目和失效目录不借同名路径扩大搜索，OCR 定位到原页")
+    func customerFolderContents() throws {
+        let f = try Fixture()
+        let customer = OmniCatalog.Folder(id: "customer", name: "读书会", parentID: nil)
+        let project = OmniCatalog.Project(id: "project", name: "资料复核", folderID: customer.id)
+        let catalog = OmniCatalog(folders: [customer], projects: [project], taskIDs: [], parents: [:])
+        let keys = [f.outer, f.nested].map { CustomerDirectory(library: f.shelf.id, folder: $0.id) }
+        func page(_ term: String, links: [CustomerDirectory], scope: PlanWorkScope = .init()) throws -> OmniProjectDocumentPage {
+            try .init(projectIDs: [project.id], editable: nil, catalog: catalog, documents: [:], items: [],
+                      shelves: [f.shelf], indexes: [:], query: term, customer: customer.id, directories: links,
+                      workScope: scope, ocr: f.index, allowUnlinked: false)
+        }
+        let all = try page("", links: keys)
+        #expect(all.rows.map(\.id) == [f.entry.id])
+        #expect(all.rows.first?.source.shared == true)
+        let ocr = try page("Orbit", links: [keys[0]])
+        #expect(ocr.rows.map(\.id) == [f.entry.id])
+        #expect(ocr.rows.first?.hit?.recognizedPage == 3)
+        #expect(ocr.rows.first?.hit?.sourceID == f.first.id)
+        #expect(try page("原生可检索", links: keys).rows.first?.hit?.segmentIndex == 0)
+        for term in ["产品", "原稿.pdf", "签收单", "正文词语"] {
+            #expect(try page(term, links: keys).rows.map(\.id) == [f.entry.id])
+        }
+        let stale = CustomerDirectory(library: f.shelf.id, folder: UUID())
+        let other = CustomerDirectory(library: UUID(), folder: f.outer.id)
+        #expect(try page("Orbit", links: [stale, other]).rows.isEmpty)
+        #expect(throws: Problem.self) { try page("Orbit", links: keys, scope: .init(excludedProjects: [project.id])) }
+        let single = try OmniProjectDocumentPage(projectIDs: [project.id], editable: project.id, catalog: catalog,
+            documents: [:], items: [], shelves: [f.shelf], indexes: [:], query: "签收单", projectFolderID: customer.id,
+            ocr: f.index, allowUnlinked: false)
+        #expect(single.rows.isEmpty)
+    }
+
     @Test func addsMatchesMissedBySQLiteWithPerDocumentIdentityAndPhysicalPage() throws {
         let f = try Fixture()
         let hits = try f.results("ORBIT", candidates: [])

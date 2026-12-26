@@ -6,6 +6,7 @@ import IsleCore
 struct WorkWeekInput: Sendable {
     static let unavailable = Problem("请先在计划中心完整读取 OmniFocus，再生成工作周报。")
     static let invalidWeek = Problem("请选择本周或之前的有效周次。")
+    fileprivate let shelves: [Shelf]
     private let items: [PlanItem]
     private let catalog: OmniCatalog
     private let workScope: PlanWorkScope
@@ -17,12 +18,13 @@ struct WorkWeekInput: Sendable {
     let start: Date
     let filter: OmniTodayIndex.Filter
 
-    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, now: Date = .now) throws {
+    @MainActor init(store: PlanStore, filter: OmniTodayIndex.Filter, shelves: [Shelf] = [], now: Date = .now) throws {
         guard let catalog = store.catalog, let synced = store.lastSync else { throw Self.unavailable }
         try Self.validate(filter)
         try PlanPolicy.validateDate(synced)
         start = try Self.monday(containing: now, through: now)
         try store.checkRevision(store.generation)
+        self.shelves = shelves
         self.items = store.items
         self.catalog = catalog
         self.workScope = store.preferences.workScope
@@ -71,11 +73,14 @@ struct WorkWeekInput: Sendable {
     }
 
     @MainActor func verifyOutput(store: PlanStore, page: WorkWeekPage, draft: WorkWeekDraft,
-                                 filter: OmniTodayIndex.Filter) throws {
+                                 filter: OmniTodayIndex.Filter, current: [Shelf] = []) throws {
         guard version == page.version, zone == TimeZone.current, page.week.opened == opened
         else { throw PlanReport.Format.stale }
         _ = try page.report(for: draft, filter: filter)
         try store.checkRevision(version)
+        if draft.includeLinks {
+            try ReportMaterials.verify(page.week.completed, store: store, original: shelves, current: current)
+        }
     }
 }
 
@@ -86,11 +91,13 @@ struct WorkWeekPage: Sendable {
     let customers: Int
     let projects: Int
     let extras: Int
+    private let documents: [EntryKey: WorkDayReport.DocumentReference]
 
     init(input: WorkWeekInput, start: Date, filter: OmniTodayIndex.Filter,
          reportFolders: Set<String>? = nil) throws {
         week = try input.load(start: start, filter: filter, reportFolders: reportFolders)
         version = input.version
+        documents = try ReportMaterials.references(week.completed, shelves: input.shelves)
         let report = WorkWeekReport(week: week)
         customers = report.customerCount
         projects = report.projectCount
@@ -104,6 +111,6 @@ struct WorkWeekPage: Sendable {
     func report(for draft: WorkWeekDraft, filter: OmniTodayIndex.Filter) throws -> WorkWeekReport {
         guard matches(start: draft.start, filter: filter, reportFolders: draft.reportFolders),
               draft.highlights?.isSubset(of: week.completedIDs) ?? true else { throw PlanReport.Format.stale }
-        return WorkWeekReport(week: week)
+        return WorkWeekReport(week: week, documents: draft.includeLinks ? documents : [:])
     }
 }

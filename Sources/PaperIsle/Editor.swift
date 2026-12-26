@@ -32,6 +32,8 @@ struct EditorPane: View {
     @EnvironmentObject private var workspace: Workspace
     @Environment(\.compactMainPane) private var compact
     @Environment(\.writingPanePlan) private var plan
+    private enum InspectorSection { case document, outline, tasks }
+    @UIState private var showingTasks = false
     @UIState private var information = false
     @UIState private var temporary = false
     @StateObject private var markdown: MarkdownSession
@@ -191,6 +193,7 @@ struct EditorPane: View {
         let show = !outlineVisible || focused || (plan.temporaryInspector && !temporary)
         if mode == .preview { markdown.mode = .live }
         markdown.focused = false
+        showingTasks = false
         information = false
         markdown.showingOutline = show
         temporary = show && inspectorNeedsPopover
@@ -201,12 +204,14 @@ struct EditorPane: View {
         let show = !information || focused || (plan.temporaryInspector && !temporary)
         markdown.focused = false
         markdown.showingOutline = false
+        showingTasks = false
         information = show
         temporary = show && inspectorNeedsPopover
     }
 
     private func closeInspector() {
         temporary = false
+        showingTasks = false
         information = false
         markdown.showingOutline = false
     }
@@ -262,14 +267,19 @@ struct EditorPane: View {
     private var inspector: some View {
         VStack(spacing: .zero) {
             HStack {
-                Picker("检查器", selection: Binding(get: { outlineVisible }, set: { outline in
+                Picker("检查器", selection: Binding<InspectorSection>(get: {
+                    outlineVisible ? .outline : (showingTasks ? .tasks : .document)
+                }, set: { section in
+                    let outline = section == .outline
                     guard workspace.canSwitchEditor else { return }
                     if outline && mode == .preview { markdown.mode = .live }
                     markdown.showingOutline = outline
                     information = !outline
+                    showingTasks = section == .tasks
                 })) {
-                    Text("文档").tag(false)
-                    Text("大纲").tag(true)
+                    Text("文档").tag(InspectorSection.document)
+                    Text("大纲").tag(InspectorSection.outline)
+                    Text("任务").tag(InspectorSection.tasks)
                 }.navigationSegments()
                 IconButton("xmark", "关闭检查器") { closeInspector() }
             }.padding(WritingLayout.gap)
@@ -277,6 +287,17 @@ struct EditorPane: View {
             if outlineVisible {
                 WritingOutline(text: session.input.body, markdown: markdown) {
                     if usingPopover { closeInspector() }
+                }
+            } else if showingTasks {
+                if session.existing, let entry = workspace.materialEntry(session.key), session.acceptsCommandTarget(entry.library) {
+                    DocumentTasks(model: workspace, store: workspace.plans, entry: entry, selection: {
+                        guard !markdown.hasPendingInput else { throw MarkdownPolicy.composition }
+                        guard mode != .preview, let view = markdown.view else { return nil }
+                        return try DocumentTaskUI.selection(in: view.string, range: view.selectedRange(), entry: entry)
+                    }, close: { if usingPopover { closeInspector() } })
+                } else {
+                    Text("保存笔记后可关联任务。").foregroundStyle(Ink.secondary).padding()
+                    Spacer()
                 }
             } else {
                 ScrollView {

@@ -15,6 +15,7 @@ struct Reader: View {
     }
     @StateObject private var session: ReadingSession
     @ObservedObject private var clippings: ClippingStore
+    @UIState private var materialAnchor: Clipping?
     @UIState private var previewSource: Source?
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var recognized: OCRFocus?
@@ -165,6 +166,13 @@ struct Reader: View {
                                action: { follow($0) }, capture: { capture($0) },
                                planSelection: { addToPlan($0) },
                                articleActions: actions ? PaperArticleActions(model: model, entry: entry) : nil)
+        text.associate = { selection in
+            guard result == nil, model.panel == nil, isCurrentReader, page == session.page.id else { return }
+            do {
+                materialAnchor = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
+                model.plans.reload()
+            } catch { model.notify(error.localizedDescription) }
+        }
         if model.omniEnabled {
             text.createTask = { createTask($0) }
         }
@@ -175,6 +183,9 @@ struct Reader: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .bottomTrailing) {
                 selectionActions(page: page)
+            }
+            .popover(item: $materialAnchor) { clip in
+                DocumentTaskPicker(model: model, store: model.plans, entry: entry, anchor: clip) { materialAnchor = nil }
             }
     }
 

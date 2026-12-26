@@ -270,7 +270,7 @@ extension PlanCenter {
     }
 
     func reveal(_ item: PlanItem) {
-        if item.key != nil { perform { try model.revealPlan(item) }; return }
+        if !item.documentKeys.isEmpty { perform { try model.revealPlan(item) }; return }
         openInOmni(item)
     }
 

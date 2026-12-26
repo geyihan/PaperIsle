@@ -24,7 +24,7 @@ struct CustomerWorkbenchDocuments: Sendable {
 
     init(projectIDs: [String], folderID: String, sources: CustomerSources, catalog: OmniCatalog,
          workScope: PlanWorkScope, documents: [String: [EntryKey]], items: [PlanItem],
-         shelves: [Shelf], indexes: [UUID: LibraryIndex]) throws {
+         shelves: [Shelf], indexes: [UUID: LibraryIndex], directories: [CustomerDirectory] = []) throws {
         try Task.checkCancellation()
         guard TaskLinkPolicy.validID(folderID), projectIDs.count <= OmniCatalog.maxProjects,
               projectIDs.allSatisfy(TaskLinkPolicy.validID), items.count <= PlanPolicy.maxItems
@@ -35,19 +35,19 @@ struct CustomerWorkbenchDocuments: Sendable {
             PlanArchivePolicy.log.warning("Rejected an outdated customer document scope")
             throw OmniFolderIndex.unavailable
         }
-        try Self.validate(documents: documents, shelves: shelves, indexes: indexes)
         // The project page emits loaded documents first, then retained links
         // whose exact library or document is absent. Never search by name.
         let page = try OmniProjectDocumentPage(projectIDs: projectIDs, editable: nil, catalog: catalog,
                                                documents: documents, items: items, shelves: shelves,
-                                               indexes: indexes, query: "", sources: sources)
+                                               indexes: indexes, query: "", sources: sources, customer: folderID,
+                                               directories: directories, workScope: workScope)
         let count = page.rows.lazy.filter(\.available).count
         rows = page.rows
         available = count
         PlanArchivePolicy.log.debug("Prepared customer documents, total \(page.rows.count, privacy: .public), available \(count, privacy: .public)")
     }
 
-    private static func validate(documents: [String: [EntryKey]], shelves: [Shelf],
+    static func validate(documents: [String: [EntryKey]], shelves: [Shelf],
                                  indexes: [UUID: LibraryIndex]) throws {
         // A key may be shared by several projects, never repeated in a
         // single project's stored links. Absent projects retain their links.
@@ -87,6 +87,10 @@ extension OmniProjectDocumentPage.Row {
         guard model.omniEnabled, !model.inProgress else { throw ExistingTaskLink.busy }
         try checkCurrent(shelves: model.shelves, store: store, version: version, revisions: revisions)
         try model.revealPlan(PlanItem(title: title, key: id))
+        if let hit, !hit.term.isEmpty {
+            model.selection.materialResult = (id, hit)
+            model.readingActions.send(.searchResult)
+        }
     }
 
     @MainActor

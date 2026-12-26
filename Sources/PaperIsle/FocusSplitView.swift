@@ -223,9 +223,14 @@ struct FocusSplitRail: View {
     private func documentSection(_ item: PlanItem) -> some View {
         VStack(alignment: .leading, spacing: MistLayout.compact) {
             Text("关联文档").font(.caption.weight(.semibold)).foregroundStyle(Ink.secondary)
-            if let key = item.key {
+            ForEach(item.documentKeys, id: \.self) { key in
                 Button {
-                    do { try model.revealPlan(item) }
+                    do {
+                        if key == item.key { try model.revealPlan(item) }
+                        else if let link = item.materials?.first(where: { $0.key == key }) {
+                            try model.revealPlan(PlanItem(title: item.title, key: key, anchor: link.anchor))
+                        }
+                    }
                     catch { notice = error.localizedDescription }
                 } label: {
                     HStack {
@@ -238,7 +243,8 @@ struct FocusSplitRail: View {
                     .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                 }
                 .buttonStyle(.plain)
-            } else {
+            }
+            if item.documentKeys.isEmpty {
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
                     Text("尚未关联知识库文档").font(.caption).foregroundStyle(Ink.secondary)
                     HStack(spacing: MistLayout.gap) {

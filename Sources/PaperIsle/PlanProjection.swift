@@ -274,7 +274,8 @@ struct PlanProjection: Sendable {
         case .project:
             return selected.contains(item.project?.id ?? unassigned)
         case .library:
-            return selected.contains(item.key?.library.uuidString ?? unassigned)
+            let keys = item.documentKeys
+            return keys.isEmpty ? selected.contains(unassigned) : keys.contains { selected.contains($0.library.uuidString) }
         case .tag:
             if item.tags.isEmpty { return selected.contains(unassigned) }
             return item.tags.contains { tag in
@@ -390,10 +391,14 @@ struct PlanProjection: Sendable {
             }
             switch grouping {
             case .library:
-                if let id = item.key?.library {
-                    let name = libraries[id] ?? item.libraryName ?? "未挂载的知识库"
+                let keys = item.documentKeys
+                if keys.isEmpty { insert(unassigned) }
+                var included = Set<UUID>()
+                for key in keys where included.insert(key.library).inserted {
+                    let id = key.library
+                    let name = libraries[id] ?? (id == item.key?.library ? item.libraryName : nil) ?? "未挂载的知识库"
                     insert(.init(id: id.uuidString, label: name, path: name, count: .zero))
-                } else { insert(unassigned) }
+                }
             case .project:
                 if let id = item.project?.id, let project = projects[id] {
                     insert(choices[project.id] ?? .init(id: project.id, label: projectLabels.label(for: project),

@@ -347,21 +347,13 @@ private struct GanttHostedRow: View {
                                                 .background(Ink.wash, in: RoundedRectangle(cornerRadius: UI.blockInset))
                                                 .fixedSize()
                                         }
-                                        if row.linkedDocumentCount > .zero, let revealDocument {
-                                            Button { revealDocument(row.item) } label: {
-                                                Image(systemName: "doc.text.fill")
-                                                    .font(.caption2).foregroundStyle(Ink.accent)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .help("打开关联文档")
-                                        }
                                     }
                                     Text(subtitle(row)).font(.caption).lineLimit(1).monospacedDigit()
                                         .foregroundStyle((row.overdue || row.conflict || row.scheduleSpan?.overrunsDue == true)
                                                          ? PlanCalendarLayout.amber : Ink.secondary)
                                 }
                             }
-                            .padding(.trailing, UI.innerInset)
+                            .padding(.trailing, UI.innerInset + (row.linkedDocumentCount > .zero ? UI.materialWidth : .zero))
                             .frame(width: max(.zero, left - indent - UI.iconWidth), alignment: .leading)
                             GanttTimeline(period: period, line: line, tone: tone, movable: enabled && move != nil,
                                           baseline: baseline, hiddenPredecessors: hiddenPredecessors)
@@ -376,6 +368,22 @@ private struct GanttHostedRow: View {
                                                dependencies: enabled ? manageDependencies : nil))
                     .modifier(GanttMoveMenu(row: row, move: enabled ? move : nil,
                                             manageDependencies: enabled ? manageDependencies : nil))
+                    .overlay(alignment: .leading) {
+                        if row.linkedDocumentCount > .zero, let revealDocument {
+                            Button {
+                                if row.linkedDocumentCount > 1 { edit(row.item) }
+                                else { revealDocument(row.item) }
+                            } label: {
+                                Label("\(row.linkedDocumentCount)", systemImage: "doc.text")
+                                    .labelStyle(.titleAndIcon).font(.caption).foregroundStyle(Ink.accent)
+                                    .frame(width: UI.materialWidth, height: ControlLayout.height)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("查看 \(row.linkedDocumentCount) 篇资料")
+                            .help("查看关联资料")
+                            .offset(x: max(.zero, left - indent - UI.iconWidth - UI.materialWidth))
+                        }
+                    }
                 }
                 .padding(.leading, indent)
             }

@@ -75,7 +75,7 @@ extension PlanCenter {
         perform {
             guard model.omniEnabled, !importing, !writes.busy, !sync.requiresRefresh,
                   store.issue == nil else { throw WorkWeekInput.unavailable }
-            dialog = .workWeek(try WorkWeekInput(store: store, filter: selection))
+            dialog = .workWeek(try WorkWeekInput(store: store, filter: selection, shelves: model.shelves))
         }
     }
 

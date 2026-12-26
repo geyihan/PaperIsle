@@ -16,7 +16,7 @@ struct PlanCalendarMark {
         if item.origin == .omniFocus { return completion.allows(item) }
         return item.status != .cancelled && !item.missing
     }
-    var canReveal: Bool { item.key != nil || (item.remoteID != nil && !item.missing) }
+    var canReveal: Bool { !item.documentKeys.isEmpty || (item.remoteID != nil && !item.missing) }
     var glyph: String {
         if item.missing { return "questionmark.circle" }
         switch item.status {
@@ -48,7 +48,7 @@ struct PlanCalendarMark {
         return status + Layout.separator + Layout.details
     }
     var sourceLabel: String {
-        if item.key != nil { return "打开来源文档" }
+        if !item.documentKeys.isEmpty { return "打开关联文档" }
         return "在 OmniFocus 中打开"
     }
 
@@ -155,7 +155,7 @@ struct PlanCalendarTaskRow: View {
     var toggleWeeklyFocus: (() -> Void)? = nil
     var enterFocus: (() -> Void)? = nil
     var quickReschedule: ((Date?, String) -> Void)? = nil
-    private var canReveal: Bool { mark.canReveal && (item.key != nil || omniEnabled) }
+    private var canReveal: Bool { mark.canReveal && (!item.documentKeys.isEmpty || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
     private var mark: PlanCalendarMark {

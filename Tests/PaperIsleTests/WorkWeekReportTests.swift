@@ -64,6 +64,29 @@ struct WorkWeekReportTests {
         return WorkWeekReport(week: week)
     }
 
+    @Test("周报只给精选的完成项附可用链接，跨任务去重，写作素材永远不带链接")
+    func selectedLinks() throws {
+        let a = EntryKey(library: UUID(), document: UUID()), b = EntryKey(library: UUID(), document: a.document)
+        let monday = try day()
+        var first = task(S.first, completed: monday), other = task(S.cross, completed: monday)
+        first.key = a
+        other.key = b
+        try first.appendMaterials([.init(key: b, anchor: nil)])
+        var input = try report([first, other])
+        input.documents = try [a: .init(title: S.source, url: #require(URL(string: a.link))),
+                               b: .init(title: S.note, url: #require(URL(string: b.link)))]
+        var draft = WorkWeekDraft(start: monday)
+        #expect(try !input.make(draft).body.contains(a.link))
+        draft.includeLinks = true
+        let body = try input.make(draft).body
+        #expect(body.contains(a.link) && body.components(separatedBy: b.link).count == 2)
+        let writing = try input.writingMaterial(draft)
+        #expect(!writing.contains(a.link) && !writing.contains(S.source) && !writing.contains(S.note))
+        draft.highlights = [other.id]
+        let subset = try input.make(draft).body
+        #expect(!subset.contains(a.link) && subset.contains(b.link))
+    }
+
     @Test("只精选部分成果时全周统计不变，客户和项目只计列出的明细，写作和笔记同步")
     func selectedDetails() throws {
         let monday = try day()

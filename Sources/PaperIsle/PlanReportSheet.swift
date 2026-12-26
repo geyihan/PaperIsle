@@ -523,7 +523,7 @@ struct PlanReportSheet: View {
                                     .font(headingFont(paragraph.level))
                                     .foregroundStyle(paragraph.level > Layout.sectionLevel ? Ink.secondary : Ink.primary)
                                     .accessibilityAddTraits(.isHeader)
-                            } else if daily != nil, let link = ClippingMarkdown.reference(in: paragraph.text) {
+                            } else if daily != nil || workWeek != nil, let link = ClippingMarkdown.reference(in: paragraph.text) {
                                 Label {
                                     Text(Paragraph(id: paragraph.id, text: link.title, role: .body).styled)
                                 } icon: { Image(systemName: WorkDayUI.referenceIcon) }
@@ -676,6 +676,10 @@ struct PlanReportSheet: View {
             if page?.day.completed.isEmpty == true, input.daily.summary.clean.isEmpty { return }
             // Avoid rereading the link file on every keystroke. All output
             // paths perform a second, unconditional revision check.
+            if let workWeek, let weekPage, input.work.includeLinks {
+                try workWeek.verifyOutput(store: store, page: weekPage, draft: input.work,
+                                          filter: input.workFilter, current: model.shelves)
+            }
             if !verifiedLinks, let daily, input.daily.options.includeLinks, let day = page?.day {
                 try daily.verifyLinks(store: store, day: day, current: model.shelves)
                 verifiedLinks = true
@@ -709,7 +713,7 @@ struct PlanReportSheet: View {
                 try daily.verifyOutput(store: store, page: page, draft: options.daily, current: model.shelves)
             } else if let workWeek {
                 guard let weekPage else { throw PlanReport.Format.stale }
-                try workWeek.verifyOutput(store: store, page: weekPage, draft: options.work, filter: options.workFilter)
+                try workWeek.verifyOutput(store: store, page: weekPage, draft: options.work, filter: options.workFilter, current: model.shelves)
             } else {
                 try store.checkRevision(version)
                 if case .calendar(_, _, .library) = source { try store.taskLinks.checkRevision() }

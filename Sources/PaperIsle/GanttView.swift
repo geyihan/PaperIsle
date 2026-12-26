@@ -4,6 +4,7 @@ import IsleCore
 import OSLog
 
 enum GanttUI {
+    static let materialWidth: CGFloat = 48
     static let title = "甘特图", icon = "chart.bar.xaxis"
     static let hint = "拖动单日块或区间左端改期 · 右键选择日期 · 截止时间不变"
     static let progressHint = "项目进度按筛选范围内的非临时末级任务计算，含未排期，不受折叠和时段影响。"

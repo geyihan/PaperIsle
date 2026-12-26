@@ -26,7 +26,12 @@ extension PlanCenter {
             if output.selected != filter.selected { filter.selected = output.selected }
             if !openedSeed, let seed {
                 openedSeed = true
-                if seed.origin == .omniFocus {
+                if model.planner.inspectionID == seed.id {
+                    guard let existing = items.first(where: { $0.id == seed.id }), existing == seed, !existing.missing, existing.origin != .omniFocus || input.omniEnabled,
+                          try prefs.workScope.resolve(catalog: catalog).includes(existing)
+                    else { problem = MaterialPolicy.pending; return }
+                    edit(existing)
+                } else if seed.origin == .omniFocus {
                     guard model.omniEnabled, let id = seed.remoteID, seed.key != nil,
                           let task = items.first(where: { $0.id == seed.id && $0.remoteID == id && $0.key == seed.key })
                     else { problem = TaskLinkArchivePolicy.stale.message; return }

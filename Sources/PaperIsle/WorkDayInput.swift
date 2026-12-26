@@ -51,14 +51,37 @@ struct WorkDayInput: Sendable {
     /// A rename, unmount or new mount cannot silently substitute titles when
     /// the user is about to copy the preview. Unrelated libraries are ignored.
     @MainActor func verifyLinks(store: PlanStore, day: WorkDay, current: [Shelf]) throws {
+        try ReportMaterials.verify(day.completed, store: store, original: shelves, current: current)
+    }
+}
+
+enum ReportMaterials {
+    @MainActor static func verify(_ tasks: [PlanItem], store: PlanStore, original shelves: [Shelf], current: [Shelf]) throws {
         try store.taskLinks.checkRevision()
-        let ids = Set(day.completed.compactMap { $0.key?.library })
+        let ids = Set(tasks.flatMap(\.documentKeys).map(\.library))
         for id in ids {
             let before = shelves.first { $0.id == id }
             let after = current.first { $0.id == id }
-            guard before?.mount == after?.mount, before?.library.revision == after?.library.revision
+            guard current.filter({ $0.id == id }).count <= 1, shelves.filter({ $0.id == id }).count <= 1,
+                  before?.mount == after?.mount, before?.library.revision == after?.library.revision
             else { throw ExistingTaskLink.staleDocument }
         }
+    }
+
+    static func references(_ tasks: [PlanItem], shelves: [Shelf]) throws -> [EntryKey: WorkDayReport.DocumentReference] {
+        let keys = Set(tasks.flatMap(\.documentKeys))
+        let ids = Set(keys.map(\.library))
+        var references = [EntryKey: WorkDayReport.DocumentReference]()
+        for shelf in shelves where ids.contains(shelf.id) {
+            for document in shelf.library.documents {
+                try Task.checkCancellation()
+                let key = EntryKey(library: shelf.id, document: document.id)
+                guard keys.contains(key) else { continue }
+                guard references[key] == nil, let url = URL(string: key.link) else { throw PlanPolicy.invalid }
+                references[key] = .init(title: document.title, url: url)
+            }
+        }
+        return references
     }
 }
 
@@ -73,19 +96,7 @@ struct WorkDayPage: Sendable {
     init(day: WorkDay, shelves: [Shelf], version: UUID) throws {
         self.day = day
         self.version = version
-        let keys = Set(day.completed.compactMap(\.key))
-        let ids = Set(keys.map(\.library))
-        var references = [EntryKey: WorkDayReport.DocumentReference]()
-        for shelf in shelves where ids.contains(shelf.id) {
-            for document in shelf.library.documents {
-                try Task.checkCancellation()
-                let key = EntryKey(library: shelf.id, document: document.id)
-                guard keys.contains(key) else { continue }
-                guard references[key] == nil, let url = URL(string: key.link) else { throw PlanPolicy.invalid }
-                references[key] = .init(title: document.title, url: url)
-            }
-        }
-        documents = references
+        documents = try ReportMaterials.references(day.completed, shelves: shelves)
     }
 
     func report(for draft: WorkDayDraft) throws -> PlanReport {

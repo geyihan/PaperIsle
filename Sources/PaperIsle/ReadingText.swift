@@ -330,6 +330,7 @@ struct ReadingText: NSViewRepresentable {
     let action: (ReadingLink) -> Void
     let capture: ((NSRange) -> Void)?
     var createTask: ((NSRange) -> Void)? = nil
+    var associate: ((NSRange) -> Void)? = nil
     var planSelection: ((NSRange) -> Void)? = nil
     var writing: ((UUID, NSRange) -> Void)? = nil
     var articleActions: PaperArticleActions? = nil
@@ -361,7 +362,7 @@ struct ReadingText: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: PageScrollView, context: Context) {
-        context.coordinator.update(session: session, format: format, action: action, capture: capture, createTask: createTask, planSelection: planSelection,
+        context.coordinator.update(session: session, format: format, action: action, capture: capture, createTask: createTask, planSelection: planSelection, associate: associate,
                                    writing: writing, articleActions: articleActions)
     }
 
@@ -383,6 +384,7 @@ struct ReadingText: NSViewRepresentable {
         private var marked = [NSRange]()
         private var capture: ((NSRange) -> Void)?
         private var createTask: ((NSRange) -> Void)?
+        private var associate: ((NSRange) -> Void)?
         private var planSelection: ((NSRange) -> Void)?
         private var writing: ((UUID, NSRange) -> Void)?
         private struct WritingTarget {
@@ -418,6 +420,7 @@ struct ReadingText: NSViewRepresentable {
             capture = nil
             createTask = nil
             planSelection = nil
+            associate = nil
             writing = nil
             actionBar?.removeFromSuperview()
             actionBar = nil
@@ -445,6 +448,11 @@ struct ReadingText: NSViewRepresentable {
                 let task = NSMenuItem(title: TaskLinkPolicy.createMenu, action: #selector(createFromText), keyEquivalent: "")
                 task.target = self
                 menu.insertItem(task, at: .zero)
+            }
+            if associate != nil {
+                let link = NSMenuItem(title: DocumentTaskUI.selection, action: #selector(attachMaterial), keyEquivalent: "")
+                link.target = self
+                menu.insertItem(link, at: .zero)
             }
             if planSelection != nil {
                 let plan = NSMenuItem(title: PlanPolicy.planSelection, action: #selector(planText), keyEquivalent: "")
@@ -486,6 +494,12 @@ struct ReadingText: NSViewRepresentable {
             return NSIntersectionRange(range, visible).length > .zero ? selection : nil
         }
 
+        @objc private func attachMaterial() {
+            guard let view, pageID == session?.page.id, view.selectedRanges.count == 1,
+                  view.selectedRange().length > .zero else { return }
+            associate?(view.selectedRange())
+        }
+
         @objc private func planText() {
             guard let view, pageID == session?.page.id, view.selectedRanges.count == 1,
                   view.selectedRange().length > .zero else { return }
@@ -512,7 +526,8 @@ struct ReadingText: NSViewRepresentable {
 
         func update(session: ReadingSession, format: ReadingFormat, action: @escaping (ReadingLink) -> Void,
                     capture: ((NSRange) -> Void)?, createTask: ((NSRange) -> Void)? = nil,
-                    planSelection: ((NSRange) -> Void)? = nil, writing: ((UUID, NSRange) -> Void)? = nil,
+                    planSelection: ((NSRange) -> Void)? = nil, associate: ((NSRange) -> Void)? = nil,
+                    writing: ((UUID, NSRange) -> Void)? = nil,
                     articleActions: PaperArticleActions? = nil) {
             guard let view, let manager = view.layoutManager else { return }
             if self.session !== session, self.session?.selectionSource === self { self.session?.selectionSource = nil }
@@ -522,6 +537,7 @@ struct ReadingText: NSViewRepresentable {
             self.capture = capture
             self.createTask = createTask
             self.planSelection = planSelection
+            self.associate = associate
             self.writing = writing
             let pageChanged = pageID != session.page.id
             let surface = view as? ReadingBodyView

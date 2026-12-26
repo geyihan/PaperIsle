@@ -114,6 +114,10 @@ extension AdvancedQuery {
             static let separator = " · ", ellipsis = "…"
         }
 
+        static func material(_ term: String, _ doc: Document, lookup: inout OCRLookup) -> SearchHit? {
+            metadata(term, doc) ?? readable(term, doc) ?? recognized(term, doc, lookup: &lookup)
+        }
+
         private static func metadata(_ term: String, _ doc: Document) -> SearchHit? {
             func find(_ value: String, _ field: String, _ weight: Weight) -> SearchHit? {
                 guard let range = value.range(of: term, options: .caseInsensitive, locale: .current) else { return nil }

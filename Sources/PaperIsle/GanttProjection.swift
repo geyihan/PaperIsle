@@ -73,7 +73,7 @@ struct GanttProjection: Sendable {
             let span = GanttScheduleSpan.resolve(for: item, planned: planned, catalog: catalog, settings: settings)
             scheduleSpan = span
             isMilestone = span?.isMilestone == true
-            linkedDocumentCount = item.key != nil ? 1 : .zero
+            linkedDocumentCount = item.documentKeys.count
             if let planned, let due = item.due {
                 conflict = PlanPolicy.calendar.compare(due, to: planned, toGranularity: .day) == .orderedAscending
             } else { conflict = false }
@@ -238,12 +238,15 @@ struct GanttProjection: Sendable {
                 try Task.checkCancellation()
                 groups[project.id]?.folderID = project.folderID
                 groups[project.id]?.dueDate = project.dueDate
-                groups[project.id]?.linkedDocumentCount = projectDocuments[project.id]?.count ?? .zero
             }
         }
         // Compute project deadline breach flags from open rows.
         for key in groups.keys {
-            guard let pDue = groups[key]?.dueDate, let rows = groups[key]?.rows else { continue }
+            guard let rows = groups[key]?.rows else { continue }
+            var links = Set(projectDocuments[key] ?? [])
+            for row in rows { links.formUnion(row.item.documentKeys) }
+            groups[key]?.linkedDocumentCount = links.count
+            guard let pDue = groups[key]?.dueDate else { continue }
             let dueDay = PlanPolicy.calendar.startOfDay(for: pDue)
             let breaches = rows.contains { row in
                 row.item.status != .done &&

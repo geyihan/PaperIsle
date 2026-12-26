@@ -37,6 +37,89 @@ struct PlanStoreTests {
                  remoteID: taskID, status: .open, checked: starting)
     }
 
+    @Test("仅新增资料时升级，回退保留原始字节，Markdown 来源与跨库筛选独立")
+    func materialUpgrade() throws {
+        try isolated { store, home, file in
+            let line = PlanMarkdown(line: 1, text: "校对", heading: nil)
+            let task = PlanItem(title: "校对", origin: .markdown, key: key, markdown: line)
+            try store.save(task, replacing: nil)
+            let old = try Data(contentsOf: file), backup = home.appending(path: MaterialUpgradeBackup.file)
+            #expect(!FileManager.default.fileExists(atPath: backup.path))
+            let library = UUID()
+            let one = TaskMaterial(key: .init(library: library, document: key.document), anchor: nil)
+            let two = TaskMaterial(key: .init(library: library, document: UUID()), anchor: nil)
+            let stale = store.generation
+            let changed = try store.setMaterial(one, on: task, linked: true, version: stale)
+            #expect(try Data(contentsOf: backup) == old)
+            #expect(throws: Problem.self) { try store.setMaterial(two, on: changed, linked: true, version: stale) }
+            #expect(throws: Problem.self) { try store.setMaterial(one, on: changed, linked: true, version: store.generation) }
+            let last = try store.setMaterial(two, on: changed, linked: true, version: store.generation)
+            let fresh = PlanStore(home: home)
+            #expect(fresh.items == [last] && fresh.items.first?.markdown == line)
+            #expect(fresh.materialIndex.documents(for: task.id) == [key, one.key, two.key])
+            let filter = PlanFilter(scope: .unscheduled, focus: starting, selected: [library.uuidString, key.library.uuidString])
+            let page = try PlanProjection.make(items: fresh.items, preferences: .init(group: .library), filter: filter)
+            #expect(page.rows == [last])
+            let partial = try fresh.setMaterial(one, on: last, linked: false, version: fresh.generation)
+            #expect(partial.documentKeys == [key, two.key])
+            let final = try fresh.setMaterial(two, on: partial, linked: false, version: fresh.generation)
+            #expect(final == task && fresh.materialIndex.tasks(for: one.key).isEmpty)
+            _ = try fresh.setMaterial(one, on: final, linked: true, version: fresh.generation)
+            #expect(try Data(contentsOf: backup) == old)
+            try old.write(to: file, options: .atomic)
+            #expect(PlanStore(home: home).items == [task])
+        }
+    }
+
+    @Test("升级备份异常时不改计划，非法上限、重复或空数组一并拒绝")
+    func malformedMaterials() throws {
+        try isolated { store, home, file in
+            let task = PlanItem(title: "导入资料")
+            try store.save(task, replacing: nil)
+            let bytes = try Data(contentsOf: file)
+            let material = TaskMaterial(key: key, anchor: nil)
+            let backup = home.appending(path: MaterialUpgradeBackup.file)
+            try Data("invalid".utf8).write(to: backup)
+            #expect(throws: Problem.self) { try store.setMaterial(material, on: task, linked: true, version: store.generation) }
+            #expect(try Data(contentsOf: file) == bytes)
+            #expect(store.items == [task])
+            var changed = task
+            changed.materials = []
+            #expect(throws: Problem.self) { try changed.validate() }
+            changed.materials = [material, material]
+            #expect(throws: Problem.self) { try changed.validate() }
+            changed.materials = (0...MaterialPolicy.perTask).map { _ in
+                .init(key: .init(library: key.library, document: UUID()), anchor: nil)
+            }
+            #expect(throws: Problem.self) { try changed.validate() }
+            let folder = CustomerDirectory(library: key.library, folder: UUID())
+            #expect(throws: Problem.self) { try CustomerDirectory.validate(["": [folder]]) }
+            #expect(throws: Problem.self) { try CustomerDirectory.validate(["customer": [folder, folder]]) }
+        }
+    }
+
+    @Test("客户绑定采用同步目录身份，重复、旧版本及不存在的客户均不能覆盖，新目录不继承")
+    func folderLinksSurviveRefresh() throws {
+        try isolated { store, home, _ in
+            let customer = "folderA"
+            func snapshot(_ id: String) -> OmniSnapshot {
+                .init(items: [], catalog: .init(folders: [.init(id: id, name: "出版社", parentID: nil)],
+                                               projects: [], taskIDs: [], parents: [:]))
+            }
+            try store.mergeSnapshot(snapshot(customer), links: [], at: starting)
+            let version = store.generation
+            let links = [CustomerDirectory(library: key.library, folder: UUID()), CustomerDirectory(library: UUID(), folder: UUID())]
+            try store.setCustomerDirectories(links, customer: customer, version: version)
+            #expect(throws: Problem.self) { try store.setCustomerDirectories([], customer: customer, version: version) }
+            #expect(PlanStore(home: home).directories[customer] == links)
+            try store.mergeSnapshot(snapshot("folderB"), links: [], at: starting)
+            #expect(store.directories["folderB"] == nil)
+            #expect(throws: Problem.self) { try store.setCustomerDirectories(links, customer: customer, version: store.generation) }
+            try store.clearRemote()
+            #expect(PlanStore(home: home).directories.isEmpty)
+        }
+    }
+
     @Test func localSchedulingNormalizesDatesGuardsHistoryAndRestoresPreferences() throws {
         try isolated { store, home, file in
             let prefs = PlanPreferences(group: .project, pinned: ["t1"], hidden: ["t2"],

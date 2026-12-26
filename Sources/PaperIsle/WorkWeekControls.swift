@@ -110,6 +110,7 @@ struct WorkWeekControls: View {
                     }
                     Divider()
                     Text(WorkDayUI.optional).font(.headline)
+                    Toggle(WorkDayUI.links, isOn: $draft.includeLinks).help(WorkDayUI.linkHint)
                     Toggle(UI.overdue, isOn: $draft.includeOverdue).help(UI.lateHelp)
                     Toggle(UI.upcoming, isOn: $draft.includeUpcoming).help(UI.nextHelp)
                     if writing {

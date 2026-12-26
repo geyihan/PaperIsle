@@ -65,6 +65,23 @@ struct WorkDayReportTests {
         return try WorkDay.make(items: items, catalog: catalog, filter: filter, date: date(), now: date(hour: S.end))
     }
 
+    @Test("多份日报资料只输出一次，默认关闭，写作素材排除链接")
+    func additionalLinks() throws {
+        let a = EntryKey(library: UUID(), document: UUID()), b = EntryKey(library: UUID(), document: a.document)
+        var first = try completed(), other = try completed(S.second)
+        first.key = a
+        try first.appendMaterials([.init(key: b, anchor: nil)])
+        try other.appendMaterials([.init(key: b, anchor: nil)])
+        let doc = try Ref(title: S.document, url: #require(URL(string: a.link)))
+        let extra = try Ref(title: S.secret, url: #require(URL(string: b.link)))
+        let report = WorkDayReport(day: try workDay([first, other]), documents: [a: doc, b: extra], summary: "")
+        #expect(try !report.make(options: .init()).body.contains(b.link))
+        let options = WorkDayOptions(includeLinks: true)
+        let body = try report.make(options: options).body
+        #expect(body.contains(a.link) && body.components(separatedBy: b.link).count == 2)
+        #expect(try !report.writingMaterial(options: options).contains(S.secret))
+    }
+
     @Test("整份日报素材沿用可见任务范围、跨周末排期与去重，不包含客户、备注、链接和原文")
     func materialRespectsScopeAndSelection() throws {
         let key = EntryKey(library: UUID(), document: UUID())

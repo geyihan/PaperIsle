@@ -130,7 +130,7 @@ enum OmniMissingCleanup {
             if item.reviewID != nil || series.contains(remote) || TaskLinkPolicy.isOccurrenceID(remote) {
                 return .series
             }
-            if item.key != nil || linked.contains(remote) { return .linked }
+            if !item.documentKeys.isEmpty || linked.contains(remote) { return .linked }
             if !item.note.isEmpty { return .note }
             if item.extra { return .extra }
             if !item.moves.isEmpty { return .moves }

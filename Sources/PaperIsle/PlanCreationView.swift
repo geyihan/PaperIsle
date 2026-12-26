@@ -16,7 +16,7 @@ enum PlanCreationUI {
     static let saved = "已保存到本机计划。"
     static let synced = "已写入 OmniFocus 并核对最新任务。"
     static let unlocated = "任务已保存，暂时无法定位。"
-    static let partial = "OmniFocus 任务已创建，文档关联未保存。请在任务详情中关联，勿重复创建。"
+    static let partial = "OmniFocus 任务已创建，部分文档关联未保存。请在任务详情中关联，勿重复创建。"
     static let source = "关联文档", attach = "选择文档…", remove = "移除", localLink = "关联仅保存在本机"
     static let shared = "切换时保留标题、计划日、截止时间和关联文档。项目、标签与状态分别设置。"
     static let loading = "正在读取项目和标签…"
@@ -41,6 +41,9 @@ struct PlanCreationView: View {
     @Environment(\.dismiss) private var dismiss
     @UIState private var draft: PlanCreationDraft?
     @UIState private var document: Entry?
+    // Shared by both destination forms. Never copied to OmniTaskValues.
+    @UIState private var materialDraft = PlanItem(title: "")
+    @UIState private var picked = [EntryKey: CustomerWorkbenchDocuments.Revision]()
     @UIState private var picker: TaskDocumentSnapshot?
     @UIState private var failure: String?
     @UIState private var switchError: String?
@@ -127,7 +130,7 @@ struct PlanCreationView: View {
             .help(state.unavailable ?? UI.shared)
     }
 
-    private var source: some View {
+    @ViewBuilder private var source: some View {
         HStack(spacing: MistLayout.interval) {
             Text(UI.source).frame(width: Layout.fieldWidth, alignment: .leading).foregroundStyle(Ink.secondary)
             if let document {
@@ -151,6 +154,15 @@ struct PlanCreationView: View {
             }
             Text(UI.localLink).font(.callout).foregroundStyle(Ink.secondary).fixedSize()
         }.frame(maxWidth: .infinity, alignment: .leading)
+        TaskMaterialsView(model: model, item: $materialDraft, picked: $picked, canReveal: false, canEdit: true)
+            .onChange(of: document?.id, initial: true) { _, key in
+                materialDraft.key = key
+                if let key, let links = materialDraft.materials, links.contains(where: { $0.key == key }) {
+                    let rest = links.filter { $0.key != key }
+                    materialDraft.materials = rest.isEmpty ? nil : rest
+                    picked[key] = nil
+                }
+            }
     }
 
     private var anchor: Clipping? {
@@ -159,6 +171,8 @@ struct PlanCreationView: View {
 
     private func preflight() throws {
         try model.plans.checkRevision(request.version)
+        try materialDraft.validateMaterials()
+        try model.validateMaterialChoices(materialDraft, picked: picked)
         if let document {
             guard model.isTaskSourceCurrent(document), anchor == nil || anchor?.modified == document.doc.modified
             else { throw ExistingTaskLink.staleDocument }
@@ -173,6 +187,7 @@ struct PlanCreationView: View {
         next.key = document?.id
         next.libraryName = document?.libraryName
         next.anchor = anchor
+        next.materials = materialDraft.materials
         try next.validate()
         return next
     }
@@ -190,13 +205,22 @@ struct PlanCreationView: View {
         switch outcome {
         case .needsRefresh(let message): finish(nil, message)
         case .saved(let item):
-            guard let document else { finish(item, nil); return }
+            var linked = item
             do {
-                let linked = try model.attachExistingTask(item, to: document, anchor: anchor, version: model.plans.generation)
+                if let document {
+                    linked = try model.attachExistingTask(item, to: document, anchor: anchor, version: model.plans.generation)
+                }
+                if let extras = materialDraft.materials {
+                    try model.validateMaterialChoices(materialDraft, picked: picked)
+                    var next = linked
+                    try next.appendMaterials(extras)
+                    try model.plans.save(next, replacing: linked)
+                    linked = next
+                }
                 finish(linked, nil)
             } catch {
                 PlanWorkflow.log.error("Created task verified but local document association failed")
-                finish(item, UI.partial)
+                finish(linked, UI.partial)
             }
         }
     }
@@ -222,6 +246,7 @@ struct PlanCreationView: View {
                 }
                 document = Entry(library: shelf.library, mode: shelf.mode, doc: doc)
             }
+            materialDraft = result.local.item
             draft = result
         } catch is CancellationError {} catch {
             PlanWorkflow.log.error("Could not prepare creation context")

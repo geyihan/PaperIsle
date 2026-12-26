@@ -6,6 +6,7 @@ import Observation
 @MainActor @Observable
 final class WorkspacePlanner {
     var visible = false
+    var inspectionID: UUID?
     var editing = false
     var focusSession: FocusSessionState?
     var returnFilter: PlanFilter?
@@ -81,8 +82,8 @@ extension Workspace {
         installFocus(FocusSessionState(item: live, returnFilter: returnFilter))
         planner.returnFilter = returnFilter
         panel = nil
-        if item.key != nil {
-            try? revealPlan(item)
+        if !live.documentKeys.isEmpty {
+            try? revealPlan(live)
         }
     }
 

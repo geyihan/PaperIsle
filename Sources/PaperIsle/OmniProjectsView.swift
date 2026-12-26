@@ -501,8 +501,15 @@ struct OmniProjectsView: View {
             } else if pane == .documents && !inbox {
                 Divider()
                 OmniProjectDocuments(model: model, store: store, projectIDs: page.projectIDs,
-                                     editableProject: projectID, sources: page.sources, projectFolderID: page.projectFolderID)
-                    .id(data.current?.id)
+                                     editableProject: projectID, sources: page.sources, projectFolderID: page.projectFolderID,
+                                     customer: rendered?.customer?.folderID, edit: edit, selectProject: { id in
+                    guard rendered == request, page.projectIDs.contains(id) else { return }
+                    select(.project(id))
+                    pane = .tasks
+                    scope = .all
+                    query = ""
+                    folded.removeAll()
+                }).id(data.current?.id)
             } else {
                 if page.progress != nil {
                     folderStrip(page).disabled(inline != nil)

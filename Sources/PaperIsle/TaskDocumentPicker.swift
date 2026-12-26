@@ -48,6 +48,10 @@ struct TaskDocumentPicker: View {
     let snapshot: TaskDocumentSnapshot
     let close: () -> Void
     let attach: (QuickOpenTarget) throws -> Void
+    var excluding = Set<EntryKey>()
+    var capacity = MaterialPolicy.perTask
+    var collect: (([QuickOpenTarget]) throws -> Void)?
+    @UIState private var chosen = [QuickOpenTarget]()
     @UIState private var query = ""
     @UIState private var loaded: String?
     @UIState private var page: QuickOpenPage?
@@ -90,6 +94,12 @@ struct TaskDocumentPicker: View {
                     Text(UI.count(page)).foregroundStyle(Ink.secondary)
                 }
                 Spacer(minLength: .zero)
+                if let collect {
+                    Button("添加所选（\(chosen.count)）") {
+                        do { try collect(chosen) }
+                        catch { failure = error.localizedDescription }
+                    }.disabled(chosen.isEmpty || loaded != query || issue != nil)
+                }
                 Button(PlannerLayout.cancel, action: close).keyboardShortcut(.cancelAction)
             }.font(.callout)
         }
@@ -113,12 +123,23 @@ struct TaskDocumentPicker: View {
                 .font(.caption).foregroundStyle(Ink.secondary)
             }.lineLimit(UI.line).help(path)
             Spacer(minLength: .zero)
-            Button(UI.attach) {
-                guard loaded == input, query == input else { return }
-                do { try attach(row.id) }
-                catch { failure = error.localizedDescription }
+            if collect != nil, case .document(let key) = row.id {
+                Toggle(excluding.contains(key) ? "已关联" : "选择", isOn: Binding(
+                    get: { excluding.contains(key) || chosen.contains(row.id) },
+                    set: { value in
+                        chosen.removeAll { $0 == row.id }
+                        if value { chosen.append(row.id) }
+                    })).toggleStyle(.checkbox).disabled(loaded != query || query != input || excluding.contains(key) ||
+                        (!chosen.contains(row.id) && chosen.count >= capacity))
+                    .fixedSize().accessibilityHint(path)
+            } else {
+                Button(UI.attach) {
+                    guard loaded == input, query == input else { return }
+                    do { try attach(row.id) }
+                    catch { failure = error.localizedDescription }
+                }
+                .fixedSize().accessibilityHint(path)
             }
-            .fixedSize().accessibilityHint(path)
         }
         .padding(.horizontal, MistLayout.gap).frame(height: BrowserLayout.rowHeight)
     }

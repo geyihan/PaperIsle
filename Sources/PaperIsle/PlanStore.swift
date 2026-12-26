@@ -8,6 +8,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let legacy = 1, weekly = 2, schema = 3, reviewSchema = 4
     static let outlineSchema = 5, syncedOutlineSchema = 6
     static let scheduledSchema = 7, syncedScheduledSchema = 8
+    static let materialSchema = 9, syncedMaterialSchema = 10
     static let maxProjectDocuments = PlanPolicy.maxItems
     static let maxBytes = 32 * Policy.mebibyte
     static let log = Logger(subsystem: Policy.subsystem, category: "plans")
@@ -47,7 +48,7 @@ final class PlanStore: ObservableObject {
     private typealias Config = PlanArchivePolicy
     private typealias File = LocalArchiveFile<Config>
     private enum Operation: String {
-        case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument, dependencies
+        case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument, dependencies, material, directory
     }
 
     private struct MarkdownSource: Hashable {
@@ -73,17 +74,21 @@ final class PlanStore: ObservableObject {
         let catalog: OmniCatalog?
         let projectDocuments: [String: [EntryKey]]?
         let dependencies: [PlanDependency]?
+        let directories: [String: [CustomerDirectory]]?
 
         init(items: [PlanItem] = [], preferences: PlanPreferences = .init(), lastSync: Date? = nil,
              weeks: [WeekSnapshot], catalog: OmniCatalog?, projectDocuments: [String: [EntryKey]] = [:],
-             dependencies: [PlanDependency] = []) {
+             dependencies: [PlanDependency] = [], directories: [String: [CustomerDirectory]] = [:]) {
             let hasScheduled = !dependencies.isEmpty ||
                 preferences.hasScheduledSettings ||
                 weeks.contains { $0.entries.contains { $0.durationDays != nil } } ||
                 items.contains(where: \.hasScheduledFields) ||
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
-            if hasScheduled {
+            self.directories = directories.isEmpty ? nil : directories
+            if !directories.isEmpty || items.contains(where: { $0.materials != nil }) {
+                schema = catalog == nil ? Config.materialSchema : Config.syncedMaterialSchema
+            } else if hasScheduled {
                 schema = catalog == nil ? Config.scheduledSchema : Config.syncedScheduledSchema
             } else if items.contains(where: { $0.localParentID != nil }) {
                 // Prevent a pre-outline client from silently dropping every edge on save.
@@ -97,7 +102,7 @@ final class PlanStore: ObservableObject {
             self.weeks = schema == Config.legacy ? nil : weeks
             self.catalog = catalog
             self.projectDocuments = catalog == nil ? nil : projectDocuments
-            self.dependencies = (schema == Config.scheduledSchema || schema == Config.syncedScheduledSchema)
+            self.dependencies = schema >= Config.scheduledSchema
                 ? (dependencies.isEmpty ? nil : dependencies) : nil
             self.items = items
             self.preferences = preferences
@@ -110,7 +115,8 @@ final class PlanStore: ObservableObject {
             let catalog: OmniCatalog?
             let documents: [String: [EntryKey]]
             if schema == Config.schema || schema == Config.reviewSchema ||
-                schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema {
+                schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
+                schema == Config.syncedMaterialSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -124,10 +130,10 @@ final class PlanStore: ObservableObject {
                 guard !fields.contains(.weeks) else { throw Config.unavailable }
             case Config.weekly, Config.schema, Config.reviewSchema,
                  Config.outlineSchema, Config.syncedOutlineSchema,
-                 Config.scheduledSchema, Config.syncedScheduledSchema:
+                 Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
-                      schema == Config.scheduledSchema || !records.isAtEnd,
+                      schema == Config.scheduledSchema || schema == Config.materialSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -140,7 +146,14 @@ final class PlanStore: ObservableObject {
             default: throw Config.unavailable
             }
             var dependencies = [PlanDependency]()
-            if schema == Config.scheduledSchema || schema == Config.syncedScheduledSchema {
+            var directories = [String: [CustomerDirectory]]()
+            if fields.contains(.directories) {
+                guard schema == Config.syncedMaterialSchema else { throw Config.unavailable }
+                directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
+                guard !directories.isEmpty else { throw Config.unavailable }
+                try CustomerDirectory.validate(directories)
+            }
+            if schema >= Config.scheduledSchema {
                 if fields.contains(.dependencies), try !fields.decodeNil(forKey: .dependencies) {
                     var edges = try fields.nestedUnkeyedContainer(forKey: .dependencies)
                     guard (edges.count ?? .zero) <= PlanDependencyValidator.maxDependencies else {
@@ -166,7 +179,7 @@ final class PlanStore: ObservableObject {
                 items.append(try rows.decode(PlanItem.self))
             }
             self.init(items: items, preferences: preferences, lastSync: lastSync, weeks: weeks,
-                      catalog: catalog, projectDocuments: documents, dependencies: dependencies)
+                      catalog: catalog, projectDocuments: documents, dependencies: dependencies, directories: directories)
             guard self.schema == schema else { throw Config.unavailable }
             try validate()
             if schema == Config.schema { self = try separatingLegacyReviews() }
@@ -214,6 +227,11 @@ final class PlanStore: ObservableObject {
                     guard keys.insert(week.id).inserted else { throw WeekPolicy.invalid }
                 }
             }
+            if let directories {
+                guard catalog != nil else { throw Config.invalidSync }
+                try CustomerDirectory.validate(directories)
+            }
+            guard items.reduce(0, { $0 + ($1.materials?.count ?? .zero) }) <= MaterialPolicy.total else { throw MaterialPolicy.limit }
             var ids = Set<UUID>(), remote = Set<String>(), sources = Set<MarkdownSource>()
             for item in items {
                 try item.validate()
@@ -269,6 +287,8 @@ final class PlanStore: ObservableObject {
     @Published private(set) var catalog: OmniCatalog?
     @Published private(set) var projectDocuments = [String: [EntryKey]]()
     @Published private(set) var dependencies = [PlanDependency]()
+    @Published private(set) var directories = [String: [CustomerDirectory]]()
+    private(set) var materialIndex = TaskMaterialIndex(items: [])
     @Published private(set) var issue: String?
 
     init(home: URL = Desktop.home) {
@@ -312,17 +332,18 @@ final class PlanStore: ObservableObject {
         ExistingTaskLink.project(taskLinks.items, onto: &current)
         guard current != items else { return }
         generation = UUID()
+        materialIndex = TaskMaterialIndex(items: current)
         items = current
     }
 
     /// Preserve the last successful import across unrelated local edits.
     private func snapshot(items: [PlanItem]? = nil, preferences: PlanPreferences? = nil,
                           weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
-                          dependencies: [PlanDependency]? = nil) -> Archive {
+                          dependencies: [PlanDependency]? = nil, directories: [String: [CustomerDirectory]]? = nil) -> Archive {
         let next = items ?? self.items
         return Archive(items: next, preferences: (preferences ?? self.preferences).retainingFocus(in: next), lastSync: lastSync,
                 weeks: weeks ?? self.weeks, catalog: catalog, projectDocuments: documents ?? projectDocuments,
-                dependencies: dependencies ?? self.dependencies)
+                dependencies: dependencies ?? self.dependencies, directories: directories ?? self.directories)
     }
 
     func configure(_ preferences: PlanPreferences) throws {
@@ -517,6 +538,12 @@ final class PlanStore: ObservableObject {
                 allowed.plannedClock = item.plannedClock
                 allowed.durationDays = item.durationDays
                 allowed.actualMinutes = item.actualMinutes
+                if allowed.materials != item.materials {
+                    let addition = (item.materials ?? []).contains { !(original.materials ?? []).contains($0) }
+                    guard !addition || ExistingTaskLink.canAttach(original, catalog: catalog) else { throw Config.remoteOnly }
+                    try taskLinks.checkRevision()
+                    allowed.materials = item.materials
+                }
                 guard allowed == item else { throw Config.remoteOnly }
             }
             if updated.planned == nil { updated.plannedClock = nil }
@@ -819,6 +846,39 @@ final class PlanStore: ObservableObject {
         syncActivity.clear()
     }
 
+    func setCustomerDirectories(_ folders: [CustomerDirectory], customer: String, version: UUID) throws {
+        try checkRevision(version)
+        guard TaskLinkPolicy.validID(customer), let catalog,
+              try OmniFolderIndex(catalog: catalog, work: preferences.workScope.resolve(catalog: catalog))
+                .projectIDs(in: customer) != nil else { throw OmniFolderIndex.unavailable }
+        var updated = directories
+        updated[customer] = folders.isEmpty ? nil : folders
+        try CustomerDirectory.validate(updated)
+        guard updated != directories else { return }
+        try publish(snapshot(directories: updated), operation: .directory)
+    }
+
+    @discardableResult
+    func setMaterial(_ material: TaskMaterial, on task: PlanItem, linked: Bool, version: UUID) throws -> PlanItem {
+        try checkRevision(version)
+        guard let i = items.firstIndex(where: { $0.id == task.id }), items[i] == task else { throw Config.stale }
+        try material.validate()
+        if task.origin == .omniFocus {
+            try taskLinks.checkRevision()
+            guard !linked || ExistingTaskLink.canAttach(task, catalog: catalog) else { throw Config.remoteOnly }
+        }
+        var next = items
+        if linked {
+            try next[i].appendMaterials([material])
+        } else {
+            guard var links = task.materials, let index = links.firstIndex(of: material) else { throw Config.stale }
+            links.remove(at: index)
+            next[i].materials = links.isEmpty ? nil : links
+        }
+        try publish(snapshot(items: next), operation: .material)
+        return next[i]
+    }
+
     func setProjectDocument(_ key: EntryKey, projectID: String, linked: Bool, version: UUID) throws {
         guard TaskLinkPolicy.validID(projectID), let catalog,
               catalog.projects.contains(where: { $0.id == projectID }) ||
@@ -971,7 +1031,7 @@ final class PlanStore: ObservableObject {
         }
         try publish(.init(items: next, preferences: preferences.retainingFocus(in: next), lastSync: at, weeks: weeks,
                           catalog: catalog, projectDocuments: projectDocuments,
-                          dependencies: nextDependencies), operation: .merge)
+                          dependencies: nextDependencies, directories: directories), operation: .merge)
         syncActivity.record(before: priorItems, beforeCatalog: priorCatalog, after: next, afterCatalog: catalog,
                             firstRead: firstRead, at: at, source: source)
         if uncertain > .zero {
@@ -1045,7 +1105,11 @@ final class PlanStore: ObservableObject {
         if catalog != snapshot.catalog { catalog = snapshot.catalog }
         if projectDocuments != (snapshot.projectDocuments ?? [:]) { projectDocuments = snapshot.projectDocuments ?? [:] }
         if dependencies != (snapshot.dependencies ?? []) { dependencies = snapshot.dependencies ?? [] }
-        if items != snapshot.items { items = snapshot.items }
+        if directories != (snapshot.directories ?? [:]) { directories = snapshot.directories ?? [:] }
+        if items != snapshot.items {
+            materialIndex = TaskMaterialIndex(items: snapshot.items)
+            items = snapshot.items
+        }
     }
 
     private func encoded(_ snapshot: Archive) throws -> Data {
@@ -1062,6 +1126,23 @@ final class PlanStore: ObservableObject {
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.materialSchema, installedSchema < Config.materialSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<MaterialUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.materialSchema else { throw MaterialUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw MaterialUpgradeBackup.unavailable }
+                    Config.log.info("Preserved pre-material plan archive")
+                }
+            } catch {
+                Config.log.error("Material archive upgrade stopped before writing")
+                throw MaterialUpgradeBackup.unavailable
+            }
+        }
         if schema >= Config.scheduledSchema, installedSchema < Config.scheduledSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {

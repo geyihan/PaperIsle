@@ -6,6 +6,7 @@ struct WorkWeekDraft: Equatable, Sendable {
     var includeOverdue = false
     var includeUpcoming = false
     var includeNames = false
+    var includeLinks = false
     var summary = ""
     // nil keeps the original filter. An explicit folder selection cannot be empty.
     var reportFolders: Set<String>?
@@ -29,6 +30,7 @@ struct WorkWeekDraft: Equatable, Sendable {
 /// Render both the report and its writing material from the same selected rows.
 struct WorkWeekReport: Sendable {
     let week: WorkWeek
+    var documents: [EntryKey: WorkDayReport.DocumentReference] = [:]
     static let summaryLimit = PlanPolicy.maxNote
     var customerCount: Int { week.groups.lazy.filter { $0.id != nil }.count }
     var projectCount: Int {
@@ -197,6 +199,19 @@ struct WorkWeekReport: Sendable {
             let heading = count == total ? Copy.completed : Copy.highlights(count, of: total)
             try output.append(heading, as: groups.isEmpty ? nil : .section)
             try completed(groups, to: &output)
+            if draft.includeLinks && !output.writing {
+                var emitted = Set<EntryKey>()
+                for group in groups {
+                    for project in group.projects {
+                        for item in project.items {
+                            for key in item.documentKeys where emitted.insert(key).inserted {
+                                guard let reference = documents[key] else { continue }
+                                try output.append(WorkDayReport.documentLink(reference, key: key))
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Keep both dates on the one visible row only when both sections
         // were requested. An overdue-only report never reveals next week's plan.

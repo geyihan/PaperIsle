@@ -278,6 +278,7 @@ struct WorkDayReport: Sendable {
         guard !items.isEmpty else { return }
         // First appearance sets group order. Preserve the upstream time order
         // within each project and across all tasks in the ungrouped view.
+        var emitted = Set<EntryKey>()
         var groups = [String?: [PlanItem]](), order = [String?]()
         for item in items {
             try Task.checkCancellation()
@@ -304,15 +305,18 @@ struct WorkDayReport: Sendable {
                     try writer.append(Copy.continuation + Copy.note + Format.separator +
                                       Copy.text(item.note, separator: Copy.continuation))
                 }
-                if options.includeLinks, let key = item.key, let document = documents[key] {
-                    try writeLink(document, key: key, to: &writer)
-                    divider = Format.paragraph
+                if options.includeLinks {
+                    for key in item.documentKeys where emitted.insert(key).inserted {
+                        guard let document = documents[key] else { continue }
+                        try writer.append(Format.paragraph + Self.documentLink(document, key: key))
+                        divider = Format.paragraph
+                    }
                 }
             }
         }
     }
 
-    private func writeLink(_ reference: DocumentReference, key: EntryKey, to writer: inout Writer) throws {
+    static func documentLink(_ reference: DocumentReference, key: EntryKey) throws -> String {
         let url = reference.url
         guard url.baseURL == nil, url.absoluteString == key.link, Desktop.destination(url) == key else {
             throw Copy.invalidLink
@@ -320,6 +324,6 @@ struct WorkDayReport: Sendable {
         try PlanPolicy.check(reference.title, Copy.document, limit: Policy.maxName)
         // Keep this a standalone paragraph recognized by the native reader.
         let label = Copy.document + Format.separator + ClippingMarkdown.literal(reference.title)
-        try writer.append(Format.paragraph + Copy.indent + label + Format.separator + Copy.open + "(" + key.link + ")")
+        return Copy.indent + label + Format.separator + Copy.open + "(" + key.link + ")"
     }
 }

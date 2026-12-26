@@ -60,6 +60,42 @@ struct ExistingTaskLinkTests {
         try run(plans, home, task, entry())
     }
 
+    @Test("补充摘录跨库反查，保留回执，刷新和单独解除都不改变原始来源")
+    func additionalReferences() throws {
+        try isolated { plans, home, task, primary in
+            let other = entry()
+            let bound = try plans.attachDocument(task, to: primary, version: plans.generation)
+            let receipts = plans.taskLinks.items
+            let quote = try clipping(other)
+            let link = TaskMaterial(key: other.id, anchor: quote)
+            let mismatched = TaskMaterial(key: primary.id, anchor: quote)
+            #expect(throws: Problem.self) { try mismatched.validate() }
+            let item = try plans.setMaterial(link, on: bound, linked: true, version: plans.generation)
+            #expect(item.documentKeys == [primary.id, other.id])
+            #expect(plans.materialIndex.tasks(for: other.id) == [task.id])
+            try plans.mergeSnapshot(snapshot(title: Sample.renamed), links: plans.taskLinks.items, at: Sample.next)
+            let live = try #require(plans.items.first)
+            #expect(live.title == Sample.renamed && live.materials == [link])
+            #expect(PlanStore(home: home).items == [live])
+            let reduced = try plans.setMaterial(link, on: live, linked: false, version: plans.generation)
+            #expect(reduced.key == primary.id && reduced.materials == nil)
+            #expect(plans.taskLinks.items == receipts)
+            #expect(plans.materialIndex.tasks(for: primary.id) == [task.id])
+        }
+    }
+
+    @Test("编辑器选区只在已保存正文准确对应时建立，空选区关联整篇")
+    func writingSelection() throws {
+        let doc = entry()
+        let body = doc.doc.body
+        let range = (body as NSString).range(of: Sample.quote)
+        let clip = try DocumentTaskUI.selection(in: body, range: range, entry: doc)
+        #expect(clip?.quote == Sample.quote && clip?.key == doc.id)
+        #expect(try DocumentTaskUI.selection(in: body, range: NSRange(), entry: doc) == nil)
+        #expect(throws: Problem.self) { try DocumentTaskUI.selection(in: body + "未保存", range: range, entry: doc) }
+        #expect(throws: Problem.self) { try DocumentTaskUI.selection(in: body, range: NSRange(location: NSNotFound, length: 1), entry: doc) }
+    }
+
     @Test("只提交一次关联，立即更新筛选和项目，离线重启与解绑不改任务或项目手动关联")
     func singleCommitAndRemoval() throws {
         try isolated { plans, home, item, source in

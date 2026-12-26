@@ -14,6 +14,7 @@ extension Workspace {
 
     func search(prefer: EntryKey? = nil, delay: Bool = false, afterInlineEdit: Bool = false,
                 restoring page: BrowsePage? = nil, refreshRecognition: Bool = false) {
+        selection.materialResult = nil
         let data = shelves, scope = scope, raw = query, ranked = relevance
         let request = FolderBrowseRequest(surface: surface, scope: scope, query: raw, filter: filters, state: local)
         let session = selection.search

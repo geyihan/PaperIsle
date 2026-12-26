@@ -57,6 +57,11 @@ enum ExistingTaskLink {
     }
 
     static func apply(_ link: TaskLink?, to item: inout PlanItem) {
+        if let key = link?.key, let links = item.materials, links.contains(where: { $0.key == key }) {
+            // A receipt recovered by another window is authoritative.
+            let rest = links.filter { $0.key != key }
+            item.materials = rest.isEmpty ? nil : rest
+        }
         item.key = link?.key
         item.anchor = link?.anchor
         item.libraryName = link?.anchor?.libraryName
@@ -92,7 +97,7 @@ extension PlanStore {
         guard issue == nil, generation == version, items.contains(item) else { throw PlanArchivePolicy.stale }
         guard let remoteID = item.remoteID, let lastSync,
               ExistingTaskLink.canAttach(item, catalog: catalog) else { throw ExistingTaskLink.unavailable }
-        guard item.key == nil else { throw TaskLinkArchivePolicy.duplicateID }
+        guard item.key == nil, !item.documentKeys.contains(entry.id) else { throw TaskLinkArchivePolicy.duplicateID }
         try item.validate()
         if let anchor {
             try anchor.validate()

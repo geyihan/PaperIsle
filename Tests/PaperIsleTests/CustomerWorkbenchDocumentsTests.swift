@@ -57,6 +57,34 @@ struct CustomerWorkbenchDocumentsTests {
                                            items: items, shelves: shelves ?? [shelf()], indexes: indexes)
     }
 
+    @Test("仅匹配客户实际项目、文档属性与当前来源备注，不按同名项目扩展")
+    func scopedMatches() throws {
+        let c = OmniCatalog.Folder(id: Sample.folder, name: Sample.customer, parentID: nil)
+        let p = OmniCatalog.Project(id: Sample.project, name: Sample.name, folderID: c.id)
+        let q = OmniCatalog.Project(id: Sample.outside, name: Sample.name, folderID: nil)
+        let catalog = OmniCatalog(folders: [c], projects: [p, q], taskIDs: [], parents: [:])
+        var inside = local, outside = local
+        inside.note = "提交三份附件"
+        outside.id = UUID()
+        outside.project = .init(id: q.id, path: [q.name])
+        outside.key = another
+        outside.note = inside.note
+        var one = document, two = second
+        one.attributes = ["版本说明": "初稿"]
+        two.attributes = one.attributes
+        func matches(_ term: String, sources: CustomerSources = .all) throws -> OmniProjectDocumentPage {
+            try .init(projectIDs: [p.id], editable: nil, catalog: catalog, documents: [:], items: [inside, outside],
+                      shelves: [shelf(docs: [one, two])], indexes: [:], query: term, sources: sources, customer: c.id)
+        }
+        #expect(try matches("初稿").rows.map(\.id) == [key])
+        #expect(try matches("版本说明").rows.map(\.id) == [key])
+        #expect(try matches("三份").results.map(\.id) == [.task(inside.id)])
+        #expect(try matches("三份", sources: .omni).results.isEmpty)
+        #expect(try matches(p.name).results.filter { $0.id == .project(q.id) }.isEmpty)
+        #expect(try matches(Sample.task).results.contains { $0.id == .task(inside.id) })
+        #expect(throws: Problem.self) { try matches(String(repeating: "文", count: Policy.maxQuery + 1)) }
+    }
+
     @Test("按双 UUID 聚合，空项目保留手动关联，失联任务和同名项目不贡献文档")
     func membershipAndOrigins() throws {
         let absent = EntryKey(library: UUID(), document: document.id)

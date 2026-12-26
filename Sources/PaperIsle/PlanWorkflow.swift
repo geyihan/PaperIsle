@@ -136,13 +136,20 @@ extension Workspace {
         catch { throw Problem("当前无法打开 OmniFocus 任务。") }
     }
 
-    func showPlans(seed: PlanItem? = nil, startToday: Bool = false) {
+    func showPlans(seed: PlanItem? = nil, startToday: Bool = false, inspecting: Bool = false) {
         guard !inProgress, !startToday || (omniEnabled && seed == nil) else { return }
         switch panel {
         case .checklist, .none: break
         default: return
         }
         plans.reload()
+        if inspecting {
+            guard let seed, plans.issue == nil, plans.items.contains(seed) else {
+                notify(MaterialPolicy.pending)
+                return
+            }
+        }
+        planner.inspectionID = inspecting ? seed?.id : nil
         panel = .planner(seed, startToday: startToday)
     }
 
@@ -159,13 +166,15 @@ extension Workspace {
     }
 
     func revealPlan(_ item: PlanItem) throws {
-        guard !inProgress, let key = item.key,
+        let supplemental = item.key == nil ? item.materials?.first : nil
+        let selectedAnchor = item.anchor ?? supplemental?.anchor
+        guard !inProgress, let key = item.key ?? supplemental?.key,
               let shelf = shelves.first(where: { $0.id == key.library }),
               let document = shelf.library.documents.first(where: { $0.id == key.document }) else {
             throw PlanWorkflow.missing
         }
         var target: ClippingTarget?
-        if let anchor = item.anchor {
+        if let anchor = selectedAnchor {
             target = try? ClippingTarget(anchor, in: shelves)
         } else if let markdown = item.markdown {
             let entry = Entry(library: shelf.library, mode: shelf.mode, doc: document)
@@ -176,7 +185,7 @@ extension Workspace {
         panel = nil
         navigate(key)
         clippingTarget = target
-        if (item.markdown != nil || item.anchor != nil) && (target?.range.length ?? .zero) == .zero {
+        if (item.markdown != nil || selectedAnchor != nil) && (target?.range.length ?? .zero) == .zero {
             notify(PlanPolicy.noQuote)
         }
     }

@@ -263,11 +263,12 @@ struct CustomerWorkbenchView: View {
         if documentPage?.input == input { return }
         documentFailure = nil
         let items = store.items, links = store.projectDocuments, scope = store.preferences.workScope
+        let directories = store.directories[input.folderID] ?? []
         let shelves = model.shelves, indexes = model.indexes
         let job = Task.detached(priority: .userInitiated) { [projectIDs] in
             try Documents(projectIDs: projectIDs, folderID: input.folderID, sources: input.sources,
                           catalog: catalog, workScope: scope, documents: links, items: items,
-                          shelves: shelves, indexes: indexes)
+                          shelves: shelves, indexes: indexes, directories: directories)
         }
         do {
             let value = try await withTaskCancellationHandler(operation: { try await job.value },
