@@ -46,7 +46,7 @@ enum PreferencesGroup: String, CaseIterable {
 }
 
 enum PreferencesPage: String, CaseIterable, Identifiable {
-    case general, appearance, reading, libraries, planner, backup, omniFocus, appleIntelligence, mcp
+    case general, appearance, reading, libraries, planner, backup, omniFocus, appleCalendar, appleIntelligence, mcp
     static let title = "设置"
     static let local = "扩展开关只对这台 Mac 生效，不随知识库共享。"
     static let open = "打开计划中心"
@@ -63,6 +63,8 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .mcp: (.privacy, "MCP 访问", "lock.shield", "授权 客户端 助手 权限")
         case .omniFocus: (.extensions, BuiltInExtension.omniFocus.title, BuiltInExtension.omniFocus.symbol,
                           "后台 同步 计划 刷新 工时 计时 客户工时 插件 安装 纸屿伴侣 在纸屿中查看 快捷指令")
+        case .appleCalendar: (.extensions, AppleCalendarUI.title, AppleCalendarUI.icon,
+                              "苹果日历 系统日历 时间网格 时间轴 忙碌时段 会议 读取 同步 颜色 权限")
         case .appleIntelligence: (.extensions, BuiltInExtension.appleIntelligence.title,
                                   BuiltInExtension.appleIntelligence.symbol, "写作 系统 润色 复盘")
         }
@@ -81,6 +83,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .backup: [Label.backup, Label.restore]
         case .mcp: [Label.permissions]
         case .omniFocus: [Label.sync, Label.refresh, Label.install, "等待回复设置", "项目回顾"]
+        case .appleCalendar: [AppleCalendarUI.toggle, AppleCalendarUI.choose, AppleCalendarUI.enable]
         case .appleIntelligence: ["系统写作工具", "设备端模型", "重新检测"]
         }
     }

@@ -4,7 +4,7 @@ import IsleCore
 import OSLog
 
 extension PlanCenter {
-    func filters(_ page: PlanProjection, backlogCount: Int) -> some View {
+    func filters(_ page: PlanProjection, backlogCount: Int, unfinishedCount: Int) -> some View {
         let spacing = plain ? Layout.Plain.filterSpacing : MistLayout.gap
         let showTags = group == .tag && !page.chooserBuckets.isEmpty
         return HStack(spacing: spacing) {
@@ -28,8 +28,18 @@ extension PlanCenter {
                     Button(CustomerUI.title) { dialog = .customer }
                 }
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
-            pill("全部", page.count, selected: page.selected.isEmpty) { filter.selected.removeAll() }
-                .fixedSize()
+            pill("全部", page.count, selected: page.selected.isEmpty && !request.onlyUnfinished) {
+                filter.selected.removeAll()
+                if filter.scope != .review { onlyUnfinished = false }
+            }.fixedSize()
+            if filter.scope != .review {
+                pill(Layout.unfinished, unfinishedCount, selected: onlyUnfinished) {
+                    clearFeedback()
+                    focusedTaskID = nil
+                    onlyUnfinished.toggle()
+                    PlanArchivePolicy.log.debug("Calendar unfinished filter changed, active \(onlyUnfinished, privacy: .public)")
+                }.fixedSize().help(Layout.unfinishedHelp)
+            }
             if showTags || !page.buckets.isEmpty {
                 // Keep a single set of controls. A dynamic ForEach of alternative
                 // button rows in ViewThatFits can cycle when macOS asks for AXChildren.
@@ -73,10 +83,15 @@ extension PlanCenter {
                     .buttonStyle(.plain)
                     .help("展开或收起时间轴待排栏")
                 }
-                Button { dialog = .dayMorning } label: { Text("早规划").navigationTarget() }
-                    .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
-                Button { dialog = .dayEvening } label: { Text("今日收尾…").navigationTarget() }
-                    .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                if compact {
+                    IconButton(Layout.morningIcon, Layout.morning) { dialog = .dayMorning }
+                    IconButton(Layout.eveningIcon, Layout.evening) { dialog = .dayEvening }
+                } else {
+                    Button { dialog = .dayMorning } label: { Text(Layout.morning).navigationTarget() }
+                        .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                    Button { dialog = .dayEvening } label: { Text(Layout.evening).navigationTarget() }
+                        .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                }
             }
             if filter.scope == .week {
                 Picker("周视图模式", selection: $weekMode) {
@@ -113,11 +128,12 @@ extension PlanCenter {
                     if CalendarBusyFeed.readable {
                         NotificationCenter.default.post(name: CalendarBusyFeed.refresh, object: nil)
                     } else {
+                        calendarFirst = true
                         capacityPopover = true
                     }
                 }
             }
-            Button { capacityPopover.toggle() } label: {
+            Button { calendarFirst = false; capacityPopover = true } label: {
                 Image(systemName: "gauge.with.dots.needle.33percent")
                     .foregroundStyle(store.preferences.capacitySettings != nil ? Ink.accent : Ink.secondary)
                     .navigationTarget()
@@ -125,9 +141,6 @@ extension PlanCenter {
             .buttonStyle(.plain)
             .help("每日容量与工作时段设置")
             .accessibilityLabel("每日容量设置")
-            .popover(isPresented: $capacityPopover) {
-                PlanCapacityPopover(store: store) { capacityPopover = false }
-            }
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
             if filter.customer == nil { sourceMenu }
         }

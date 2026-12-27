@@ -51,6 +51,7 @@ enum MarkdownInlineTableAction {
     private var committing = false
     private var pending: (revision: UUID, selection: NSRange, start: Int, cell: MarkdownCell)?
     var active: Bool { field != nil }
+    func ownsEditor(_ responder: NSTextView) -> Bool { field?.currentEditor() === responder }
 
     private func capture(_ hit: MarkdownGrid.Hit, in view: MarkdownTextView) -> MarkdownTableRequest? {
         guard let session = view.delegate as? MarkdownSession, session.writingTarget === view,

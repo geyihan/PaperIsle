@@ -134,7 +134,7 @@ struct PaperArticleActions: View {
     var body: some View {
         HStack(spacing: PaperReading.actionGap) {
             if entry.mode.writable {
-                Button(PaperReading.edit) { model.edit(entry) }.paperAction()
+                Button(PaperReading.edit) { model.editCurrentArticle(entry) }.paperAction()
             } else {
                 Button(PaperReading.share) { model.panel = .export(entry.library, selected: entry.doc.id) }
                     .paperAction()

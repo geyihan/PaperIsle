@@ -2,9 +2,14 @@ import Foundation
 import OSLog
 import IsleCore
 
+extension PlanItem {
+    var isUnfinished: Bool { !missing && (status == .todo || status == .doing) }
+}
+
 struct PlanStats: Equatable, Sendable {
     private(set) var total = 0, finished = 0, extras = 0, onTime = 0, postponed = 0, running = 0
     private(set) var unknownTime = 0, cancelled = 0, missing = 0, unplanned = 0
+    private(set) var delayed = 0
     var late: Int { finished - unknownTime - onTime }
     var waiting: Int { total - finished - running }
     var hasReportRows: Bool { total + unplanned + cancelled > .zero }
@@ -20,7 +25,15 @@ struct PlanStats: Equatable, Sendable {
         for item in items {
             if item.missing { missing += 1; continue }
             guard item.status.countsAsWork else { cancelled += 1; continue }
-            postponed += item.moves.filter { $0.from != nil }.count
+            // The report retains every change to an existing schedule.
+            // Only a move to a later local calendar day is a delay.
+            for move in item.moves {
+                guard let from = move.from else { continue }
+                postponed += 1
+                if let to = move.to, calendar.compare(to, to: from, toGranularity: .day) == .orderedDescending {
+                    delayed += 1
+                }
+            }
             if item.extra {
                 unplanned += 1
                 if item.status == .done { extras += 1 }
@@ -50,6 +63,15 @@ struct PlanDay: Identifiable, Sendable {
         self.date = date
         self.items = items
         stats = PlanStats(items)
+    }
+
+    /// A display filter narrows the cards while the progress bar still describes the full day.
+    init(filtering day: Self, by include: (PlanItem) -> Bool) throws {
+        try Task.checkCancellation()
+        date = day.date
+        items = day.items.filter(include)
+        outline = try PlanCalendarOutline(filtering: day.outline, by: include)
+        stats = day.stats
     }
 }
 

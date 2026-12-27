@@ -41,9 +41,9 @@ struct PaperIsleApp: App {
                 Button(ClosedEditors.label) { model.reopenEditor() }
                     .keyboardShortcut(ClosedEditors.shortcut, modifiers: Workbench.modifiers)
                     .disabled(!model.canReopenEditor)
-                if !model.editorTabs.isEmpty {
-                    Button("返回知识库") { model.activateEditor(nil) }
-                        .keyboardShortcut("0").disabled(model.panel != nil || model.activeEditorID == nil)
+                if !model.editorTabs.isEmpty || model.selection.article != nil {
+                    Button("返回知识库") { model.returnToLibrary() }
+                        .keyboardShortcut("0").disabled(model.panel != nil || (model.activeEditorID == nil && model.browsing))
                     Button("上一个笔记标签") { model.cycleEditor(TabPolicy.previous) }
                         .keyboardShortcut("[", modifiers: [.command, .shift]).disabled(model.panel != nil)
                     Button("下一个笔记标签") { model.cycleEditor(TabPolicy.next) }
@@ -178,8 +178,8 @@ struct PaperIsleApp: App {
             }
             CommandMenu("写作") {
                 ForEach(Array(TabPolicy.numberKeys.indices), id: \.self) { index in
-                    if model.editorTabs.indices.contains(index) {
-                        let tab = model.editorTabs[index]
+                    if model.visibleEditorTabs.indices.contains(index) {
+                        let tab = model.visibleEditorTabs[index]
                         Button("切换到「\(tab.tabName)」") { model.activateEditor(tab.id) }
                             .keyboardShortcut(KeyEquivalent(TabPolicy.numberKeys[index]), modifiers: [.command, .option])
                             .disabled(model.panel != nil)
@@ -188,7 +188,7 @@ struct PaperIsleApp: App {
                 Divider()
                 Button(WritingSidebarStyle.toggle) { model.toggleWritingDirectory() }
                     .keyboardShortcut(WritingPanelStyle.sidebarKey, modifiers: [.command, .option])
-                    .disabled(model.panel != nil || model.activeEditor == nil || model.activeEditor?.panels.state.focused == true)
+                    .disabled(model.panel != nil || model.visibleTabSelection == nil || model.activeEditor?.panels.state.focused == true)
                 Button("文档信息") {
                     if model.canSwitchEditor { model.activeEditor?.commands.send(.inspector) }
                 }
@@ -245,7 +245,7 @@ struct PaperIsleApp: App {
                     .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
                 Button(model.focus ? "退出专注阅读" : "专注阅读") { model.preferFocus(!model.focus) }
                     .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
-                Button("编辑当前文档") { if let entry = model.selected { model.edit(entry) } }
+                Button("编辑当前文档") { if let entry = model.selected { model.editCurrentArticle(entry) } }
                     .keyboardShortcut("e").disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode.writable != true || model.panel != nil)
                 Button("版本历史…") { if let entry = model.selected { model.panel = .history(entry) } }
                     .disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode == .example || model.selected == nil || model.panel != nil)
@@ -345,18 +345,22 @@ struct RootView: View {
                 Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
             }
             VStack(spacing: .zero) {
-                if !model.editorTabs.isEmpty { EditorTabBar(model: model) }
+                if !model.visibleEditorTabs.isEmpty { EditorTabBar(model: model) }
                 ReferenceSplit(model: model) {
                     ZStack {
                         // Keep the folder scroll view alive behind writing and reading
                         // tabs. Inactive library controls must not receive keystrokes.
-                        if model.activeEditorID == nil || (model.browsing && model.showingHome) {
-                            library.opacity(model.activeEditorID == nil ? 1 : 0)
-                                .disabled(model.activeEditorID != nil)
-                                .allowsHitTesting(model.activeEditorID == nil)
-                                .accessibilityHidden(model.activeEditorID != nil)
+                        if model.libraryVisible || model.showingHome {
+                            library.opacity(model.libraryVisible ? 1 : 0)
+                                .disabled(!model.libraryVisible)
+                                .allowsHitTesting(model.libraryVisible)
+                                .accessibilityHidden(!model.libraryVisible)
                         }
+                        // Keep a single mounted writer for both presentations.
+                        // The library header and navigation remain interactive.
                         EditorStack(model: model)
+                            .padding(.top, model.libraryEditor == nil ? .zero : libraryHeader)
+                            .padding(.leading, model.libraryEditor == nil ? .zero : libraryRail)
                             .allowsHitTesting(model.activeEditorID != nil)
                             .accessibilityHidden(model.activeEditorID == nil)
                     }
@@ -408,6 +412,16 @@ struct RootView: View {
         .environment(\.appleWritingEnabled, model.appleWritingEnabled)
     }
 
+    private var libraryHeader: CGFloat {
+        if plain { return PaperLayout.barHeight }
+        return model.focus ? MistLayout.barHeight : Desktop.toolbarHeight + MistLayout.separator
+    }
+
+    private var libraryRail: CGFloat {
+        guard !model.focus, model.reference == nil else { return .zero }
+        return plain ? PaperLayout.sideWidth : Desktop.sidebarWidth + MistLayout.separator
+    }
+
     private var library: some View {
         VStack(spacing: 0) {
             TopBar(model: model)
@@ -418,21 +432,34 @@ struct RootView: View {
                 if !model.focus && model.reference == nil {
                     Sidebar(model: model).frame(width: plain ? PaperLayout.sideWidth : Desktop.sidebarWidth)
                     if !plain { Rectangle().fill(Ink.edge).frame(width: MistLayout.separator) }
-                    if !model.browsing {
+                    if !model.browsing, model.selection.article == nil, model.libraryEditor == nil {
                         DocumentList(model: model).frame(width: Desktop.listWidth)
                         Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
                     }
                 }
-                Group {
+                ZStack {
+                    if model.showingHome || (model.browsing && !model.showingRecent) {
+                        LibraryBrowser(model: model)
+                            .opacity(model.browsing ? 1 : 0)
+                            .allowsHitTesting(model.browsing)
+                            .accessibilityHidden(!model.browsing)
+                    }
                     if model.browsing {
                         if model.showingRecent { RecentDocuments(model: model) }
-                        else { LibraryBrowser(model: model) }
-                    } else if let entry = model.selected {
-                        Reader(model: model, entry: entry).id(ReadingRevision(entry))
-                    } else if model.inProgress || model.busySearching {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        empty
+                    } else if model.libraryEditor == nil && model.activeEditorID == nil {
+                        if let entry = model.selected {
+                            VStack(spacing: .zero) {
+                                if let writer = model.editor(for: entry.id), writer.openedRoot == entry.library.root {
+                                    LibraryArticleDraftHint(model: model, editor: writer, entry: entry)
+                                } else if entry.mode.writable, model.hasArticleDraft(entry.id) {
+                                    LibraryArticleNotice(model: model, entry: entry, text: LibraryArticleUI.pending,
+                                                         action: LibraryArticleUI.review)
+                                }
+                                Reader(model: model, entry: entry).id(ReadingRevision(entry))
+                            }
+                        } else if model.inProgress || model.busySearching {
+                            ProgressView().controlSize(.small)
+                        } else { empty }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -528,7 +555,14 @@ private struct TopBar: View {
 
     var body: some View {
         HStack(spacing: MistLayout.interval) {
-            if model.focus, let entry = model.selected {
+            if let editor = model.libraryEditor {
+                brand
+                Divider().frame(height: MistLayout.typeSize)
+                IconButton(FolderPageLayout.backIcon, LibraryArticleUI.back) { model.showDirectory() }
+                if let entry = model.selected, entry.id == editor.key { readerPath(entry) }
+                else { Text(verbatim: editor.tabName).lineLimit(FolderPageLayout.single).truncationMode(.middle) }
+                Text(LibraryArticleUI.editing).font(.caption).foregroundStyle(Ink.secondary)
+            } else if model.focus, let entry = model.selected {
                 let back = Button { model.showDirectory() } label: {
                     Label("目录", systemImage: "sidebar.left")
                         .padding(.horizontal, MistLayout.buttonInset)
@@ -554,7 +588,10 @@ private struct TopBar: View {
                 BrowseTrailButtons(model: model, inToolbar: true).buttonStyle(.plain)
             }
             if model.inProgress { ProgressView().controlSize(.small) }
-            if model.browsing {
+            if model.libraryEditor != nil {
+                Button(LibraryArticleUI.read) { model.endArticleEditing() }
+                    .disabled(!model.canSwitchEditor).fixedSize()
+            } else if model.browsing {
                 if plain {
                     BrowserCommands(model: model).frame(height: PaperLayout.commandHeight)
                 } else {
@@ -565,7 +602,7 @@ private struct TopBar: View {
                 ReaderTools(model: model, entry: entry)
             }
         }
-        .padding(.leading, model.editorTabs.isEmpty ? MistLayout.lightsClearance : MistLayout.toolbarInset).padding(.trailing, MistLayout.toolbarInset)
+        .padding(.leading, model.visibleEditorTabs.isEmpty ? MistLayout.lightsClearance : MistLayout.toolbarInset).padding(.trailing, MistLayout.toolbarInset)
         .font(.system(size: MistLayout.toolbarFont)).foregroundStyle(Ink.primary)
         .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.controlHeight : Desktop.toolbarHeight))
         .frame(height: plain ? PaperLayout.barHeight : (model.focus ? MistLayout.barHeight : Desktop.toolbarHeight), alignment: .top)
@@ -648,7 +685,11 @@ private struct ReaderTools: View {
 
     private var tools: some View {
         HStack(spacing: MistLayout.compact) {
-            if entry.mode.writable { IconButton("pencil", "编辑文档 ⌘E") { model.edit(entry) } }
+            if entry.mode.writable {
+                Button { model.editCurrentArticle(entry) } label: {
+                    Label(LibraryArticleUI.edit, systemImage: "pencil").fixedSize()
+                }.help(LibraryArticleUI.editHelp)
+            }
             let saved = model.local.favorites.contains(entry.id)
             IconButton(saved ? "bookmark.fill" : "bookmark", saved ? "取消收藏" : "收藏文档", active: saved) {
                 model.toggleStar(entry.id)

@@ -3,6 +3,19 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+/// Keep the arrow-key position after the list highlight expires, but never
+/// act on an invisible row. Timelines keep their own persistent focus ring.
+struct PlanKeyboardSelection {
+    let index: Int?
+    let target: PlanItem?
+
+    init(rows: [PlanItem], focusedID: UUID?, highlightedID: UUID?, timeline: Bool) {
+        let position = focusedID.flatMap { id in rows.firstIndex { $0.id == id } }
+        index = position
+        target = position.flatMap { timeline || rows[$0].id == highlightedID ? rows[$0] : nil }
+    }
+}
+
 extension PlanCenter {
     func toggleBacklogRail() {
         if isWideForBacklog { backlogPreferredOpen.toggle() }
@@ -36,7 +49,7 @@ extension PlanCenter {
     }
 
     func handlePlannerKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard !entering, dialog == nil, quickRescheduleTarget == nil, !importing, !writes.busy,
+        guard !entering, !capacityPopover, dialog == nil, quickRescheduleTarget == nil, !importing, !writes.busy,
               store.issue == nil else { return .ignored }
         if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
 
@@ -58,7 +71,8 @@ extension PlanCenter {
             return .handled
         }
 
-        guard viewingCalendar, let rows = result?.rows, !rows.isEmpty else {
+        guard viewingCalendar, filter.scope != .month, rendered == request,
+              let rows = calendarPage?.keyboardRows(timelineIDs: timelineTaskIDs), !rows.isEmpty else {
             if viewingCalendar && filter.scope == .day {
                 if press.key == .leftArrow { shift(-1); return .handled }
                 if press.key == .rightArrow { shift(1); return .handled }
@@ -66,8 +80,10 @@ extension PlanCenter {
             return .ignored
         }
 
-        let currentIndex = focusedTaskID.flatMap { id in rows.firstIndex { $0.id == id } }
-        let currentItem = currentIndex.map { rows[$0] }
+        let selection = PlanKeyboardSelection(rows: rows, focusedID: focusedTaskID,
+                                              highlightedID: createdID, timeline: request.timeline)
+        let currentIndex = selection.index
+        let currentItem = selection.target
 
         switch press.key {
         case .downArrow:
@@ -86,18 +102,19 @@ extension PlanCenter {
             shift(1); return .handled
         case .space:
             if let item = currentItem { toggle(item); return .handled }
+            if currentIndex != nil { return .handled }
         case .return:
             if let item = currentItem { edit(item); return .handled }
         default:
             break
         }
 
-        if lower == "r", let item = currentItem, item.status == .todo || item.status == .doing, !item.missing {
+        if lower == "r", let item = currentItem, item.isUnfinished {
             quickRescheduleTarget = item
             return .handled
         }
         if lower == "f", let item = currentItem, !item.missing {
-            if filter.scope == .day && item.status != .done {
+            if filter.scope == .day && item.isUnfinished {
                 startFocus(item)
                 return .handled
             } else if filter.scope == .week && item.status.countsAsWork {

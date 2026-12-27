@@ -17,6 +17,10 @@ extension Workspace {
         selection.materialResult = nil
         let data = shelves, scope = scope, raw = query, ranked = relevance
         let request = FolderBrowseRequest(surface: surface, scope: scope, query: raw, filter: filters, state: local)
+        if !request.layered, selection.article != nil {
+            selection.browsing = true
+            selection.focus = false
+        }
         let session = selection.search
         let pending = refreshRecognition ? session.pendingIntent : nil
         let intent = pending ?? .init(preferred: prefer ?? current, afterInlineEdit: afterInlineEdit, restoring: page)

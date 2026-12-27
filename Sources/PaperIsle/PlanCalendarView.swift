@@ -96,6 +96,7 @@ struct PlanCalendarView: View {
     var omniEnabled = false
     var completion: OmniCompletionAccess = .disabled
     var createdID: UUID? = nil
+    var onlyUnfinished = false
     var mixedCustomer = false
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var availabilities: [UUID: PlanAvailability] = [:]
@@ -111,6 +112,7 @@ struct PlanCalendarView: View {
     var selectDayCapacity: ((Date) -> Void)? = nil
     var enterFocus: ((PlanItem) -> Void)? = nil
     var quickReschedule: ((PlanItem, Date?, String) -> Void)? = nil
+    var changeProgress: ((PlanItem) -> Void)? = nil
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
     @UIState private var hoveredDropDay: Date? = nil
@@ -118,7 +120,13 @@ struct PlanCalendarView: View {
     private var locating: UUID? { inline?.entry.anchor ?? createdID }
 
     private typealias Layout = PlanCalendarLayout
+    private typealias WeekStyle = WeekPlanStyle
     private var plain: Bool { paperStyle == .plain }
+    private var weekly: Bool { scope == .week }
+    @UIState private var hoveredHeader: Date?
+    @FocusState private var capacityFocus: Date?
+    @FocusState private var addFocus: Date?
+    private var columnInset: CGFloat { weekly ? WeekStyle.dayInset : Layout.columnInset }
     private var dayTint: Double { plain ? Layout.Plain.dayTint : Layout.selectedTint }
     private var calendar: Calendar { PlanPolicy.calendar }
     private func isToday(_ date: Date) -> Bool { calendar.isDate(date, inSameDayAs: today) }
@@ -139,7 +147,7 @@ struct PlanCalendarView: View {
     }
 
     var body: some View {
-        let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
+        let frame = RoundedRectangle(cornerRadius: weekly ? WeekStyle.radius : Layout.frameRadius, style: .continuous)
         let destination = target
         ScrollViewReader { proxy in
             Group {
@@ -175,7 +183,10 @@ struct PlanCalendarView: View {
         .foregroundStyle(Ink.primary)
         .background(Ink.sheet)
         .clipShape(frame)
-        .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+        .overlay {
+            frame.strokeBorder(weekly ? WeekStyle.divider : Ink.edge, lineWidth: weekly ? WeekStyle.hairline : MistLayout.separator)
+                .allowsHitTesting(false)
+        }
     }
 
     private var week: some View {
@@ -186,7 +197,7 @@ struct PlanCalendarView: View {
                         .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if !plain { Rectangle().fill(Ink.edge).frame(height: MistLayout.separator) }
+            if !plain && !weekly { Rectangle().fill(Ink.edge).frame(height: MistLayout.separator) }
             ScrollView {
                 HStack(alignment: .top, spacing: .zero) {
                     ForEach(days, id: \.date) { day in
@@ -203,7 +214,8 @@ struct PlanCalendarView: View {
                     Rectangle().fill(isToday(day.date) ? Ink.selected.opacity(dayTint) : Color.clear)
                         .overlay(alignment: .leading) {
                             if day.date != days.first?.date {
-                                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
+                                Rectangle().fill(weekly ? WeekStyle.divider : Ink.edge)
+                                    .frame(width: weekly ? WeekStyle.hairline : MistLayout.separator)
                             }
                         }
                 }
@@ -218,7 +230,9 @@ struct PlanCalendarView: View {
             Button { selectDay(day.date) } label: {
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
                     HStack(spacing: Layout.taskGap) {
-                        Text(Layout.weekday(day.date)).font(.callout).foregroundStyle(Ink.secondary)
+                        Text(Layout.weekday(day.date))
+                            .font(weekly ? .system(size: WeekStyle.dayLabel) : .callout)
+                            .foregroundStyle(weekly ? WeekStyle.secondary : Ink.secondary)
                         if current {
                             Text("今天").font(.caption).foregroundStyle(Ink.sheet)
                                 .padding(.vertical, MistLayout.separator).padding(.horizontal, MistLayout.gap)
@@ -227,21 +241,37 @@ struct PlanCalendarView: View {
                     }
                     .frame(height: ControlLayout.iconSize + Layout.secondaryInset)
                     Text(String(calendar.component(.day, from: day.date)))
-                        .font(.system(size: plain ? Layout.Plain.dayNumber : Layout.dayNumber, weight: current ? .semibold : .medium))
-                        .monospacedDigit().foregroundStyle(current ? Ink.accent : (plain ? Ink.secondary : Ink.primary))
-                    dayProgress(day.stats)
+                        .font(.system(size: weekly ? WeekStyle.dayFont : (plain ? Layout.Plain.dayNumber : Layout.dayNumber),
+                                      weight: current ? .semibold : (weekly ? .regular : .medium)))
+                        .monospacedDigit()
+                        .foregroundStyle(current ? Ink.accent : (weekly ? WeekStyle.date : (plain ? Ink.secondary : Ink.primary)))
+                    dayProgress(day.stats).padding(.top, weekly ? WeekStyle.gap : .zero)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("查看 \(day.date.formatted(Desktop.dateFormat)) 的计划")
-            if let capacity {
+            if !weekly, let capacity {
                 dayCapacityBar(capacity, date: day.date)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Layout.columnInset)
+        .overlay(alignment: .trailing) {
+            // Keep capacity clickable without competing with the task progress
+            // directly below the date. Both controls retain their own labels.
+            if weekly, let capacity {
+                let visible = WeekStyle.showsCapacity(capacity) || hoveredHeader == day.date || capacityFocus == day.date
+                dayCapacityBar(capacity, date: day.date)
+                    .focused($capacityFocus, equals: day.date)
+                    .opacity(visible ? 1 : 0)
+                    .accessibilityHidden(false)
+                    .padding(.leading, WeekStyle.capacityInset)
+            }
+        }
+        .padding(.horizontal, columnInset)
+        .padding(.top, weekly ? WeekStyle.dayTop : columnInset)
+        .padding(.bottom, columnInset)
         .overlay(alignment: .topTrailing) {
             if plain {
                 Button { add(day.date) } label: {
@@ -253,7 +283,14 @@ struct PlanCalendarView: View {
                 .accessibilityLabel(day.date.formatted(Desktop.dateFormat) + Layout.separator + Layout.Plain.newTask)
                 .help("在 \(day.date.formatted(Desktop.dateFormat)) 新建任务")
                 .padding([.top, .trailing], MistLayout.gap)
+                .focused($addFocus, equals: day.date)
+                .opacity(!weekly || hoveredHeader == day.date || addFocus == day.date ? 1 : 0)
+                .accessibilityHidden(false)
             }
+        }
+        .onHover { inside in
+            if inside { hoveredHeader = day.date }
+            else if hoveredHeader == day.date { hoveredHeader = nil }
         }
     }
 
@@ -340,15 +377,19 @@ struct PlanCalendarView: View {
     private func dayProgress(_ stats: PlanStats) -> some View {
         let value = Layout.progress(finished: stats.finished, total: stats.total)
         let label = stats.total > .zero ? "\(stats.finished)/\(stats.total)" : Layout.valueMissing
-        return HStack(spacing: Layout.secondaryInset) {
-            GeometryReader { geometry in
-                Capsule().fill(Ink.completionTrack)
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(Ink.completion).frame(width: geometry.size.width * value)
-                    }
+        return HStack(spacing: weekly ? WeekStyle.dayCountSpacing : Layout.secondaryInset) {
+            if weekly {
+                WeekPlanTrack(fraction: value, height: Layout.progressHeight)
+            } else {
+                GeometryReader { geometry in
+                    Capsule().fill(Ink.completionTrack)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(Ink.completion).frame(width: geometry.size.width * value)
+                        }
+                }
+                .frame(height: Layout.progressHeight).accessibilityHidden(true)
             }
-            .frame(height: Layout.progressHeight).accessibilityHidden(true)
-            Text(label).foregroundStyle(Ink.secondary).lineLimit(Layout.secondaryLines).layoutPriority(1)
+            Text(label).foregroundStyle(weekly ? WeekStyle.secondary : Ink.secondary).lineLimit(Layout.secondaryLines).layoutPriority(1)
             if stats.extras > .zero {
                 Text("+\(stats.extras)").foregroundStyle(Layout.amber).lineLimit(Layout.secondaryLines)
             }
@@ -363,7 +404,7 @@ struct PlanCalendarView: View {
         let preview = day.outline.weekPreview(rows, revealing: locating)
         // Keep the per-day preview and disclosure order, but avoid creating
         // seven columns of offscreen controls for the first accessibility pass.
-        return LazyVStack(alignment: .leading, spacing: plain ? Layout.Plain.rowGap : Layout.rowGap) {
+        return LazyVStack(alignment: .leading, spacing: weekly ? WeekStyle.rowGap : (plain ? Layout.Plain.rowGap : Layout.rowGap)) {
             ForEach(preview) { row in
                 calendarRow(row, compact: true).id(row.id)
             }
@@ -390,7 +431,7 @@ struct PlanCalendarView: View {
                 .help("在 \(day.date.formatted(Desktop.dateFormat)) 新建任务")
             }
         }
-        .padding(.horizontal, Layout.columnInset).padding(.vertical, plain ? Layout.secondaryInset : Layout.rowGap)
+        .padding(.horizontal, columnInset).padding(.vertical, weekly ? WeekStyle.gap : (plain ? Layout.secondaryInset : Layout.rowGap))
     }
 
     private var month: some View {
@@ -471,8 +512,9 @@ struct PlanCalendarView: View {
         let value = scheduled ? day.date : nil
         if day.items.isEmpty && inline == nil {
             VStack(spacing: .zero) {
-                BlankState(symbol: scheduled ? "calendar" : "tray", title: scheduled ? "当天没有任务" : "没有未排期任务",
-                           detail: "可新建任务，或调整筛选范围。")
+                BlankState(symbol: scheduled ? "calendar" : "tray",
+                           title: onlyUnfinished ? PlannerLayout.noUnfinished : (scheduled ? "当天没有任务" : "没有未排期任务"),
+                           detail: onlyUnfinished ? PlannerLayout.unfinishedHelp : "可新建任务，或调整筛选范围。")
                 let create = Button(Layout.add) { add(value) }
                 if plain { create.paperAction() }
                 else { create.mistPrimaryAction() }
@@ -544,7 +586,7 @@ struct PlanCalendarView: View {
         let gap = compact ? (plain ? Layout.Plain.taskGap : Layout.taskGap) : Layout.columnInset
         return VStack(alignment: .leading, spacing: Layout.secondaryInset) {
             PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
-                                edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+                                weekly: scope == .week, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
                                 isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero,
                                 showOrigin: mixedCustomer || showOrigins, justCreated: row.id == createdID,
@@ -553,7 +595,8 @@ struct PlanCalendarView: View {
                                 isWeeklyFocus: weeklyFocusIDs.contains(item.id),
                                 toggleWeeklyFocus: onToggleWeeklyFocus.map { action in { action(item) } },
                                 enterFocus: enterFocus.map { action in { action(item) } },
-                                quickReschedule: quickReschedule.map { action in { day, reason in action(item, day, reason) } })
+                                quickReschedule: quickReschedule.map { action in { day, reason in action(item, day, reason) } },
+                                changeProgress: changeProgress.map { action in { action(item) } })
             if row.childCount > .zero {
                 let label = Outline.children(row.childCount)
                 let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label

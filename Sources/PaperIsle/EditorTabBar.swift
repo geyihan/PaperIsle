@@ -44,7 +44,7 @@ struct EditorTabBar: View {
 
     var body: some View {
         HStack(spacing: Style.gap) {
-            if let active = model.activeEditor {
+            if let active = model.activeEditor, model.libraryEditor == nil {
                 IconButton(WritingSidebarStyle.symbol, WritingPanelStyle.showSidebar,
                     active: model.editors.directoryFits && model.editors.showsWritingSidebar || model.editors.directoryPopover) {
                     model.toggleWritingDirectory()
@@ -61,14 +61,14 @@ struct EditorTabBar: View {
                 Color.clear.frame(width: ControlLayout.width, height: ControlLayout.height)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
-            Button { model.activateEditor(nil) } label: {
+            Button { model.returnToLibrary() } label: {
                 Label(Style.library, systemImage: Style.libraryIcon)
                     .font(.body.weight(.medium)).fixedSize().padding(.horizontal, Style.inset)
                     .frame(height: Style.bodyHeight).contentShape(Rectangle())
-                    .background(model.activeEditorID == nil ? Ink.selected : .clear,
+                    .background(model.visibleTabSelection == nil ? Ink.selected : .clear,
                                 in: RoundedRectangle(cornerRadius: Style.radius))
-            }.buttonStyle(.plain).foregroundStyle(model.activeEditorID == nil ? Ink.accent : Ink.primary)
-                .accessibilityAddTraits(model.activeEditorID == nil ? .isSelected : [])
+            }.buttonStyle(.plain).foregroundStyle(model.visibleTabSelection == nil ? Ink.accent : Ink.primary)
+                .accessibilityAddTraits(model.visibleTabSelection == nil ? .isSelected : [])
             Divider().frame(height: Style.divider)
             documents
             SaveAllButton(model: model)
@@ -89,9 +89,9 @@ struct EditorTabBar: View {
 
     private var documents: some View {
         GeometryReader { viewport in
-            let overflow = Style.overflows(available: viewport.size.width, count: model.editorTabs.count)
+            let overflow = Style.overflows(available: viewport.size.width, count: model.visibleEditorTabs.count)
             let available = viewport.size.width - (overflow ? ControlLayout.width * 2 : .zero)
-            let width = Style.width(available: available, count: model.editorTabs.count)
+            let width = Style.width(available: available, count: model.visibleEditorTabs.count)
             HStack(spacing: .zero) {
                 if overflow {
                     IconButton("chevron.left", "上一个标签 ⇧⌘[") { model.cycleEditor(TabPolicy.previous) }
@@ -99,21 +99,21 @@ struct EditorTabBar: View {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: Style.gap) {
-                            ForEach(model.editorTabs) { tab in
-                                EditorTab(session: tab, selected: tab.id == model.activeEditorID, width: width, model: model) {
+                            ForEach(model.visibleEditorTabs) { tab in
+                                EditorTab(session: tab, selected: tab.id == model.visibleTabSelection, width: width, model: model) {
                                     reveal = $0
                                 }.id(tab.id)
                             }
                         }.padding(.horizontal, Style.rule)
                     }
-                    .onChange(of: model.activeEditorID, initial: true) { _, current in
+                    .onChange(of: model.visibleTabSelection, initial: true) { _, current in
                         if let current { proxy.scrollTo(current) }
                     }
                     .onChange(of: available) { _, _ in
-                        if let current = model.activeEditorID { proxy.scrollTo(current) }
+                        if let current = model.visibleTabSelection { proxy.scrollTo(current) }
                     }
-                    .onChange(of: model.editorTabs.count) { before, after in
-                        guard after > before, model.activeEditorID == nil, let tab = model.editorTabs.last,
+                    .onChange(of: model.visibleEditorTabs.count) { before, after in
+                        guard after > before, model.visibleTabSelection == nil, let tab = model.visibleEditorTabs.last,
                               model.tabState.pendingVisits.contains(tab.id) else { return }
                         proxy.scrollTo(tab.id)
                     }
@@ -276,7 +276,7 @@ struct EditorStack: View {
     var body: some View {
         GeometryReader { proxy in
             let state = model.activeEditor?.panels.state ?? WritingPanels.State()
-            let visible = model.editors.showsWritingSidebar && model.activeEditorID != nil
+            let visible = model.editors.showsWritingSidebar && model.visibleTabSelection != nil
             let plan = WritingPaneLayout(width: proxy.size.width, preferred: preferred,
                 directory: visible, inspector: state.inspector, split: state.split, focused: state.focused)
             let fits = !state.focused && plan.editor + plan.sidebar >= WritingPaneLayout.minimumWidth +
@@ -334,7 +334,7 @@ struct EditorStack: View {
                 }
             }
             Button(TabPolicy.discard, role: .destructive) { Task { await session.finish(.discard) } }
-            Button(TabPolicy.resume, role: .cancel) {}
+            Button(TabPolicy.resume, role: .cancel) { model.editors.libraryEditing?.returnToFolder = false }
         } message: { session in
             if session.canSaveAsNewDraft { Text(WritingPolicy.copyNotice) }
             else { Text("仅关闭这篇笔记。\(WritingPolicy.newAttachment)") }

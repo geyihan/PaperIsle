@@ -205,7 +205,7 @@ struct GanttView: View {
         let critical: Bool
         let calendarEnabled: Bool
         let calendarReadable: Bool
-        let calendarSelection: [String: String]
+        let calendarSettings: CalendarBusyFeed.Settings?
     }
     private struct Snapshot: Sendable {
         let period: GanttPeriod
@@ -278,7 +278,7 @@ struct GanttView: View {
                 visibility: visibility, zoom: zoom, clock: clock, zone: .current,
                 baseline: baselineMode, captureID: currentBaseline?.id, sequential: showSequential, critical: showPaths,
                 calendarEnabled: includeCalendar, calendarReadable: includeCalendar && CalendarBusyFeed.readable,
-                calendarSelection: includeCalendar ? CalendarBusyFeed.selection : [:])
+                calendarSettings: includeCalendar ? CalendarBusyFeed.settings() : nil)
     }
 
     var body: some View {
@@ -520,7 +520,7 @@ struct GanttView: View {
         lhs.version == rhs.version && lhs.filter == rhs.filter && lhs.omni == rhs.omni &&
         lhs.zoom == rhs.zoom && lhs.zone == rhs.zone &&
         lhs.calendarEnabled == rhs.calendarEnabled && lhs.calendarReadable == rhs.calendarReadable &&
-        lhs.calendarSelection == rhs.calendarSelection
+        lhs.calendarSettings == rhs.calendarSettings
     }
 
     private static func sameScope(_ lhs: Request, _ rhs: Request) -> Bool {

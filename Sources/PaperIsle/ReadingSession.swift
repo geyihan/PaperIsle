@@ -22,9 +22,22 @@ final class ReadingSession: ObservableObject {
         var match: NSRange? = nil
     }
     let entry: Entry
-    @Published private(set) var pictures = PictureSet.empty
+    @Published private(set) var pictures = PictureSet.empty {
+        didSet { pictureRows = nil }
+    }
     let history: ReadingHistory
-    @Published private(set) var page: ReadingPage
+    @Published private(set) var page: ReadingPage {
+        didSet { pictureRows = nil }
+    }
+    // Scrolling, selections and search publish changes independently. Only
+    // replacing the rendered page or its verified thumbnails moves image rows.
+    private var pictureRows: [MarkdownPicture]?
+    var placedPictures: [MarkdownPicture] {
+        if let pictureRows { return pictureRows }
+        let rows = MarkdownPicture.reading(page, pictures: pictures)
+        pictureRows = rows
+        return rows
+    }
     @Published private(set) var jump: Jump
     @Published private(set) var matches = ReadingMatches()
     @Published private(set) var selection = 0
@@ -54,6 +67,7 @@ final class ReadingSession: ObservableObject {
     private(set) var offset: Int
     private var anchors = [UUID?: Int]()
     private(set) var searchTask: Task<Void, Never>?
+    private(set) var pictureTask: Task<Void, Never>?
     private var queryFromList: String
     var match: NSRange? { matches.ranges.indices.contains(selection) ? matches.ranges[selection] : nil }
     var source: Source? { entry.doc.sources.first { $0.id == page.sourceID } }
@@ -73,18 +87,23 @@ final class ReadingSession: ObservableObject {
         jump = Jump(offset: offset)
         if let target { locate(target) }
         else if !clean.isEmpty { search(clean, immediate: true) }
-        if entry.doc.body.contains(NoteImage.prefix) {
+        if (!entry.doc.sources.isEmpty || !pasted.isEmpty), entry.doc.body.contains(NoteImage.prefix) {
             let request = PictureRequest(entry.doc, in: entry.library, pasted: pasted)
             if !request.empty {
-                Task { [weak self] in
+                pictureTask = Task { [weak self] in
+                    guard !Task.isCancelled else { return }
                     let pictures = await PictureSet.load(request, in: entry.library, pasted: pasted)
+                    guard !Task.isCancelled else { return }
                     self?.pictures = pictures
                 }
             }
         }
     }
 
-    deinit { searchTask?.cancel() }
+    deinit {
+        searchTask?.cancel()
+        pictureTask?.cancel()
+    }
 
     func scrolled(to value: Int, progress fraction: CGFloat?, visibleMatch: Bool = false, jumpTarget: Int? = nil) {
         guard (0...page.end).contains(value) else { return }
@@ -97,10 +116,8 @@ final class ReadingSession: ObservableObject {
         let matched = visibleMatch ? visibleTarget.flatMap { page.location(at: $0.location) } : nil
         if matched != matchedLocation { matchedLocation = matched }
         let percent = fraction.flatMap { $0.isFinite ? Int((min(1, max(0, $0)) * 100).rounded()) : nil }
-        if part != locator || progress != percent {
-            locator = part
-            progress = percent
-        }
+        if part != locator { locator = part }
+        if progress != percent { progress = percent }
     }
 
     func open(_ id: UUID?, at location: Int? = nil) {

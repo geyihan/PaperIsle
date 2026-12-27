@@ -28,9 +28,9 @@ struct MarkdownInlineTableTests {
             update()
         }
 
-        func update() {
+        func update(visible: Bool = true) {
             session.update(binding: Binding(get: { [unowned self] in text }, set: { [unowned self] in text = $0 }),
-                           active: true, theme: .standard, live: true)
+                           active: visible, theme: .standard, live: true, visible: visible)
         }
 
         func hit(_ cell: MarkdownCell = Example.field) throws -> MarkdownGrid.Hit {
@@ -42,6 +42,20 @@ struct MarkdownInlineTableTests {
             controller.begin(try hit(cell), in: view)
             return try #require(view.subviews.compactMap { $0 as? NSTextField }.first)
         }
+    }
+
+    @Test("隐藏中的单格不能写入，恢复后仍能提交未完成输入")
+    func hiddenCellCanResume() throws {
+        let page = Page()
+        let field = try page.begin()
+        field.stringValue = "已完成"
+        page.update(visible: false)
+        #expect(!page.controller.finish() && page.controller.active)
+        #expect(page.text == Example.note)
+        page.update()
+        #expect(page.controller.finish())
+        #expect(page.text == Example.note.replacingOccurrences(of: "一半", with: field.stringValue))
+        #expect(!page.session.hasPendingInput)
     }
 
     @Test("单格编辑不会打开表单，提交后一次撤销与重做")

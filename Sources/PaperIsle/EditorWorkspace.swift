@@ -170,7 +170,14 @@ extension Workspace {
     /// Called before any tab is detached, after all pending drafts have settled.
     func rememberEditorTabs() {
         guard local.restoresEditors, editorTabs.contains(where: { !$0.isReadOnly }) else { return }
-        let snapshot = EditorWorkspace.capture(tabState, shelves: shelves)
+        var restorable = tabState
+        if let session = libraryEditor {
+            restorable.select(nil)
+            if editors.libraryEditing?.temporary == true && !session.needsDecision && !session.pendingInput {
+                restorable.remove(session)
+            }
+        }
+        let snapshot = EditorWorkspace.capture(restorable, shelves: shelves)
         if snapshot != local.writingTabs { update { $0.writingTabs = snapshot } }
         guard local.writingTabs == snapshot else {
             Desktop.log.error("Could not record editor workspace, existing drafts preserved")

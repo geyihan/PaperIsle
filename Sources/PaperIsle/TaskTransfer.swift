@@ -151,9 +151,11 @@ enum ReadingDestination: Equatable {
     case document(EntryKey)
     case task(TaskBacklink)
     case companion(OmniCompanionRoute)
+    case calendarTask(UUID)
 
     init?(_ url: URL) {
-        if let route = OmniCompanionRoute(url) { self = .companion(route) }
+        if let token = CalendarEventMarker.token(url) { self = .calendarTask(token) }
+        else if let route = OmniCompanionRoute(url) { self = .companion(route) }
         else if let link = TaskBacklink.parse(url) { self = .task(link) }
         else if let key = Desktop.destination(url) { self = .document(key) }
         else { return nil }
@@ -181,6 +183,10 @@ extension Workspace {
     /// Opening a backlink never invokes the external destination or edits the library.
     func follow(_ target: ReadingDestination) {
         switch target {
+        case let .calendarTask(token):
+            // Cold launch calls follow before refresh releases its editor lease.
+            if inProgress { search(prefer: current ?? local.last) }
+            Task { @MainActor [weak self] in await self?.inspectCalendarTask(token) }
         case let .companion(route):
             inspectCompanion(route)
         case let .document(key):

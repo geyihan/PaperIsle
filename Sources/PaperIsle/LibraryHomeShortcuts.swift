@@ -146,7 +146,7 @@ struct LibraryHomeShortcuts: View {
               entry.doc.folderID.map({ index.byID[$0] != nil }) ?? true,
               let current = FolderBrowsePolicy.current(entry, in: live, scope: .place(live.id, entry.doc.folderID))
         else { model.notify(FolderBrowsePolicy.staleArticle); return }
-        model.openVerifiedArticle(current, opening: TabOpening(modifiers: flags))
+        model.presentFolderArticle(current, opening: TabOpening(modifiers: flags))
     }
 }
 

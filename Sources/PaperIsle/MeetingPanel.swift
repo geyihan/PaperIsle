@@ -36,7 +36,8 @@ struct MeetingPanel: View {
     @ObservedObject var model: Workspace
     let window: MeetingWindow
     @Environment(\.dismiss) private var dismiss
-    @UIState private var ticket: UUID?
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
+    @UIState private var ticket: MeetingRequest.Ticket?
     @UIState private var request: MeetingRequest?
     @UIState private var rows = [Meeting]()
     @UIState private var selected: String?
@@ -46,7 +47,9 @@ struct MeetingPanel: View {
         VStack(alignment: .leading, spacing: UI.gap) {
             Label(UI.title, systemImage: UI.symbol).font(.title2.bold())
             Text(window.date, style: .date).foregroundStyle(.secondary)
-            if let request {
+            if !includeCalendar || !CalendarBusyFeed.enabled {
+                Text(MeetingPolicy.unavailable.message).foregroundStyle(.secondary)
+            } else if let request, (try? request.check()) != nil {
                 if rows.isEmpty { Text(UI.empty) }
                 else {
                     Picker(UI.choose, selection: $selected) {
@@ -69,12 +72,12 @@ struct MeetingPanel: View {
                     }
                 }
                 Spacer(minLength: .zero)
-                Button(UI.retry) { clear(); ticket = UUID() }
+                Button(UI.retry) { clear(); ticket = MeetingRequest.Ticket() }
             } else if ticket != nil {
                 ProgressView(UI.loading)
             } else {
                 Text(UI.privacy).fixedSize(horizontal: false, vertical: true)
-                Button(UI.allow) { ticket = UUID() }.keyboardShortcut(.defaultAction)
+                Button(UI.allow) { ticket = MeetingRequest.Ticket() }.keyboardShortcut(.defaultAction)
             }
             if let issue { Text(verbatim: issue).foregroundStyle(.red) }
             Spacer(minLength: .zero)
@@ -85,7 +88,7 @@ struct MeetingPanel: View {
         }
         .padding(UI.inset)
         .frame(minWidth: UI.minimumWidth, idealWidth: UI.width, minHeight: UI.minimumHeight, idealHeight: UI.height)
-        .task(id: ticket) { if let ticket { await load(ticket) } }
+        .task(id: ticket) { [ticket] in if let ticket { await load(ticket) } }
         .onReceive(CalendarBusyFeed.changes) { _ in clear() }
         .onDisappear { clear() }
     }
@@ -98,10 +101,11 @@ struct MeetingPanel: View {
         issue = nil
     }
 
-    private func load(_ id: UUID) async {
+    private func load(_ id: MeetingRequest.Ticket) async {
+        guard ticket == id, !Task.isCancelled else { return }
         do {
             issue = nil
-            let input = try MeetingRequest(on: window.date)
+            let input = try MeetingRequest(on: window.date, revision: id.revision)
             let worker = Task.detached(priority: .userInitiated) { try input.read() }
             let result = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                                 onCancel: { worker.cancel() })

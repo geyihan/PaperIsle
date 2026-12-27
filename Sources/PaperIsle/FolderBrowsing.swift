@@ -71,12 +71,14 @@ enum FolderBrowsePolicy {
     static let newFolder = "新建文件夹"
     static let sort = "文章排序"
     static let layout = "浏览方式"
-    static let open = "在标签中打开"
+    static let open = "在此阅读"
+    static let edit = "在此直接编辑"
+    static let tab = "在标签中打开"
     static let background = "在后台标签中打开"
     static let backgroundHint = "按住 ⌘ 点按，在后台标签中打开"
     static let alreadyOpen = "已在标签中打开"
     static let checkDrafts = "暂时无法核对草稿，请稍后重试。"
-    static let chooseDraft = "这篇文章有本机草稿，直接点按文章可选择要打开的版本。"
+    static let chooseDraft = "这篇文章有本机草稿，点开文章后选择「核对草稿」。"
     static let expand = "展开"
     static let collapse = "收起"
     static let enter = "进入文件夹"
@@ -129,19 +131,29 @@ extension Workspace {
     }
 
     func openFolderArticle(_ entry: Entry, preview: FolderPreview? = nil, opening: TabOpening = .foreground) {
+        guard let live = verifiedFolderArticle(entry, preview: preview) else { return }
+        presentFolderArticle(live, opening: opening)
+    }
+
+    func readFolderArticle(_ entry: Entry, preview: FolderPreview? = nil) {
+        guard let live = verifiedFolderArticle(entry, preview: preview) else { return }
+        displayLibraryArticle(live)
+    }
+
+    private func verifiedFolderArticle(_ entry: Entry, preview: FolderPreview?) -> Entry? {
         // A preview is validated against its own revision and parent. The
         // parent catalogue may still be loading when its preview is ready.
         guard canSwitchEditor, (!busySearching || preview != nil), panel == nil, browsing, showingHome, activeEditorID == nil,
               let live = folderArticle(entry, preview: preview) else {
             Desktop.log.error("Rejected stale document on folder page")
             notify(FolderBrowsePolicy.staleArticle)
-            return
+            return nil
         }
-        openVerifiedArticle(live, opening: opening)
+        return live
     }
 
-    /// Both folder rows and root shortcuts validate their own membership
-    /// before entering the common tab, draft and reading-history path.
+    /// Explicit tab commands, including the writing sidebar, keep their
+    /// original editor, draft and background-visit behavior.
     func openVerifiedArticle(_ live: Entry, opening: TabOpening) {
         let existing = editor(for: live.id)
         if opening == .background, existing != nil {

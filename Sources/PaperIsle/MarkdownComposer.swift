@@ -464,6 +464,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     let active: Bool
     let live: Bool
     let theme: DocumentTheme
+    let viewport: CGSize
     var pictures = PictureSet.empty
     @Environment(\.isEnabled) private var enabled
     @EnvironmentObject private var workspace: Workspace
@@ -471,12 +472,18 @@ struct MarkdownCanvas: NSViewRepresentable {
     func makeCoordinator() -> MarkdownSession { session }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = MarkdownScrollView()
+        // A zero-width TextKit container can lay out a long document one
+        // glyph per line before SwiftUI supplies the real width. Size the
+        // empty container first, including during a collapsed preview.
+        let width = viewport.width.isFinite && viewport.width > MarkdownLayout.inset + MarkdownLayout.inset
+            ? viewport.width : WritingLayout.columnWidth
+        let height = viewport.height.isFinite && viewport.height > .zero ? viewport.height : WritingLayout.pointSize
+        let scroll = MarkdownScrollView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
-        let view = MarkdownTextView(frame: .zero)
+        let view = MarkdownTextView(frame: scroll.contentView.bounds)
         view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
             .mouseMoved, .mouseEnteredAndExited], owner: view, userInfo: nil))
         view.isRichText = false
@@ -502,19 +509,20 @@ struct MarkdownCanvas: NSViewRepresentable {
         paragraph.lineSpacing = MarkdownLayout.lineGap
         view.defaultParagraphStyle = paragraph
         view.setAccessibilityLabel("Markdown 正文")
+        scroll.documentView = view
         view.string = text
         context.coordinator.restorePosition(in: view, scroll: scroll)
         view.delegate = context.coordinator
         view.didUnmark = { [weak session] in session?.commit() }
-        scroll.documentView = view
         context.coordinator.view = view
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.view?.pictures = pictures
+        if active { context.coordinator.view?.pictures = pictures }
         context.coordinator.wikiWorkspace = active && enabled ? workspace : nil
-        context.coordinator.update(binding: $text, active: active && enabled, theme: theme, live: live)
+        context.coordinator.update(binding: $text, active: active && enabled, theme: theme, live: live,
+                                   visible: active)
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: MarkdownSession) {
@@ -553,8 +561,14 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     weak var view: MarkdownTextView? {
-        didSet { if view !== oldValue { writingRevision = UUID() } }
+        didSet {
+            if view !== oldValue {
+                writingRevision = UUID()
+                canvasHidden = false
+            }
+        }
     }
+    private var canvasHidden = false
     private(set) var writingRevision = UUID()
     private var binding: Binding<String>?
     private var requestedTheme: DocumentTheme = .standard
@@ -583,16 +597,17 @@ struct MarkdownCanvas: NSViewRepresentable {
     var counter: String { count == 0 ? "0" : "\(index + 1)/\(count)" }
 
     private func updateTheme() {
+        guard !canvasHidden else { return }
         if view?.applyTheme(requestedTheme) == true && finding { highlight(scroll: false) }
     }
 
     private func render() {
-        guard let view else { return }
+        guard !canvasHidden, let view else { return }
         view.typography.update(view, live: requestedLive, finding: finding)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        guard let view, notification.object as? MarkdownTextView === view else { return }
+        guard !canvasHidden, let view, notification.object as? MarkdownTextView === view else { return }
         view.wiki.selectionChanged(in: view)
         if let scroll = view.enclosingScrollView as? MarkdownScrollView,
            scroll.pending?.selection != view.selectedRange() { scroll.cancelRestore() }
@@ -602,12 +617,32 @@ struct MarkdownCanvas: NSViewRepresentable {
         if requestedLive { view.selectionTools.schedule(in: view, revision: writingRevision) }
     }
 
-    func update(binding: Binding<String>, active: Bool, theme: DocumentTheme, live: Bool = false) {
+    // Visited tabs stay mounted for native undo and selection. Only a visible
+    // canvas (including a temporarily read-only one) needs to reconcile text.
+    func update(binding: Binding<String>, active: Bool, theme: DocumentTheme, live: Bool = false,
+                visible: Bool = true) {
         guard let view else { return }
+        self.binding = binding
+        guard visible else {
+            if !canvasHidden {
+                canvasHidden = true
+                // The cell owns a checked source + selection snapshot. Its
+                // revision must survive hiding so the value can still commit
+                // after recovery. A changed body still invalidates it below.
+                if !view.inlineTable.active { writingRevision = UUID() }
+                view.wiki.dismiss()
+                view.selectionTools.dismiss()
+                view.typography.stop()
+            }
+            guard view.isEditable, !hasPendingInput else { return }
+            if view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
+            view.isEditable = false
+            return
+        }
+        canvasHidden = false
         if !active || live != requestedLive { view.wiki.dismiss() }
         else { view.wiki.validate(in: self) }
         if !active || !live || requestedTheme != theme { view.selectionTools.dismiss() }
-        self.binding = binding
         if live != requestedLive {
             MarkdownLayout.log.debug("Instant Markdown layout enabled: \(live, privacy: .public)")
         }
@@ -618,11 +653,11 @@ struct MarkdownCanvas: NSViewRepresentable {
         if !active && view.isEditable { writingRevision = UUID() }
         if !active && view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
         defer { if view.isEditable != active { view.isEditable = active } }
-        guard !view.hasMarkedText(), !view.updatingMark,
-              !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
+        guard !view.hasMarkedText(), !view.updatingMark else { return }
+        let next = binding.wrappedValue
+        guard !view.string.utf8.elementsEqual(next.utf8) else { return }
         writingRevision = UUID()
         let full = NSRange(location: 0, length: view.string.utf16.count)
-        let next = binding.wrappedValue
         let end = NSRange(location: next.utf16.count, length: 0)
         updating = true
         defer { updating = false }
@@ -686,7 +721,7 @@ struct MarkdownCanvas: NSViewRepresentable {
     }
 
     var writingTarget: MarkdownTextView? {
-        guard let view, let binding, view.isEditable, view.delegate === self,
+        guard !canvasHidden, let view, let binding, view.isEditable, view.delegate === self,
               !view.hasMarkedText(), !view.updatingMark,
               view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return nil }
         return view

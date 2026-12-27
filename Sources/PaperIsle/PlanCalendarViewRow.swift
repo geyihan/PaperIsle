@@ -16,6 +16,11 @@ struct PlanCalendarMark {
         if item.origin == .omniFocus { return completion.allows(item) }
         return item.status != .cancelled && !item.missing
     }
+    /// The keyboard and row button must agree even for cancelled rows included in a review.
+    var toggleTarget: PlanStatus? {
+        guard canToggle else { return nil }
+        return item.status == .done ? .todo : .done
+    }
     var canReveal: Bool { !item.documentKeys.isEmpty || (item.remoteID != nil && !item.missing) }
     var glyph: String {
         if item.missing { return "questionmark.circle" }
@@ -86,6 +91,17 @@ struct PlanCalendarMark {
                                                   to: calendar.startOfDay(for: completion)).day ?? .zero)
     }
 
+    /// A current assignment can slip even when the deadline is still ahead.
+    /// Keep completion lateness and the precise deadline warning independent.
+    func plannedOverdueDays(isContext: Bool) -> Int? {
+        guard !isContext, item.isUnfinished, let planned = item.planned,
+              planned.timeIntervalSinceReferenceDate.isFinite, today.timeIntervalSinceReferenceDate.isFinite,
+              let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: planned),
+                                                to: calendar.startOfDay(for: today)).day,
+              days > .zero else { return nil }
+        return days
+    }
+
     var warning: String? {
         if item.missing { return stateLabel }
         switch item.status {
@@ -101,32 +117,114 @@ struct PlanCalendarMark {
     }
 }
 
+private enum WeekRowStyle {
+    static let statusSize: CGFloat = 16
+    static let ring: CGFloat = 1.5
+    static let coreInset: CGFloat = 3
+    static let dot = WeekPlanStyle.dot
+    static let start = "标为进行中"
+    static let reset = "改回未开始"
+    static let deadline = "已过截止时间"
+    static let labelGap: CGFloat = 7
+    static let lineGap: CGFloat = 3
+    static func overdue(_ days: Int) -> String { "超期 \(days) 天" }
+}
+
+/// Keep each marker with its label. A long project name can still wrap or
+/// truncate within the space left by a nested task's indentation.
+private struct WeekTaskLabelFlow: Layout {
+    private typealias Style = WeekRowStyle
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        _ = arrange(subviews, width: bounds.width, origin: bounds.origin)
+    }
+
+    private func arrange(_ children: Subviews, width: CGFloat?, origin: CGPoint? = nil) -> CGSize {
+        let limit = max(.zero, width ?? .greatestFiniteMagnitude)
+        var x = CGFloat.zero, y = CGFloat.zero, height = CGFloat.zero, widest = CGFloat.zero
+        var row = [(child: LayoutSubview, x: CGFloat, size: CGSize)]()
+        func placeRow() {
+            guard let origin else { return }
+            for item in row {
+                item.child.place(at: CGPoint(x: origin.x + item.x, y: origin.y + y + height / 2),
+                                 anchor: .leading, proposal: ProposedViewSize(item.size))
+            }
+        }
+        for child in children {
+            var size = child.sizeThatFits(.unspecified)
+            guard size.width > .zero && size.height > .zero else { continue }
+            if size.width > limit {
+                size = child.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+                size.width = min(size.width, limit)
+            }
+            if x > .zero && x + size.width > limit {
+                placeRow()
+                row.removeAll(keepingCapacity: true)
+                y += height + Style.lineGap
+                x = .zero
+                height = .zero
+            }
+            if origin != nil { row.append((child, x, size)) }
+            height = max(height, size.height)
+            widest = max(widest, x + size.width)
+            x += size.width + Style.labelGap
+        }
+        placeRow()
+        return CGSize(width: widest, height: y + height)
+    }
+}
+
 /// Keep the action and its feedback identical in calendar, project and inbox rows.
 struct PlanTaskStatusButton: View {
     private typealias Layout = PlanCalendarLayout
     let mark: PlanCalendarMark
     let edit: () -> Void
     let toggle: () -> Void
+    var weekly = false
 
     var body: some View {
         let help = mark.statusHelp
+        let size = weekly ? WeekRowStyle.statusSize : Layout.statusSize
         Button(action: mark.canToggle ? toggle : edit) {
             Group {
                 if mark.isPending {
                     ProgressView().controlSize(.mini)
+                } else if weekly && !mark.item.missing {
+                    weeklySymbol
                 } else {
                     Image(systemName: mark.glyph)
                         .font(.system(size: Layout.statusSize))
                         .foregroundStyle(mark.symbolTone)
                 }
             }
-            .frame(width: Layout.statusSize, height: Layout.statusSize + Layout.secondaryInset)
+            .frame(width: size, height: size + Layout.secondaryInset)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(mark.isPending)
         .accessibilityLabel(help + Layout.separator + mark.item.title)
         .help(help)
+    }
+
+    @ViewBuilder private var weeklySymbol: some View {
+        switch mark.item.status {
+        case .todo:
+            Circle().strokeBorder(WeekPlanStyle.waiting, lineWidth: WeekRowStyle.ring)
+        case .doing:
+            Circle().strokeBorder(WeekPlanStyle.running, lineWidth: WeekRowStyle.ring)
+                .overlay {
+                    Circle().fill(WeekPlanStyle.running)
+                        .padding(WeekRowStyle.coreInset)
+                        .mask { HStack(spacing: .zero) { Color.clear; Color.white } }
+                }
+        case .done, .cancelled:
+            Image(systemName: mark.glyph).font(.system(size: WeekRowStyle.statusSize))
+                .foregroundStyle(mark.item.status == .done ? WeekPlanStyle.done : WeekPlanStyle.waiting)
+        }
     }
 }
 
@@ -140,6 +238,7 @@ struct PlanCalendarTaskRow: View {
     var projectLabels = PlanProjectLabels()
     let compact: Bool
     let review: Bool
+    var weekly = false
     let edit: () -> Void
     let toggle: () -> Void
     let reveal: () -> Void
@@ -157,6 +256,7 @@ struct PlanCalendarTaskRow: View {
     var enterFocus: (() -> Void)? = nil
     var quickReschedule: ((Date?, String) -> Void)? = nil
     var quadrant: PlanQuadrantRowActions? = nil
+    var changeProgress: (() -> Void)? = nil
     private var canReveal: Bool { mark.canReveal && (!item.documentKeys.isEmpty || omniEnabled) }
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
@@ -167,7 +267,7 @@ struct PlanCalendarTaskRow: View {
     var body: some View {
         let gap = plain ? Layout.Plain.taskGap : Layout.taskGap
         HStack(alignment: compact ? .top : .center, spacing: compact ? gap : Layout.columnInset) {
-            PlanTaskStatusButton(mark: mark, edit: edit, toggle: toggle)
+            PlanTaskStatusButton(mark: mark, edit: edit, toggle: toggle, weekly: weekly)
             Button(action: edit) {
                 VStack(alignment: .leading, spacing: Layout.secondaryInset) {
                     Text(verbatim: item.title)
@@ -217,6 +317,10 @@ struct PlanCalendarTaskRow: View {
             if let quadrant { quadrant.context }
             PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)
+            if !isContext && !review { PlanCalendarSyncButton(item: item) }
+            if weekly, !isContext, item.weekProgressTarget != nil, let changeProgress {
+                Button(item.status == .todo ? WeekRowStyle.start : WeekRowStyle.reset, action: changeProgress)
+            }
             if mark.canToggle { Button(mark.toggleLabel, action: toggle) }
             if let enterFocus, item.status != .done, !item.missing {
                 Button("进入专注", action: enterFocus)
@@ -248,12 +352,13 @@ struct PlanCalendarTaskRow: View {
     @ViewBuilder private var category: some View {
         if let name = mark.category(group, projectLabels: projectLabels) {
             let path = mark.path(group, projectLabels: projectLabels)
-            Text(verbatim: name).foregroundStyle(Ink.accent)
+            let badge = weekly ? WeekPlanStyle.badge(for: item, group: group) : nil
+            Text(verbatim: name).foregroundStyle(badge?.ink ?? Ink.accent)
                 .lineLimit(compact && group == .project ? Layout.projectLines : Layout.secondaryLines)
                 .truncationMode(group == .project ? .middle : .tail)
                 .padding(.horizontal, Layout.secondaryInset)
                 .padding(.vertical, MistLayout.separator)
-                .background(plain ? Ink.selected.opacity(Layout.Plain.tagTint) : Ink.selected,
+                .background(badge?.fill ?? (plain ? Ink.selected.opacity(Layout.Plain.tagTint) : Ink.selected),
                             in: RoundedRectangle(cornerRadius: Layout.secondaryInset))
                 .help(path).accessibilityLabel(Text(verbatim: path))
         }
@@ -280,13 +385,27 @@ struct PlanCalendarTaskRow: View {
         if let marker = mark.marker, marker != .group || !hasDisclosure {
             Text(marker.rawValue).foregroundStyle(Ink.secondary)
         }
-        if item.extra { Text("临时").foregroundStyle(Layout.amber) }
+        if item.extra { Text("临时").foregroundStyle(weekly ? WeekPlanStyle.amber : Layout.amber) }
         if item.status == .doing && !item.missing {
-            Text(item.status.label).foregroundStyle(Layout.running)
+            if weekly { weekBadge(item.status.label, color: WeekPlanStyle.running) }
+            else { Text(item.status.label).foregroundStyle(Layout.running) }
         } else if item.status == .cancelled && !item.missing {
             Text(item.status.label).foregroundStyle(Ink.secondary)
         }
-        if let warning = mark.warning { Text(warning).foregroundStyle(Layout.amber) }
+        if weekly, let days = mark.plannedOverdueDays(isContext: isContext) {
+            weekBadge(WeekRowStyle.overdue(days), color: WeekPlanStyle.overdue)
+        }
+        if let warning = mark.warning {
+            Text(weekly && item.isUnfinished ? WeekRowStyle.deadline : warning).foregroundStyle(Layout.amber)
+        }
+    }
+
+    private func weekBadge(_ label: String, color: Color) -> some View {
+        HStack(spacing: Layout.secondaryInset) {
+            Circle().fill(color).frame(width: WeekRowStyle.dot, height: WeekRowStyle.dot)
+                .accessibilityHidden(true)
+            Text(label).foregroundStyle(WeekPlanStyle.secondary)
+        }
     }
 
     @ViewBuilder private var origin: some View {
@@ -298,11 +417,18 @@ struct PlanCalendarTaskRow: View {
 
     private var compactLabels: some View {
         VStack(alignment: .leading, spacing: MistLayout.compact) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Layout.secondaryInset) { category; flags }.fixedSize()
-                VStack(alignment: .leading, spacing: MistLayout.compact) {
+            if weekly {
+                WeekTaskLabelFlow {
                     category
                     flags
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Layout.secondaryInset) { category; flags }.fixedSize()
+                    VStack(alignment: .leading, spacing: MistLayout.compact) {
+                        category
+                        flags
+                    }
                 }
             }
             origin

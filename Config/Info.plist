@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
 <key>CFBundleExecutable</key><string>PaperIsle</string>
 <key>CFBundleIconFile</key><string>PaperIsle</string>
-<key>CFBundleShortVersionString</key><string>0.89.0</string>
-<key>CFBundleVersion</key><string>102</string>
+<key>CFBundleShortVersionString</key><string>0.90.0</string>
+<key>CFBundleVersion</key><string>103</string>
 <key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
 <key>PaperIsleOmniTimer</key><dict>
 <key>file</key><string>客户工时.omnifocusjs</string>
@@ -42,7 +42,7 @@
 <key>CFBundleURLName</key><string>local.paperisle.mac.document</string>
 <key>CFBundleURLSchemes</key><array><string>paperisle</string></array>
 </dict></array>
-<key>NSCalendarsFullAccessUsageDescription</key><string>纸屿读取所选日历的忙碌时段，用于排期、冲突提醒和可选的报告统计。你主动查看会议时才读取标题、时间和地点，确认创建纪要后保存到指定知识库。纸屿不会修改日历。</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>纸屿读取所选日历的忙碌时段，用于排期、冲突提醒和报告。主动查看会议时读取标题与地点。启用任务同步后，可在指定日历创建和更新关联日程，核对标题与时间，将改期同步回纸屿，并按你的确认移除关联日程。</string>
 <key>NSAppleEventsUsageDescription</key><string>读取 OmniFocus 项目、回顾、标签、任务层级、日期与重复规则。确认后可调整项目回顾与状态、创建或修改任务、重复规则和标签。勾选直接同步，父任务会影响下级，重复任务仅完成本次。</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

@@ -181,7 +181,8 @@ struct FolderArticle: View {
 
     private var article: some View {
         let opened = model.editor(for: entry.id) != nil
-        let hint = selection == nil ? (opened ? Labels.alreadyOpen : Labels.open) : FolderBatchUI.selectHint
+        let action = entry.mode.writable ? Labels.edit : Labels.open
+        let hint = selection == nil ? action : FolderBatchUI.selectHint
         return Button {
             let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
             let opening = TabOpening(modifiers: flags)
@@ -223,6 +224,11 @@ struct FolderArticle: View {
         .help([entry.doc.title, hint, Labels.backgroundHint]
             .joined(separator: Labels.separator))
         .contextMenu {
+            if !entry.mode.writable {
+                Button(Labels.tab) {
+                    model.openFolderTab(entry, preview: preview)
+                }
+            }
             if !opened {
                 Button(Labels.background) {
                     model.openFolderArticle(entry, preview: preview, opening: .background)

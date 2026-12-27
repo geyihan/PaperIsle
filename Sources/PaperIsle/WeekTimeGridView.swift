@@ -1,5 +1,80 @@
 import SwiftUI
 
+private enum WeekCalendarUI {
+    static let inset: CGFloat = 2, stripe: CGFloat = 3, titleHeight: CGFloat = 32
+    static let minimumLabelHeight: CGFloat = 12, minScale = CGFloat(0.75)
+    static let createClicks = 2, untimedPreview = 3, multilineCount = 2
+    static let clockHeight: CGFloat = 28, multilineHeight: CGFloat = 42, compactWidth: CGFloat = 32
+    static let maxGapRatio: CGFloat = 0.12
+    static let timeFormat = "%02d:%02d", range = "–"
+    static let partial = "部分日历不可用，暂时无法读取会议详情"
+    static func summary(allDay: Int, timed: Int) -> String {
+        allDay > .zero ? "\(MeetingUI.allDay) \(allDay)" : "日程 \(timed)"
+    }
+    static func counts(allDay: Int, timed: Int) -> String { "全天 \(allDay) 项，定时 \(timed) 项" }
+}
+
+/// Retain only the anonymous fields required by the grid, including in VoiceOver and tooltips.
+struct WeekGridCalendar: Equatable {
+    struct Slot: Identifiable, Equatable {
+        let id: String
+        let start: Int
+        let end: Int
+        let color: PlaceRGB?
+        let displayOnly: Bool
+
+        var label: String { displayOnly ? TimelineCalendarLabel.displayOnly : TimelineCalendarLabel.busy }
+
+        init?(_ block: DayTimelineMeetingBlock) {
+            guard !block.id.isEmpty, block.startMinute >= .zero,
+                  block.endMinute > block.startMinute, block.endMinute <= PlanClock.minutesPerDay else { return nil }
+            id = block.id
+            start = block.startMinute
+            end = block.endMinute
+            color = block.color
+            displayOnly = block.displayOnly
+        }
+
+        var time: String {
+            func label(_ minute: Int) -> String {
+                String(format: WeekCalendarUI.timeFormat, minute / PlanClock.minutesPerHour, minute % PlanClock.minutesPerHour)
+            }
+            return label(start) + WeekCalendarUI.range + label(end)
+        }
+    }
+
+    let date: Date
+    let slots: [Slot]
+    let allDayCount: Int
+    let tint: PlaceRGB?
+
+    init?(date: Date, snapshot: DayTimelineSnapshot?, enabled: Bool) {
+        guard enabled, let snapshot, snapshot.date == date else { return nil }
+        let timed = snapshot.meetingBlocks.compactMap(Slot.init)
+        let allDay = snapshot.allDayMeetings.filter { $0.isAllDay && $0.end > $0.start }
+        guard !timed.isEmpty || !allDay.isEmpty else { return nil }
+        self.date = date
+        slots = timed
+        allDayCount = allDay.count
+        // The chip represents all-day entries first, or timed entries when none are all-day.
+        if let first = allDay.first {
+            tint = allDay.allSatisfy { $0.color == first.color } ? first.color : nil
+        } else {
+            let color = timed.first?.color
+            tint = timed.allSatisfy { $0.color == color } ? color : nil
+        }
+    }
+
+    var summary: String { WeekCalendarUI.summary(allDay: allDayCount, timed: slots.count) }
+    func label(_ slot: Slot? = nil, detailsAvailable: Bool = true) -> String {
+        let detail = slot?.time ?? WeekCalendarUI.counts(allDay: allDayCount, timed: slots.count)
+        let action = detailsAvailable ? MeetingUI.title : WeekCalendarUI.partial
+        return [date.formatted(Desktop.dateFormat), slot?.label ?? TimelineCalendarLabel.summary, detail, action]
+            .joined(separator: PlanCalendarLayout.separator)
+    }
+    func window(_ slot: Slot? = nil) -> MeetingWindow { MeetingWindow(date: date, minute: slot?.start) }
+}
+
 /// Multi-day hourly time grid for Week View, reusing `DayTimelineLayout`.
 /// Supports 7-day full week or 5-weekday compact mode on narrow windows (< 960 pt).
 struct WeekTimeGridView: View {
@@ -21,6 +96,10 @@ struct WeekTimeGridView: View {
     let commitBlock: (DayTimelineTimeProposal) -> Void
 
     var fixedNow: Date?
+    var meetingWorkspace: Workspace? = nil
+    var calendarVisible = false
+    var keyboardFocus: UUID? = nil
+    @UIState private var meetingWindow: MeetingWindow?
 
     @AppStorage("PaperIsle.week.fiveDayMode") private var fiveDayPreferred = false
     @UIState private var untimedExpanded = false
@@ -32,18 +111,31 @@ struct WeekTimeGridView: View {
     private var totalHeight: CGFloat { hourHeight * 24 }
     private var calendar: Calendar { PlanPolicy.calendar }
     private var narrow: Bool { availableWidth < 960 }
+    private var detailsAvailable: Bool { calendarVisible && meetingWorkspace != nil }
+    private var untimedLimit: Int? { untimedExpanded ? nil : WeekCalendarUI.untimedPreview }
     private var displayedDays: [PlanDay] {
         (narrow && fiveDayPreferred) ? Array(days.prefix(5)) : days
     }
 
     var body: some View {
         let visibleDays = displayedDays
+        let schedules = visibleDays.reduce(into: [Date: WeekGridCalendar]()) { result, day in
+            result[day.date] = WeekGridCalendar(date: day.date, snapshot: snapshots[day.date], enabled: calendarVisible)
+        }
+        let visibleTasks = visibleDays.reduce(into: Set<UUID>()) { ids, day in
+            ids.formUnion(TimelineVisibleTasks.ids(snapshots[day.date], limit: untimedLimit))
+        }
+        let timedFocus: UUID? = keyboardFocus.flatMap { selected in
+            visibleDays.contains { day in
+                snapshots[day.date]?.timedBlocks.contains { $0.id == selected } == true
+            } ? selected : nil
+        }
         let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
 
         VStack(spacing: .zero) {
             gridHeader(visibleDays)
             Divider()
-            untimedStrip(visibleDays, snapshots: snapshots)
+            untimedStrip(visibleDays, schedules: schedules)
             Divider()
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
@@ -51,7 +143,7 @@ struct WeekTimeGridView: View {
                         timeRuler
                         ForEach(visibleDays, id: \.date) { day in
                             let snap = snapshots[day.date]
-                            dayColumn(day: day, snapshot: snap)
+                            dayColumn(day: day, snapshot: snap, schedule: schedules[day.date])
                                 .frame(minWidth: .zero, maxWidth: .infinity)
                                 .overlay(alignment: .leading) {
                                     Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
@@ -76,10 +168,15 @@ struct WeekTimeGridView: View {
                 .task {
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    proxy.scrollTo("week-grid-start", anchor: .top)
+                    if let timedFocus { proxy.scrollTo(timedFocus, anchor: .center) }
+                    else { proxy.scrollTo("week-grid-start", anchor: .top) }
+                }
+                .onChange(of: timedFocus) { _, selected in
+                    if let selected { proxy.scrollTo(selected, anchor: .center) }
                 }
             }
         }
+        .preference(key: TimelineVisibleTasks.self, value: visibleTasks)
         .background(Ink.sheet)
         .clipShape(frame)
         .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
@@ -87,6 +184,11 @@ struct WeekTimeGridView: View {
             movingTarget = nil
             dragSession = UUID()
         }
+        .sheet(item: $meetingWindow) { window in
+            if calendarVisible, let meetingWorkspace { MeetingPanel(model: meetingWorkspace, window: window).paperTint() }
+        }
+        .onChange(of: visibleDays.map(\.date)) { _, _ in meetingWindow = nil }
+        .onChange(of: detailsAvailable) { _, _ in meetingWindow = nil }
     }
 
     private func capacityLabel(_ summary: DayCapacitySummary) -> some View {
@@ -143,14 +245,14 @@ struct WeekTimeGridView: View {
         .background(Ink.chrome)
     }
 
-    private func untimedStrip(_ visibleDays: [PlanDay], snapshots: [Date: DayTimelineSnapshot]) -> some View {
+    private func untimedStrip(_ visibleDays: [PlanDay], schedules: [Date: WeekGridCalendar]) -> some View {
         let maxCount = visibleDays.map { snapshots[$0.date]?.untimedItems.count ?? 0 }.max() ?? 0
-        let limit = untimedExpanded ? maxCount : 3
+        let limit = untimedLimit ?? maxCount
         return HStack(alignment: .top, spacing: .zero) {
             VStack(spacing: 2) {
                 Text("全天").font(.caption2).foregroundStyle(Ink.secondary)
-                if maxCount > 3 {
-                    Button(untimedExpanded ? "收起" : "+\(maxCount - 3)") { untimedExpanded.toggle() }
+                if maxCount > WeekCalendarUI.untimedPreview {
+                    Button(untimedExpanded ? "收起" : "+\(maxCount - WeekCalendarUI.untimedPreview)") { untimedExpanded.toggle() }
                         .buttonStyle(.plain).font(.caption2).foregroundStyle(Ink.accent)
                 }
             }
@@ -161,28 +263,10 @@ struct WeekTimeGridView: View {
                 let items = snapshots[day.date]?.untimedItems ?? []
                 let shown = Array(items.prefix(limit))
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(shown) { item in
-                        let chip = Button { edit(item) } label: {
-                            Text(verbatim: item.title)
-                                .font(.caption2)
-                                .lineLimit(1)
-                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Ink.sheet, in: RoundedRectangle(cornerRadius: 4))
-                                .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(Ink.edge, lineWidth: 0.5) }
-                        }
-                        .buttonStyle(.plain)
-                        if dragAccess.canSchedule(item) {
-                            chip.draggable(PlanDragPayload(
-                                sessionID: dragSession, storeGeneration: storeGeneration,
-                                taskID: item.id, fromBacklog: true
-                            ))
-                        } else {
-                            chip
-                        }
-                    }
-                    if !untimedExpanded && items.count > 3 {
-                        Text("+\(items.count - 3) 项").font(.caption2).foregroundStyle(Ink.secondary)
+                    if let schedule = schedules[day.date] { calendarSummary(schedule) }
+                    ForEach(shown) { item in untimedChip(item) }
+                    if items.count > limit {
+                        Text("+\(items.count - limit) 项").font(.caption2).foregroundStyle(Ink.secondary)
                     }
                 }
                 .padding(4)
@@ -191,6 +275,53 @@ struct WeekTimeGridView: View {
             }
         }
         .background(Ink.paper)
+    }
+
+    private func taskTitle(_ mark: PlanCalendarMark, compact: Bool = false, lines: Int = Layout.secondaryLines) -> some View {
+        HStack(spacing: WeekCalendarUI.inset) {
+            Image(systemName: mark.glyph)
+                .font(.caption2)
+                .foregroundStyle(mark.symbolTone)
+                .accessibilityHidden(true)
+            if !compact {
+                Text(verbatim: mark.item.title)
+                    .foregroundStyle(mark.item.status == .done ? Ink.secondary : Ink.primary)
+                    .strikethrough(mark.item.status == .done)
+                    .lineLimit(lines)
+                    .minimumScaleFactor(WeekCalendarUI.minScale)
+                    .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func untimedChip(_ item: PlanItem) -> some View {
+        let mark = PlanCalendarMark(item: item, today: today)
+        let label = [mark.stateLabel, item.title].joined(separator: Layout.separator)
+        let frame = RoundedRectangle(cornerRadius: Layout.secondaryInset)
+        let chip = Button { edit(item) } label: {
+            taskTitle(mark)
+                .font(.caption2)
+                .padding(.horizontal, Layout.secondaryInset)
+                .padding(.vertical, WeekCalendarUI.inset)
+                .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+                .clipped()
+                .background(Ink.sheet, in: frame)
+                .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator) }
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(Text(verbatim: label))
+        .timelineFocus(item, selected: keyboardFocus)
+        .contextMenu { PlanCalendarSyncButton(item: item) }
+        if dragAccess.canSchedule(item) {
+            chip.draggable(PlanDragPayload(
+                sessionID: dragSession, storeGeneration: storeGeneration,
+                taskID: item.id, fromBacklog: true
+            ))
+        } else {
+            chip
+        }
     }
 
     private var timeRuler: some View {
@@ -207,12 +338,79 @@ struct WeekTimeGridView: View {
         .allowsHitTesting(false)
     }
 
-    private func dayColumn(day: PlanDay, snapshot: DayTimelineSnapshot?) -> some View {
+    private func showMeeting(_ window: MeetingWindow) {
+        guard detailsAvailable, CalendarBusyFeed.enabled, CalendarBusyFeed.readable else { return }
+        meetingWindow = window
+    }
+
+    /// The day action remains reachable even when a task covers the entire busy interval.
+    private func calendarSummary(_ schedule: WeekGridCalendar) -> some View {
+        let color = schedule.tint?.color ?? Ink.accent
+        let label = schedule.label(detailsAvailable: detailsAvailable)
+        return Button { showMeeting(schedule.window()) } label: {
+            ViewThatFits(in: .horizontal) {
+                Label(schedule.summary, systemImage: MeetingUI.symbol)
+                Text(verbatim: schedule.summary)
+                    .minimumScaleFactor(WeekCalendarUI.minScale)
+            }
+            .font(.caption2.monospacedDigit())
+            .lineLimit(Layout.secondaryLines)
+            .foregroundStyle(Ink.primary)
+            .padding(.horizontal, Layout.secondaryInset)
+            .padding(.vertical, WeekCalendarUI.inset)
+            .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+            .background(color.opacity(GanttDragUI.tint), in: RoundedRectangle(cornerRadius: Layout.secondaryInset))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!detailsAvailable)
+        .accessibilityLabel(Text(verbatim: label))
+        .help(label)
+    }
+
+    private func calendarBlock(_ slot: WeekGridCalendar.Slot, schedule: WeekGridCalendar, width: CGFloat) -> some View {
+        let y = DayTimelineLayout.y(forMinute: slot.start, hourHeight: hourHeight)
+        let height = min(totalHeight - y, DayTimelineLayout.height(forDuration: slot.end - slot.start, hourHeight: hourHeight))
+        let color = slot.color?.color ?? Ink.accent
+        let label = schedule.label(slot, detailsAvailable: detailsAvailable)
+        return Button { showMeeting(schedule.window(slot)) } label: {
+            HStack(spacing: WeekCalendarUI.inset) {
+                Rectangle().fill(color).frame(width: WeekCalendarUI.stripe)
+                if height >= WeekCalendarUI.minimumLabelHeight {
+                    VStack(alignment: .leading, spacing: .zero) {
+                        Text(verbatim: slot.time).monospacedDigit()
+                        if height >= WeekCalendarUI.titleHeight { Text(slot.label) }
+                    }
+                    .font(.caption2)
+                    .lineLimit(Layout.secondaryLines)
+                    .minimumScaleFactor(WeekCalendarUI.minScale)
+                    .foregroundStyle(Ink.primary)
+                }
+            }
+            .frame(width: max(.zero, width - Layout.secondaryInset), height: height, alignment: .leading)
+            .background(color.opacity(GanttDragUI.tint))
+            .clipShape(RoundedRectangle(cornerRadius: Layout.secondaryInset))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!detailsAvailable)
+        .accessibilityLabel(Text(verbatim: label))
+        .help(label)
+        .offset(x: WeekCalendarUI.inset, y: y)
+    }
+
+    private func dayColumn(day: PlanDay, snapshot: DayTimelineSnapshot?, schedule: WeekGridCalendar?) -> some View {
         let startY = DayTimelineLayout.y(forMinute: settings.workdayStart.totalMinutes, hourHeight: hourHeight)
         let endY = DayTimelineLayout.y(forMinute: settings.workdayEnd.totalMinutes, hourHeight: hourHeight)
         return GeometryReader { geo in
             let colW = geo.size.width
             ZStack(alignment: .topLeading) {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(count: WeekCalendarUI.createClicks) { location in
+                        let minute = DayTimelineLayout.snappedMinute(forY: location.y, hourHeight: hourHeight)
+                        createAt(day.date, PlanClock(hour: minute / PlanClock.minutesPerHour,
+                                                     minute: minute % PlanClock.minutesPerHour))
+                    }
                 // Workday shading + hour lines
                 VStack(spacing: .zero) {
                     GanttPalette.weekend.opacity(0.4).frame(height: startY)
@@ -232,39 +430,27 @@ struct WeekTimeGridView: View {
                 }
                 .allowsHitTesting(false)
 
-                if let snapshot {
-                    ForEach(snapshot.meetingBlocks) { m in
-                        let y = DayTimelineLayout.y(forMinute: m.startMinute, hourHeight: hourHeight)
-                        let h = DayTimelineLayout.height(forDuration: m.durationMinutes, hourHeight: hourHeight)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(m.color?.color.opacity(GanttDragUI.tint) ?? GanttPalette.weekend.opacity(0.85))
-                            .overlay(alignment: .topLeading) {
-                                Text(verbatim: m.title).font(.caption2).foregroundStyle(Ink.secondary)
-                                    .lineLimit(1).padding(3)
-                            }
-                            .frame(width: max(12, colW - 4), height: h)
-                            .offset(x: 2, y: y)
-                            .allowsHitTesting(false)
+                if let schedule {
+                    ForEach(schedule.slots) { slot in
+                        calendarBlock(slot, schedule: schedule, width: colW)
                     }
-
+                }
+                if let snapshot {
                     ForEach(snapshot.timedBlocks) { block in
                         let isMoving = movingTarget?.id == block.id && calendar.isDate(movingTarget!.day, inSameDayAs: day.date)
                         let startMin = isMoving ? movingTarget!.minute : block.startMinute
-                        let slotW = max(20, (colW - 4) / CGFloat(block.columnCount))
-                        let x = 2 + CGFloat(block.column) * slotW
+                        let slotW = block.columnCount > .zero ? max(.zero, colW - Layout.secondaryInset) / CGFloat(block.columnCount) : .zero
+                        let gap = min(WeekCalendarUI.inset, slotW * WeekCalendarUI.maxGapRatio)
+                        let x = WeekCalendarUI.inset + CGFloat(block.column) * slotW
                         let y = DayTimelineLayout.y(forMinute: startMin, hourHeight: hourHeight)
                         let h = DayTimelineLayout.height(forDuration: block.durationMinutes, hourHeight: hourHeight)
-                        gridBlock(block, day: day.date, width: max(16, slotW - 2), height: h)
+                        gridBlock(block, day: day.date, width: slotW - gap, height: h)
                             .offset(x: x, y: y)
                     }
                 }
                 TimelineNowIndicator(day: day.date, hourHeight: hourHeight, fixedDate: fixedNow)
             }
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { location in
-                let minute = DayTimelineLayout.snappedMinute(forY: location.y, hourHeight: hourHeight)
-                createAt(day.date, PlanClock(hour: minute / 60, minute: minute % 60))
-            }
             .dropDestination(for: PlanDragPayload.self) { payloads, location in
                 guard let payload = payloads.first, payload.storeGeneration == storeGeneration,
                       let item = allItems.first(where: { $0.id == payload.taskID }),
@@ -284,21 +470,26 @@ struct WeekTimeGridView: View {
     private func gridBlock(_ block: DayTimelineBlock, day: Date, width: CGFloat, height: CGFloat) -> some View {
         let item = block.item
         let canEdit = dragAccess.canSchedule(item)
+        let mark = PlanCalendarMark(item: item, today: today)
+        let compact = width < WeekCalendarUI.compactWidth
+        let lines = height >= WeekCalendarUI.multilineHeight ? WeekCalendarUI.multilineCount : Layout.secondaryLines
+        let label = [day.formatted(Desktop.dateFormat), block.timeRangeLabel, mark.stateLabel]
+            .joined(separator: Layout.separator)
         let card = VStack(alignment: .leading, spacing: 1) {
-            Text(verbatim: item.title)
+            taskTitle(mark, compact: compact, lines: lines)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(item.status == .done ? Ink.secondary : Ink.primary)
-                .strikethrough(item.status == .done)
-                .lineLimit(height >= 36 ? 2 : 1)
-            if height >= 28 {
+            if !compact && height >= WeekCalendarUI.clockHeight {
                 Text(block.startClock.label)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Ink.secondary)
+                    .lineLimit(Layout.secondaryLines)
+                    .minimumScaleFactor(WeekCalendarUI.minScale)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .frame(width: width, height: height, alignment: .topLeading)
+        .padding(.horizontal, compact ? .zero : Layout.secondaryInset)
+        .padding(.vertical, height < WeekCalendarUI.clockHeight ? .zero : WeekCalendarUI.inset)
+        .frame(width: width, height: height, alignment: compact ? .center : .topLeading)
+        .clipped()
         .background(Ink.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
         .overlay {
             RoundedRectangle(cornerRadius: 4)
@@ -309,6 +500,7 @@ struct WeekTimeGridView: View {
         .onTapGesture { edit(item) }
         .contextMenu {
             Button("查看详情") { edit(item) }
+            PlanCalendarSyncButton(item: item)
             if item.status != .done { Button("进入专注") { focus(item) } }
             if canEdit {
                 Button("清除时刻") {
@@ -319,9 +511,12 @@ struct WeekTimeGridView: View {
                 }
             }
         }
-        .help("\(item.title) · \(block.timeRangeLabel)")
+        .help(item.title + Layout.separator + label)
         .modifier(TimelineBlockControls(block: block, day: day, version: storeGeneration, editable: canEdit,
                                         edit: edit, commit: commitBlock))
+        .accessibilityValue(Text(verbatim: label))
+        .timelineFocus(item, selected: keyboardFocus)
+        .id(item.id)
 
         if canEdit {
             card.draggable(PlanDragPayload(

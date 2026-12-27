@@ -38,6 +38,12 @@ struct ReadingSearchTarget: Equatable {
 }
 
 struct ReadingPage {
+    // Inline Markdown, entities, wiki links and table delimiters all require
+    // ASCII punctuation. Leave line breaks and control characters to Foundation.
+    private static let richTextMarkers = CharacterSet.punctuationCharacters.union(.symbols)
+        .intersection(CharacterSet(charactersIn: "\u{0}"..."\u{7F}"))
+        .union(.controlCharacters).union(.newlines)
+
     enum Style { case info, title, heading, body, code, reference, excerpt, locator, action, citation, quote }
     struct Run {
         let style: Style
@@ -112,7 +118,7 @@ struct ReadingPage {
         if let source {
             addOriginal(source)
         } else {
-            let available = Set(entry.library.documents.map(\.id))
+            let available = doc.references.isEmpty ? Set<UUID>() : Set(entry.library.documents.lazy.map(\.id))
             let targets = doc.references.compactMapValues { id -> EntryKey? in
                 guard id != doc.id, available.contains(id) else { return nil }
                 return EntryKey(library: entry.library.id, document: id)
@@ -164,6 +170,10 @@ struct ReadingPage {
 
     /// Keep text and paragraph runs unchanged. TextKit, search and clipping anchors all use rendered UTF-16 offsets.
     private mutating func appendProse(_ item: Paragraph, _ style: Style, targets: [String: EntryKey], depth: Int? = nil) {
+        if item.text.rangeOfCharacter(from: Self.richTextMarkers) == nil {
+            append(item.text, style, depth: depth)
+            return
+        }
         let start = length
         let formatted = item.styled
         append(item.text, style, formatted: formatted, depth: depth)

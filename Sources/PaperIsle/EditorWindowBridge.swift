@@ -126,7 +126,7 @@ struct EditorWindowBridge: NSViewRepresentable {
 
         func windowShouldClose(_ sender: NSWindow) -> Bool {
             guard let model, !model.editorTabs.isEmpty else { return original?.windowShouldClose?(sender) ?? true }
-            guard model.panel == nil, sender.attachedSheet == nil, model.canSwitchEditor,
+            guard model.panel == nil, sender.attachedSheet == nil, model.prepareEditorClose(),
                   original?.windowShouldClose?(sender) != false else { return false }
             guard model.editorTabs.contains(where: \.needsDecision) else {
                 model.rememberEditorTabs()

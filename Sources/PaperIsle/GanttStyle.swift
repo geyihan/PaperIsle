@@ -21,12 +21,8 @@ enum GanttPalette {
         Color(PaperSwatch(light, dark, plain: (light, dark)))
     }
 
-    // FNV-1a is deterministic across launches, unlike Swift's hashValue.
-    private static let offset: UInt32 = 2_166_136_261, prime: UInt32 = 16_777_619
-
     static func projectColor(_ key: String) -> Color {
-        let hash = key.utf8.reduce(offset) { ($0 ^ UInt32($1)) &* prime }
-        return projects[Int(hash) % projects.count]
+        PlanPaletteChoice.pick(key, from: projects, fallback: primary)
     }
 
     static func block(for line: GanttLine, colorByProject: Bool) -> Color {
@@ -35,6 +31,18 @@ enum GanttPalette {
         case .project(let project, _): return projectColor(project.id)
         case .task(let row, _): return projectColor(GanttProjection.projectKey(for: row.item))
         }
+    }
+}
+
+/// Use the same deterministic choice for Gantt projects and weekly labels.
+/// Swift hashValue would reassign colors on every launch.
+enum PlanPaletteChoice {
+    private static let offset: UInt32 = 2_166_136_261, prime: UInt32 = 16_777_619
+
+    static func pick<Value>(_ key: String, from palette: [Value], fallback: Value) -> Value {
+        guard !key.isEmpty, !palette.isEmpty else { return fallback }
+        let hash = key.utf8.reduce(offset) { ($0 ^ UInt32($1)) &* prime }
+        return palette[Int(hash) % palette.count]
     }
 }
 

@@ -134,7 +134,8 @@ extension PlanCenter {
     }
 
     func add(_ date: Date?) {
-        create(.init(version: store.generation, day: date, filter: filter))
+        create(.init(version: store.generation, day: date, filter: filter),
+               detailed: viewingCalendar && request.requiresDetailedCreation(on: date))
     }
 
     func createOmniTask() {
@@ -242,12 +243,18 @@ extension PlanCenter {
     }
 
     func toggle(_ item: PlanItem) {
+        let mark = PlanCalendarMark(item: item, today: .now,
+                                    completion: item.origin == .omniFocus ? completion : .disabled)
+        guard let target = mark.toggleTarget else {
+            PlanArchivePolicy.log.debug("Calendar completion rejected for read-only task")
+            return
+        }
         if item.origin == .omniFocus {
             Task { @MainActor in await toggleExternal(item) }
             return
         }
         perform {
-            let next = try PlanWorkflow.updating(item, status: item.status == .done ? .todo : .done)
+            let next = try PlanWorkflow.updating(item, status: target)
             try store.save(next, replacing: item)
         }
     }

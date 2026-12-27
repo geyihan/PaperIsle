@@ -155,7 +155,8 @@ struct EntryActions: View {
     var body: some View {
         let favorite = model.local.favorites.contains(entry.id)
         Button("打开阅读") {
-            if fromHome { model.openRecent(entry.id) }
+            if fromHome && model.showingHome { model.readFolderArticle(entry, preview: preview) }
+            else if fromHome { model.openRecent(entry.id) }
             else { model.choose(entry.id) }
         }
         Button(SemanticUI.similar) { model.beginSimilarity(entry, preview: preview) }
@@ -166,7 +167,12 @@ struct EntryActions: View {
             } else { model.openReference(entry) }
         }
         Button("打开所在目录") { model.openFolder(.place(entry.library.id, entry.doc.folderID)) }
-        if entry.mode.writable { Button(model.editor(for: entry.id) == nil ? "在标签中编辑" : "切换到编辑标签") { model.edit(entry) } }
+        if entry.mode.writable {
+            Button(model.editor(for: entry.id) == nil ? "在标签中编辑" : "切换到编辑标签") {
+                if fromHome && model.showingHome { model.openFolderTab(entry, preview: preview) }
+                else { model.edit(entry) }
+            }
+        }
         Divider()
         if entry.doc.sources.contains(where: \.supportsRecognition) {
             Button(OCRLayout.menu) { model.panel = .recognition(.document(entry.id)) }

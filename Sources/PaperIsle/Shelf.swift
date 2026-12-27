@@ -174,7 +174,12 @@ struct LocalState: Codable {
     }
 
     static func read(from url: URL = Desktop.settings) throws -> Self {
-        guard let data = try settingsData(from: url) else { return Self(appearance: .firstRun) }
+        try decodedSettings(settingsData(from: url))
+    }
+
+    static func decodedSettings(_ data: Data?) throws -> Self {
+        guard let data else { return Self(appearance: .firstRun) }
+        guard !data.isEmpty, data.count <= Desktop.maxSettings else { throw SettingsWriteLease.unavailable }
         let state = try JSONDecoder().decode(Self.self, from: data)
         guard state.mounts.count <= Desktop.maxMounts,
               state.mounts.allSatisfy({ $0.path.hasPrefix("/") && !$0.path.contains("\0") && [.readOnly, .editor].contains($0.mode) }),
@@ -194,7 +199,8 @@ struct LocalState: Codable {
         return state
     }
 
-    func save(to url: URL = Desktop.settings, checking prior: ExtensionPreferences? = nil) throws {
+    func save(to url: URL = Desktop.settings, checking prior: ExtensionPreferences? = nil,
+              validate: ((Data?) throws -> Void)? = nil) throws {
         let encoder = JSONEncoder()
         var bytes = try encoder.encode(self)
         if bytes.count > Desktop.maxSettings && openFolders != nil {
@@ -207,6 +213,7 @@ struct LocalState: Codable {
         // writers that depend on the current mount and extension settings.
         try SettingsWriteLease.save(bytes, to: url) { baseline in
             try prior?.checkOmniSettings(in: baseline)
+            try validate?(baseline)
         }
     }
 }

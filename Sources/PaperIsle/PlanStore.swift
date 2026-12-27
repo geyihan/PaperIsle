@@ -98,6 +98,7 @@ final class PlanStore: ObservableObject {
     private typealias File = LocalArchiveFile<Config>
     private enum Operation: String {
         case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument, dependencies, material, directory
+        case calendarMove
     }
 
     private struct MarkdownSource: Hashable {
@@ -1225,6 +1226,7 @@ final class PlanStore: ObservableObject {
                 next[index].remotePlan = nil
                 next[index].planned = nil
                 next[index].plannedClock = nil
+                next[index].estimatedMinutes = nil
                 next[index].actualMinutes = nil
                 next[index].original = nil
                 next[index].moves = []
@@ -1233,6 +1235,7 @@ final class PlanStore: ObservableObject {
                 // Keep the last coherent archive until the source is reconciled.
                 try OmniSafety.checkAmbiguousTime(next[index])
                 next[index].reviewID = UUID()
+                next[index].estimatedMinutes = nil
                 uncertain += 1
             }
             // A recurring source reuses its external ID. Only the same
@@ -1250,6 +1253,7 @@ final class PlanStore: ObservableObject {
                 item.reviewID = timeline.reviewIdentity
                 item.planned = timeline.planned
                 item.plannedClock = timeline.plannedClock
+                item.estimatedMinutes = timeline.estimatedMinutes
                 item.actualMinutes = timeline.actualMinutes
                 item.original = timeline.original
                 item.moves = timeline.moves
@@ -1448,6 +1452,29 @@ final class PlanStore: ObservableObject {
         } catch {
             Config.log.error("Plan commit failed \(trace, privacy: .public)")
             throw error as? Problem ?? Config.failed
+        }
+    }
+}
+
+extension PlanStore {
+    /// Compares both the local archive and the exact occurrence. A recurring
+    /// OmniFocus task can keep its UUID while advancing to a different review.
+    func applyCalendarMove(_ item: PlanItem, interval: DateInterval, version: UUID,
+                           verifyBeforeCommit: () throws -> Void = {}) throws {
+        try Task.checkCancellation()
+        let move = try CalendarTaskMove(interval)
+        try checkRevision(version)
+        guard let index = items.firstIndex(where: { $0.id == item.id }), items[index] == item else {
+            throw Config.stale
+        }
+        var updated = try move.applying(to: item, items: items, catalog: catalog, preferences: preferences)
+        guard updated != item else { return }
+        try schedule(&updated, previous: item.planned, reason: CalendarTaskMove.reason, at: Date())
+        var next = items
+        next[index] = updated
+        try publish(snapshot(items: next), operation: .calendarMove) {
+            try verifyBeforeCommit()
+            guard !Task.isCancelled, move.zone == TimeZone.current else { throw Config.stale }
         }
     }
 }

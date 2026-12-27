@@ -50,6 +50,7 @@ struct DayTimelineMeetingBlock: Identifiable, Equatable, Sendable {
     let startMinute: Int
     let endMinute: Int
     var color: PlaceRGB? = nil
+    var displayOnly = false
 
     var durationMinutes: Int { max(1, endMinute - startMinute) }
 }
@@ -198,8 +199,11 @@ enum DayTimelineLayout {
                 id: "meeting-\(index)-\(startMin)",
                 title: title,
                 startMinute: max(0, min(PlanClock.minutesPerDay - 1, startMin)),
-                endMinute: max(1, min(PlanClock.minutesPerDay, endMin)), color: span.color
+                endMinute: max(1, min(PlanClock.minutesPerDay, endMin)), color: span.color,
+                displayOnly: span.displayOnly
             ))
+            // Keep reference calendars on both grids without indexing them as conflicts.
+            guard !span.displayOnly else { continue }
             if label.isEmpty {
                 meetingIntervals.starts.append(start)
                 meetingIntervals.ends.append(end)

@@ -190,10 +190,48 @@ extension Workspace {
     var activeEditor: EditorSession? { tabState.active }
     func editor(for key: EntryKey) -> EditorSession? { tabState.editor(for: key) }
 
-    var canSwitchEditor: Bool {
+    private var editorActionsIdle: Bool {
         !inProgress && !leavingEditors && closingEditor == nil && editors.batchTarget == nil &&
-            !editorTabs.contains(where: { $0.closing }) && activeEditor?.pendingInput != true &&
-            (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
+            !editorTabs.contains(where: { $0.closing })
+    }
+
+    private var markedResponder: NSTextView? {
+        guard let view = NSApp?.keyWindow?.firstResponder as? NSTextView, view.hasMarkedText() else { return nil }
+        return view
+    }
+
+    var canSwitchEditor: Bool {
+        editorActionsIdle && activeEditor?.pendingInput != true && markedResponder == nil
+    }
+
+    // The sidebar stays live during in-place editing. A field editor can
+    // still own the only copy of a cell value or an IME composition.
+    func leaveEditorForBrowsing() -> Bool {
+        guard let activeEditor else { return true }
+        guard !activeEditor.pendingInput, markedResponder == nil else {
+            notify(MarkdownPolicy.composition.localizedDescription)
+            return false
+        }
+        tabState.select(nil)
+        return true
+    }
+
+    // Check native buffers even on the fast path where no draft exists yet.
+    // Reopen a hidden writer so the user can commit or cancel its input.
+    func prepareEditorClose(_ target: EditorSession? = nil) -> Bool {
+        guard editorActionsIdle else { return false }
+        let candidates = target.map { [$0] } ?? editorTabs
+        guard let blocked = candidates.first(where: \.pendingInput) else { return canSwitchEditor }
+        if panel == nil, activeEditor?.pendingInput != true {
+            if let responder = markedResponder {
+                guard let view = blocked.markdown?.view,
+                      responder === view || view.inlineTable.ownsEditor(responder) else { return false }
+            }
+            tabState.select(blocked.id)
+            Desktop.log.info("Restored a background editor with pending input before close")
+        }
+        notify(MarkdownPolicy.composition.localizedDescription)
+        return false
     }
 
     /// All document-producing routes converge here, including routes coming
@@ -244,6 +282,11 @@ extension Workspace {
     }
 
     func activateEditor(_ id: UUID?) {
+        if let libraryEditor, id == libraryEditor.id, editors.libraryEditing?.temporary == false,
+           panel == nil, canSwitchEditor {
+            editors.libraryEditing = nil
+            return
+        }
         guard id != activeEditorID else { return }
         guard panel == nil, canSwitchEditor,
               id == nil || editorTabs.contains(where: { $0.id == id }) else { NSSound.beep(); return }
@@ -254,11 +297,16 @@ extension Workspace {
         if let target = tabState.neighbor(step) { activateEditor(target) }
     }
 
-    func closeEditor(_ target: EditorSession? = nil) {
+    func closeEditor(_ target: EditorSession? = nil, returnToFolder: Bool = false) {
+        if target == nil, libraryEditor != nil {
+            returnToLibrary()
+            return
+        }
         guard let tab = target ?? activeEditor, editorTabs.contains(where: { $0 === tab }),
-              panel == nil, canSwitchEditor else { NSSound.beep(); return }
+              panel == nil, prepareEditorClose(tab) else { NSSound.beep(); return }
         if tab.needsDecision {
             activateEditor(tab.id)
+            if libraryEditor === tab { editors.libraryEditing?.returnToFolder = returnToFolder }
             closingEditor = tab
         } else {
             releaseEditor(tab, remember: true)
@@ -267,10 +315,16 @@ extension Workspace {
 
     func releaseEditor(_ session: EditorSession, remember: Bool = false) {
         guard editorTabs.contains(where: { $0 === session }) else { return }
-        if remember { recentlyClosed.remember(session, in: tabState, shelves: shelves) }
+        let returning = libraryEditor === session
+        let showFolder = returning && editors.libraryEditing?.returnToFolder == true
+        if remember && !returning { recentlyClosed.remember(session, in: tabState, shelves: shelves) }
         session.detach()
-        tabState.remove(session)
+        var next = tabState
+        if returning { next.select(nil) }
+        next.remove(session)
+        tabState = next
         if closingEditor === session { closingEditor = nil }
+        if showFolder { showDirectory() }
         Desktop.log.info("Closed editor tab, count \(self.editorTabs.count, privacy: .public)")
     }
 
@@ -283,7 +337,7 @@ extension Workspace {
     /// Capture the exact list before starting the async write. Even if a later
     /// tab fails, no tab has been detached and all unsaved text is still there.
     func stageEditorTabs() async -> Bool {
-        guard canSwitchEditor else { return false }
+        guard prepareEditorClose() else { return false }
         leavingEditors = true
         defer { leavingEditors = false }
         for tab in editorTabs {
@@ -314,7 +368,7 @@ extension Workspace {
 
     func editorTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !editorTabs.isEmpty else { return stageFocusExit() ? .terminateNow : .terminateCancel }
-        guard canSwitchEditor else { return .terminateCancel }
+        guard prepareEditorClose() else { return .terminateCancel }
         guard editorTabs.contains(where: \.needsDecision) else {
             rememberEditorTabs()
             return stageFocusExit() ? .terminateNow : .terminateCancel

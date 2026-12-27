@@ -10,6 +10,7 @@ enum LiveWritingMetrics {
     static let highlightOpacity: CGFloat = 0.38
     static let checkSymbol = "checkmark"
     static let asyncThreshold = 4_096
+    static let singleSelection = 1
     static let settle: Duration = .milliseconds(70)
 }
 
@@ -33,10 +34,15 @@ enum LiveWritingMetrics {
     private var pending: Task<Void, Never>?
     private var rendering = false
     private var showingSource = false
+    private var appliedSelection: NSRange?
 
     func stop() {
+        guard pending != nil else { return }
         pending?.cancel()
         pending = nil
+        // An unfinished parse cannot satisfy the next visible update. Keep
+        // completed plans and their glyphs intact while the tab is hidden.
+        source = nil
     }
 
     func update(_ view: MarkdownTextView, live: Bool, finding: Bool) {
@@ -77,8 +83,13 @@ enum LiveWritingMetrics {
             let result = await withTaskCancellationHandler {
                 try? await parse.value
             } onCancel: { parse.cancel() }
-            guard !Task.isCancelled, let self, let view, self.live,
-                  !view.hasMarkedText(), !view.updatingMark, body.utf8.elementsEqual(view.string.utf8) else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.pending = nil
+            guard let view, self.live, !view.hasMarkedText(), !view.updatingMark,
+                  body.utf8.elementsEqual(view.string.utf8) else {
+                self.source = nil
+                return
+            }
             self.paint(result, in: view)
             view.inlineTable.resume(in: view)
         }
@@ -152,6 +163,7 @@ enum LiveWritingMetrics {
             default: return false
             }
         } ?? []
+        appliedSelection = decoratedSelection(in: view)
         hidden = markers(in: view)
         formulas.removeAll(keepingCapacity: true)
         let style = LiveWritingStyle(theme: view.theme, live: parsed != nil)
@@ -190,10 +202,15 @@ enum LiveWritingMetrics {
         if live && parsed == nil { MarkdownLayout.log.error("Kept literal Markdown after layout validation failed") }
     }
 
+    // Search and multiple selections both expose the complete source.
+    private func decoratedSelection(in view: MarkdownTextView) -> NSRange? {
+        guard !showingSource, view.selectedRanges.count == Metrics.singleSelection else { return nil }
+        return view.selectedRange()
+    }
+
     private func markers(in view: MarkdownTextView) -> IndexSet {
         var result = IndexSet()
-        guard !showingSource, let plan, view.selectedRanges.count == 1 else { return result }
-        let selection = view.selectedRange()
+        guard let plan, let selection = decoratedSelection(in: view) else { return result }
         let text = view.string as NSString
         func isLineBreak(_ unit: unichar) -> Bool {
             UnicodeScalar(unit).map(CharacterSet.newlines.contains) == true
@@ -222,9 +239,7 @@ enum LiveWritingMetrics {
     }
 
     private func visiblePictures(in view: MarkdownTextView) -> [MarkdownPicture] {
-        guard let plan, !showingSource, !view.pictures.images.isEmpty,
-              view.selectedRanges.count == 1 else { return [] }
-        let selection = view.selectedRange()
+        guard let plan, !view.pictures.images.isEmpty, let selection = decoratedSelection(in: view) else { return [] }
         let text = view.string as NSString
         return plan.lines.compactMap { line in
             guard line.block == .body,
@@ -235,8 +250,7 @@ enum LiveWritingMetrics {
     }
 
     private func visibleGrids(in view: MarkdownTextView) -> [MarkdownGrid] {
-        guard let plan, !showingSource, view.selectedRanges.count == 1 else { return [] }
-        let selection = view.selectedRange()
+        guard let plan, let selection = decoratedSelection(in: view) else { return [] }
         return plan.tables.compactMap { table in
             let grid = MarkdownGrid(table)
             return grid.intersects(selection) ? nil : grid
@@ -244,8 +258,7 @@ enum LiveWritingMetrics {
     }
 
     private func collapsedLines(in view: MarkdownTextView) -> Set<Int> {
-        guard let plan, !showingSource, view.selectedRanges.count == 1 else { return [] }
-        let selection = view.selectedRange()
+        guard let plan, let selection = decoratedSelection(in: view) else { return [] }
         return Set(plan.spacers.lazy.filter { $0.folded(for: selection) }.map { $0.range.location })
     }
 
@@ -293,8 +306,10 @@ enum LiveWritingMetrics {
     }
 
     func reveal(in view: MarkdownTextView) {
-        guard !rendering, plan != nil, !view.hasMarkedText(), !view.updatingMark,
-              source?.utf8.elementsEqual(view.string.utf8) == true else { return }
+        guard !rendering, plan != nil, !view.hasMarkedText(), !view.updatingMark else { return }
+        let selection = decoratedSelection(in: view)
+        guard selection != appliedSelection, source?.utf8.elementsEqual(view.string.utf8) == true else { return }
+        appliedSelection = selection
         revealLines(in: view)
         if let plan, (!pictures.isEmpty || !view.pictures.images.isEmpty),
            visiblePictures(in: view).map(\.range) != pictures.map(\.range) {

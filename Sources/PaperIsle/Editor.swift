@@ -47,7 +47,7 @@ struct EditorPane: View {
         doc.sources.removeAll { session.input.removedIDs.contains($0.id) }
         return PictureRequest(doc, in: target, pasted: session.input.pasted)
     }
-    private var gallery: PictureSet { pictures.request == pictureRequest ? pictures : .empty }
+    private var gallery: PictureSet { active && pictures.request == pictureRequest ? pictures : .empty }
     @UIState private var titleFocused = false
     @UIState private var reviewingFiles = false
     @FocusState private var naming: Bool
@@ -108,7 +108,8 @@ struct EditorPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.sheet)
         .disabled(busy || !active)
-        .task(id: pictureRequest) {
+        .task(id: active ? pictureRequest : nil) {
+            guard active else { return }
             let request = pictureRequest
             guard !request.empty else { pictures = .empty; return }
             let loaded = await PictureSet.load(request, in: target, pasted: session.input.pasted)
@@ -117,7 +118,7 @@ struct EditorPane: View {
         .onAppear {
             session.markdown = markdown
             titleFocused = session.input.title.isEmpty && (session.resumePosition == nil || session.input.body.isEmpty)
-            restoreFocus()
+            focusOnActivation()
         }
         .onReceive(session.commands) { command in
             guard active, !busy else { return }
@@ -134,7 +135,7 @@ struct EditorPane: View {
                 reviewingFiles = false
                 temporary = false
             }
-            if nowActive { restoreFocus() }
+            if nowActive { focusOnActivation() }
         }
         .onChange(of: busy) { before, after in
             if !before && after { titleFocused = naming }
@@ -154,6 +155,12 @@ struct EditorPane: View {
         MarkdownControls(session: markdown, active: active && mode != .preview) { header }
     }
 
+    private func focusOnActivation() {
+        guard active, !busy else { return }
+        if workspace.libraryEditor === session { focusBody() }
+        else { restoreFocus() }
+    }
+
     private func restoreFocus() {
         guard active, !busy else { return }
         DispatchQueue.main.async {
@@ -170,10 +177,7 @@ struct EditorPane: View {
         if mode == .preview { markdown.mode = .live }
         titleFocused = false
         naming = false
-        DispatchQueue.main.async {
-            guard workspace.activeEditor === session, let view = markdown.view, view.isEditable else { return }
-            view.window?.makeFirstResponder(view)
-        }
+        restoreFocus()
     }
 
     private func toggleFocus() {
@@ -392,8 +396,11 @@ struct EditorPane: View {
 
     private var writing: some View {
         HStack(spacing: .zero) {
-            MarkdownCanvas(text: $session.input.body, session: markdown, active: active && mode != .preview,
-                           live: mode == .live, theme: workspace.appearance.documentTheme, pictures: gallery)
+            GeometryReader { area in
+                MarkdownCanvas(text: $session.input.body, session: markdown, active: active && mode != .preview,
+                               live: mode == .live, theme: workspace.appearance.documentTheme,
+                               viewport: area.size, pictures: gallery)
+            }
                 .overlay(alignment: .topLeading) {
                     if session.input.body.isEmpty && !markdown.composing {
                         Text(placeholder).font(.system(size: WritingLayout.pointSize))

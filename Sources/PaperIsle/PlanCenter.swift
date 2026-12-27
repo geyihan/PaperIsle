@@ -22,7 +22,7 @@ struct PlanCenter: View {
     @UIState var inlinePreparation: UUID?
     var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
     var supportsInline: Bool {
-        viewingProjects || viewingToday || viewingQuadrants || (viewingCalendar && filter.scope != .month && filter.scope != .review)
+        viewingProjects || viewingToday || viewingQuadrants || (viewingCalendar && request.supportsInline)
     }
     private var inlineAccess: InlineTaskAccess? {
         inlineEntry.map { InlineTaskAccess(entry: $0, submit: submitInline, cancel: cancelInline) }
@@ -45,6 +45,7 @@ struct PlanCenter: View {
     @UIState var meetingConfirmation: MeetingSchedule.Confirmation?
     @ObservedObject var sync: OmniRefreshController
     @ObservedObject var writes: OmniWriteback
+    @ObservedObject var calendarSync: CalendarSyncController
     let completionWriter: OmniTaskWriter
     let completionReader: OmniPlanReader
     var completing: Bool { writes.pendingCompletion != nil }
@@ -72,13 +73,24 @@ struct PlanCenter: View {
     @UIState var narrowBacklogOpen = false
     @UIState var backlogFilter: WeekBacklogModel.Filter = .unscheduled
     @UIState var backlogQuery = ""
+    @UIState var onlyUnfinished = false
     @UIState var capacityPopover = false
+    @UIState var calendarFirst = false
     @AppStorage(CalendarBusyFeed.preference) var includeCalendar = false
     @UIState private var calendarRevision = UUID()
-    var busySpans: [CalendarBusySpan] { includeCalendar && CalendarBusyFeed.readable ? (calendarPage?.calendar.spans ?? []) : [] }
+    @UIState private var calendarSyncTarget: CalendarSyncTarget?
+    private struct CalendarSyncTarget: Identifiable {
+        let id = UUID()
+        let taskID: UUID?
+    }
+    var busySpans: [CalendarBusySpan] {
+        guard includeCalendar, rendered == request, CalendarBusyFeed.readable else { return [] }
+        return calendarPage?.calendar.spans ?? []
+    }
     @UIState var dragSession = UUID()
     @UIState var activeDraggedItem: PlanItem?
     @UIState var focusedTaskID: UUID?
+    @UIState var timelineTaskIDs = Set<UUID>()
     @UIState var quickRescheduleTarget: PlanItem?
     @UIState var quickMoveToast: (token: PlanStore.QuickMoveUndo, message: String, canEditReason: Bool)?
     var isWideForBacklog: Bool { size.width >= WeekBacklogModel.wideThreshold }
@@ -107,6 +119,7 @@ struct PlanCenter: View {
         self.store = model.plans
         self.sync = model.omniRefresh
         self.writes = model.omniWrites
+        self.calendarSync = model.calendarSync
         self.completionWriter = completionWriter
         self.completionReader = completionReader
         self.seed = seed
@@ -136,7 +149,15 @@ struct PlanCenter: View {
                     today: PlanPolicy.calendar.startOfDay(for: .now),
                     timeline: (filter.scope == .day && dayMode == PlanRequest.dayTimeline) ||
                               (filter.scope == .week && weekMode == PlanRequest.weekGrid),
-                    backlog: backlogFilter)
+                    backlog: backlogFilter,
+                    onlyUnfinished: viewingCalendar && filter.scope != .review && onlyUnfinished,
+                    calendarSyncOrigins: calendarSyncOrigins)
+    }
+    private var calendarSyncOrigins: Set<PlanOrigin> {
+        guard viewingCalendar, includeCalendar, calendarSync.config.enabled else { return [] }
+        var origins = calendarSync.config.origins
+        if !model.omniEnabled || sync.requiresRefresh { origins.remove(.omniFocus) }
+        return origins
     }
     var group: PlanGroup { store.preferences.group }
     var plain: Bool { paperStyle == .plain }
@@ -156,23 +177,50 @@ struct PlanCenter: View {
     private var canShowSnapshot: Bool {
         guard request.calendarEnabled == rendered?.calendarEnabled, request.calendarRevision == rendered?.calendarRevision,
               request.omniEnabled == rendered?.omniEnabled, request.version == rendered?.version,
+              request.onlyUnfinished == rendered?.onlyUnfinished,
               request.timeline == rendered?.timeline, request.filter.scope == rendered?.filter.scope else { return false }
         if request.restricted || rendered?.restricted == true { return rendered == request }
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
     }
     private var busyOutsideDialog: Bool {
+        if calendarSyncTarget != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
         if viewingGantt && ganttSheetPresented { return true }
         return entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed)
     }
 
-    // The sync sheet is a live, read-only view. Opening it during an import
+    // The OmniFocus sync details sheet is read-only. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
         if busyOutsideDialog { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
+    }
+
+    var showsCalendarSync: Bool {
+        viewingCalendar && calendarSync.config.enabled && includeCalendar &&
+            CalendarBusyFeed.enabled && CalendarBusyFeed.readable
+    }
+
+    var canOpenCalendarSync: Bool {
+        !busyOutsideDialog && dialog == nil && !importing && !writes.busy && !calendarSync.busy &&
+            store.issue == nil && !capacityPopover && awaitItem == nil && quickRescheduleTarget == nil &&
+            !confirmSync && meetingConfirmation == nil
+    }
+
+    func openCalendarSync(_ item: PlanItem? = nil) {
+        guard showsCalendarSync, canOpenCalendarSync else { return }
+        if let item {
+            guard let calendarPage, calendarSyncAction(calendarPage)?.allows(item) == true,
+                  store.items.contains(item) else {
+                CalendarSyncPolicy.log.warning("Calendar preview rejected a stale task menu")
+                problem = CalendarSyncPolicy.changed.message
+                return
+            }
+        }
+        CalendarSyncPolicy.log.debug("Calendar preview opened, single task=\(item != nil, privacy: .public)")
+        calendarSyncTarget = CalendarSyncTarget(taskID: item?.id)
     }
 
     var canReturnToCompanion: Bool {
@@ -277,6 +325,10 @@ struct PlanCenter: View {
                 guard !entering, !importing, dialog == nil, store.items.contains(item) else { return }
                 awaitItem = item
             })
+            // Keep the editor mounted across calendar refreshes, including a permission prompt.
+            .sheet(isPresented: $capacityPopover) {
+                PlanCapacityPopover(store: store, calendarFirst: calendarFirst) { capacityPopover = false }
+            }
             .sheet(item: $awaitItem) { item in AwaitPanel(model: model, item: item) }
             .environment(\.inlineTask, inlineAccess)
             .disabled(inlinePreparation != nil)
@@ -295,8 +347,8 @@ struct PlanCenter: View {
         .interactiveDismissDisabled(completing || entering)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
-        .onReceive(CalendarBusyFeed.changes) { _ in
-            if includeCalendar || rendered?.zone != .current ||
+        .onReceive(CalendarBusyFeed.changes) { change in
+            if change.name == CalendarBusyFeed.refresh || includeCalendar || rendered?.zone != .current ||
                 rendered?.today != PlanPolicy.calendar.startOfDay(for: .now) { calendarRevision = UUID() }
         }
         .task(id: viewingCalendar ? request : nil) {
@@ -307,6 +359,11 @@ struct PlanCenter: View {
             model.editingPlan = blocksSync
             model.plannerVisible = true
         }
+        .onPreferenceChange(TimelineVisibleTasks.self) { ids in
+            timelineTaskIDs = ids
+            if request.timeline, let focusedTaskID, !ids.contains(focusedTaskID) { self.focusedTaskID = nil }
+        }
+        .onChange(of: request) { _, _ in focusedTaskID = nil }
         .onChange(of: sync.reading) { _, state in
             if state != nil { clearFeedback() }
         }
@@ -328,6 +385,7 @@ struct PlanCenter: View {
             if createdID == id { createdID = nil }
         }
         .onChange(of: section) { _, current in
+            focusedTaskID = nil
             createdID = nil
             if current != .today { createdToday = nil }
             if current != .taskBoard { boardSheetPresented = false }
@@ -398,8 +456,12 @@ struct PlanCenter: View {
             .frame(width: 300)
             .mistSheet().foregroundStyle(Ink.primary)
         }
+        // Keep the sheet mounted while accepting an event rebuilds the underlying day or week.
+        .sheet(item: $calendarSyncTarget) { target in
+            CalendarSyncPanel(model: model, taskID: target.taskID).paperTint()
+        }
         .onKeyPress(phases: .down) { press in
-            handlePlannerKeyPress(press)
+            calendarSyncTarget == nil ? handlePlannerKeyPress(press) : .ignored
         }
         .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
             sheet(active).paperTint()

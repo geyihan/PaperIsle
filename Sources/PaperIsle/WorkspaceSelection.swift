@@ -13,11 +13,19 @@ final class WorkspaceSelection {
     var expanded = Set<Scope>()
     var checked = Set<EntryKey>()
     var recentLibraryID: UUID?
-    var browsing = false
+    // A folder preview or shortcut can name a document outside the direct
+    // catalogue. Keep that reader separate from the parent folder's results.
+    var article: Entry?
+    var browsing = false {
+        didSet { if browsing { article = nil } }
+    }
     var focus = false
     var materialResult: (key: EntryKey, hit: SearchHit)?
     var current: EntryKey? {
-        didSet { if current != oldValue { materialResult = nil } }
+        didSet {
+            if current != oldValue { materialResult = nil }
+            if let article, current != article.id { self.article = nil }
+        }
     }
     var scope: Scope = .all {
         didSet { if scope != oldValue { invalidateResults() } }
@@ -49,6 +57,16 @@ final class WorkspaceSelection {
             indexes[shelf.id] = LibraryIndex(shelf.library)
         }
         folderExpansion.prune(shelves: shelves, indexes: indexes)
+        if let prior = article {
+            if let shelf = live[prior.id.library], shelf.mode == prior.mode, shelf.library.root == prior.library.root,
+               let doc = shelf.library.documents.first(where: { $0.id == prior.id.document }) {
+                article = Entry(library: shelf.library, mode: shelf.mode, doc: doc)
+            } else {
+                browsing = true
+                current = nil
+                focus = false
+            }
+        }
         // A detached/replaced library or changed access mode must not leave
         // clickable rows from its previous snapshot on screen.
         var seen = Set<UUID>()
@@ -94,6 +112,7 @@ final class WorkspaceSelection {
     }
 
     func restore(_ page: BrowsePage) {
+        article = nil
         checked.removeAll()
         scope = page.scope
         surface = page.surface
@@ -119,6 +138,7 @@ final class WorkspaceSelection {
     }
 
     func navigate(to key: EntryKey, folder: UUID?) {
+        article = nil
         surface = .directory
         scope = .place(key.library, folder)
         browsing = false
@@ -142,6 +162,8 @@ final class WorkspaceSelection {
         folderResultScope = layered ? scope : nil
         catalogue = result
         checked.formIntersection(result.entries.map(\.id))
+        if layered, let article, !browsing, current == article.id { return false }
+        article = nil
         let retained = result.entries.contains { $0.id == intent.preferred }
         let lost = !retained && intent.preferred != nil && !browsing && current == intent.preferred
         if lost && (intent.afterInlineEdit || intent.restoring?.reader != nil) {

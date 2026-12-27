@@ -8,6 +8,7 @@ import IsleCore
 final class WorkspaceEditors {
     let tabHits = EditorTabHit.Registry()
     var tabState = EditorTabState()
+    var libraryEditing: LibraryEditing?
     var recentlyClosed = ClosedEditors()
     var closingEditor: EditorSession?
     var leavingEditors = false
@@ -71,10 +72,21 @@ extension Workspace {
         get { editors.tabState }
         set {
             let previous = editors.tabState
-            editors.tabState = newValue
-            if newValue.selection != nil { selection.search.cancelAutoOpen() }
+            var next = newValue
+            if let presentation = editors.libraryEditing, next.selection != presentation.sessionID {
+                if let old = previous.active, let new = next.active, !new.isReadOnly,
+                   new.key == old.key, new.openedRoot == old.openedRoot,
+                   !next.tabs.contains(where: { $0 === old }) {
+                    // A clean Markdown writer may be replaced after an external change.
+                    editors.libraryEditing = LibraryEditing(sessionID: new.id, temporary: presentation.temporary)
+                } else {
+                    leavingLibraryEditor(presentation, in: &next)
+                }
+            }
+            editors.tabState = next
+            if next.selection != nil { selection.search.cancelAutoOpen() }
             if reference != nil { reconcileReference(previous: previous) }
-            if let key = newValue.firstVisit(after: previous), containsDocument(key) {
+            if editors.libraryEditing == nil, let key = next.firstVisit(after: previous), containsDocument(key) {
                 update { $0.recordVisit(key) }
             }
         }

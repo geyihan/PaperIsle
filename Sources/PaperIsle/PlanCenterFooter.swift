@@ -29,6 +29,7 @@ extension PlanCenter {
     private var cancellationVisibility: Binding<Bool> {
         Binding(get: { filter.showCancelled }, set: { visible in
             clearFeedback()
+            if visible { onlyUnfinished = false }
             filter.showCancelled = visible
             PlanArchivePolicy.log.info("Calendar cancellation visibility changed, visible \(visible, privacy: .public)")
         })
@@ -144,6 +145,9 @@ extension PlanCenter {
                 Text(includesInbox ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
+            } else if request.onlyUnfinished {
+                Text(calendarPage?.unfinishedCount == .zero ? Layout.noUnfinished : Layout.unfinishedHint)
+                    .lineLimit(1).help(Layout.unfinishedHelp)
             } else if let action = cancellationAction {
                 Button(action) { cancellationVisibility.wrappedValue.toggle() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).help(Layout.cancellationHelp)
@@ -214,6 +218,12 @@ extension PlanCenter {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                if showsCalendarSync {
+                    Button { openCalendarSync() } label: {
+                        Label(CalendarSyncPolicy.manage, systemImage: CalendarSyncPolicy.icon)
+                    }
+                    .disabled(!canOpenCalendarSync)
+                }
                 Button(TaskPaperSheet.UI.title) { dialog = .taskPaper }
                 Button(MaterialReviewUI.menu(updateCount)) { dialog = .materialReview(materialCustomer) }
                     .disabled(store.issue != nil || writes.busy || (model.omniEnabled && sync.requiresRefresh))
@@ -231,7 +241,7 @@ extension PlanCenter {
                 if (viewingGantt || (viewingCalendar && filter.scope != .review)) && filter.customer?.sources != .all {
                     Toggle(PlanCreationUI.showOrigins, isOn: $showOrigins)
                 }
-                if viewingCalendar && filter.scope != .review {
+                if viewingCalendar && filter.scope != .review && !request.onlyUnfinished {
                     Toggle(Layout.showCancelled, isOn: cancellationVisibility)
                         .help(Layout.cancellationHelp).disabled(store.issue != nil)
                     Divider()

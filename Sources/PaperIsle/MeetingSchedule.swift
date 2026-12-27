@@ -8,7 +8,7 @@ enum MeetingSchedule {
     static let proceed = "仍按此时间安排"
     static let detail = "会议保持原时间。继续后按原流程确认任务排期。"
     static let add = "加入日历占用", remove = "移除日历占用"
-    static let privacy = "仅统计所选日历，不按客户筛选。不包含标题和地点，不计入任务工时。"
+    static let privacy = "仅统计所选日历，排除「仅显示」的日历，不按客户筛选。不包含标题和地点，不计入任务工时。"
     static let heading = "## 会议占用（所选日历，不限客户）"
     static let debounce: Duration = .milliseconds(250)
     static let unavailable = Problem("无法完整读取本期日历，未加入会议统计。请核对权限和所选日历。")
@@ -41,7 +41,7 @@ enum MeetingSchedule {
 
     static func notice(for interval: DateInterval, feed: CalendarBusyFeed.Result) -> String? {
         guard feed.status == .ready else { return unknown }
-        for span in feed.spans where !span.isAllDay && span.start < span.end {
+        for span in feed.spans where !span.displayOnly && !span.isAllDay && span.start < span.end {
             if CalendarBusyEngine.overlaps(interval, DateInterval(start: span.start, end: span.end)) {
                 return warning
             }
@@ -135,7 +135,7 @@ struct MeetingSummary: Equatable, Sendable {
         self.request = request
         self.weekly = weekly
         minutes = total
-        allDay = feed.spans.filter(\.isAllDay).count
+        allDay = feed.spans.filter { $0.isAllDay && !$0.displayOnly }.count
     }
 
     func appending(to report: PlanReport) throws -> PlanReport {

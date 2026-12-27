@@ -113,7 +113,12 @@ struct FolderShortcutRows: View {
     var body: some View {
         ForEach(links) { entry in
             HStack {
-                Button { model.navigate(entry.id) } label: {
+                Button {
+                    if model.showingHome {
+                        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+                        model.openFolderShortcut(entry, folder: folderID, opening: TabOpening(modifiers: flags))
+                    } else { model.navigate(entry.id) }
+                } label: {
                     Label(entry.doc.title, systemImage: FolderPageLayout.shortcutIcon)
                         .lineLimit(FolderPageLayout.single)
                 }.help(Labels.openShortcut + Labels.separator + model.searchPath(for: entry))

@@ -40,6 +40,50 @@ struct PlanCalendarViewTests {
         #expect(done.glyph != running.glyph)
     }
 
+    @Test("普通清单和周列高亮消失或转移时保留方向键位置，禁止操作旧行")
+    func expiredKeyboardSelection() throws {
+        let first = PlanItem(title: Fixture.task)
+        let last = PlanItem(title: Fixture.library)
+        let rows = [first, last]
+        let active = PlanKeyboardSelection(rows: rows, focusedID: last.id, highlightedID: last.id, timeline: false)
+        #expect(active.target == last)
+        let index = try #require(active.index)
+        for highlight in [nil, first.id] {
+            let stale = PlanKeyboardSelection(rows: rows, focusedID: last.id, highlightedID: highlight, timeline: false)
+            #expect(stale.index == index && stale.target == nil)
+        }
+        let hidden = PlanKeyboardSelection(rows: [first], focusedID: last.id, highlightedID: last.id, timeline: false)
+        #expect(hidden.index == nil && hidden.target == nil)
+        let unselected = PlanKeyboardSelection(rows: rows, focusedID: nil, highlightedID: last.id, timeline: false)
+        #expect(unselected.index == nil && unselected.target == nil)
+    }
+
+    @Test("时间网格独立使用可见焦点，不受清单高亮计时影响")
+    func timelineKeyboardSelection() {
+        let item = PlanItem(title: Fixture.task)
+        let visible = PlanKeyboardSelection(rows: [item], focusedID: item.id, highlightedID: nil, timeline: true)
+        #expect(visible.target == item)
+        let hidden = PlanKeyboardSelection(rows: [], focusedID: item.id, highlightedID: item.id, timeline: true)
+        #expect(hidden.target == nil)
+    }
+
+    @Test("空格与勾选共用完成操作，禁止恢复已取消或已失联的任务", arguments: [PlanOrigin.local, .markdown])
+    func keyboardCompletion(_ origin: PlanOrigin) {
+        var item = PlanItem(title: Fixture.task, origin: origin)
+        for status in PlanStatus.allCases {
+            item.status = status
+            item.missing = false
+            let mark = PlanCalendarMark(item: item, today: .now)
+            switch status {
+            case .todo, .doing: #expect(mark.toggleTarget == .done)
+            case .done: #expect(mark.toggleTarget == .todo)
+            case .cancelled: #expect(mark.toggleTarget == nil)
+            }
+            item.missing = true
+            #expect(PlanCalendarMark(item: item, today: .now).toggleTarget == nil)
+        }
+    }
+
     @Test("跨年改期即便只过两分钟仍按日历日计算，提前完成不记为晚完成")
     func dayBoundary() throws {
         let original = try #require(PlanPolicy.calendar.date(from: Fixture.original))
@@ -59,6 +103,49 @@ struct PlanCalendarViewTests {
         #expect(early.lateDays == .zero)
         #expect(early.movement(review: false) == nil)
         #expect(early.warning == nil)
+    }
+
+    @Test("周任务超期按当前计划的本地自然日计算，独立保留截止时刻判断",
+          arguments: [PlanStatus.todo, .doing])
+    func plannedDays(_ status: PlanStatus) throws {
+        let calendar = PlanPolicy.calendar
+        let original = try #require(calendar.date(from: Fixture.original))
+        let next = try #require(calendar.date(from: Fixture.next))
+        var item = PlanItem(title: Fixture.task, status: status, planned: original, original: original)
+        let overdue = PlanCalendarMark(item: item, today: next)
+        #expect(overdue.plannedOverdueDays(isContext: false) == 1)
+        #expect(overdue.plannedOverdueDays(isContext: true) == nil)
+        #expect(overdue.warning == nil)
+
+        item.due = original
+        let both = PlanCalendarMark(item: item, today: next)
+        #expect(both.plannedOverdueDays(isContext: false) == 1 && both.warning == "已逾期")
+        item.planned = next
+        let moved = PlanCalendarMark(item: item, today: next)
+        #expect(moved.plannedOverdueDays(isContext: false) == nil && moved.warning == "已逾期")
+        #expect(PlanCalendarMark(item: item, today: original).plannedOverdueDays(isContext: false) == nil)
+    }
+
+    @Test("周任务超期排除取消、已完成、失联、无独立排期和无效时间")
+    func excludedPlans() throws {
+        let original = try #require(PlanPolicy.calendar.date(from: Fixture.original))
+        let next = try #require(PlanPolicy.calendar.date(from: Fixture.next))
+        var item = PlanItem(title: Fixture.task, origin: .omniFocus, planned: original,
+                            original: original, remoteID: Fixture.remote)
+        let active = PlanCalendarMark(item: item, today: next)
+        #expect(active.plannedOverdueDays(isContext: false) == 1 && !active.canToggle)
+        for status in [PlanStatus.cancelled, .done] {
+            item.status = status
+            #expect(PlanCalendarMark(item: item, today: next).plannedOverdueDays(isContext: false) == nil)
+        }
+        item.status = .todo
+        item.missing = true
+        #expect(PlanCalendarMark(item: item, today: next).plannedOverdueDays(isContext: false) == nil)
+        item.missing = false
+        item.planned = nil
+        #expect(PlanCalendarMark(item: item, today: next).plannedOverdueDays(isContext: false) == nil)
+        item.planned = Date(timeIntervalSinceReferenceDate: -.infinity)
+        #expect(PlanCalendarMark(item: item, today: next).plannedOverdueDays(isContext: false) == nil)
     }
 
     @Test("插件关闭时保留外部任务的状态和详情，禁用勾选")
@@ -95,6 +182,7 @@ struct PlanCalendarViewTests {
         let ready = OmniCompletionAccess(enabled: true, catalog: catalog)
         let open = PlanCalendarMark(item: item, today: today, completion: ready)
         #expect(open.canToggle)
+        #expect(open.toggleTarget == .done)
         #expect(!open.isPending)
         #expect(open.statusHelp.contains(PlanOrigin.omniFocus.label))
 
@@ -102,6 +190,7 @@ struct PlanCalendarViewTests {
         let pending = PlanCalendarMark(item: item, today: today, completion: busy)
         #expect(pending.isPending)
         #expect(!pending.canToggle)
+        #expect(pending.toggleTarget == nil)
         #expect(pending.statusHelp != open.statusHelp)
         let local = PlanCalendarMark(item: PlanItem(title: Fixture.task), today: today, completion: busy)
         #expect(!local.isPending && local.canToggle)
@@ -110,11 +199,13 @@ struct PlanCalendarViewTests {
         item.completed = today
         let done = PlanCalendarMark(item: item, today: today, completion: ready)
         #expect(done.canToggle)
+        #expect(done.toggleTarget == .todo)
         #expect(done.toggleLabel != open.toggleLabel)
         #expect(done.statusHelp.contains(PlanOrigin.omniFocus.label))
         let stale = OmniCompletionAccess(enabled: true, catalog: catalog, requiresRefresh: true)
         let locked = PlanCalendarMark(item: item, today: today, completion: stale)
         #expect(!locked.canToggle)
+        #expect(locked.toggleTarget == nil)
         #expect(locked.statusHelp.contains(Layout.details))
     }
 

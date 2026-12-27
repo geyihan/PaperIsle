@@ -98,7 +98,7 @@ struct BrowseTrail {
 extension Workspace {
     var trailStop: BrowseStop? {
         guard started, !inProgress, !shelves.isEmpty else { return nil }
-        if let activeEditorID { return .tab(activeEditorID) }
+        if let activeEditorID, libraryEditor == nil { return .tab(activeEditorID) }
         guard !busySearching, queryIssue == nil, query.count <= Policy.maxQuery,
               query.utf8.count <= ReadingPolicy.maxQueryBytes, browsing || current != nil else { return nil }
         let reader = browsing ? nil : current
@@ -119,12 +119,12 @@ extension Workspace {
     }
 
     func canTravel(_ direction: TrailDirection) -> Bool {
-        panel == nil && !inProgress && !leavingEditors && closingEditor == nil &&
+        libraryEditor == nil && panel == nil && !inProgress && !leavingEditors && closingEditor == nil &&
         browseTrail.destination(direction, available: available) != nil
     }
 
     func travel(_ direction: TrailDirection) {
-        guard panel == nil, canSwitchEditor else { return }
+        guard libraryEditor == nil, panel == nil, canSwitchEditor else { return }
         var next = browseTrail
         guard let stop = next.move(direction, available: available) else { return }
         browseTrail = next

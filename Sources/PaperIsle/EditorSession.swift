@@ -143,7 +143,14 @@ final class EditorSession: ObservableObject, Identifiable {
 
     func knownPaste(_ digest: String) -> NoteImage? { pasteHistory.first { $0.digest == digest } }
 
-    @Published private var editableInput: EditorInput
+    // Tab badges and close menus query this for every sibling. Compare the
+    // exact bytes only when input changes, including undo and save adoption.
+    private var differsFromInitial = false
+    @Published private var editableInput: EditorInput {
+        didSet {
+            differsFromInitial = editableInput != initial || !editableInput.body.utf8.elementsEqual(initial.body.utf8)
+        }
+    }
     var input: EditorInput {
         get { editableInput }
         set {
@@ -215,7 +222,7 @@ final class EditorSession: ObservableObject, Identifiable {
             return !input.files.isEmpty || !input.body.isEmpty || !input.title.isEmpty ||
                 !input.attributes.isEmpty || input.tags != initial.tags
         }
-        return input != initial || !input.body.utf8.elementsEqual(initial.body.utf8)
+        return differsFromInitial
     }
     var key: EntryKey { EntryKey(library: input.libraryID, document: original.id) }
     var tabName: String { input.title.clean.isEmpty ? TabPolicy.untitled : input.title.clean }

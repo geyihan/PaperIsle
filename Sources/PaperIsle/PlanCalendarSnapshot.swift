@@ -15,13 +15,29 @@ struct PlanRequest: Equatable, Sendable {
     let today: Date
     let timeline: Bool
     let backlog: WeekBacklogModel.Filter
+    var onlyUnfinished = false
+    var calendarSyncOrigins = Set<PlanOrigin>()
+
+    // Only list views host an InlineTaskRow. The weekly backlog has no dated row.
+    var supportsInline: Bool { !timeline && filter.scope != .month && filter.scope != .review }
+    func requiresDetailedCreation(on date: Date?) -> Bool {
+        !supportsInline || (date == nil && filter.scope == .week)
+    }
 }
 
 /// Constructed once per request, on the same background worker as the validated projection.
 /// No global cache: a new generation, scope, calendar revision or time zone invalidates the entire page.
 struct PlanCalendarSnapshot: Sendable {
     let projection: PlanProjection
+    let visibleDays: [PlanDay]
+    let visibleRows: [PlanItem]
+
+    func keyboardRows(timelineIDs: Set<UUID>) -> [PlanItem] {
+        timeline.isEmpty ? visibleRows : visibleRows.filter { timelineIDs.contains($0.id) }
+    }
+    let unfinishedCount: Int
     let access: GanttMove.Access
+    let calendarEligibility: CalendarTaskProjection.Eligibility?
     let calendar: CalendarBusyFeed.Result
     let timeline: [Date: DayTimelineSnapshot]
     let focus: [PlanItem]
@@ -30,17 +46,40 @@ struct PlanCalendarSnapshot: Sendable {
     let backlog: [PlanItem]
 
     init(request: PlanRequest, items: [PlanItem], preferences: PlanPreferences, libraries: [UUID: String],
-         catalog: OmniCatalog?, dependencies: [PlanDependency], calendar: CalendarBusyFeed.Result) throws {
+         catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result) throws {
         let filter = request.filter
+        // The toggle or permission can change while an earlier calendar read is in flight.
+        let status: CalendarBusyFeed.Status = request.calendarEnabled ? feed.status : .off
+        let calendar = status.showsBusy ? feed : CalendarBusyFeed.Result(status: status)
         self.calendar = calendar
         let page = try PlanProjection.make(items: items, preferences: preferences, filter: filter, libraries: libraries,
                                            catalog: catalog, projectDisplay: request.projectDisplay,
                                            dependencies: dependencies, busy: calendar.spans)
         projection = page
+        // Count independent assignments once, never inherited context or sidebar suggestions.
+        if filter.scope == .review {
+            unfinishedCount = .zero
+            visibleDays = page.days
+        } else {
+            unfinishedCount = Set(page.rows.lazy.filter(\.isUnfinished).map(\.id)).count
+            visibleDays = request.onlyUnfinished ? try page.days.map { day in
+                try PlanDay(filtering: day) { item in
+                    item.isUnfinished && (!filter.hideUnavailable || page.availabilities[item.id]?.isAvailable == true)
+                }
+            } : page.days
+        }
+        visibleRows = request.onlyUnfinished && filter.scope != .review ? visibleDays.flatMap(\.items) : page.rows
         access = GanttMove.Access(catalog: catalog, items: items)
+        if request.calendarEnabled && !request.calendarSyncOrigins.isEmpty && filter.scope != .review {
+            let useOmni = request.omniEnabled && request.calendarSyncOrigins.contains(.omniFocus)
+            calendarEligibility = .init(items: items, catalog: useOmni ? catalog : nil,
+                                        settings: preferences.effectiveCapacity)
+        } else {
+            calendarEligibility = nil
+        }
         var layouts = [Date: DayTimelineSnapshot]()
         if request.timeline && (filter.scope == .day || filter.scope == .week) {
-            for day in page.days {
+            for day in visibleDays {
                 try Task.checkCancellation()
                 layouts[day.date] = DayTimelineLayout.build(date: day.date, items: day.items,
                     catalog: catalog, timeIndex: page.timeIndex,

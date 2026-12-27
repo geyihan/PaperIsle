@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 import IsleCore
 
+enum TimelineCalendarLabel {
+    static let busy = "日历忙碌", displayOnly = "仅显示", summary = "日历日程"
+    static let allDay = "全天日程", allDayDisplayOnly = allDay + PlanCalendarLayout.separator + displayOnly
+}
+
 struct DayTimelineTimeProposal: Identifiable, Equatable, Sendable {
     let id = UUID()
     let item: PlanItem
@@ -31,8 +36,14 @@ struct DayTimelineView: View {
     var showBacklog: Bool
     var fixedNow: Date?
     var meetingWorkspace: Workspace? = nil
+    var keyboardFocus: UUID? = nil
+    var completion: OmniCompletionAccess = .disabled
     @UIState private var meetingWindow: MeetingWindow?
-    private enum Marker { static let gutter: CGFloat = 49 }
+    private enum Marker {
+        static let gutter: CGFloat = 49
+        static let untimedPreview = 4
+        static let conflict = "与日历日程重叠"
+    }
 
     @AppStorage("PaperIsle.day.timelineZoom") private var zoomRaw: Double = 60
     @UIState private var untimedExpanded = false
@@ -51,9 +62,11 @@ struct DayTimelineView: View {
     private var calendar: Calendar { PlanPolicy.calendar }
     private var isToday: Bool { calendar.isDate(date, inSameDayAs: today) }
     private var totalHeight: CGFloat { hourHeight * 24 }
+    private var untimedLimit: Int? { untimedExpanded ? nil : Marker.untimedPreview }
 
     var body: some View {
         let data = snapshot
+        let timedFocus = keyboardFocus.flatMap { id in data.timedBlocks.contains { $0.id == id } ? id : nil }
         let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
         HStack(spacing: .zero) {
             if showBacklog {
@@ -117,8 +130,14 @@ struct DayTimelineView: View {
                     }
                     .task(id: date) {
                         await Task.yield()
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, timedFocus == nil else { return }
                         proxy.scrollTo("timeline-initial-anchor", anchor: .top)
+                    }
+                    .task(id: timedFocus) {
+                        guard let timedFocus else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(timedFocus, anchor: .center)
                     }
                     .onChange(of: date) { _, _ in
                         cancelGestures()
@@ -130,10 +149,12 @@ struct DayTimelineView: View {
         .background(Ink.sheet)
         .clipShape(frame)
         .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+        .preference(key: TimelineVisibleTasks.self, value: TimelineVisibleTasks.ids(data, limit: untimedLimit))
         .sheet(item: $meetingWindow) { window in
             if let meetingWorkspace { MeetingPanel(model: meetingWorkspace, window: window).paperTint() }
         }
         .onChange(of: date) { _, _ in meetingWindow = nil }
+        .onChange(of: meetingWorkspace != nil) { _, _ in meetingWindow = nil }
         .onChange(of: storeGeneration) { _, _ in
             cancelGestures()
             dragSession = UUID()
@@ -241,11 +262,7 @@ struct DayTimelineView: View {
         let est = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
         let draggable = dragAccess.canSchedule(item)
         let row = HStack(spacing: MistLayout.gap) {
-            Button { toggle(item) } label: {
-                Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(item.status == .done ? Ink.completion : Ink.secondary)
-            }
-            .buttonStyle(.plain)
+            statusButton(item)
             Button { edit(item) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: item.title).font(.callout).lineLimit(2).multilineTextAlignment(.leading)
@@ -273,6 +290,7 @@ struct DayTimelineView: View {
             RoundedRectangle(cornerRadius: ControlLayout.radius)
                 .strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false)
         }
+        .contextMenu { PlanCalendarSyncButton(item: item) }
 
         if draggable {
             row.draggable(PlanDragPayload(
@@ -291,12 +309,18 @@ struct DayTimelineView: View {
         }
     }
 
+    private func statusButton(_ item: PlanItem) -> some View {
+        let mark = PlanCalendarMark(item: item, today: today, completion: completion)
+        return PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggle(item) })
+    }
+
     private func untimedBand(_ data: DayTimelineSnapshot) -> some View {
-        let visibleItems = untimedExpanded ? data.untimedItems : Array(data.untimedItems.prefix(4))
+        let visibleItems = data.untimedItems.prefix(untimedLimit ?? data.untimedItems.count)
+        let untimedFocus = keyboardFocus.flatMap { id in visibleItems.contains { $0.id == id } ? id : nil }
         return VStack(alignment: .leading, spacing: MistLayout.compact) {
             HStack(spacing: MistLayout.gap) {
                 Text("全天 / 未定时刻").font(.caption2.weight(.medium)).foregroundStyle(Ink.secondary)
-                if data.untimedItems.count > 4 {
+                if data.untimedItems.count > Marker.untimedPreview {
                     Button(untimedExpanded ? "收起" : "展开全部 \(data.untimedItems.count) 项") {
                         untimedExpanded.toggle()
                     }
@@ -304,17 +328,27 @@ struct DayTimelineView: View {
                 }
                 Spacer()
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: MistLayout.gap) {
-                    ForEach(data.allDayMeetings.indices, id: \.self) { idx in
-                        Text(data.allDayMeetings[idx].title ?? "全天日程")
-                            .font(.caption).foregroundStyle(Ink.secondary)
-                            .padding(.horizontal, MistLayout.gap).padding(.vertical, 3)
-                            .background(data.allDayMeetings[idx].color?.color.opacity(GanttDragUI.tint) ?? GanttPalette.weekend, in: Capsule())
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: MistLayout.gap) {
+                        ForEach(data.allDayMeetings.indices, id: \.self) { idx in
+                            Text(data.allDayMeetings[idx].displayOnly ? TimelineCalendarLabel.allDayDisplayOnly : TimelineCalendarLabel.allDay)
+                                .font(.caption).foregroundStyle(Ink.secondary)
+                                .padding(.horizontal, MistLayout.gap).padding(.vertical, 3)
+                                .background(data.allDayMeetings[idx].color?.color.opacity(GanttDragUI.tint) ?? GanttPalette.weekend, in: Capsule())
+                        }
+                        ForEach(visibleItems) { item in
+                            untimedPill(item)
+                                .timelineFocus(item, selected: keyboardFocus)
+                                .id(item.id)
+                        }
                     }
-                    ForEach(visibleItems) { item in
-                        untimedPill(item)
-                    }
+                }
+                .task(id: untimedFocus) {
+                    guard let untimedFocus else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(untimedFocus, anchor: .center)
                 }
             }
         }
@@ -325,11 +359,13 @@ struct DayTimelineView: View {
 
     @ViewBuilder
     private func untimedPill(_ item: PlanItem) -> some View {
+        let mark = PlanCalendarMark(item: item, today: today, completion: completion)
         let pill = Button { edit(item) } label: {
             HStack(spacing: 4) {
-                Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
+                Image(systemName: mark.glyph)
                     .font(.caption2)
-                    .foregroundStyle(item.status == .done ? Ink.completion : Ink.secondary)
+                    .foregroundStyle(mark.symbolTone)
+                    .accessibilityHidden(true)
                 Text(verbatim: item.title).font(.caption).lineLimit(1).frame(maxWidth: 160, alignment: .leading)
             }
             .padding(.horizontal, MistLayout.gap).padding(.vertical, 3)
@@ -337,8 +373,11 @@ struct DayTimelineView: View {
             .overlay { Capsule().strokeBorder(Ink.edge, lineWidth: MistLayout.separator) }
         }
         .buttonStyle(.plain)
+        .accessibilityValue(Text(mark.stateLabel))
+        .help(item.title + Layout.separator + mark.stateLabel)
         .contextMenu {
             Button("查看详情") { edit(item) }
+            PlanCalendarSyncButton(item: item)
             if item.status != .done { Button("进入专注") { focus(item) } }
         }
         if dragAccess.canSchedule(item) {
@@ -400,9 +439,9 @@ struct DayTimelineView: View {
             ForEach(data.meetingBlocks) { block in
                 let y = DayTimelineLayout.y(forMinute: block.startMinute, hourHeight: hourHeight)
                 let h = DayTimelineLayout.height(forDuration: block.durationMinutes, hourHeight: hourHeight)
-                HStack(spacing: 4) {
+                let card = HStack(spacing: 4) {
                     Rectangle().fill(block.color?.color ?? Ink.secondary).frame(width: 3)
-                    Text(verbatim: block.title)
+                    Text(block.displayOnly ? TimelineCalendarLabel.displayOnly : TimelineCalendarLabel.busy)
                         .font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                     Text("只读日历").font(.caption2).foregroundStyle(Ink.secondary.opacity(0.8))
@@ -411,11 +450,16 @@ struct DayTimelineView: View {
                 .frame(width: width, height: h, alignment: .topLeading)
                 .background(block.color?.color.opacity(GanttDragUI.tint) ?? GanttPalette.weekend.opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
-                .onTapGesture { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
-                .offset(x: gutter, y: y)
-                .allowsHitTesting(meetingWorkspace != nil)
+                .accessibilityElement(children: .combine)
+                // Partial calendars still consume time, but cannot open meeting details.
+                if meetingWorkspace != nil {
+                    card.onTapGesture { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
+                        .offset(x: gutter, y: y)
+                } else {
+                    card.allowsHitTesting(false).offset(x: gutter, y: y)
+                }
             }
         }
     }
@@ -456,13 +500,7 @@ struct DayTimelineView: View {
         return ZStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Button { toggle(item) } label: {
-                        Image(systemName: item.status == .done ? "checkmark.circle.fill" : (item.status == .doing ? "circle.lefthalf.filled" : "circle"))
-                            .font(.caption)
-                            .foregroundStyle(item.status == .done ? Ink.completion : Ink.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.status == .done ? "重新打开任务" : "完成任务")
+                    statusButton(item)
                     Text(verbatim: item.title)
                         .font(.callout.weight(.medium))
                         .foregroundStyle(item.status == .done ? Ink.secondary : Ink.primary)
@@ -514,6 +552,7 @@ struct DayTimelineView: View {
             .onTapGesture { edit(item) }
             .contextMenu {
                 Button("查看详情") { edit(item) }
+                PlanCalendarSyncButton(item: item)
                 if item.status != .done { Button("进入专注") { focus(item) } }
                 if canEdit {
                     Button("清除时刻（仅留计划日）") {
@@ -593,15 +632,17 @@ struct DayTimelineView: View {
                     )
             }
         }
+        .timelineFocus(item, selected: keyboardFocus)
+        .id(item.id)
     }
 
     private func blockTooltip(_ block: DayTimelineBlock) -> String {
-        var parts = [block.item.title, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
+        var parts = [block.item.title, block.item.status.label, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
         if block.exceedsDue { parts.append("超过截止时刻") }
         if !block.overlappingMeetings.isEmpty {
-            parts.append("与会议「\(block.overlappingMeetings.joined(separator: "、"))」时段重叠")
+            parts.append(meetingWorkspace == nil ? Marker.conflict : "与会议「\(block.overlappingMeetings.joined(separator: "、"))」时段重叠")
         }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: Layout.separator)
     }
 
     private func dropPreview(minute: Int) -> some View {

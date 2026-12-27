@@ -7,71 +7,33 @@ struct PlanCapacityPopover: View {
     @UIState private var openingVersion: UUID
     @UIState private var draft: PlanCapacitySettings
     @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
-    @UIState private var wantsCalendar = CalendarBusyFeed.enabled
-    @UIState private var asking = false
-    @UIState private var calendars = [CalendarBusyFeed.Source]()
-    @UIState private var selected = CalendarBusyFeed.selection
-
-    private enum CalendarUI {
-        static let height: CGFloat = 115
-        static let defaultHex = "#3478BD"
-        static let choose = "授权并选择日历"
-        static let denied = "未获得日历读取权限。可在系统设置的隐私与安全性中允许。"
-        static let required = "请选择至少一本可读的日历。"
-    }
-
-    private var calendarChoices: some View {
-        VStack(alignment: .leading, spacing: MistLayout.gap) {
-            Button(calendars.isEmpty ? CalendarUI.choose : "刷新日历列表") {
-                asking = true
-                Task { @MainActor in
-                    defer { asking = false }
-                    do {
-                        guard try await CalendarBusyFeed.requestAccess() else {
-                            error = CalendarUI.denied
-                            calendars = []
-                            return
-                        }
-                        calendars = CalendarBusyFeed.sources()
-                        error = calendars.isEmpty ? CalendarUI.required : nil
-                    } catch {
-                        self.error = error.localizedDescription
-                    }
-                }
-            }
-            if !calendars.isEmpty {
-                ScrollView {
-                    LazyVStack(alignment: .leading) {
-                        ForEach(calendars) { source in
-                            HStack {
-                                Toggle(isOn: Binding(get: { selected[source.id] != nil }, set: { enabled in
-                                    selected[source.id] = enabled ? CalendarUI.defaultHex : nil
-                                })) { Text(verbatim: source.label).lineLimit(1) }
-                                Spacer()
-                                ColorPicker("日历颜色", selection: Binding(get: {
-                                    selected[source.id].flatMap(PlaceRGB.init)?.color ?? Ink.accent
-                                }, set: { color in
-                                    if let value = PlaceRGB(color: color) { selected[source.id] = value.hex }
-                                }), supportsOpacity: false)
-                                .labelsHidden().disabled(selected[source.id] == nil)
-                            }
-                        }
-                    }
-                }.frame(maxHeight: CalendarUI.height)
-            }
-        }
-        .onAppear { if CalendarBusyFeed.readable { calendars = CalendarBusyFeed.sources() } }
-    }
+    @UIState private var showingCalendar: Bool
     @UIState private var error: String?
 
-    init(store: PlanStore, version: UUID? = nil, close: @escaping () -> Void) {
+    init(store: PlanStore, version: UUID? = nil, calendarFirst: Bool = false, close: @escaping () -> Void) {
         self.store = store
         self.close = close
+        _showingCalendar = SwiftUI.State(initialValue: calendarFirst)
         _openingVersion = SwiftUI.State(initialValue: version ?? store.generation)
         _draft = SwiftUI.State(initialValue: store.preferences.effectiveCapacity)
     }
 
     var body: some View {
+        if showingCalendar {
+            VStack(alignment: .leading, spacing: MistLayout.interval) {
+                Button(AppleCalendarUI.back) { showingCalendar = false }
+                ScrollView { AppleCalendarSettings() }
+            }
+            .padding(PlannerLayout.margin)
+            .frame(width: AppleCalendarUI.size.width, height: AppleCalendarUI.size.height)
+            .background(Ink.sheet)
+            .foregroundStyle(Ink.primary)
+        } else {
+            capacity
+        }
+    }
+
+    private var capacity: some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             HStack {
                 Text("每日容量与工作时段").font(.headline)
@@ -118,11 +80,11 @@ struct PlanCapacityPopover: View {
                     }
                 }.labelsHidden().frame(width: 96)
             }
-            Toggle("计入系统日历的忙碌时段", isOn: $wantsCalendar)
-                .toggleStyle(.checkbox)
-            Text("仅在本机读取时间，不修改日历。全天、空闲、取消和已拒绝的事件不扣减工时。")
-                .font(.caption).foregroundStyle(Ink.secondary)
-            if wantsCalendar { calendarChoices }
+            HStack {
+                Button(AppleCalendarUI.shortcut) { showingCalendar = true }
+                if includeCalendar { Text(AppleCalendarUI.count(CalendarBusyFeed.selection.count)) }
+            }
+            Text(AppleCalendarUI.link).font(.caption).foregroundStyle(Ink.secondary)
             Toggle("负荷统计包含推迟、阻塞或暂停项", isOn: $draft.includeUnavailableInWorkload)
                 .toggleStyle(.checkbox)
             if let error {
@@ -132,7 +94,6 @@ struct PlanCapacityPopover: View {
             HStack {
                 Button("恢复默认") {
                     draft = PlanCapacitySettings()
-                    wantsCalendar = false
                     error = nil
                 }
                 Spacer()
@@ -141,19 +102,9 @@ struct PlanCapacityPopover: View {
                     do {
                         try store.checkRevision(openingVersion)
                         try draft.validate()
-                        let valid = selected.filter { id, _ in calendars.contains { $0.id == id } }
-                        guard !wantsCalendar || (CalendarBusyFeed.readable && !valid.isEmpty) else {
-                            error = CalendarUI.required
-                            return
-                        }
                         var next = store.preferences
                         next.capacitySettings = draft == PlanCapacitySettings() ? nil : draft
                         if next != store.preferences { try store.configure(next) }
-                        if wantsCalendar {
-                            UserDefaults.standard.set(valid, forKey: CalendarBusyFeed.selectionKey)
-                        }
-                        includeCalendar = wantsCalendar
-                        NotificationCenter.default.post(name: CalendarBusyFeed.refresh, object: nil)
                         close()
                     } catch {
                         self.error = error.localizedDescription
@@ -167,7 +118,6 @@ struct PlanCapacityPopover: View {
         .frame(width: 340)
         .background(Ink.sheet)
         .foregroundStyle(Ink.primary)
-        .disabled(asking)
         .onChange(of: draft) { _, _ in error = nil }
     }
 }

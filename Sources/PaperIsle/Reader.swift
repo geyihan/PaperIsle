@@ -299,7 +299,7 @@ struct Reader: View {
             guard let source = entry.doc.sources.first(where: { $0.id == id }) else { return }
             model.panel = .source(entry, source, locator)
         case .edit:
-            if entry.mode.writable { model.edit(entry) }
+            if entry.mode.writable { model.editCurrentArticle(entry) }
         case .summary:
             if entry.mode.writable { model.panel = .summary(entry) }
         }

@@ -173,7 +173,7 @@ struct FolderPage: View {
                 }
             }
             .padding(.horizontal, Layout.edge)
-            // The first article opens the tab strip above this view.
+            // Opening an explicit background tab can add the tab strip.
             // Leave enough room for the final row at the same offset.
             .padding(.bottom, max(Layout.sectionGap, EditorTabBar.height))
             .frame(maxWidth: .infinity, alignment: .topLeading)

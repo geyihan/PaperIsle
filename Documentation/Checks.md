@@ -2,6 +2,23 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.90.0 发布复审
+
+本轮基于 0.89.0（102），对应[日历、周计划与当前页编辑](Roadmap.md#0900-交付范围)。下列回归使用隔离工作区、模拟任务和日程。运行 `Scripts/test.sh` 可执行全部测试。
+
+0.90.0（103）全量并行两轮、串行一轮，每轮通过 477 组、3,111 项。并行测试与两次编译重叠时有 33 条等待超时，错开负载后保留原阈值复测通过。严格并发检查没有新增诊断。上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛五个时区分别通过 10 组、87 项日历与计划测试。分发检查和插件模拟分别通过 31 项和 11 项。
+
+只读挂载发行镜像，核对主程序、助手、两份内置插件及 6 篇示例。临时签名通过严格检查，未经 Apple 公证。镜像内 MCP 助手通过 305 帧协议检查、Python 和 TypeScript 客户端联测。另用逐字节核对的助手副本通过 13 项计划快照、提案和撤权测试。
+
+- **中断和换代**　回执丢失时核对日程标识、时段和已接受的自定义标题。只有本批次留下的确切占位或回滚记录可以继续下一项。另一进程将规则改回相同内容后，旧批次仍须停止。重复任务换期但旧关联没有明确归属时，预览和执行都排除同一时刻的新建。
+- **界面输入**　检查空格键不能完成已取消或已失去高亮的任务。切换目录、关窗和退出时检查尚未提交的输入法文字或表格单元内容。其他进程更改挂载或最近访问后，本机退出不会覆盖这些变化。
+
+- **范围与隐私**　[读取选择](../Tests/PaperIsleTests/CalendarSelectionBatchTests.swift)检查账户重名、搜索结果和批量超限。[写入设置](../Tests/PaperIsleTests/CalendarWriteSettingsTests.swift)核对匹配规则、只读日历和预览范围。只有历史关联时仍应提示目标及受影响数量，失效目标不进入确认。
+- **同步与去重**　[同步决策](../Tests/PaperIsleTests/CalendarSyncDecisionTests.swift)和[控制器](../Tests/PaperIsleTests/CalendarSyncControllerTests.swift)检查单方改期、双方冲突、暂停、重复实例与重复刷新。[关联存储](../Tests/PaperIsleTests/CalendarSyncStoreTests.swift)覆盖过期快照、损坏、目录与锁变化。[仅显示日历](../Tests/PaperIsleTests/CalendarDisplayOnlyTests.swift)核对时间网格、容量、冲突和报告的统计范围。
+- **周计划**　[周统计](../Tests/PaperIsleTests/WeekPlanSummaryTests.swift)与[未完成筛选](../Tests/PaperIsleTests/UnfinishedCalendarTests.swift)检查跨标签去重、空分母及改期方向。运行 `PAPERISLE_WEEK_PREVIEW=1 Scripts/test.sh --filter WeekPlanRenderTests` 可将[模拟周计划](../Tests/PaperIsleTests/WeekPlanRenderTests.swift)的浅色、深色和高清图写入 `.build/plan-dev/`。核对 19 项计划、9 项进行中、10 项未开始与七列任务是否一致。
+- **文章编辑**　[文章入口](../Tests/PaperIsleTests/LibraryArticleTests.swift)和[同页布局](../Tests/PaperIsleTests/LibraryArticleRenderTests.swift)区分普通点按、只读、显式阅读、后台标签及有草稿的文章，核对光标、撤销、长文返回和目录状态。[访问记录](../Tests/PaperIsleTests/WorkspaceVisitsTests.swift)模拟延迟写入、退出时挂载变化和另一进程更新记录。
+- **实机待验**　真实 EventKit 账户、共享日历跨设备变更、系统撤权、OmniFocus 换期以及可见窗口中的输入法与辅助功能联动仍需实机验证。[日历验证示例](Planner.md#任务与-apple-日历双向同步)列出手动同步、回流改期和暂停后的预期结果。
+
 ## 0.89.0 发布复审
 
 基于 0.88.0（101），复审 0.89.0（102）的[同步详情](Planner.md#同步差异与中断核对0890)、写入后核对、跨进程互斥与计划访问。只使用临时工作区、模拟宿主和独立助手进程，原有实机验收项保留。

@@ -20,6 +20,28 @@ struct PlanCalendarOutline: Sendable {
         rows = items.map { Row(item: $0, depth: .zero, isContext: false, schedule: nil) }
     }
 
+    /// Keep the nearest visible ancestor through a hidden group, as OmniTaskTree
+    /// does for cancelled groups. Context-only rows cannot become assignments.
+    init(filtering outline: Self, by include: (PlanItem) -> Bool) throws {
+        var output = [Row]()
+        var ancestors = [Int?]()
+        for row in outline.rows {
+            try Task.checkCancellation()
+            guard row.depth >= .zero, row.depth <= ancestors.count else { throw PlanArchivePolicy.invalidSync }
+            ancestors.removeLast(ancestors.count - row.depth)
+            let parent = ancestors.last ?? nil
+            guard include(row.item), !row.isContext || parent != nil else {
+                ancestors.append(parent)
+                continue
+            }
+            if let parent { output[parent].childCount += 1 }
+            let depth = parent.map { output[$0].depth + 1 } ?? .zero
+            ancestors.append(output.count)
+            output.append(Row(item: row.item, depth: depth, isContext: row.isContext, schedule: row.schedule))
+        }
+        rows = output
+    }
+
     init(items: [PlanItem], tree: OmniTaskTree, context: Set<UUID>) throws {
         try Task.checkCancellation()
         let scheduled = Set(items.map(\.id))

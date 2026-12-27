@@ -218,6 +218,13 @@ struct Preferences: View {
 
     @ViewBuilder private var detail: some View {
         switch page {
+        case .appleCalendar:
+            ScrollView { AppleCalendarSettings() }
+            HStack {
+                Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
+                Spacer()
+                Button(PreferencesPage.open) { workspace.showPlans() }
+            }
         case .omniFocus, .appleIntelligence:
             ExtensionSettings(model: workspace, item: page == .omniFocus ? .omniFocus : .appleIntelligence)
                 .id(page)
@@ -266,7 +273,7 @@ struct Preferences: View {
                                 .foregroundStyle(.secondary)
                             Button(MCPPanel.menu) { workspace.panel = .mcp }
                         }
-                    case .omniFocus, .appleIntelligence, .libraries: EmptyView()
+                    case .omniFocus, .appleCalendar, .appleIntelligence, .libraries: EmptyView()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

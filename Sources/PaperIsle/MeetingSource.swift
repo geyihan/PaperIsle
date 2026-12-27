@@ -67,12 +67,25 @@ struct Meeting: Identifiable, Equatable, Sendable {
 }
 
 struct MeetingRequest: Equatable, Sendable {
+    // A click may outlive the grant before SwiftUI starts its task. Keep a
+    // separate identity so two reads of the same day cannot satisfy each other.
+    struct Ticket: Equatable, Sendable {
+        let id = UUID()
+        let revision: UUID?
+
+        init(revision: UUID? = CalendarBusyFeed.revision) {
+            self.revision = revision
+        }
+    }
+
     let day: DateInterval
     let zone: TimeZone
     let sources: [String: String]
+    let revision: UUID?
 
     init(on date: Date, calendar: Calendar = PlanPolicy.calendar,
-         selection: [String: String] = CalendarBusyFeed.selection) throws {
+         selection: [String: String] = CalendarBusyFeed.selection,
+         revision: UUID? = CalendarBusyFeed.revision) throws {
         try PlanPolicy.validateDate(date)
         // Freeze autoupdatingCurrent before building the interval. A live zone
         // would drift with system changes during a lookup.
@@ -80,18 +93,32 @@ struct MeetingRequest: Equatable, Sendable {
         var civil = calendar
         civil.timeZone = fixed
         guard !selection.isEmpty, selection.count <= MeetingPolicy.maxCalendars,
-              selection.allSatisfy({ !$0.key.isEmpty && $0.key.utf8.count <= MeetingPolicy.identifierLimit &&
-                                     PlaceRGB($0.value) != nil }),
+              selection.allSatisfy({ CalendarBusyFeed.Settings.valid($0.key) && PlaceRGB($0.value) != nil }),
               let interval = civil.dateInterval(of: .day, for: date) else { throw MeetingPolicy.unavailable }
         day = interval
         zone = fixed
         sources = selection
+        self.revision = revision
+    }
+
+    // Read the toggle, selection and revision together, even on worker threads.
+    func check() throws {
+        let current = CalendarBusyFeed.settings()
+        try check(enabled: current.enabled, readable: current.enabled && CalendarBusyFeed.readable,
+                  selection: current.selection, revision: current.revision)
     }
 
     func check(enabled: Bool = CalendarBusyFeed.enabled, readable: Bool = CalendarBusyFeed.readable,
-               selection: [String: String] = CalendarBusyFeed.selection, zone: TimeZone = .current) throws {
+               selection: [String: String] = CalendarBusyFeed.selection, zone: TimeZone = .current,
+               revision: UUID? = CalendarBusyFeed.revision) throws {
         try Task.checkCancellation()
-        guard enabled, readable, selection == sources, self.zone.identifier == zone.identifier else { throw MeetingPolicy.unavailable }
+        guard revision == self.revision else {
+            MeetingPolicy.log.debug("Rejected request after calendar preferences changed")
+            throw MeetingPolicy.unavailable
+        }
+        guard enabled, readable, selection == sources, self.zone.identifier == zone.identifier else {
+            throw MeetingPolicy.unavailable
+        }
     }
 
     func validated(_ rows: [Meeting]) throws -> [Meeting] {
@@ -111,14 +138,19 @@ struct MeetingRequest: Equatable, Sendable {
         let store = EKEventStore()
         let selected = store.calendars(for: .event).filter { sources[$0.calendarIdentifier] != nil }
         guard Set(selected.map(\.calendarIdentifier)) == Set(sources.keys) else { throw MeetingPolicy.unavailable }
+        try check()
         let predicate = store.predicateForEvents(withStart: day.start, end: day.end, calendars: selected)
+        let mirrors = CalendarMirrorIndex.current
         let events = store.events(matching: predicate)
+        try check()
         guard events.count <= MeetingPolicy.maxEvents else { throw MeetingPolicy.oversized }
         var results = [Meeting]()
         for event in events {
             try Task.checkCancellation()
             guard let calendar = event.calendar?.calendarIdentifier, sources[calendar] != nil,
                   let start = event.startDate, let end = event.endDate,
+                  !mirrors.contains(url: event.url, eventID: event.calendarItemIdentifier, calendarID: calendar,
+                                    start: start, end: end, standalone: CalendarBusyFeed.standalone(event)),
                   CalendarBusyFeed.span(start: start, end: end, allDay: event.isAllDay,
                     free: event.availability == .free, cancelled: event.status == .canceled,
                     declined: event.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } == true,
@@ -127,6 +159,7 @@ struct MeetingRequest: Equatable, Sendable {
                 occurrence: event.occurrenceDate, recurring: event.hasRecurrenceRules || event.isDetached,
                 start: start, end: end, allDay: event.isAllDay, title: event.title, location: event.location, zone: zone))
         }
+        guard mirrors.revision == CalendarMirrorIndex.current.revision else { throw MeetingPolicy.unavailable }
         let page = try validated(results)
         try check()
         MeetingPolicy.log.debug("Read selected day on request")

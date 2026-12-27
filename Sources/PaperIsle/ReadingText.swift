@@ -548,7 +548,7 @@ struct ReadingText: NSViewRepresentable {
                 return pageChanged || !view.selectedRanges.contains { grid.intersects($0.rangeValue) }
             }
             let tablesChanged = surface?.grids.map(\.range) != grids.map(\.range)
-            let pictures = MarkdownPicture.reading(session.page, pictures: session.pictures).filter { picture in
+            let pictures = session.placedPictures.filter { picture in
                 !session.matches.ranges.contains(where: picture.intersects) &&
                 !session.markedText.contains(where: picture.intersects)
             }

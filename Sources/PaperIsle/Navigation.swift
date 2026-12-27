@@ -139,17 +139,16 @@ struct Sidebar: View {
                 TextField(model.scope == .all ? "搜索全部知识库" : "搜索当前范围", text: Binding(
                     get: { model.query }, set: { text in
                         guard text != model.query else { return }
-                        model.showDirectory()
-                        model.query = text
+                        model.changeSidebarQuery(text)
                     }
                 ))
                     .textFieldStyle(.plain).focused($searching)
-                    .onExitCommand { model.showDirectory(); model.query = ""; searching = false }
+                    .onExitCommand { model.changeSidebarQuery(""); searching = false }
                     .onSubmit {
                         if model.submitSearch() { searching = false }
                     }
                 if !model.query.isEmpty {
-                    Button { model.showDirectory(); model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { model.changeSidebarQuery("") } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).help("清空搜索")
                 }
                 Button { model.panel = .advancedSearch } label: { Image(systemName: "slider.horizontal.3") }

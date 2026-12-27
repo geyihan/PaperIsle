@@ -37,7 +37,7 @@ struct GanttSlotPlan: Sendable {
             guard span.start.timeIntervalSinceReferenceDate.isFinite,
                   span.end.timeIntervalSinceReferenceDate.isFinite, span.start < span.end
             else { throw PlanPolicy.invalid }
-            guard !span.isAllDay, span.end > range.start, span.start < range.end else { return nil }
+            guard !span.displayOnly, !span.isAllDay, span.end > range.start, span.start < range.end else { return nil }
             return .init(start: max(span.start, range.start), end: min(span.end, range.end), isAllDay: false)
         }
         let first = calendar.startOfDay(for: max(now, range.start))

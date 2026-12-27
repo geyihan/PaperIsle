@@ -195,7 +195,8 @@ struct PlanReportSheet: View {
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var showSource: Bool
     @UIState private var options = Options()
-    @UIState private var loadingMeeting: UUID?
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
+    @UIState private var loadingMeeting: MeetingRequest.Ticket?
     @UIState private var meetingIssue = false
     @UIState private var preview: Preview?
     @UIState private var issue: String?
@@ -302,7 +303,10 @@ struct PlanReportSheet: View {
     private var unsavedComposition: Bool { composition != nil && composition?.id != savedComposition }
     private var edited: Bool { sourceEdited || unsavedComposition }
     private var canCompose: Bool { appleWritingEnabled && source.writingScope != nil && options.layout == nil && options.meeting == nil }
-    private var active: Preview? { composition ?? preview }
+    private var active: Preview? {
+        if let summary = options.meeting, (try? summary.request.check()) == nil { return nil }
+        return composition ?? preview
+    }
     private var approved: Bool { consent.allows(customerSources, preview: active?.id) }
     private var available: PlanReport? { stale || saving || !approved ? nil : active?.report }
 
@@ -366,10 +370,10 @@ struct PlanReportSheet: View {
                             ReportLayoutPicker(home: store.reportHome, audience: .team, layout: layoutBinding)
                                 .id(options.editorID)
                             Spacer()
-                            if CalendarBusyFeed.enabled || options.meeting != nil {
+                            if includeCalendar && CalendarBusyFeed.enabled {
                                 Button(options.meeting == nil ? MeetingSchedule.add : MeetingSchedule.remove) {
                                     if options.meeting != nil { resetMeeting() }
-                                    else { loadingMeeting = UUID() }
+                                    else { loadingMeeting = MeetingRequest.Ticket() }
                                 }.help(MeetingSchedule.privacy).disabled(loadingMeeting != nil || saving)
                             }
                         }.padding(.horizontal, Layout.margin)
@@ -393,6 +397,10 @@ struct PlanReportSheet: View {
         .mistSheet().foregroundStyle(Ink.primary)
         .disabled(saving || preparing != nil)
         .onAppear {
+            if let summary = options.meeting, (try? summary.request.check()) == nil {
+                resetMeeting()
+                meetingIssue = true
+            }
             if hasNavigation && stamp == nil {
                 stamp = ReportSourceStamp.capture(store: store, shelves: model.shelves)
             }
@@ -446,7 +454,7 @@ struct PlanReportSheet: View {
             if source.writingScope != nil { invalidateSources() }
         }
         .task(id: options) { await generate(options) }
-        .task(id: loadingMeeting) { if let id = loadingMeeting { await loadMeeting(id) } }
+        .task(id: loadingMeeting) { [loadingMeeting] in if let loadingMeeting { await loadMeeting(loadingMeeting) } }
         .onReceive(CalendarBusyFeed.changes) { notification in
             guard options.meeting != nil || loadingMeeting != nil else { return }
             if notification.name == NSApplication.didBecomeActiveNotification,
@@ -833,18 +841,23 @@ struct PlanReportSheet: View {
         loadingMeeting = nil
         meetingIssue = false
         guard options.meeting != nil else { return }
+        let retireSnapshot = preview != nil && session.pending?.snapshot == preview?.report.markdown
         preview = nil
         consent.set(false, for: nil)
         options.meeting = nil
+        // Do not flush a pending preview with retired totals on close. Keep
+        // the user's draft and leave previously saved versions untouched.
+        if retireSnapshot { stageDraft() }
     }
 
-    private func loadMeeting(_ id: UUID) async {
+    private func loadMeeting(_ id: MeetingRequest.Ticket) async {
+        guard loadingMeeting == id, !Task.isCancelled else { return }
         let weekly = workWeek != nil
         let date = weekly ? options.work.start : options.daily.date
         guard hasNavigation, !stale, composition == nil else { loadingMeeting = nil; return }
         defer { if loadingMeeting == id { loadingMeeting = nil } }
         do {
-            let request = try MeetingRequest(on: date)
+            let request = try MeetingRequest(on: date, revision: id.revision)
             let worker = Task.detached(priority: .userInitiated) { try MeetingSummary.read(request, weekly: weekly) }
             let value = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                               onCancel: { worker.cancel() })
@@ -902,6 +915,7 @@ struct PlanReportSheet: View {
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
                                                             onCancel: { work.cancel() })
             guard !Task.isCancelled, input == options, !stale else { return }
+            try input.meeting?.request.check()
             if watchesLinks {
                 if let workWeek, let weekPage { try workWeek.verifyMounts(page: weekPage, current: model.shelves) }
                 if let daily, let page { try daily.verifyMounts(day: page.day, current: model.shelves) }

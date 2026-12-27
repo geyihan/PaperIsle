@@ -40,11 +40,10 @@ struct WeekFocusStrip: View {
 
     var body: some View {
         if focusItems.isEmpty {
-            HStack {
-                Spacer(minLength: .zero)
-                addButton("设本周重点")
-            }
-            .frame(height: 24)
+            addButton("设本周重点")
+                .labelStyle(.iconOnly)
+                .frame(width: ControlLayout.width, height: ControlLayout.height)
+                .help("设本周重点")
         } else {
             HStack(spacing: MistLayout.gap) {
                 Label("本周重点", systemImage: "star.fill")
@@ -105,7 +104,7 @@ struct WeekFocusStrip: View {
 
     private func addButton(_ title: String) -> some View {
         Button { picking = true } label: {
-            Label(title, systemImage: "plus")
+            Label(title, systemImage: focusItems.isEmpty ? "star" : "plus")
                 .font(.caption)
                 .foregroundStyle(Ink.accent)
         }

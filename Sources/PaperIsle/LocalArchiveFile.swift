@@ -36,6 +36,12 @@ protocol LocalArchivePolicy {
     static var maxBytes: Int { get }
     static var unavailable: Problem { get }
     static var stale: Problem { get }
+    static var requiresPrivateMode: Bool { get }
+}
+
+extension LocalArchivePolicy {
+    // Older archives can predate the private staging mode.
+    static var requiresPrivateMode: Bool { false }
 }
 
 extension TemplatePolicy: LocalArchivePolicy {}
@@ -47,6 +53,7 @@ private enum ArchiveMode {
     static let staging = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
     static let lock = O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
     static let privateFile = mode_t(S_IRUSR | S_IWUSR)
+    static let accessBits = mode_t(S_IRWXU | S_IRWXG | S_IRWXO)
 }
 
 /// Settings are replaced atomically, so the lease must live on a stable sibling
@@ -172,6 +179,7 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     private func checkedSize(_ fd: Int32) throws -> Int {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              !Settings.requiresPrivateMode || info.st_mode & Mode.accessBits == Mode.privateFile,
               info.st_uid == geteuid(), info.st_size > 0, info.st_size <= Settings.maxBytes else {
             throw Settings.unavailable
         }
@@ -271,6 +279,9 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         try handle.write(contentsOf: data)
         try handle.synchronize()
+        // A restrictive umask can also remove owner access. Keep the previous
+        // snapshot if the new private file would fail our own read policy.
+        if Settings.requiresPrivateMode, try checkedSize(fd) != data.count { throw Settings.unavailable }
         try validateBeforeRename?()
         let flags = baseline == nil ? UInt32(RENAME_EXCL) : 0
         guard try read() == baseline, owns(directory, in: AT_FDCWD, name: path),
@@ -301,17 +312,40 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     }
 }
 
-extension LocalArchiveFile where Settings == OmniWriteCheckpoint.Policy {
+extension LocalArchiveFile {
     struct DirectoryID: Sendable, Equatable {
         let device: dev_t
         let inode: ino_t
     }
 
-    func omniDirectoryID() throws -> DirectoryID {
+    func directoryID() throws -> DirectoryID {
         var info = stat()
         guard fstat(directory, &info) == .zero else { throw Settings.unavailable }
         return DirectoryID(device: info.st_dev, inode: info.st_ino)
     }
+}
+
+extension LocalArchiveFile where Settings == CalendarSyncStore.Rule {
+    func calendarDirectoryID() throws -> DirectoryID {
+        guard owns(directory, in: AT_FDCWD, name: path) else { throw Settings.stale }
+        return try directoryID()
+    }
+
+    // Keep the stable sibling locked across EventKit work. The workspace
+    // directory lock remains free for short, atomic saves inside the operation.
+    func withCalendarLease<T>(_ body: () throws -> T) throws -> T {
+        let name = SettingsWriteLease.name(for: filename)
+        let lock = try acquireFileLock(named: name, busy: Settings.busy, log: Settings.log)
+        defer { withExtendedLifetime(lock) {} }
+        let result = try body()
+        guard validLockFile(lock.descriptor), owns(directory, in: AT_FDCWD, name: path),
+              owns(lock.descriptor, in: directory, name: name) else { throw Settings.stale }
+        return result
+    }
+}
+
+extension LocalArchiveFile where Settings == OmniWriteCheckpoint.Policy {
+    func omniDirectoryID() throws -> DirectoryID { try directoryID() }
 
     func acquireOmniWriteLock() throws -> LocalExclusiveLock {
         try acquireFileLock(named: Settings.lockName, busy: Settings.concurrent, log: OmniWritePolicy.log)

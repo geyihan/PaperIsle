@@ -200,6 +200,9 @@ final class Workspace: ObservableObject {
         catch { Desktop.log.warning("Opening appearance unavailable, awaiting full settings load") }
     }
 
+    private(set) lazy var calendarSync = CalendarSyncController(model: self)
+    var calendarWorkspaceReady: Bool { settingsPhase == .ready }
+
     private(set) lazy var planner = WorkspacePlanner(home: files.home, read: { [weak self] trigger in
         guard let self else { throw CancellationError() }
         return try await self.readOmni(trigger)
@@ -274,6 +277,7 @@ final class Workspace: ObservableObject {
             search(delay: true)
         }
     }
+    let articleVisits = WorkspaceVisits()
     let readingHistory: ReadingHistory
     let clippings: ClippingStore
     let captureSelection = PassthroughSubject<Void, Never>()
@@ -297,7 +301,7 @@ final class Workspace: ObservableObject {
     private var settingsPhase = SettingsPhase.loading
     private var clearMessage: Task<Void, Never>?
 
-    var selected: Entry? { results.first { $0.id == current } }
+    var selected: Entry? { selection.article ?? results.first { $0.id == current } }
     var serif: Bool {
         get { focus ? local.focusSerif ?? (appearance.style == .mist) : local.serif }
         set {
@@ -340,9 +344,11 @@ final class Workspace: ObservableObject {
             defer {
                 inProgress = false
                 editors.draftWrites.release()
+                if calendarWorkspaceReady, files.home == Desktop.home { calendarSync.start() }
                 if let route = previewAfterLaunch { inspectCompanion(route) }
             }
             do {
+                await articleVisits.flushForReload()
                 let mounted = shelves
                 let (boot, hints) = try await Task.detached(priority: .userInitiated) { [files] in
                     let boot = try Boot.load(files: files, preserving: mounted)
@@ -501,16 +507,18 @@ final class Workspace: ObservableObject {
 
     func restoreBrowser(_ page: BrowsePage) {
         guard page.valid(shelves: shelves, indexes: indexes, rules: local.rules ?? []) else { return }
-        if activeEditorID != nil { tabState.select(nil) }
+        guard leaveEditorForBrowsing() else { return }
         if trailStop == .page(page) { return }
+        if restoreFolderArticle(page) { return }
         selection.restore(page)
+        if let key = page.reader { selection.article = articleForHistory(key) }
         expandPath()
         search(prefer: page.reader, restoring: page)
     }
 
     func setScope(_ newValue: Scope, surface next: BrowserSurface = .directory,
                   filter: LibraryFilter = .init(), text: String = "") {
-        if activeEditorID != nil { tabState.select(nil) }
+        guard leaveEditorForBrowsing() else { return }
         selection.open(newValue, on: next, filter: filter, text: text)
         expandPath()
         search()
@@ -547,6 +555,12 @@ final class Workspace: ObservableObject {
     }
 
     private func selectForReading(_ key: EntryKey) {
+        if showingHome, let row = folderArticles.first(where: { $0.id == key }),
+           let entry = folderArticle(row, preview: nil) {
+            displayLibraryArticle(entry)
+            return
+        }
+        selection.article = nil
         let opened = browsing || current != key
         if browsing { selection.focus = local.prefersFocus }
         selection.browsing = false
@@ -568,6 +582,13 @@ final class Workspace: ObservableObject {
         let loading = busySearching || !results.contains { $0.id == key }
         selectForReading(key)
         if loading { search(prefer: key) }
+    }
+
+    func recordReadingVisit(_ key: EntryKey) {
+        guard settingsPhase == .ready else { return }
+        articleVisits.record(key, state: &local, url: files.settings) { [weak self] error in
+            self?.report(error)
+        }
     }
 
     func finishReading() {
@@ -607,7 +628,7 @@ final class Workspace: ObservableObject {
         }
         // A stale window must not restore an older grant while saving
         // unrelated presentation or navigation settings.
-        try state.save(to: files.settings, checking: extensions)
+        try articleVisits.saveSettings(state, replacing: local, to: files.settings)
         local = state
     }
 
@@ -632,7 +653,7 @@ final class Workspace: ObservableObject {
     }
 
     func navigate(_ key: EntryKey, recordVisit: Bool = true) {
-        if activeEditorID != nil { tabState.select(nil) }
+        guard leaveEditorForBrowsing() else { return }
         guard let doc = shelves.first(where: { $0.id == key.library })?.library.documents.first(where: { $0.id == key.document })
         else { errorMessage = "回链文档暂不可用，请检查相关知识库是否已挂载。"; search(); return }
         if recordVisit { selectForReading(key) }
@@ -665,7 +686,7 @@ final class Workspace: ObservableObject {
             if opening == .foreground { openEditorTab(tab) }
         } else if opening == .background && (drafts == nil || changingDrafts) {
             notify(FolderBrowsePolicy.checkDrafts)
-        } else if drafts?.items.contains(where: { $0.existing && $0.documentID == entry.doc.id && $0.libraryID == entry.library.id }) == true {
+        } else if hasArticleDraft(entry.id) {
             if opening == .foreground { panel = .drafts(entry.id) }
             else { notify(FolderBrowsePolicy.chooseDraft) }
         } else {
@@ -1221,7 +1242,14 @@ extension Workspace {
     }
 
     func showDirectory() {
-        if activeEditorID != nil { tabState.select(nil) }
+        if libraryEditor != nil {
+            endArticleEditing(returnToFolder: true)
+            guard activeEditorID == nil else { return }
+        }
+        guard leaveEditorForBrowsing() else { return }
+        if selection.article != nil, !results.contains(where: { $0.id == current }) {
+            selection.current = results.first?.id
+        }
         selection.focus = false
         selection.browsing = true
         expandPath()
@@ -1588,7 +1616,7 @@ extension Workspace {
 
 extension Workspace {
     func continueDraft(_ record: DraftRecord, asCopyIn copyID: UUID? = nil) async throws {
-        guard case .drafts = panel, !inProgress, !changingDrafts,
+        guard case .drafts(let preferred) = panel, !inProgress, !changingDrafts,
               drafts?.items.contains(record) == true else { throw DraftPolicy.stale }
         guard let shelf = writable.first(where: { $0.id == (copyID ?? record.libraryID) }) else { throw DraftPolicy.changed }
         let library = shelf.library
@@ -1603,7 +1631,14 @@ extension Workspace {
             openEditor(library, blank, [], recovered: detached, asCopy: true)
         } else {
             guard let original = record.original(in: library) else { throw DraftPolicy.changed }
+            let key = EntryKey(library: library.id, document: original.id)
+            let inPlace = preferred == key && activeEditorID == nil && !browsing &&
+                selected?.id == key && selected?.library.root == library.root && selected?.mode.writable == true
+            let hadWriter = editor(for: key) != nil
             openEditor(library, original, [], recovered: record)
+            if inPlace, let session = activeEditor, session.key == key, session.id == record.id, !session.isReadOnly {
+                editors.libraryEditing = LibraryEditing(sessionID: session.id, temporary: !hadWriter)
+            }
         }
     }
 }
