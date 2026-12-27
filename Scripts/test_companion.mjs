@@ -13,9 +13,10 @@ assert.match(manifest.file, /^[\p{L}\p{N}_-]+\.omnifocusjs$/u)
 const source = readFileSync(new URL("../Resources/" + manifest.file, import.meta.url), "utf8")
 assert.equal(createHash("sha256").update(source).digest("hex"), manifest.sha256)
 
-function fixture(open = () => true) {
+function fixture(open = () => true, extras = {}) {
     const urls = [], messages = []
     const action = runInNewContext(source, {
+        ...extras,
         PlugIn: { Action: class { constructor(run) { this.run = run } } },
         URL: { fromString(value) { urls.push(value); return { open } } },
         Alert: class { constructor(title, body) { messages.push([title, body]) } async show() {} }
@@ -120,4 +121,35 @@ test("核实宿主集合与完整选择的标识，保持任务顺序，拒绝�
         await action.run(selection)
     }
     assert.equal(urls.length, 1)
+})
+test("3.0 文件夹与自定义透视只交付标识，多窗口拒绝", async () => {
+    const folder = {tasks: [], projects: [], folders: choose("leaf").tasks}
+    const blank = {tasks: [], projects: [], folders: [], allObjects: []}
+    const win = {perspective: {identifier: "custom"}}
+    const document = {windows: [win]}
+    const {action, urls} = fixture(undefined, {document, Perspective:{Custom:{byIdentifier:id=>id==="custom"?win.perspective:null}}})
+    await action.run(folder)
+    await action.run(blank)
+    document.windows.push(win)
+    assert.equal(action.validate(blank), false)
+    assert.equal(action.validate({...folder, tasks:choose("mixed").tasks}), false)
+    assert.deepEqual(urls, ["paperisle://omnifocus/folder/leaf","paperisle://omnifocus/perspective/custom"])
+})
+test("3.0 导航菜单只接受白名单，取消或切换选择不发送", async () => {
+    for (const code of ["task-note","focus-preview","gantt","project-note","workbench","cancel","complete","changed"]) {
+        const selection = ["gantt","project-note","workbench"].includes(code) ? project("p") : choose("t")
+        class Form {
+            static Field = {Option: class {}}
+            addField() {}
+            async show() {
+                if (code === "cancel") throw Error()
+                if (code === "changed") selection.tasks = choose("new").tasks
+                return {values:{destination:code === "changed" ? "task-note" : code}}
+            }
+        }
+        const {action, urls} = fixture(undefined, {Form})
+        await action.run(selection)
+        if (["cancel","complete","changed"].includes(code)) assert.deepEqual(urls, [])
+        else assert.deepEqual(urls, ["paperisle://omnifocus/" + code + "/" + (selection.projects.length?"p":"t")])
+    }
 })

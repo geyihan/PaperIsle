@@ -129,6 +129,7 @@ struct OmniProjectsView: View {
     var completion: OmniCompletionAccess = .disabled
     var toggleTask: ((PlanItem) -> Void)? = nil
     var initialFolderID: String? = nil
+    var initialProjectID: String? = nil
     var initialSources: CustomerSources = .omni
     var openFolder: ((String, OmniFolderDestination, CustomerSources) -> Void)? = nil
     var createdID: UUID? = nil
@@ -159,7 +160,7 @@ struct OmniProjectsView: View {
     @UIState private var triageIssue: String?
 
     private var request: Request {
-        Request(version: store.generation, selected: initialized ? selection : initialFolderID.map(Index.Key.folder),
+        Request(version: store.generation, selected: initialized ? selection : (initialProjectID.map(Index.Key.project) ?? initialFolderID.map(Index.Key.folder)),
                 sources: initialized ? sources : (initialFolderID == nil ? .omni : initialSources),
                 projectFolderID: projectFolderID,
                 scope: scope, folded: folded, collapsed: collapsed, query: query, clock: clock, zone: .current)
@@ -213,7 +214,8 @@ struct OmniProjectsView: View {
                 .onDisappear { reveal = nil }
                 .onAppear {
                     guard !initialized else { return }
-                    if let initialFolderID { select(.folder(initialFolderID)) }
+                    if let initialProjectID { select(.project(initialProjectID)) }
+                    else if let initialFolderID { select(.folder(initialFolderID)) }
                     else {
                         let showInbox = catalog.projects.isEmpty && store.preferences.workScope.includedFolders.isEmpty
                         select(showInbox ? .inbox : nil)
@@ -465,6 +467,10 @@ struct OmniProjectsView: View {
                         .truncationMode(.middle).help(subtitle)
                 }
                 Spacer(minLength: .zero)
+                if let key = data.current?.id, key != .inbox, model.omniEnabled {
+                    OmniWindowFocusButton(model: model, key: key)
+                        .disabled(rendered != request || inline != nil)
+                }
                 progress(total: page.total, finished: page.finished)
                 if inbox, model.omniEnabled {
                     Button("逐项分拣…") {

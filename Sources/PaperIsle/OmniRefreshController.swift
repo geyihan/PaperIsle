@@ -22,6 +22,7 @@ final class OmniRefreshController: ObservableObject {
     private var foreground = false
     private var blocked = false { didSet { updateManualAvailability() } }
     private var stopped = false { didSet { updateManualAvailability() } }
+    private(set) var companionRefreshing = false
     private var writing = false { didSet { updateManualAvailability() } }
     private var lastAttempt: Date?
     private var timer: Task<Void, Never>?
@@ -47,7 +48,7 @@ final class OmniRefreshController: ObservableObject {
     }
 
     private var automatic: Bool {
-        !stopped && !blocked && !paused && !writing && (options.background || foreground) &&
+        !companionRefreshing && !stopped && !blocked && !paused && !writing && (options.background || foreground) &&
             Trigger.automatic.permitted(options)
     }
 
@@ -111,6 +112,17 @@ final class OmniRefreshController: ObservableObject {
     func startManual(onSuccess: @escaping (Summary) -> Void = { _ in }) {
         guard canStartManual else { return }
         begin(.manual, onSuccess: onSuccess)
+    }
+
+    /// Release the preview without allowing a due automatic probe to take
+    /// the manual read slot. A failed handoff never replays the request.
+    func refreshCompanion(release: () -> Void, success: @escaping () -> Void, failure: @escaping () -> Void) {
+        guard !companionRefreshing, !requiresRefresh, !writing, reading == nil, !stopped,
+              Trigger.manual.permitted(options) else { failure(); return }
+        companionRefreshing = true
+        release()
+        guard canStartManual else { companionRefreshing = false; failure(); check(); return }
+        begin(.manual, onSuccess: { _ in success() }, onFailure: failure)
     }
 
     enum WriteSource { case completion, editor }
@@ -213,7 +225,7 @@ final class OmniRefreshController: ObservableObject {
         if nextAttempt != nil { nextAttempt = nil }
     }
 
-    private func begin(_ trigger: Trigger, onSuccess: @escaping (Summary) -> Void = { _ in }) {
+    private func begin(_ trigger: Trigger, onSuccess: @escaping (Summary) -> Void = { _ in }, onFailure: (() -> Void)? = nil) {
         clearTimer()
         reading = trigger
         failure = requiresRefresh ? OmniWritePolicy.pending.message : nil
@@ -253,6 +265,7 @@ final class OmniRefreshController: ObservableObject {
                 self.lastAttempt = self.now()
                 self.failure = error.localizedDescription
                 self.lastFailure = self.failure
+                onFailure?()
                 self.paused = self.paused || (!self.options.background && self.options.refresh != .manual)
                 Desktop.log.error("OmniFocus refresh failed, paused \(self.paused, privacy: .public)")
             }
@@ -260,6 +273,7 @@ final class OmniRefreshController: ObservableObject {
     }
 
     private func finished() {
+        companionRefreshing = false
         operation = nil
         reading = nil
         check()

@@ -65,7 +65,7 @@ final class PlanStore: ObservableObject {
         }
     }
 
-    private struct Archive: Codable {
+    private struct Archive: Codable, Sendable {
         let schema: Int
         var items: [PlanItem]
         let preferences: PlanPreferences
@@ -837,7 +837,7 @@ final class PlanStore: ObservableObject {
             defer { withExtendedLifetime(lease) {} }
             guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
             guard try AwaitJournal(home: home).read().pending == nil else { throw AwaitJournal.Policy.stale }
-            let data = try encoded(updated)
+            let data = try Self.encoded(updated)
             let file = try File(home: home)
             // Link writers use this same directory lock. Keep their final
             // revision check and the plan compare-and-replace inseparable.
@@ -919,6 +919,12 @@ final class PlanStore: ObservableObject {
     /// One validated mutation and one archive publish, including multi-selection.
     @discardableResult
     func changeMaterials(_ change: MaterialChange, on task: PlanItem, version: UUID) throws -> PlanItem {
+        let (archive, item) = try changedMaterials(change, on: task, version: version)
+        try publish(archive, operation: .material)
+        return item
+    }
+
+    private func changedMaterials(_ change: MaterialChange, on task: PlanItem, version: UUID) throws -> (Archive, PlanItem) {
         if case .append(let links) = change {
             guard !links.isEmpty, links.count <= MaterialPolicy.perTask else { throw MaterialPolicy.invalid }
         }
@@ -937,22 +943,67 @@ final class PlanStore: ObservableObject {
             links.remove(at: index)
             next[i].materials = links.isEmpty ? nil : links
         }
-        try publish(snapshot(items: next), operation: .material)
-        return next[i]
+        return (snapshot(items: next), next[i])
     }
 
     func setProjectDocument(_ key: EntryKey, projectID: String, linked: Bool, version: UUID) throws {
+        if let updated = try changedProjectDocument(key, projectID: projectID, linked: linked, version: version) {
+            try publish(updated, operation: .projectDocument)
+        }
+    }
+
+    private func changedProjectDocument(_ key: EntryKey, projectID: String, linked: Bool, version: UUID) throws -> Archive? {
         guard TaskLinkPolicy.validID(projectID), let catalog,
               catalog.projects.contains(where: { $0.id == projectID }) ||
               (!linked && projectDocuments[projectID] != nil) else { throw Config.unknownProject }
         try checkRevision(version)
         var keys = projectDocuments[projectID] ?? []
-        guard keys.contains(key) != linked else { return }
+        guard keys.contains(key) != linked else { return nil }
         if linked { keys.append(key) }
         else { keys.removeAll { $0 == key } }
         var updated = projectDocuments
         updated[projectID] = keys.isEmpty ? nil : keys
-        try publish(snapshot(documents: updated), operation: .projectDocument)
+        return snapshot(documents: updated)
+    }
+
+    enum CompanionDestination {
+        case task(PlanItem)
+        case project(String)
+    }
+
+    /// A companion draft is already a durable note. Only publish the link
+    /// if the saved file, authorization and both plan revisions still match.
+    func linkCompanionNote(_ key: EntryKey, to target: CompanionDestination, version: UUID,
+                           verifyDocument: @escaping @Sendable () throws -> Void,
+                           verifyAccess: () throws -> Void) async throws {
+        let archive: Archive
+        switch target {
+        case .task(let task):
+            archive = try changedMaterials(.append([.init(key: key, anchor: nil)]), on: task, version: version).0
+        case .project(let id):
+            guard let updated = try changedProjectDocument(key, projectID: id, linked: true, version: version)
+            else { throw Config.stale }
+            archive = updated
+        }
+        let links = taskLinks.reviewRevisionCheck()
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let bytes = try Self.encoded(archive)
+            try Task.checkCancellation()
+            try verifyDocument()
+            return bytes
+        }
+        let bytes = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+        try Task.checkCancellation()
+        let file = try File(home: home)
+        try file.exclusively {
+            guard issue == nil, generation == version else { throw Config.stale }
+            try links()
+            try verifyAccess()
+            try Task.checkCancellation()
+            try commitLocked(bytes, schema: archive.schema, file: file)
+        }
+        install(archive, baseline: bytes)
     }
 
     func mergeSnapshot(_ snapshot: OmniSnapshot, links: [TaskLink], at: Date = Date(),
@@ -1177,7 +1228,7 @@ final class PlanStore: ObservableObject {
         }
     }
 
-    private func encoded(_ snapshot: Archive) throws -> Data {
+    private nonisolated static func encoded(_ snapshot: Archive) throws -> Data {
         try snapshot.validate()
         // Do not duplicate selected text in plans.json. Old archives with
         // cached links are read normally and normalized on the next save.
@@ -1233,7 +1284,7 @@ final class PlanStore: ObservableObject {
         let trace = UUID().uuidString
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
-            let data = try encoded(snapshot)
+            let data = try Self.encoded(snapshot)
             let file = try File(home: home)
             try file.exclusively {
                 if let lags {

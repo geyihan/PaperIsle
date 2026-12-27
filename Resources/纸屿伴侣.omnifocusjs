@@ -3,8 +3,8 @@
   "targets": ["omnifocus"],
   "author": "PaperIsle",
   "identifier": "local.paperisle.companion",
-  "version": "2.0.0",
-  "description": "在纸屿中查看所选任务或项目及关联资料。",
+  "version": "3.0.0",
+  "description": "在纸屿核对任务、项目、客户文件夹或当前透视，按需打开资料、专注和甘特图。",
   "label": "在纸屿中查看",
   "shortLabel": "纸屿",
   "paletteLabel": "在纸屿中查看",
@@ -17,12 +17,20 @@
         prefix: "paperisle://omnifocus/task/",
         selectionPrefix: "paperisle://omnifocus/tasks/",
         projectPrefix: "paperisle://omnifocus/project/",
+        folderPrefix: "paperisle://omnifocus/folder/",
+        perspectivePrefix: "paperisle://omnifocus/perspective/",
+        actionPrefix: "paperisle://omnifocus/",
+        taskActions: [["task","查看任务与资料"],["task-note","新建关联笔记"],["focus-preview","打开专注面板"]],
+        projectActions: [["project","查看项目与资料"],["workbench","打开项目工作台"],["gantt","定位甘特图"],["project-note","新建项目笔记"]],
+        option: "destination",
+        field: "在纸屿中",
+        open: "继续",
         separator: ",",
         maxSelection: limit,
         maxID: 128,
         invalid: /[^A-Za-z0-9_-]/,
         title: "纸屿伴侣",
-        selection: `请选择一个项目，或不超过 ${limit} 个普通任务。`,
+        selection: `请选择一个文件夹、一个项目或最多 ${limit} 个任务。当前透视可在清空选择后查看。`,
         unavailable: "无法打开纸屿，请检查本机应用。"
     })
 
@@ -50,12 +58,24 @@
             const tasks = selection.tasks
             const projects = selection.projects
             const taskCount = count(tasks), projectCount = count(projects)
-            const project = projectCount === 1
-            if (project ? taskCount !== 0 : projectCount !== 0 || taskCount < 1) return null
             const folders = selection.folders, tags = selection.tags
-            if ((folders !== undefined && count(folders) !== 0) ||
+            const folderCount = folders === undefined ? 0 : count(folders)
+            if (taskCount < 0 || projectCount < 0 || folderCount < 0 ||
                 (tags !== undefined && count(tags) !== 0)) return null
-            const ids = project ? identifiers(projects, projectCount) : identifiers(tasks, taskCount)
+            const total = taskCount + projectCount + folderCount
+            if (total === 0) {
+                if (selection.allObjects !== undefined && count(selection.allObjects) !== 0) return null
+                const windows = document.windows
+                if (windows.length !== 1) return null
+                const current = windows[0].perspective
+                const id = current && current.identifier
+                if (typeof id !== "string" || !id.length || id.length > policy.maxID || policy.invalid.test(id) ||
+                    !Perspective.Custom.byIdentifier(id)) return null
+                return policy.perspectivePrefix + id
+            }
+            if (taskCount === 0 ? total !== 1 : total !== taskCount) return null
+            const project = projectCount === 1
+            const ids = identifiers(project ? projects : folderCount ? folders : tasks, total)
             if (!ids) return null
             const all = selection.allObjects
             if (all !== undefined) {
@@ -63,6 +83,7 @@
                 const current = identifiers(all, ids.length)
                 if (!current || !ids.every(id => current.includes(id))) return null
             }
+            if (folderCount) return policy.folderPrefix + ids[0]
             const base = project ? policy.projectPrefix :
                 ids.length === 1 ? policy.prefix : policy.selectionPrefix
             return base + ids.join(policy.separator)
@@ -72,8 +93,22 @@
     }
 
     const action = new PlugIn.Action(async selection => {
-        const link = address(selection)
-        if (!link) return new Alert(policy.title, policy.selection).show()
+        const original = address(selection)
+        if (!original) return new Alert(policy.title, policy.selection).show()
+        let link = original
+        const choices = original.startsWith(policy.prefix) ? policy.taskActions :
+            original.startsWith(policy.projectPrefix) ? policy.projectActions : null
+        if (choices && typeof Form !== "undefined") {
+            const codes = choices.map(row => row[0])
+            const form = new Form()
+            form.addField(new Form.Field.Option(policy.option, policy.field, codes, choices.map(row => row[1]), codes[0]))
+            let answer
+            try { answer = (await form.show(policy.title, policy.open)).values[policy.option] }
+            catch { return }
+            if (!codes.includes(answer) || address(selection) !== original)
+                return new Alert(policy.title, policy.selection).show()
+            link = policy.actionPrefix + answer + "/" + original.slice(original.lastIndexOf("/") + 1)
+        }
         try {
             const target = URL.fromString(link)
             if (target && await target.open() !== false) return

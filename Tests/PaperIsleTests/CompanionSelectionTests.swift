@@ -6,6 +6,27 @@ import IsleCore
 struct CompanionSelectionTests {
     typealias Route = OmniCompanionRoute
 
+    @Test func navigationIntentsOnlyAcceptCanonicalIdentifiers() throws {
+        for endpoint in ["folder", "perspective", "workbench", "task-note", "project-note", "focus-preview", "gantt"] {
+            let raw = "paperisle://omnifocus/\(endpoint)/Ab_c1"
+            let link = try #require(URL(string: raw))
+            let parsed = try #require(Route(link))
+            #expect(parsed.address == raw)
+            for bad in ["?write=1", "#done", "/", ",b", ".1", "%61"] {
+                let invalid = try #require(URL(string: raw + bad))
+                #expect(Route(invalid) == nil)
+            }
+        }
+        let catalog = ActionFixture.catalog([])
+        let version = UUID()
+        for route in [Route(folderID: "missing"), Route(perspectiveID: "missing")] {
+            let request = OmniCompanionRequest(route: try #require(route), version: version)
+            #expect(throws: (any Error).self) {
+                try request.selection(enabled: true, version: version, items: [], catalog: catalog, preferences: .init())
+            }
+        }
+    }
+
     @Test func canonicalSelectionAndProjectRoundTrip() throws {
         let ids = (0..<Route.maxSelection).map {
             let suffix = String($0)

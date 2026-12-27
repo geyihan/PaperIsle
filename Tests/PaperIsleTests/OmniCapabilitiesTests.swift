@@ -149,6 +149,10 @@ struct OmniCapabilitiesTests {
             (.append, OmniCapabilities(append: true), OmniCapabilities(append: false)),
             (.perspectives, OmniCapabilities(perspectives: true), OmniCapabilities(perspectives: false)),
             (.declarations, OmniCapabilities(declarations: true), OmniCapabilities(declarations: false)),
+            (.window, OmniCapabilities(window: true), OmniCapabilities(window: false)),
+            (.windowFocus, OmniCapabilities(windowFocus: true), OmniCapabilities(windowFocus: false)),
+            (.contentTree, OmniCapabilities(contentTree: true), OmniCapabilities(contentTree: false)),
+            (.folderSelection, OmniCapabilities(folderSelection: true), OmniCapabilities(folderSelection: false)),
             (.exclusive, OmniCapabilities(exclusive: true), OmniCapabilities(exclusive: false))
         ]
 

@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>local.paperisle.mac</string>
 <key>CFBundleExecutable</key><string>PaperIsle</string>
 <key>CFBundleIconFile</key><string>PaperIsle</string>
-<key>CFBundleShortVersionString</key><string>0.85.0</string>
-<key>CFBundleVersion</key><string>98</string>
+<key>CFBundleShortVersionString</key><string>0.86.0</string>
+<key>CFBundleVersion</key><string>99</string>
 <key>PaperIsleMCPExecutable</key><string>paperisle-mcp</string>
 <key>PaperIsleOmniTimer</key><dict>
 <key>file</key><string>客户工时.omnifocusjs</string>
@@ -18,8 +18,8 @@
 <key>PaperIsleOmniCompanion</key><dict>
 <key>file</key><string>纸屿伴侣.omnifocusjs</string>
 <key>identifier</key><string>local.paperisle.companion</string>
-<key>version</key><string>2.0.0</string>
-<key>sha256</key><string>a100b6fbdcecb0aa30c6a8d8fa76905dcc01d61a283de7c7b1333261d904590e</string>
+<key>version</key><string>3.0.0</string>
+<key>sha256</key><string>a6786cfd25424f9d338de065e8518db9e2ff4578fe5d72ffcc5b39fa6b2702c7</string>
 </dict>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>local.paperisle.mac.library-documents</string>

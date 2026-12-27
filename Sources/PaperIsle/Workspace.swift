@@ -685,6 +685,25 @@ final class Workspace: ObservableObject {
         }
     }
 
+    /// Commit without navigating away from the independent link confirmation.
+    func saveCompanionNote(_ document: Document, shelf: Shelf, permit: OmniAutomation.Permit) async throws {
+        guard !changingDrafts, permit.current, companionEnabled, shelf.mode.writable,
+              markdownNotices[shelf.id] == nil, writable.contains(where: { $0.mount == shelf.mount }),
+              !shelf.library.documents.contains(where: { $0.id == document.id }),
+              document.sources.isEmpty, document.references.isEmpty, document.folderID == nil
+        else { throw WritingPolicy.stale }
+        let checkPlan = plans.reviewRevisionCheck(), checkLinks = taskLinks.reviewRevisionCheck()
+        let stamp = MaterialReviewStamp(self, customer: nil)
+        try await commitDocument(document.id, in: shelf.library, destination: .stay,
+                                 imageChange: .save(document, removing: [])) { [files] policy in
+            try checkPlan()
+            try checkLinks()
+            try stamp.checkAccess(files)
+            guard permit.current else { throw WritingPolicy.stale }
+            return try DocumentHistory.save(document, in: shelf.library, imagePolicy: policy, at: files.home)
+        }
+    }
+
     func createMeetingNote(_ note: MeetingNote, book: MeetingBook,
                            verify: @escaping @Sendable () throws -> Void) async throws {
         guard !changingDrafts, let shelf = writable.first(where: { $0.id == note.key.library }),

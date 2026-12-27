@@ -259,6 +259,9 @@ extension PlanCenter {
     }
 
     private var closeButton: some View {
-        Button("完成") { if !entering { dismiss() } }.keyboardShortcut(entering ? nil : .cancelAction)
+        HStack {
+            if canReturnToCompanion { Button("返回伴侣") { returnToCompanion() } }
+            Button("完成") { if !entering { dismiss() } }.keyboardShortcut(entering ? nil : .cancelAction)
+        }
     }
 }

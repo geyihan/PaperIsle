@@ -223,7 +223,9 @@ extension PlanCenter {
         case .execution(let customer):
             ExecutionPicker(model: model, store: store, customer: customer)
         case .perspectives:
-            OmniPerspectiveSheet(model: model, finishPlan: finishForCompanion)
+            OmniPerspectiveSheet(model: model, customer: viewingProjects
+                ? projectEntry.map { OmniCustomerScope(folderID: $0, sources: projectSources) }
+                : activeCustomer, finishPlan: finishForCompanion)
         case .syncDetails:
             OmniSyncDetailView(model: model) { id in
                 dialog = nil

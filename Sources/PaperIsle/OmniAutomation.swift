@@ -1,5 +1,6 @@
 import Foundation
 import os
+import OSLog
 import IsleCore
 
 /// One queue across planner windows, task links, status reads and writes.
@@ -32,6 +33,7 @@ enum OmniAutomation {
     // A permission change invalidates already queued work even if the extension
     // is immediately re-enabled. This token never grants access by itself.
     struct Permit: Sendable {
+        let identity = UUID()
         private let valid = OSAllocatedUnfairLock(initialState: true)
         var current: Bool { valid.withLock { $0 } }
         func invalidate() { valid.withLock { $0 = false } }
@@ -44,6 +46,7 @@ enum OmniAutomation {
     @TaskLocal private static var scope: Permit?
 
     static func perform(_ operation: @escaping @Sendable () throws -> Data) async throws -> Data {
+        let queued = ContinuousClock.now
         let permit = scope
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         return try await withTaskCancellationHandler {
@@ -57,7 +60,12 @@ enum OmniAutomation {
                         continuation.resume(throwing: TaskNotCreated("授权已变更，未发送请求。"))
                         return
                     }
-                    continuation.resume(with: Result { try operation() })
+                    let start = ContinuousClock.now
+                    let result = Result { try operation() }
+                    let wait = queued.duration(to: start)
+                    let run = start.duration(to: .now)
+                    OmniFocusScript.log.debug("Automation queue \(String(describing: wait), privacy: .public), bridge \(String(describing: run), privacy: .public)")
+                    continuation.resume(with: result)
                 }
             }
         } onCancel: {

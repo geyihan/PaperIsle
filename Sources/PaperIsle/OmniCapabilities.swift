@@ -19,6 +19,10 @@ struct OmniCapabilities: Codable, Equatable, Sendable {
         case perspectives
         case declarations
         case exclusive
+        case window
+        case windowFocus
+        case contentTree
+        case folderSelection
     }
 
     var planned: Bool? = nil
@@ -31,6 +35,10 @@ struct OmniCapabilities: Codable, Equatable, Sendable {
     var perspectives: Bool? = nil
     var declarations: Bool? = nil
     var exclusive: Bool? = nil
+    var window: Bool? = nil
+    var windowFocus: Bool? = nil
+    var contentTree: Bool? = nil
+    var folderSelection: Bool? = nil
 
     func supports(_ feature: Feature) -> Bool {
         switch feature {
@@ -52,6 +60,10 @@ struct OmniCapabilities: Codable, Equatable, Sendable {
             perspectives == true
         case .declarations:
             declarations == true
+        case .window: window == true
+        case .windowFocus: windowFocus == true
+        case .contentTree: contentTree == true
+        case .folderSelection: folderSelection == true
         case .exclusive:
             exclusive == true
         }

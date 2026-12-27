@@ -71,6 +71,7 @@ struct ExtensionSettings: View {
                     }
                 }
                 if item == .omniFocus {
+                    if model.omniEnabled { CompanionShortcutsView() }
                     OmniPluginSettings(timer: model.preferencesWindow.timer, companion: model.preferencesWindow.companion)
                     VStack(alignment: .leading, spacing: MistLayout.interval) {
                         Text(UI.privacy).font(.headline)

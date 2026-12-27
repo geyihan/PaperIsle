@@ -16,6 +16,8 @@ final class WorkspacePlanner {
     private let canAccess: @MainActor () -> Bool
     @ObservationIgnored private(set) lazy var actions = ActionPreferences(home: home)
     let omniWrites = OmniWriteback()
+    let windowAccess = OmniWindowAccess()
+    var companionEntry: CompanionNavigation?
     @ObservationIgnored private(set) lazy var plans = PlanStore(home: home)
     var taskLinks: TaskLinkStore { plans.taskLinks }
     @ObservationIgnored private(set) lazy var omniRefresh = OmniRefreshController(

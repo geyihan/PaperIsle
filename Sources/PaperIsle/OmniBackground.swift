@@ -17,6 +17,10 @@ extension Workspace {
     func readOmni(_ trigger: OmniPlanSync.Trigger, reader: OmniPlanReader = OmniPlanReader()) async throws -> OmniPlanSync.Result {
         func checkAccess() throws {
             guard !omniBlocked else { throw CancellationError() }
+            if trigger == .manual && omniRefresh.companionRefreshing {
+                guard companionEnabled, (try? LocalState.read(from: files.settings).extensions?.sameOmniSettings(as: extensions)) == true
+                else { throw ExtensionPreferences.unavailable }
+            }
             if trigger == .automatic {
                 guard (extensions.background || planner.foreground(applicationActive: NSApp?.isActive == true)),
                       (try? LocalState.read(from: files.settings).extensions?.sameOmniSettings(as: extensions)) == true else {

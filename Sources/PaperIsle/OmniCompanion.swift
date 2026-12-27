@@ -8,13 +8,42 @@ struct OmniCompanionRoute: Equatable, Sendable {
     enum Target: Equatable, Sendable {
         case tasks([String])
         case project(String)
+        case folder(String)
+        case perspective(String)
+        case dashboard(Dashboard)
     }
+
+    enum Dashboard: String, Sendable {
+        case today
+        case status
+        var label: String { self == .today ? "今日任务" : "同步状态" }
+    }
+    enum Purpose: String, Sendable {
+        case view
+        case taskNote = "task-note"
+        case projectNote = "project-note"
+        case focus = "focus-preview"
+        case gantt
+        case workbench
+        var hint: String {
+            switch self {
+            case .view: "只读链接 · 使用上次同步的数据"
+            case .taskNote, .projectNote: "核对后可新建关联笔记"
+            case .focus: "核对后可进入专注，计时保持暂停"
+            case .gantt: "核对后可定位甘特图"
+            case .workbench: "核对后可进入项目工作台"
+            }
+        }
+    }
+    private(set) var purpose: Purpose = .view
     static let host = "omnifocus"
     static let endpoint = "task"
     private static let base = "\(Desktop.scheme)://\(host)/"
     static let prefix = base + endpoint + "/"
     static let selectionPrefix = base + "tasks/"
     static let projectPrefix = base + "project/"
+    static let folderPrefix = base + "folder/"
+    static let perspectivePrefix = base + "perspective/"
     static let separator: Character = ","
     static let maxSelection = 12
     static let maxBytes = selectionPrefix.utf8.count + maxSelection * (TaskLinkPolicy.maxID + 1) - 1
@@ -42,11 +71,37 @@ struct OmniCompanionRoute: Equatable, Sendable {
         target = .project(projectID)
     }
 
+    init(dashboard: Dashboard) { target = .dashboard(dashboard) }
+
+    init?(folderID: String) {
+        guard Self.valid(folderID) else { return nil }
+        target = .folder(folderID)
+    }
+
+    init?(perspectiveID: String) {
+        guard Self.valid(perspectiveID) else { return nil }
+        target = .perspective(perspectiveID)
+    }
+
+    init?(purpose: Purpose, id: String) {
+        switch purpose {
+        case .focus, .taskNote: self.init(taskID: id)
+        case .gantt, .workbench, .projectNote: self.init(projectID: id)
+        case .view: return nil
+        }
+        self.purpose = purpose
+    }
+
     var address: String {
+        let prefix = Self.base + purpose.rawValue + "/"
         switch target {
         case .tasks(let ids):
+            if purpose != .view { return prefix + ids[0] }
             return (ids.count == 1 ? Self.prefix : Self.selectionPrefix) + ids.joined(separator: String(Self.separator))
-        case .project(let id): return Self.projectPrefix + id
+        case .project(let id): return (purpose == .view ? Self.projectPrefix : prefix) + id
+        case .folder(let id): return Self.folderPrefix + id
+        case .perspective(let id): return Self.perspectivePrefix + id
+        case .dashboard(let page): return Self.base + page.rawValue
         }
     }
 
@@ -54,7 +109,9 @@ struct OmniCompanionRoute: Equatable, Sendable {
         guard url.baseURL == nil else { return nil }
         let raw = url.absoluteString
         guard raw.utf8.count <= Self.maxBytes else { return nil }
-        if raw.hasPrefix(Self.prefix) {
+        if raw.hasPrefix(Self.base), let page = Dashboard(rawValue: String(raw.dropFirst(Self.base.count))) {
+            self.init(dashboard: page)
+        } else if raw.hasPrefix(Self.prefix) {
             self.init(taskID: String(raw.dropFirst(Self.prefix.count)))
         } else if raw.hasPrefix(Self.selectionPrefix) {
             let suffix = raw.dropFirst(Self.selectionPrefix.count)
@@ -62,6 +119,14 @@ struct OmniCompanionRoute: Equatable, Sendable {
                                             omittingEmptySubsequences: false).map(String.init))
         } else if raw.hasPrefix(Self.projectPrefix) {
             self.init(projectID: String(raw.dropFirst(Self.projectPrefix.count)))
+        } else if raw.hasPrefix(Self.folderPrefix) {
+            self.init(folderID: String(raw.dropFirst(Self.folderPrefix.count)))
+        } else if raw.hasPrefix(Self.perspectivePrefix) {
+            self.init(perspectiveID: String(raw.dropFirst(Self.perspectivePrefix.count)))
+        } else if raw.hasPrefix(Self.base) {
+            let parts = raw.dropFirst(Self.base.count).split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, let purpose = Purpose(rawValue: String(parts[0])) else { return nil }
+            self.init(purpose: purpose, id: String(parts[1]))
         } else { return nil }
         guard address.utf8.elementsEqual(raw.utf8) else { return nil }
     }
@@ -82,14 +147,19 @@ struct OmniCompanionRequest: Equatable, Sendable {
         let status: PlanStatus
         let planned: Date?
         let due: Date?
+        var projectID: String? = nil
     }
 
     struct Selection: Equatable, Sendable {
         let project: PlanFacet?
         let rows: [Preview]
+        let context: String?
+        let paths: [[String]]
         private let positions: [UUID: Int]
 
-        init(project: PlanFacet?, rows: [Preview]) {
+        init(project: PlanFacet?, rows: [Preview], context: String? = nil, paths: [[String]] = []) {
+            self.paths = paths
+            self.context = context
             self.project = project
             self.rows = rows
             var index = [UUID: Int]()
@@ -108,6 +178,10 @@ struct OmniCompanionRequest: Equatable, Sendable {
     func selection(enabled: Bool, version current: UUID, items: [PlanItem], catalog: OmniCatalog?,
                    preferences: PlanPreferences, expected: PlanItem? = nil, links: [TaskLink]? = nil) throws -> Selection {
         try Task.checkCancellation()
+        if case .dashboard(let page) = route.target {
+            guard enabled, version == current, expected == nil else { throw PlanArchivePolicy.stale }
+            return Selection(project: nil, rows: [], context: page.label)
+        }
         guard enabled, version == current, items.count <= PlanPolicy.maxItems, let catalog,
               catalog.taskIDs.count <= PlanPolicy.maxRemote, let completion = catalog.completionStates else {
             throw PlanArchivePolicy.stale
@@ -117,9 +191,34 @@ struct OmniCompanionRequest: Equatable, Sendable {
         let scope = try preferences.workScope.resolve(catalog: catalog)
         guard !scope.unavailable else { throw PlanWorkScope.unavailable }
         let dropped = Set(catalog.projects.lazy.filter { $0.status == .dropped }.map(\.id))
+        // Names are not unique. Retain only the selected objects' ancestor
+        // identities so a refresh cannot silently reopen a moved selection.
+        func path(from first: String?, parent: (String) -> String?) throws -> [String] {
+            var path = [String](), cursor = first
+            while let id = cursor {
+                guard path.count < PlanPolicy.maxDepth, !path.contains(id) else { throw PlanArchivePolicy.invalidSync }
+                path.append(id)
+                cursor = parent(id)
+            }
+            return path
+        }
+        let folders = catalog.folders.reduce(into: [String: String]()) { $0[$1.id] = $1.parentID }
+        let projects = catalog.projects.reduce(into: [String: String]()) { $0[$1.id] = $1.folderID }
         let selected: Set<String>
         let project: PlanFacet?
         switch route.target {
+        case .dashboard: throw PlanArchivePolicy.stale
+        case .folder(let id):
+            guard expected == nil, scope.allowsFolder(id),
+                  let label = try OmniFolderIndex(catalog: catalog, work: scope).label(for: id) else {
+                throw PlanArchivePolicy.stale
+            }
+            return Selection(project: nil, rows: [], context: label,
+                             paths: [try path(from: folders[id]) { folders[$0] }])
+        case .perspective(let id):
+            guard expected == nil, catalog.capabilities?.supports(.perspectives) == true,
+                  let row = catalog.perspectives?.first(where: { $0.id == id }) else { throw PlanArchivePolicy.stale }
+            return Selection(project: nil, rows: [], context: row.name)
         case .tasks(let keys):
             selected = Set(keys)
             project = nil
@@ -166,7 +265,7 @@ struct OmniCompanionRequest: Equatable, Sendable {
             }
             try row.validate()
             found[key] = Preview(task: row.id, occurrence: row.reviewIdentity, title: row.title,
-                                 project: row.project?.fullName, status: row.status, planned: row.planned, due: row.due)
+                                 project: row.project?.fullName, status: row.status, planned: row.planned, due: row.due, projectID: row.project?.id)
         }
         try Task.checkCancellation()
         switch route.target {
@@ -175,9 +274,15 @@ struct OmniCompanionRequest: Equatable, Sendable {
                 guard let row = found[id] else { throw PlanArchivePolicy.stale }
                 return row
             }
-            return Selection(project: nil, rows: rows)
-        case .project:
-            return Selection(project: project, rows: catalog.taskIDs.compactMap { found[$0] })
+            let identities = try zip(keys, rows).flatMap { id, row in
+                [try path(from: catalog.parents[id]) { catalog.parents[$0] },
+                 try path(from: row.projectID.flatMap { projects[$0] }) { folders[$0] }]
+            }
+            return Selection(project: nil, rows: rows, paths: identities)
+        case .folder, .perspective, .dashboard: throw PlanArchivePolicy.stale
+        case .project(let id):
+            return Selection(project: project, rows: catalog.taskIDs.compactMap { found[$0] },
+                             paths: [try path(from: projects[id]) { folders[$0] }])
         }
     }
 
@@ -204,23 +309,26 @@ extension OmniCompanionRequest {
         }
         let links = store.taskLinks.items
         let items = store.items, preferences = store.preferences, catalog = store.catalog
+        let checkPlan = store.reviewRevisionCheck(), checkLinks = store.taskLinks.reviewRevisionCheck()
         let work = Task.detached(priority: .userInitiated) {
-            try selection(enabled: enabled, version: version, items: items, catalog: catalog,
-                        preferences: preferences, expected: expected, links: links)
+            let page = try selection(enabled: enabled, version: version, items: items, catalog: catalog,
+                                     preferences: preferences, expected: expected, links: links)
+            try checkPlan()
+            try checkLinks()
+            return page
         }
         let preview = try await withTaskCancellationHandler(operation: { try await work.value },
                                                             onCancel: { work.cancel() })
         try Task.checkCancellation()
-        try store.checkRevision(version)
-        try store.taskLinks.checkRevision()
-        guard store.taskLinks.items == links else { throw TaskLinkArchivePolicy.stale }
+        guard store.generation == version, store.issue == nil else { throw PlanArchivePolicy.stale }
+        guard store.taskLinks.issue == nil, store.taskLinks.items == links else { throw TaskLinkArchivePolicy.stale }
         return preview
     }
 }
 
 enum OmniShortcut {
     static let action = "复制快捷指令链接"
-    static let hint = "链接仅含任务或项目标识，可在快捷指令中用「打开 URL」查看本机记录。"
+    static let hint = "链接仅含目标标识与查看方式，可在快捷指令中用「打开 URL」查看本机记录。"
     static let copied = "已复制只读链接"
     static let unavailable = "无法复制。请核对任务、工作范围和扩展状态后重试。"
     static let failed = "剪贴板写入失败。"
@@ -235,6 +343,8 @@ enum OmniShortcut {
         _ = try await request.localPreview(store: store, enabled: true, expected: item)
         try Task.checkCancellation()
         guard authorized(), store.generation == version else { throw PlanArchivePolicy.stale }
+        try store.checkRevision(version)
+        try store.taskLinks.checkRevision()
         guard write(route.address) else { throw Problem(failed) }
         PlanArchivePolicy.log.debug("Companion shortcut copied")
     }
@@ -276,7 +386,7 @@ extension OmniCompanionRequest {
     @MainActor func checkedItem(_ row: Preview, in model: Workspace, permit: OmniAutomation.Permit) throws -> PlanItem {
         guard current(in: model, permit: permit), let catalog = model.plans.catalog,
               let item = model.plans.items.first(where: { $0.id == row.task }),
-              item.reviewIdentity == row.occurrence, item.origin == .omniFocus, !item.missing,
+              item.reviewIdentity == row.occurrence, item.project?.id == row.projectID, item.origin == .omniFocus, !item.missing,
               item.status != .cancelled, let id = item.remoteID, catalog.completionStates?[id]?.past == false,
               ExistingTaskLink.isCurrent(id, catalog: catalog),
               !catalog.projects.contains(where: { $0.id == item.project?.id && $0.status == .dropped }),
@@ -285,8 +395,10 @@ extension OmniCompanionRequest {
         }
         switch route.target {
         case .tasks(let ids): guard ids.contains(id) else { throw PlanArchivePolicy.stale }
+        case .folder, .perspective, .dashboard: throw PlanArchivePolicy.stale
         case .project(let key): guard item.project?.id == key else { throw PlanArchivePolicy.stale }
         }
+        try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
         try model.plans.checkRevision(version)
         try model.taskLinks.checkRevision()
         let link = model.taskLinks.items.first { $0.remoteID == id }
@@ -309,6 +421,7 @@ extension OmniCompanionRequest {
                   let status = catalog.projects.first(where: { $0.id == key })?.status, status != .dropped,
                   try model.plans.preferences.workScope.resolve(catalog: catalog).allowsProject(key),
                   model.plans.projectDocuments[key]?.contains(entry.id) == true else { throw MaterialPolicy.invalid }
+            try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
             try model.plans.checkRevision(version)
             try model.revealPlan(PlanItem(title: entry.doc.title, key: entry.id))
         }
@@ -325,7 +438,8 @@ struct OmniCompanionSheet: View {
         static let projectLines = 2
         static let title = "OmniFocus 任务"
         static let project = "OmniFocus 项目"
-        static let hint = "只读链接 · 使用上次同步的数据"
+        static let folder = "OmniFocus 客户文件夹"
+        static let perspective = "OmniFocus 自定义透视"
         static let empty = "项目中没有可显示的当前任务。"
         static let materials = "任务资料"
         static let shared = "项目资料"
@@ -342,6 +456,8 @@ struct OmniCompanionSheet: View {
     @UIState private var result: OmniCompanionRequest.Selection?
     @UIState private var selected: UUID?
     @UIState private var failed = false
+    @UIState private var note: CompanionNote?
+    @UIState private var confirmRefresh = false
     @UIState private var feedback: String?
 
     init(model: Workspace, request: OmniCompanionRequest) {
@@ -356,9 +472,38 @@ struct OmniCompanionSheet: View {
 
     private var valid: Bool { request.current(in: model, permit: permit) }
 
+    private var heading: String {
+        switch request.route.target {
+        case .dashboard(let page): page.label
+        case .folder: Layout.folder
+        case .perspective: Layout.perspective
+        case .project: Layout.project
+        case .tasks: Layout.title
+        }
+    }
+
     var body: some View {
+        Group {
+            if let note {
+                CompanionNoteEditor(note: note, model: model) {
+                    self.note = nil
+                    if note.committed { model.panel = nil }
+                }.padding(PlannerLayout.margin).frame(width: Layout.width)
+            } else {
+                preview
+            }
+        }
+        .confirmationDialog("完整读取 OmniFocus 并重新核对？", isPresented: $confirmRefresh) {
+            Button("立即同步") { request.refresh(model, prior: result, permit: permit) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将关闭当前预览并读取完整计划。任务换期或目标变化后需要重新选择。")
+        }
+    }
+
+    private var preview: some View {
         VStack(alignment: .leading, spacing: PlannerLayout.gap) {
-            Label(result?.project == nil ? Layout.title : Layout.project, systemImage: "checklist").font(.title3.bold())
+            Label(heading, systemImage: "checklist").font(.title3.bold())
             if failed || !valid {
                 Text(OmniCompanionRequest.unavailable).foregroundStyle(.secondary)
             } else if let result {
@@ -366,9 +511,18 @@ struct OmniCompanionSheet: View {
             } else {
                 ProgressView("核对本机计划…")
             }
+            if valid, failed || result != nil {
+                HStack {
+                    if let last = store.lastSync {
+                        Text("上次同步 " + last.formatted()).foregroundStyle(.secondary).font(.caption)
+                    }
+                    Spacer()
+                    Button("刷新并核对…") { confirmRefresh = true }
+                }
+            }
             Divider()
             HStack {
-                Text(feedback ?? Layout.hint).font(.caption).foregroundStyle(.secondary)
+                Text(feedback ?? request.route.purpose.hint).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if valid, !failed, result != nil {
                     Button(OmniShortcut.action, action: copy).help(OmniShortcut.hint)
@@ -381,8 +535,11 @@ struct OmniCompanionSheet: View {
         .task(id: valid) {
             guard valid, !failed else { result = nil; failed = true; feedback = nil; return }
             do {
+                let access = MaterialReviewStamp(model, customer: nil)
+                try access.checkAccess(model.files)
                 let next = try await request.localSelection(store: store, enabled: model.companionEnabled)
                 guard !Task.isCancelled, valid, !failed else { return }
+                try access.checkAccess(model.files)
                 selected = next.rows.first?.task
                 result = next
                 PlanArchivePolicy.log.debug("Companion preview loaded locally")
@@ -391,6 +548,11 @@ struct OmniCompanionSheet: View {
                 guard !Task.isCancelled else { return }
                 invalidate()
             }
+        }
+        .task(id: valid) {
+            guard valid, !failed else { return }
+            do { try await MaterialReviewStamp(model, customer: nil).monitorAccess(model.files) }
+            catch { if !Task.isCancelled { invalidate() } }
         }
         .task(id: valid) {
             guard valid, !failed else { return }
@@ -403,10 +565,38 @@ struct OmniCompanionSheet: View {
     }
 
     @ViewBuilder private func content(_ selection: OmniCompanionRequest.Selection) -> some View {
+        CompanionNavigationButtons(model: model, request: request, permit: permit)
         if let project = selection.project {
-            Text(verbatim: project.fullName).font(.headline).lineLimit(Layout.projectLines).help(project.fullName)
+            HStack {
+                Text(verbatim: project.fullName).font(.headline).lineLimit(Layout.projectLines).help(project.fullName)
+                Spacer()
+                Button("新建项目笔记…") { compose(.project(project)) }
+                    .keyboardShortcut(request.route.purpose == .projectNote ? .defaultAction : nil)
+            }
         }
-        if selection.rows.isEmpty {
+        if let context = selection.context {
+            if case .dashboard(let page) = request.route.target {
+                if page == .today {
+                    Button("打开今日任务") {
+                        do {
+                            guard valid else { throw OmniSafety.stale }
+                            try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
+                            try store.checkRevision(request.version)
+                            model.panel = nil
+                            model.showPlans(startToday: true)
+                        } catch { invalidate() }
+                    }
+                } else {
+                    Text(store.lastSync == nil ? "尚未完整同步" : "当前为本机同步快照")
+                    if let failure = sync.lastFailure { Text(failure).foregroundStyle(.orange) }
+                    if let next = sync.nextAttempt { Text("下次读取 " + next.formatted()) }
+                }
+            } else { Text(verbatim: context).font(.headline).lineLimit(Layout.projectLines).help(context) }
+            if case .perspective(let id) = request.route.target,
+               let view = store.catalog?.perspectives?.first(where: { $0.id == id }) {
+                WindowTaskButton(model: model, perspective: view, customer: nil)
+            }
+        } else if selection.rows.isEmpty {
             Text(Layout.empty).foregroundStyle(.secondary)
         } else if selection.rows.count > 1 {
             Text("任务 \(selection.rows.count) 项").font(.subheadline)
@@ -428,6 +618,16 @@ struct OmniCompanionSheet: View {
                     }
                     if selection.project == nil, let project = row.project {
                         Text(verbatim: project).lineLimit(Layout.projectLines).foregroundStyle(.secondary).help(project)
+                    }
+                    HStack {
+                        Button(CompanionNote.UI.action) { compose(.task(row)) }
+                            .keyboardShortcut(request.route.purpose == .taskNote ? .defaultAction : nil)
+                        if row.status == .todo || row.status == .doing {
+                            Button("打开专注面板") {
+                                do { try request.enterFocus(row, model: model, permit: permit) }
+                                catch { invalidate() }
+                            }.keyboardShortcut(request.route.purpose == .focus ? .defaultAction : nil)
+                        }
                     }
                     LabeledContent("状态", value: row.status.label)
                     if let planned = row.planned {
@@ -464,6 +664,11 @@ struct OmniCompanionSheet: View {
         }
     }
 
+    private func compose(_ target: CompanionNote.Target) {
+        do { note = try CompanionNote(model: model, request: request, permit: permit, target: target) }
+        catch { feedback = (error as? Problem)?.message ?? CompanionNote.UI.unavailable }
+    }
+
     private func inspect(_ row: OmniCompanionRequest.Preview) {
         do {
             let item = try request.checkedItem(row, in: model, permit: permit)
@@ -475,6 +680,7 @@ struct OmniCompanionSheet: View {
     private func copy() {
         do {
             guard valid, !failed, result != nil else { throw PlanArchivePolicy.stale }
+            try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
             try store.checkRevision(request.version)
             try links.checkRevision()
             feedback = OmniShortcut.writeToClipboard(request.route.address) ? OmniShortcut.copied : OmniShortcut.failed

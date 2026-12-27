@@ -61,6 +61,8 @@ struct PlanCenter: View {
     @UIState var createdToday: UUID?
     @UIState var revealTask: UUID?
     @UIState var projectEntry: String?
+    @UIState private var companionStart: CompanionNavigation?
+    @UIState private var initialProjectID: String?
     @UIState var projectSources = CustomerSources.omni
     @AppStorage("PaperIsle.week.backlogOpen") var backlogPreferredOpen = true
     @AppStorage("PaperIsle.day.mode") var dayMode = "list"
@@ -108,9 +110,21 @@ struct PlanCenter: View {
         self.completionReader = completionReader
         self.seed = seed
         self.size = size ?? Layout.size
+        let target = model.planner.companionEntry
+        let jump = seed == nil && !startToday && model.companionEnabled && target?.request.version == model.plans.generation ? target : nil
+        _companionStart = State(initialValue: jump)
+        _initialProjectID = State(initialValue: jump?.gantt == false ? jump?.project : nil)
+        _projectEntry = State(initialValue: jump?.folder)
+        var filter = filter
+        if jump?.gantt == true, let id = jump?.project {
+            filter = PlanFilter()
+            filter.source = .omniFocus
+            _ganttSelection = State(initialValue: GanttSelection(projects: [id]))
+        }
         _filter = State(initialValue: filter)
         _todayFilter = State(initialValue: .init(customer: filter.customer))
-        _section = State(initialValue: startToday && seed == nil && model.omniEnabled ? .today : .calendar)
+        let normal: Section = startToday && seed == nil && model.omniEnabled ? .today : .calendar
+        _section = State(initialValue: jump.map { $0.gantt ? .gantt : .projects } ?? normal)
     }
 
     var request: PlanRequest {
@@ -158,6 +172,23 @@ struct PlanCenter: View {
         if busyOutsideDialog { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
+    }
+
+    var canReturnToCompanion: Bool {
+        guard let jump = companionStart else { return false }
+        return jump.request.version == store.generation && !blocksSync && !importing && !writes.busy &&
+            model.companionEnabled && !sync.requiresRefresh && !completing && reportDraft == nil &&
+            awaitItem == nil && !confirmSync && meetingConfirmation == nil && quickRescheduleTarget == nil &&
+            activeDraggedItem == nil && model.focusSession == nil
+    }
+
+    func returnToCompanion() {
+        guard canReturnToCompanion, let jump = companionStart else { return }
+        do {
+            try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
+            try store.checkRevision(jump.request.version)
+            model.panel = .companion(jump.request)
+        } catch { feedback = OmniSafety.stale.message }
     }
 
     func finishForCompanion() -> Bool {
@@ -210,7 +241,7 @@ struct PlanCenter: View {
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
                              reveal: $revealTask, completion: completion, toggleTask: toggle,
-                             initialFolderID: projectEntry, initialSources: projectSources, openFolder: openFolder,
+                             initialFolderID: projectEntry, initialProjectID: initialProjectID, initialSources: projectSources, openFolder: openFolder,
                              createdID: createdID, creationVisibility: creationVisibility,
                              sourcesChanged: { projectSources = $0 }, folderChanged: { projectEntry = $0 },
                              detailed: { compose($0, detailed: true) }, deliver: openDelivery,
@@ -271,6 +302,7 @@ struct PlanCenter: View {
             if viewingCalendar { await load(request) }
         }
         .onAppear {
+            model.planner.companionEntry = nil
             model.editingPlan = blocksSync
             model.plannerVisible = true
         }
@@ -298,6 +330,7 @@ struct PlanCenter: View {
             createdID = nil
             if current != .today { createdToday = nil }
             if current != .taskBoard { boardSheetPresented = false }
+            if current != .projects { initialProjectID = nil }
             if current != .gantt { ganttSheetPresented = false }
             if current != .quadrants { quadrantUndo = nil; quadrantInsertion = nil }
             dragSession = UUID()

@@ -10,7 +10,7 @@ enum OmniPerspectiveUI {
     static let width: CGFloat = 560
     static let height: CGFloat = 450
     static let query = "按名称或标识搜索"
-    static let help = "只切换 OmniFocus 当前窗口，不改变任务。宿主使用自己的筛选范围。"
+    static let help = "先在 OmniFocus 打开所选透视，再核对当前窗口任务。不会修改任务。"
     static let detail = "可在 OmniFocus 中选择任务，再用「在纸屿中查看」打开关联资料。"
     static let leave = "切换成功后关闭计划中心，以接收伴侣链接"
     static let kept = "已切换透视。请先结束计划中心的操作，再使用伴侣。"
@@ -55,9 +55,11 @@ struct OmniPerspectiveSheet: View {
     @UIState private var expired = false
     @UIState private var switching: Task<Void, Never>?
     @UIState private var leavePlanner = false
+    private let customer: OmniCustomerScope?
     private let finishPlan: (@MainActor () -> Bool)?
 
-    init(model: Workspace, finishPlan: (@MainActor () -> Bool)? = nil) {
+    init(model: Workspace, customer: OmniCustomerScope? = nil, finishPlan: (@MainActor () -> Bool)? = nil) {
+        self.customer = customer
         self.finishPlan = finishPlan
         self.model = model
         store = model.plans
@@ -102,6 +104,11 @@ struct OmniPerspectiveSheet: View {
         .padding(PlannerLayout.margin)
         .frame(width: UI.width, height: UI.height)
         .task(id: valid) { await load() }
+        .task(id: valid) {
+            guard valid else { return }
+            do { try await MaterialReviewStamp(model, customer: nil).monitorAccess(model.files) }
+            catch { if !Task.isCancelled { invalidate() } }
+        }
         .onDisappear { switching?.cancel() }
     }
 
@@ -158,6 +165,7 @@ struct OmniPerspectiveSheet: View {
                     if hidden {
                         Button(UI.show) { change(row, .show) }.disabled(index.issue != nil)
                     } else {
+                        WindowTaskButton(model: model, perspective: row, customer: customer)
                         Button(UI.host) { open(row) }
                         Menu {
                             if let position = index.pinPositions[row.id] {
@@ -186,6 +194,7 @@ struct OmniPerspectiveSheet: View {
 
     private func verify() throws {
         guard valid else { throw PlanArchivePolicy.stale }
+        try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
         try store.checkRevision(version)
     }
 
