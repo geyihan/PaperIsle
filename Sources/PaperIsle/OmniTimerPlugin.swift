@@ -32,7 +32,7 @@ enum OmniActionKind: String, CaseIterable, Sendable {
     var hint: String {
         switch self {
         case .timer: "在 OmniFocus 中计时、暂停、补录和汇总。工时保留在插件内，无需开启任务同步。"
-        case .companion: "在 OmniFocus 中选中一个任务，执行「在纸屿中查看」。仅传递任务标识。预览需要已开启扩展并同步过该任务。"
+        case .companion: "在 OmniFocus 中选择一个项目或最多 \(OmniCompanionRoute.maxSelection) 个任务，执行「在纸屿中查看」。仅传递标识。需启用扩展并先同步，已有旧版动作需重新安装。"
         }
     }
 }

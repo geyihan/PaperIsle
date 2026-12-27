@@ -383,3 +383,67 @@ struct FocusMaterialTests {
         }
     }
 }
+
+extension FocusMaterialTests {
+    @Test func companionRejectsIndependentlyRemovedPrimarySource() async throws {
+        try await isolated(primary: false, remote: true) { f in
+            let model = f.model
+            model.endFocusSession(reopenPlanner: false)
+            let item = try #require(model.plans.items.first)
+            let primary = try #require(model.materialEntry(f.primary))
+            _ = try model.plans.attachDocument(item, to: primary, version: model.plans.generation)
+            let id = try #require(item.remoteID)
+            model.inspectCompanion(try #require(OmniCompanionRoute(taskID: id)))
+            guard case .companion(let request) = model.panel else {
+                Issue.record("应进入任务预览")
+                return
+            }
+            let permit = model.omniRefresh.permit
+            let page = try await request.localSelection(store: model.plans, enabled: true)
+            let row = try #require(page.rows.first)
+            #expect(try request.checkedItem(row, in: model, permit: permit).key == f.primary)
+            let other = TaskLinkStore(home: f.home)
+            let link = try #require(other.items.first)
+            try other.remove(id: link.id)
+            try model.plans.checkRevision(request.version)
+            #expect(throws: Problem.self) { try request.reveal(primary, row: row, in: model, permit: permit) }
+            await #expect(throws: Problem.self) { try await request.localSelection(store: model.plans, enabled: true) }
+            // Re-reading the link file alone must not authorize the old projection.
+            model.taskLinks.reload()
+            try model.taskLinks.checkRevision()
+            #expect(throws: Problem.self) { try request.checkedItem(row, in: model, permit: permit) }
+            await #expect(throws: Problem.self) { try await request.localSelection(store: model.plans, enabled: true) }
+            model.plans.reload()
+            #expect(!request.current(in: model, permit: permit))
+        }
+    }
+
+    @Test func companionRechecksMaterialMembershipAndPermitBeforeNavigation() async throws {
+        try await isolated(primary: false, remote: true) { f in
+            let model = f.model
+            try f.target().selection(in: model).append([.document(f.shared)], in: model)
+            model.endFocusSession(reopenPlanner: false)
+            let route = try #require(OmniCompanionRoute(projectID: ActionFixture.facet.id))
+            model.inspectCompanion(route)
+            guard case .companion(let request) = model.panel else {
+                Issue.record("应进入项目预览")
+                return
+            }
+            let session = model.omniRefresh.permit
+            let page = try await request.localSelection(store: model.plans, enabled: model.companionEnabled)
+            let row = try #require(page.rows.first)
+            let shared = try #require(model.materialEntry(f.shared))
+            let other = try #require(model.materialEntry(f.local))
+            let before = model.plans.generation
+            let revoked = OmniAutomation.Permit()
+            revoked.invalidate()
+            #expect(throws: Problem.self) { try request.reveal(shared, row: row, in: model, permit: revoked) }
+            #expect(throws: Problem.self) { try request.reveal(other, row: row, in: model, permit: session) }
+            #expect(throws: Problem.self) { try request.reveal(shared, row: nil, in: model, permit: session) }
+            try request.reveal(shared, row: row, in: model, permit: session)
+            try await f.settled()
+            #expect(model.selected?.id == f.shared && model.plans.generation == before)
+            #expect(!request.current(in: model, permit: session))
+        }
+    }
+}

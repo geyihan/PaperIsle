@@ -219,6 +219,9 @@ extension PlanCenter {
                 }
                 if model.omniEnabled {
                     Button(OmniSyncUI.title) { dialog = .syncDetails }
+                    Button(OmniPerspectiveUI.action) { dialog = .perspectives }
+                        .disabled(store.issue != nil || writes.busy || sync.reading != nil || sync.requiresRefresh)
+                        .help(OmniPerspectiveUI.help)
                     Button(SOPPreviewSheet.UI.title) { dialog = .sop(activeCustomer) }
                         .disabled(store.issue != nil || writes.busy || sync.reading != nil ||
                                   sync.requiresRefresh || activeCustomer?.tagID != nil)

@@ -36,7 +36,7 @@ test("仅交付单条合法标识，不读取标题和备注", async () => {
         assert.equal(messages.length, 0)
     }
 })
-test("空选、多选、项目与非法输入不触发 URL", async () => {
+test("空选、无效对象、混选与非法输入不触发 URL", async () => {
     for (const selection of [null, {}, { tasks: [] }, { tasks: [{}, {}] },
         { ...choose("id"), projects: [{}] }, { tasks: [{ get id() { throw new Error("私密信息") } }] },
         ...["", "a.1", "a\n", "%41", "a/b", "a?", "x".repeat(129), {}, 5].map(choose)]) {
@@ -62,4 +62,62 @@ test("执行时重验，打开失败不重试、不返回宿主错误", async ()
         assert.equal(messages.length, 2)
         assert.ok(!JSON.stringify(messages).includes("模拟隐私"))
     }
+})
+
+const tasks = ids => ({ tasks: ids.map(id => choose(id).tasks[0]), projects: [] })
+const project = id => ({ projects: choose(id).tasks, tasks: [] })
+
+test("多选保序，项目与任务使用独立入口，始终只交付一次", async () => {
+    for (const ids of [["Z", "a", "A"], Array.from({ length: 12 }, (_, i) => "id" + i)]) {
+        const { action, urls } = fixture()
+        const selection = tasks(ids)
+        assert.equal(action.validate(selection), true)
+        await action.run(selection)
+        assert.deepEqual(urls, ["paperisle://omnifocus/tasks/" + ids.join(",")])
+    }
+    const { action, urls } = fixture()
+    assert.equal(action.validate(project("Proj")), true)
+    await action.run(project("Proj"))
+    assert.deepEqual(urls, ["paperisle://omnifocus/project/Proj"])
+})
+
+test("拒绝混选、重复标识、历史实例、超限与撤销的选择", async () => {
+    const pair = tasks(["task", "other"])
+    for (const selection of [tasks(["id", "id"]), tasks(["a", "b.1"]), tasks(["a", "b,c"]),
+            tasks(Array.from({ length: 13 }, (_, i) => "id" + i)), project("bad/path"),
+            {...pair, projects: project("Proj").projects}, {tasks: [], projects: pair.tasks},
+            {...pair, folders: [{}]}, {...pair, tags: [{}]}, {...pair, allObjects: [{}, {}, {}]}]) {
+        const { action, urls } = fixture()
+        assert.equal(action.validate(selection), false)
+        await action.run(selection)
+        assert.deepEqual(urls, [])
+    }
+    const { action, urls } = fixture()
+    assert.equal(action.validate(pair), true)
+    pair.tasks.pop()
+    pair.tasks.pop()
+    await action.run(pair)
+    assert.deepEqual(urls, [])
+})
+
+test("核实宿主集合与完整选择的标识，保持任务顺序，拒绝不一致和非法长度", async () => {
+    const pair = tasks(["parent", "child"]).tasks
+    const native = {tasks: {0: pair[0], 1: pair[1], length: 2}, projects: {length: 0},
+                    allObjects: pair.slice().reverse(), tags: [], folders: []}
+    const {action, urls} = fixture()
+    assert.ok(action.validate(native))
+    await action.run(native)
+    assert.deepEqual(urls, ["paperisle://omnifocus/tasks/parent,child"])
+    const invalid = [
+        {...native, allObjects: [pair[0], pair[0]]},
+        {...native, allObjects: [pair[0], choose("other").tasks[0]]},
+        {...project("a"), allObjects: project("b").projects},
+        {...native, allObjects: null}, {...native, tags: false},
+        ...[-1, 0.5, "2", Infinity, Number.MAX_SAFE_INTEGER].map(length => ({...native, tasks: {...native.tasks, length}}))
+    ]
+    for (const selection of invalid) {
+        assert.equal(action.validate(selection), false)
+        await action.run(selection)
+    }
+    assert.equal(urls.length, 1)
 })

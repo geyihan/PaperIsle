@@ -50,6 +50,7 @@ enum PlanDialog: Identifiable {
     case workWeek(WorkWeekInput)
     case week(Date)
     case syncDetails
+    case perspectives
     case sop(OmniCustomerScope?)
 
     var id: String {
@@ -80,6 +81,7 @@ enum PlanDialog: Identifiable {
         case .workWeek: WorkWeekUI.dialog
         case .week: "week-center"
         case .syncDetails: "omni-sync-details"
+        case .perspectives: OmniPerspectiveUI.title
         case .sop: SOPPreviewSheet.UI.title
         }
     }
@@ -212,6 +214,8 @@ extension PlanCenter {
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
         case .sop(let customer):
             SOPPreviewSheet(model: model, customer: customer, writer: completionWriter, reader: completionReader)
+        case .perspectives:
+            OmniPerspectiveSheet(model: model, finishPlan: finishForCompanion)
         case .syncDetails:
             OmniSyncDetailView(model: model) { id in
                 dialog = nil

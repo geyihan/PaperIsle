@@ -145,14 +145,35 @@ struct PlanCenter: View {
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
     }
+    private var busyOutsideDialog: Bool {
+        if viewingTaskBoard && boardSheetPresented { return true }
+        if viewingGantt && ganttSheetPresented { return true }
+        return entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed)
+    }
+
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
-        if viewingTaskBoard && boardSheetPresented { return true }
-        if viewingGantt && ganttSheetPresented { return true }
-        if entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
+        if busyOutsideDialog { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
+    }
+
+    func finishForCompanion() -> Bool {
+        let pending = busyOutsideDialog || reportDraft != nil || awaitItem != nil || confirmSync ||
+            meetingConfirmation != nil || quickRescheduleTarget != nil || activeDraggedItem != nil || completing
+        return Self.finishForCompanion(in: model, dialog: dialog, pending: pending)
+    }
+
+    // Never let an incoming URL close a planner. This runs only for an
+    // explicitly requested departure after a successful, verified switch.
+    static func finishForCompanion(in model: Workspace, dialog: PlanDialog?, pending: Bool) -> Bool {
+        guard case .perspectives = dialog, case .planner = model.panel, !pending,
+              model.companionEnabled, model.canSwitchEditor, model.writingReader?.writing == nil,
+              model.focusSession == nil, !model.omniWrites.busy, model.omniRefresh.reading == nil,
+              !model.omniRefresh.requiresRefresh, model.plans.issue == nil else { return false }
+        model.panel = nil
+        return true
     }
 
     @ViewBuilder private var sectionContent: some View {
@@ -303,6 +324,7 @@ struct PlanCenter: View {
                 confirmSync = false
                 confirmClear = false
                 if case .syncDetails = dialog { dialog = nil }
+                if case .perspectives = dialog { dialog = nil }
                 if case .sop = dialog { dialog = nil }
                 if filter.source == .omniFocus { filter.source = nil }
             }

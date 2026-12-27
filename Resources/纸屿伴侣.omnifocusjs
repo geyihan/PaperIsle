@@ -3,8 +3,8 @@
   "targets": ["omnifocus"],
   "author": "PaperIsle",
   "identifier": "local.paperisle.companion",
-  "version": "1.0.0",
-  "description": "在纸屿中预览选中任务的本机同步记录。",
+  "version": "2.0.0",
+  "description": "在纸屿中查看所选任务或项目及关联资料。",
   "label": "在纸屿中查看",
   "shortLabel": "纸屿",
   "paletteLabel": "在纸屿中查看",
@@ -12,40 +12,76 @@
 }*/
 (() => {
     "use strict"
+    const limit = 12
     const policy = Object.freeze({
         prefix: "paperisle://omnifocus/task/",
+        selectionPrefix: "paperisle://omnifocus/tasks/",
+        projectPrefix: "paperisle://omnifocus/project/",
+        separator: ",",
+        maxSelection: limit,
         maxID: 128,
         invalid: /[^A-Za-z0-9_-]/,
         title: "纸屿伴侣",
-        selection: "请选择一个普通任务。",
+        selection: `请选择一个项目，或不超过 ${limit} 个普通任务。`,
         unavailable: "无法打开纸屿，请检查本机应用。"
     })
 
-    function selectedID(selection) {
+    // TaskArray and ProjectArray are host collections. Bound the count once
+    // before indexing and never rely on the JavaScript array prototype.
+    function count(list) {
+        if (!list || typeof list !== "object") return -1
+        const n = list.length
+        return Number.isSafeInteger(n) && n >= 0 && n <= policy.maxSelection ? n : -1
+    }
+
+    function identifiers(items, total) {
+        const ids = []
+        for (let i = 0; i < total; i++) {
+            const id = items[i].id.primaryKey
+            if (typeof id !== "string" || !id.length || id.length > policy.maxID ||
+                policy.invalid.test(id) || ids.includes(id)) return null
+            ids.push(id)
+        }
+        return ids
+    }
+
+    function address(selection) {
         try {
-            if (!selection || !selection.tasks || selection.tasks.length !== 1 ||
-                (selection.projects && selection.projects.length !== 0)) return null
-            const id = selection.tasks[0].id.primaryKey
-            if (typeof id !== "string" || !id.length || id.length > policy.maxID || policy.invalid.test(id)) {
-                return null
+            const tasks = selection.tasks
+            const projects = selection.projects
+            const taskCount = count(tasks), projectCount = count(projects)
+            const project = projectCount === 1
+            if (project ? taskCount !== 0 : projectCount !== 0 || taskCount < 1) return null
+            const folders = selection.folders, tags = selection.tags
+            if ((folders !== undefined && count(folders) !== 0) ||
+                (tags !== undefined && count(tags) !== 0)) return null
+            const ids = project ? identifiers(projects, projectCount) : identifiers(tasks, taskCount)
+            if (!ids) return null
+            const all = selection.allObjects
+            if (all !== undefined) {
+                if (count(all) !== ids.length) return null
+                const current = identifiers(all, ids.length)
+                if (!current || !ids.every(id => current.includes(id))) return null
             }
-            return id
+            const base = project ? policy.projectPrefix :
+                ids.length === 1 ? policy.prefix : policy.selectionPrefix
+            return base + ids.join(policy.separator)
         } catch {
             return null
         }
     }
 
     const action = new PlugIn.Action(async selection => {
-        const id = selectedID(selection)
-        if (!id) return new Alert(policy.title, policy.selection).show()
+        const link = address(selection)
+        if (!link) return new Alert(policy.title, policy.selection).show()
         try {
-            const target = URL.fromString(policy.prefix + id)
+            const target = URL.fromString(link)
             if (target && await target.open() !== false) return
         } catch {
             // Host errors may include task details. Only present the fixed message.
         }
         return new Alert(policy.title, policy.unavailable).show()
     })
-    action.validate = selection => selectedID(selection) !== null
+    action.validate = selection => address(selection) !== null
     return action
 })();

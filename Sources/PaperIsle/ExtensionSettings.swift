@@ -39,6 +39,7 @@ struct ExtensionSettings: View {
     @UIState private var pending: Consent?
     @UIState private var problem: String?
     @UIState private var showSync = false
+    @UIState private var showPerspectives = false
 
     var body: some View {
         ScrollView {
@@ -52,6 +53,8 @@ struct ExtensionSettings: View {
                                 Divider()
                                 refreshOptions
                                 ActionSettings(model: model, waiting: true)
+                                Button(OmniPerspectiveUI.action) { showPerspectives = true }
+                                    .help(OmniPerspectiveUI.help)
                             }
                         case .appleIntelligence:
                             if model.appleWritingEnabled {
@@ -91,7 +94,8 @@ struct ExtensionSettings: View {
                 }
             }
         } message: { value in Text(value.details) }
-        .onChange(of: model.omniEnabled) { _, enabled in if !enabled { showSync = false } }
+        .onChange(of: model.omniEnabled) { _, enabled in if !enabled { showSync = false; showPerspectives = false } }
+        .sheet(isPresented: $showPerspectives) { OmniPerspectiveSheet(model: model).paperTint() }
         .sheet(isPresented: $showSync) { OmniSyncDetailView(model: model).paperTint() }
     }
 

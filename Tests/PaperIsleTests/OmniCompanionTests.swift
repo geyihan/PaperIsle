@@ -32,6 +32,10 @@ struct OmniCompanionTests {
         try #require(!name.contains("/") && name.hasSuffix(".omnifocusjs"))
         let script = try String(contentsOf: root.appending(path: "Resources").appending(component: name), encoding: .utf8)
         #expect(script.contains("prefix: \"\(Route.prefix)\""))
+        #expect(script.contains("selectionPrefix: \"\(Route.selectionPrefix)\""))
+        #expect(script.contains("projectPrefix: \"\(Route.projectPrefix)\""))
+        #expect(script.contains("const limit = \(Route.maxSelection)\n"))
+        #expect(script.contains("separator: \"\(Route.separator)\""))
         #expect(script.contains("maxID: \(TaskLinkPolicy.maxID),"))
     }
 
@@ -133,11 +137,14 @@ extension OmniCompanionTests {
         #expect(!prefs.background && prefs.refresh == .manual)
         local.extensions = prefs
         try local.save(to: files.settings)
-        let task = ActionFixture.item("Target")
-        let row = OmniPlanRecord(id: "Target", title: task.title, project: task.project, tags: [],
-                                 planned: nil, due: nil, completed: nil, status: .open)
+        let tasks = ["Target", "Other"].map(ActionFixture.item)
+        let rows = tasks.map { OmniPlanRecord(id: $0.title, title: $0.title, project: $0.project, tags: [],
+                                                planned: nil, due: nil, completed: nil, status: .open) }
         let store = PlanStore(home: home)
-        try store.mergeSnapshot(.init(items: [row], catalog: ActionFixture.catalog([task])), links: [])
+        var catalog = ActionFixture.catalog(tasks, parents: ["Other": "Target"])
+        catalog.capabilities = OmniCapabilities(perspectives: true)
+        catalog.perspectives = [.init(id: "custom", name: "本周交付")]
+        try store.mergeSnapshot(.init(items: rows, catalog: catalog), links: [])
         let before = store.items
         let model = Workspace(files: files)
         defer { model.omniRefresh.stop(); model.markdownMonitor.synchronize([]) }
@@ -160,6 +167,28 @@ extension OmniCompanionTests {
             view.layoutSubtreeIfNeeded()
             await Task.yield()
             #expect(view.fittingSize.width > 0 && view.fittingSize.width <= Desktop.sheetWidth)
+            let perspectives = OmniPerspectiveSheet(model: model)
+            let panel = NSHostingView(rootView: perspectives.environment(\.colorScheme, scheme))
+            panel.layoutSubtreeIfNeeded()
+            await Task.yield()
+            #expect(panel.fittingSize.width == OmniPerspectiveUI.width && panel.fittingSize.height == OmniPerspectiveUI.height)
+        }
+        #expect(!PlanCenter.finishForCompanion(in: model, dialog: .perspectives, pending: false))
+        model.panel = .planner(nil)
+        #expect(!PlanCenter.finishForCompanion(in: model, dialog: .syncDetails, pending: false))
+        #expect(!PlanCenter.finishForCompanion(in: model, dialog: .perspectives, pending: true))
+        model.openURL(link)
+        guard case .planner = model.panel else { Issue.record("外部链接不能关闭计划中心"); return }
+        #expect(PlanCenter.finishForCompanion(in: model, dialog: .perspectives, pending: false))
+        #expect(model.panel == nil)
+        for (address, names) in [(Route.selectionPrefix + "Other,Target", ["Other", "Target"]),
+                                 (Route.projectPrefix + ActionFixture.facet.id, ["Target", "Other"])] {
+            model.panel = nil
+            model.openURL(try #require(URL(string: address)))
+            guard case .companion(let next) = model.panel else { Issue.record("未打开伴侣预览"); return }
+            let previews = try await next.localSelection(store: model.plans, enabled: model.companionEnabled)
+            #expect(previews.rows.map(\.title) == names)
+            #expect(model.omniRefresh.reading == nil && !model.omniWrites.busy)
         }
         try model.configureExtensions { $0.set(.omniFocus, enabled: false) }
         model.panel = nil
