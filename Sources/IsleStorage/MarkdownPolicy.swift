@@ -16,6 +16,7 @@ enum MarkdownPolicy {
     static let unsupported = Problem("请使用普通的 Markdown 文件名，避免保留名称、超长标题和仅大小写不同的重名。")
     static let staleGrant = Problem("知识库或目录身份已变化。已暂停读取，请核对目录后撤销并重新授权。")
     static let conflict = Problem("外部程序已修改文件。请保留草稿并刷新后重试。")
+    static let imageConflict = Problem("正文中的相对路径与文档配图路径冲突。请重新插入图片，或将示例放在代码块中。")
 
     static func record(_ id: UUID) -> String { metadata + separator + id.uuidString + ext }
 

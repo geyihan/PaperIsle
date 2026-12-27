@@ -20,19 +20,7 @@ struct FocusSplitRail: View {
     @UIState private var output: FocusOutputDraft?
 
     private var item: PlanItem? {
-        plans.items.first { $0.id == session.taskID && !$0.missing && $0.reviewIdentity == session.reviewIdentity }
-    }
-
-    private var subtasks: [PlanItem] {
-        guard let item else { return [] }
-        if item.origin == .local {
-            return model.plans.items.filter { $0.localParentID == item.id && !$0.missing && $0.status.countsAsWork }
-        }
-        if item.origin == .omniFocus, let remoteID = item.remoteID, let catalog = model.plans.catalog {
-            let childIDs = Set(catalog.parents.compactMap { $0.value == remoteID ? $0.key : nil })
-            return model.plans.items.filter { $0.remoteID.map(childIDs.contains) == true && !$0.missing }
-        }
-        return []
+        session.liveTask(in: plans)
     }
 
     var body: some View {
@@ -115,10 +103,12 @@ struct FocusSplitRail: View {
                             .disabled(session.running || session.hasPendingDraft)
                         timerCard(item)
                         documentSection(item)
-                        if !subtasks.isEmpty { subtasksSection }
+                        FocusChildrenSection(model: model, item: item, session: session)
                         noteSection(item)
                     } else {
                         Text("任务已移除或换期。可先复制本次备注。")
+                        FocusChildrenRescue(session: session)
+                        FocusJotRescueButton(model: model, session: session)
                         Text("待记录 \(session.pendingMinutes) 分钟").font(.caption)
                         TextEditor(text: $session.noteDraft)
                     }
@@ -231,34 +221,15 @@ struct FocusSplitRail: View {
     }
 
     private func documentSection(_ item: PlanItem) -> some View {
-        FocusMaterialsView(model: model, target: .init(model: model, session: session, item: item)) {
-            output = try FocusOutputDraft(model: model, target: $0)
+        let target = FocusMaterialTarget(model: model, session: session, item: item)
+        return VStack(alignment: .leading, spacing: MistLayout.gap) {
+            FocusMaterialsView(model: model, target: target) {
+                output = try FocusOutputDraft(model: model, target: $0)
+            }
+            FocusCompareButton(model: model, target: target)
+            FocusJotButton(model: model, target: target)
         }
         .id(session.id)
-    }
-
-    private var subtasksSection: some View {
-        VStack(alignment: .leading, spacing: MistLayout.compact) {
-            Text("子任务 (\(subtasks.count))").font(.caption.weight(.semibold)).foregroundStyle(Ink.secondary)
-            ForEach(subtasks) { child in
-                HStack(spacing: MistLayout.gap) {
-                    if child.origin != .omniFocus {
-                        Button { toggleLocalStatus(child) } label: {
-                            Image(systemName: child.status == .done ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(child.status == .done ? Ink.completion : Ink.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Image(systemName: child.status == .done ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(Ink.secondary)
-                    }
-                    Text(verbatim: child.title)
-                        .font(.callout)
-                        .strikethrough(child.status == .done)
-                        .lineLimit(2)
-                }
-            }
-        }
     }
 
     private func noteSection(_ item: PlanItem) -> some View {
@@ -303,6 +274,7 @@ struct FocusSplitRail: View {
     }
 
     private func requestExit() {
+        guard model.protectFocusDrafts(session) else { return }
         session.pause()
         guard session.sleepSeconds == .zero else { session.collapsed = false; return }
         if session.pendingMinutes > .zero, item != nil {

@@ -134,11 +134,17 @@ struct AwaitJournal {
         let stage = next?.phase.rawValue ?? "closed"
         OmniWritePolicy.log.info("Await operation state \(stage, privacy: .public)")
     }
-    func clearHistory() throws {
+    func clearHistory(checking: () throws -> Void = {}) throws {
         let file = try File(home: home)
         let baseline = try file.read()
         guard let baseline else { return }
-        guard try decode(baseline).pending == nil else { throw Policy.stale }
-        try file.publish(JSONEncoder().encode(State()), replacing: baseline)
+        let state = try decode(baseline)
+        guard state.pending == nil else { throw Policy.stale }
+        guard !state.origins.isEmpty else { return }
+        let empty = try JSONEncoder().encode(State())
+        try file.exclusively {
+            try checking()
+            try file.replaceLocked(empty, replacing: baseline)
+        }
     }
 }

@@ -123,7 +123,7 @@ extension ProjectDelivery {
                     if let plan = row.planned { fields.append(UI.planned + F.date(plan)) }
                     if let actual = row.actual { fields.append(UI.actual + String(actual) + UI.minutes) }
                     if let estimate = row.estimate { fields.append(UI.estimate + String(estimate) + UI.minutes) }
-                    if row.changes > .zero { fields.append(UI.changes + String(row.changes)) }
+                    if row.rescheduled > .zero { fields.append(UI.changes + String(row.rescheduled)) }
                 }
                 try writer.append(UI.bullet + fields.joined(separator: F.separator) + F.newline)
             }

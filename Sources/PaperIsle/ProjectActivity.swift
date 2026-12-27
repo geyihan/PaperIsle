@@ -60,7 +60,8 @@ struct ActionSnapshot: Sendable {
     private(set) var ordered = [UUID]()
 
     init(items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences = .init(),
-         dependencies: [PlanDependency] = [], rules: ActionRules = .init(), now: Date) throws {
+         dependencies: [PlanDependency] = [], rules: ActionRules = .init(), now: Date,
+         briefing: BriefingScope? = nil) throws {
         self.now = now
         self.rules = rules
         try rules.validate()
@@ -82,6 +83,9 @@ struct ActionSnapshot: Sendable {
             try item.validate()
             if let id = item.remoteID, !item.missing { byRemote[id] = item }
         }
+        if let briefing {
+            guard briefing.now == now, briefing.activityIDs.isSubset(of: ids) else { throw PlanArchivePolicy.stale }
+        }
         for project in catalog?.projects ?? [] where scope.allowsProject(project.id) {
             projects[project.id] = ProjectActivity(project: project)
         }
@@ -102,13 +106,17 @@ struct ActionSnapshot: Sendable {
         var materialSets = [String: Set<EntryKey>]()
         for item in source where scope.includes(item) && !item.missing && item.status != .cancelled {
             try Task.checkCancellation()
-            let key = item.origin == .omniFocus ? item.project?.id : nil
+            // A briefing is read-only. Its outline may promote a parent whose
+            // children were all cancelled, and may include local project work.
+            // Keep the full ancestry above for deadline and availability checks.
+            if let briefing, !briefing.activityIDs.contains(item.id) { continue }
+            let key = item.origin == .omniFocus || briefing != nil ? item.project?.id : nil
             if let key {
                 for document in item.documentKeys where materialSets[key, default: []].insert(document).inserted {
                     projects[key]?.materials.append(document)
                 }
             }
-            guard !localGroups.contains(item.id), !(item.remoteID.map(groups.contains) ?? false) else { continue }
+            if briefing == nil, localGroups.contains(item.id) || item.remoteID.map(groups.contains) == true { continue }
             if let key, !item.extra {
                 projects[key]?.total += 1
                 if item.status == .done { projects[key]?.finished += 1 }
@@ -137,7 +145,12 @@ struct ActionSnapshot: Sendable {
                 while let id = current {
                     guard let node = byRemote[id], let info = catalog.taskMeta?[id] else {
                         uncertain = true
-                        break
+                        // Older archives lack availability metadata. A report
+                        // can still prove explicit deadlines on the parent path.
+                        guard briefing != nil, let ancestor = byRemote[id] else { break }
+                        due = [due, ancestor.due].compactMap { $0 }.min()
+                        current = catalog.parents[id]
+                        continue
                     }
                     due = [due, node.due, info.effectiveDueDate].compactMap { $0 }.min()
                     deferred = [deferred, info.deferDate, info.effectiveDeferDate].compactMap { $0 }.max()

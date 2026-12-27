@@ -50,13 +50,18 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
         }
     }
 
-    /// A read-only view for comparing selected documents against an in-memory
-    /// snapshot. Validate the whole manifest, but read only the selected files.
+    /// Preserve the LibraryReading witness for clients without a known mount.
     package static func loadSelection(at root: URL, ids: Set<UUID>) throws -> Library {
+        try loadSelection(at: root, ids: ids, expectedLibraryID: nil)
+    }
+
+    /// Check a known mount before reading content. Native Markdown revisions
+    /// cover the entire directory. Only requested documents enter the result.
+    package static func loadSelection(at root: URL, ids: Set<UUID>, expectedLibraryID: UUID? = nil) throws -> Library {
         try logged(.load) {
             guard !ids.isEmpty, ids.count <= Policy.maxTopics else { throw Format.invalid }
             let folder = try LibraryFiles(root)
-            let snapshot = try Snapshot(folder, selection: ids)
+            let snapshot = try Snapshot(folder, selection: ids, expectedLibraryID: expectedLibraryID)
             try folder.verifyDirectories()
             return snapshot.library(at: root)
         }
@@ -744,9 +749,9 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
         }
 
         init(_ folder: LibraryFiles, expecting existing: Library? = nil, authorization: MCPAccess.Grant? = nil,
-             selection: Set<UUID>? = nil,
+             selection: Set<UUID>? = nil, expectedLibraryID: UUID? = nil,
              check: ((Format.Manifest, Data) throws -> Void)? = nil) throws {
-            (originalManifest, manifest) = try Self.openManifest(folder, expecting: existing)
+            (originalManifest, manifest) = try Self.openManifest(folder, expecting: existing, expectedLibraryID: expectedLibraryID)
             volume = authorization == nil ? folder.markdown : nil
             if existing != nil, volume?.pending.isEmpty == false { throw MarkdownPolicy.unconfirmed }
             try check?(manifest, originalManifest)
@@ -774,9 +779,11 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
             if let existing, existing.documents != documents { throw Format.changed }
         }
 
-        static func openManifest(_ folder: LibraryFiles, expecting existing: Library?) throws -> (Data, Format.Manifest) {
-            let bytes = try folder.read(Policy.manifest, limit: Policy.maxManifest)
+        static func openManifest(_ folder: LibraryFiles, expecting existing: Library?,
+                                 expectedLibraryID: UUID? = nil) throws -> (Data, Format.Manifest) {
+            let bytes = try folder.manifestBytes(expectedLibraryID: expectedLibraryID ?? existing?.id)
             let manifest = try Format.Manifest.validated(bytes)
+            if let expectedLibraryID, manifest.id != expectedLibraryID { throw Format.changed }
             try folder.configure(manifest)
             if let existing {
                 guard existing.markdownNative == (folder.markdown != nil),

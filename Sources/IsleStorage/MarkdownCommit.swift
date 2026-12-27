@@ -35,8 +35,16 @@ extension MarkdownVolume {
             try put(Rule.encoded(Rule.Record(profile: row.profile, order: order)), Rule.record(row.id))
         }
 
-        var keys = Set<String>()
+        // Adding or renaming one article can resolve labels in an unchanged one.
+        var targets = [String: [UUID]]()
         for page in next.documents {
+            try Task.checkCancellation()
+            targets[Organization.key(page.title), default: []].append(page.id)
+        }
+        var keys = Set<String>()
+        var readback = next
+        var bindingsChanged = false
+        for (offset, page) in next.documents.enumerated() {
             try Task.checkCancellation()
             guard let entry = layout.entries[page.id], let bytes = try pageData(page.path)
             else { throw Rule.invalid }
@@ -52,6 +60,7 @@ extension MarkdownVolume {
             guard keys.insert(Organization.key(path)).inserted else { throw Rule.duplicate }
             let body = try page.body(in: bytes)
             var rendered = body
+            var pictures = [String: Format.Original]()
             if !body.isEmpty {
                 // The native writer applies the original header below. Never
                 // render a recovery header into the editable body as well.
@@ -60,7 +69,8 @@ extension MarkdownVolume {
                 let result = try entry.render(content, bytes: bytes) { try original($0, Policy.maxRecord) }
                 guard let visible = String(data: result.markdown, encoding: .utf8) else { throw Rule.invalid }
                 rendered = visible
-                for (destination, image) in result.pictures {
+                pictures = result.pictures
+                for (destination, image) in pictures {
                     let data = try original(image.path, Policy.maxBytes)
                     guard Format.sha(data) == image.digest else { throw Rule.conflict }
                     try put(data, destination)
@@ -70,7 +80,6 @@ extension MarkdownVolume {
             let check = try MarkdownHeader(text)
             guard check.id == page.id, check.tags == (page.tags ?? []), check.body.utf8.elementsEqual(rendered.utf8)
             else { throw Rule.invalid }
-            try put(Data(text.utf8), path)
             var record = Rule.Record(sources: page.sources.isEmpty ? nil : page.sources,
                                      attributes: page.attributes, references: page.references, position: page.position,
                                      slot: next.wikiSlots?[page.id.uuidString])
@@ -83,11 +92,36 @@ extension MarkdownVolume {
                 record.displayTitle = page.title
                 record.stem = stem
             }
+            // Validate the emitted body and its sidecar together before a file
+            // transaction starts. Never consult an old on-disk image as a fallback.
+            let decoded = try decodeImages(check.body, path: path, record: record) { location, item in
+                guard pictures[location]?.digest == item.digest else {
+                    Policy.logger.warning("Rejected native Markdown projection with a missing picture")
+                    throw Rule.imageConflict
+                }
+            }
+            guard decoded.utf8.elementsEqual(body.utf8) else {
+                Policy.logger.warning("Rejected native Markdown projection with a changed image link")
+                throw Rule.imageConflict
+            }
+            let links = try bindings(in: decoded, id: page.id, record: record, targets: targets)
+            guard links.count <= Policy.maxReferences else {
+                Policy.logger.warning("Rejected native Markdown projection over the link limit")
+                throw WikiLinks.tooMany
+            }
+            if links != (page.references ?? [:]) {
+                readback.documents[offset].references = links.isEmpty ? nil : links
+                bindingsChanged = true
+            }
+            try put(Data(text.utf8), path)
             if !record.empty {
                 record.owner = page.folderID
                 try put(Rule.encoded(record), Rule.record(page.id))
             }
         }
+        // A single new title can also push many small articles over the
+        // aggregate manifest limit. Leave the emitted sidecars unchanged.
+        if bindingsChanged { _ = try readback.encoded() }
     }
 
     /// Prepare every output before touching user-visible files. Reuse the

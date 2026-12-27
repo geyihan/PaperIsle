@@ -94,6 +94,11 @@ extension PlanStore {
 
     func attachDocument(_ item: PlanItem, to entry: Entry, anchor: Clipping? = nil,
                         version: UUID) throws -> PlanItem {
+        try attachDocument(item, to: entry, anchor: anchor, version: version, verifyBeforeCommit: {})
+    }
+
+    func attachDocument(_ item: PlanItem, to entry: Entry, anchor: Clipping? = nil,
+                        version: UUID, verifyBeforeCommit: () throws -> Void) throws -> PlanItem {
         guard issue == nil, generation == version, items.contains(item) else { throw PlanArchivePolicy.stale }
         guard let remoteID = item.remoteID, let lastSync,
               ExistingTaskLink.canAttach(item, catalog: catalog) else { throw ExistingTaskLink.unavailable }
@@ -112,7 +117,10 @@ extension PlanStore {
         var updated = item
         ExistingTaskLink.apply(link, to: &updated)
         try updated.validate()
-        try taskLinks.attach(link) { try self.checkRevision(version) }
+        try taskLinks.attach(link) {
+            try verifyBeforeCommit()
+            try self.checkRevision(version)
+        }
         reconcileTaskLinks()
         return updated
     }
@@ -122,7 +130,7 @@ extension PlanStore {
               let id = item.remoteID, let key = item.key,
               let link = taskLinks.items.first(where: { $0.remoteID == id && $0.key == key && $0.anchor == item.anchor })
         else { throw PlanArchivePolicy.stale }
-        try taskLinks.remove(id: link.id) { try self.checkRevision(version) }
+        try taskLinks.removeDocumentLink(link) { try self.checkRevision(version) }
         reconcileTaskLinks()
         var updated = item
         ExistingTaskLink.apply(nil, to: &updated)
@@ -130,12 +138,7 @@ extension PlanStore {
     }
 
     func removeDocumentLink(_ link: TaskLink) throws {
-        // A presentation row can have a more recent status or a renamed task.
-        // A pending row resolved while its confirmation was open must survive.
-        guard taskLinks.items.contains(where: {
-            $0.id == link.id && $0.key == link.key && $0.remoteID == link.remoteID && $0.anchor == link.anchor
-        }) else { throw TaskLinkArchivePolicy.stale }
-        try taskLinks.remove(id: link.id)
+        try taskLinks.removeDocumentLink(link)
         reconcileTaskLinks()
     }
 
@@ -176,9 +179,15 @@ extension Workspace {
 
     func attachExistingTask(_ item: PlanItem, to entry: Entry, anchor: Clipping? = nil,
                             version: UUID) throws -> PlanItem {
+        try attachExistingTask(item, to: entry, anchor: anchor, version: version, verifyBeforeCommit: {})
+    }
+
+    func attachExistingTask(_ item: PlanItem, to entry: Entry, anchor: Clipping? = nil,
+                            version: UUID, verifyBeforeCommit: () throws -> Void) throws -> PlanItem {
         try checkLocalLinkAccess()
         guard isTaskSourceCurrent(entry) else { throw ExistingTaskLink.staleDocument }
-        return try plans.attachDocument(item, to: entry, anchor: anchor, version: version)
+        return try plans.attachDocument(item, to: entry, anchor: anchor, version: version,
+                                        verifyBeforeCommit: verifyBeforeCommit)
     }
 
     func detachTaskDocument(_ item: PlanItem, version: UUID) throws -> PlanItem {

@@ -39,7 +39,8 @@ struct PlanCenter: View {
     @UIState var feedback: String?
     @UIState var associationFailed = false
     @UIState var confirmSync = false
-    @UIState var confirmClear = false
+    @UIState var pendingClear: PlanStore.RemoteCleanup?
+    var confirmClear: Bool { pendingClear != nil }
     @UIState var pendingRegroup: GanttRegroup?
     @UIState var meetingConfirmation: MeetingSchedule.Confirmation?
     @ObservedObject var sync: OmniRefreshController
@@ -256,7 +257,7 @@ struct PlanCenter: View {
         }
     }
 
-    var body: some View {
+    private var plannerContent: some View {
         VStack(spacing: .zero) {
             Group {
                 if viewingCalendar { header } else { projectHeader }
@@ -357,7 +358,7 @@ struct PlanCenter: View {
                 if case .quadrantMove = dialog { dialog = nil }
                 if case .quadrantSettings = dialog { dialog = nil }
                 confirmSync = false
-                confirmClear = false
+                pendingClear = nil
                 if case .syncDetails = dialog { dialog = nil }
                 if case .perspectives = dialog { dialog = nil }
                 if case .projectTemplate = dialog { dialog = nil }
@@ -403,6 +404,10 @@ struct PlanCenter: View {
         .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
             sheet(active).paperTint()
         }
+    }
+
+    private var plannerWithDialogs: some View {
+        plannerContent
         .alert(MeetingSchedule.confirm, isPresented: Binding(
             get: { meetingConfirmation != nil }, set: { if !$0 { meetingConfirmation = nil } }
         ), presenting: meetingConfirmation) { confirmation in
@@ -444,32 +449,52 @@ struct PlanCenter: View {
         } message: { proposal in
             Text(verbatim: GanttWorkAction.warning(proposal.folder))
         }
+    }
+
+    var body: some View {
+        plannerWithDialogs
         .alert("从 OmniFocus 读取计划", isPresented: $confirmSync) {
             Button(Layout.cancel, role: .cancel) {}
             Button("读取并更新") { refreshManually() }
         } message: { Text(Layout.refreshNotice + (store.catalog == nil ? Layout.upgrade : "")) }
-        .alert("清除 OmniFocus 计划副本？", isPresented: $confirmClear) {
+        .alert(pendingClear?.historyOnly == true ? Layout.Cleanup.historyTitle : Layout.Cleanup.copyTitle,
+               isPresented: Binding(get: { confirmClear }, set: { if !$0 { pendingClear = nil } }),
+               presenting: pendingClear) { request in
             Button(Layout.cancel, role: .cancel) {}
-            Button("清除副本", role: .destructive) {
-                perform {
-                    guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
-                    guard try model.awaitOperation.journal.read().pending == nil else { throw AwaitJournal.Policy.stale }
-                    try model.configureExtensions { try $0.setRefresh(.manual) }
-                    let historyCleared = try store.clearRemote()
-                    filter.customer = nil
-                    projectEntry = nil
-                    projectSources = .omni
-                    createdToday = nil
-                    todayFilter = .init()
-                    todayScope = .all
-                    filter.source = nil
-                    filter.selected.removeAll()
-                    if historyCleared { feedback = "已清除本机 OmniFocus 计划副本。" }
-                    else { problem = "已清除计划副本，等待来源记录未能清除。请核对本机存储后重试。" }
-                }
+            Button(request.historyOnly ? Layout.Cleanup.historyAction : Layout.Cleanup.copyAction, role: .destructive) {
+                perform { try clearRemote(request) }
             }
-        } message: {
-            Text(Layout.clearNotice + (store.preferences.workScope.requiresCatalog ? Layout.Work.clearNotice : ""))
+        } message: { request in
+            if request.historyOnly {
+                Text(Layout.Cleanup.historyNotice)
+            } else {
+                Text(Layout.clearNotice + (store.preferences.workScope.requiresCatalog ? Layout.Work.clearNotice : ""))
+            }
         }
+    }
+
+    private func clearRemote(_ request: PlanStore.RemoteCleanup) throws {
+        guard model.omniEnabled else { throw ExtensionPreferences.unavailable }
+        guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
+        guard request == store.remoteCleanup else { throw PlanArchivePolicy.stale }
+        if request.historyOnly {
+            if try store.clearRemote(request) { feedback = Layout.Cleanup.historyDone }
+            else { problem = Layout.Cleanup.incomplete }
+            return
+        }
+        try store.checkRevision(request.version)
+        guard try model.awaitOperation.journal.read().pending == nil else { throw AwaitJournal.Policy.stale }
+        try model.configureExtensions { try $0.setRefresh(.manual) }
+        let historyCleared = try store.clearRemote(request)
+        filter.customer = nil
+        projectEntry = nil
+        projectSources = .omni
+        createdToday = nil
+        todayFilter = .init()
+        todayScope = .all
+        filter.source = nil
+        filter.selected.removeAll()
+        if historyCleared { feedback = Layout.Cleanup.copyDone }
+        else { problem = Layout.Cleanup.copyDone + Layout.Cleanup.incomplete }
     }
 }

@@ -415,3 +415,48 @@ struct OmniWritebackTests {
         }
     }
 }
+
+extension OmniWritebackTests {
+    @Test("普通新建不能消费尚未同步的既有回执")
+    func duplicateReceiptOutsideCatalogNeedsVerification() async throws {
+        try await isolated { store, service, remote in
+            let linkID = UUID(), key = EntryKey(library: UUID(), document: UUID())
+            try store.taskLinks.reserve(id: linkID, key: key, anchor: nil, title: Sample.edited)
+            try store.taskLinks.bind(id: linkID, remoteID: Sample.created)
+            let unchanged = store.taskLinks.reviewRevisionCheck()
+            var form = try draft(.create(project: Sample.project), in: store)
+            form.values.title = Sample.created
+            let result = try await service.apply(form, store: store, sync: remote.sync, preferences: { Sample.enabled },
+                writer: remote.writer(id: Sample.created), reader: remote.reader(Sample.snapshot(added: true)),
+                links: { store.taskLinks.items })
+            guard case .needsRefresh = result else { throw PlanArchivePolicy.invalidSync }
+            #expect(remote.sync.requiresRefresh && remote.calls == [.write])
+            #expect(!store.items.contains { $0.remoteID == Sample.created })
+            try unchanged()
+        }
+    }
+
+    @Test("出队前出现新占位则撤回新建，不改动现有预留")
+    func queuedCreationPinsTheCountedOutbox() async throws {
+        try await isolated { store, service, remote in
+            let home = store.reportHome, key = EntryKey(library: UUID(), document: UUID())
+            var form = try draft(.create(project: Sample.project), in: store)
+            form.values.title = Sample.created
+            let pending = UUID()
+            await #expect(throws: TaskNotCreated.self) {
+                try await OmniAutomation.checkingBeforeDispatch({
+                    try DispatchQueue.main.sync {
+                        try MainActor.assumeIsolated {
+                            try TaskLinkStore(home: home).reserve(id: pending, key: key, anchor: nil, title: Sample.edited)
+                        }
+                    }
+                }) {
+                    try await service.apply(form, store: store, sync: remote.sync, preferences: { Sample.enabled },
+                        writer: remote.writer(id: Sample.created), reader: remote.reader(), links: { [] })
+                }
+            }
+            #expect(!remote.sync.requiresRefresh && remote.calls.isEmpty)
+            #expect(TaskLinkStore(home: home).items.map(\.id) == [pending])
+        }
+    }
+}

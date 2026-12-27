@@ -197,7 +197,8 @@ struct ReportArchive: Sendable {
         }
     }
 
-    func save(_ entry: ReportEntry, id: UUID, expected: ReportJournal.Revision?, checkpoint: Bool) throws -> ReportJournal {
+    func save(_ entry: ReportEntry, id: UUID, expected: ReportJournal.Revision?, checkpoint: Bool,
+              validateBeforeWrite: (() throws -> Void)? = nil) throws -> ReportJournal {
         let file = try File(home: home, record: id)
         let bytes = try file.read()
         var book: ReportJournal
@@ -213,11 +214,27 @@ struct ReportArchive: Sendable {
         guard data.count <= ReportPolicy.maxBytes else { throw ReportPolicy.full }
         try file.exclusively(retryDelays: DraftPolicy.lockRetryMicroseconds) {
             try checkCapacity(id: book.id, bytes: data.count)
+            // Recheck external inputs after waiting for the lock. The callback
+            // must only read snapshots and must not reacquire this archive lock.
+            try validateBeforeWrite?()
+            // Staging and syncing can take time. Take the independent settings
+            // lease only for a guarded publication, after staging. Keep it
+            // through rename, including when a schema upgrade forks the draft.
+            var lease: LocalExclusiveLock?
+            defer { withExtendedLifetime(lease) {} }
+            let finalCheck: (() throws -> Void)? = validateBeforeWrite.map { check in
+                {
+                    let held = try SettingsWriteLease.acquire(home: home)
+                    lease = held
+                    try check()
+                    try SettingsWriteLease.check(held, home: home)
+                }
+            }
             if id == book.id {
-                try file.replaceLocked(data, replacing: bytes)
+                try file.replaceLocked(data, replacing: bytes, validateBeforeRename: finalCheck)
             } else {
                 guard let bytes else { throw ReportPolicy.stale }
-                try file.forkLocked(data, record: book.id, baseline: bytes)
+                try file.forkLocked(data, record: book.id, baseline: bytes, validateBeforeRename: finalCheck)
             }
         }
         book.bind(to: data)

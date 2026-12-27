@@ -11,6 +11,7 @@ struct DeliveryInput: Sendable {
     private let items: [PlanItem]
     private let catalog: OmniCatalog
     private let work: PlanWorkScope
+    private let settings: PlanCapacitySettings
     private let documents: [EntryKey]
     private let shelves: [Shelf]
 
@@ -36,22 +37,41 @@ struct DeliveryInput: Sendable {
         self.catalog = catalog
         items = store.items
         work = store.preferences.workScope
+        settings = store.preferences.effectiveCapacity
         documents = direct
         self.shelves = shelves
     }
 
     func load() throws -> ProjectDelivery {
-        try ProjectDelivery(context: context, catalog: catalog, items: items, work: work,
+        try ProjectDelivery(context: context, catalog: catalog, items: items, work: work, settings: settings,
                             documents: documents, shelves: shelves, now: opened)
     }
 }
 
-struct ProjectDelivery: Sendable {
-    struct Record: Identifiable, Sendable {
+struct ProjectDelivery: Equatable, Sendable {
+    struct Record: Identifiable, Equatable, Sendable {
+        /// Historical observations remain selectable in both editions. Only
+        /// the internal dossier uses this distinction to propose next steps.
+        enum FollowUp: Equatable, Sendable {
+            case current, historical, closedProject
+
+            init(item: PlanItem, project: OmniCatalog.Project, catalog: OmniCatalog) {
+                if let id = item.remoteID, !ExistingTaskLink.isCurrent(id, catalog: catalog) {
+                    self = .historical
+                } else if project.status == .done || project.status == .dropped {
+                    self = .closedProject
+                } else {
+                    self = .current
+                }
+            }
+        }
+
         let id: UUID
         let title: String
         let origin: PlanOrigin
+        let followUp: FollowUp
         let planned: Date?
+        let due: Date?
         let completed: Date?
         let done: Bool
         let overdue: Bool
@@ -59,11 +79,12 @@ struct ProjectDelivery: Sendable {
         let extra: Bool
         let actual: Int?
         let estimate: Int?
-        let changes: Int
+        let changes: Int // All stored observations, including restorations and unverified dates.
+        let rescheduled: Int
         let materials: [EntryKey]
     }
 
-    struct Material: Identifiable, Sendable {
+    struct Material: Identifiable, Equatable, Sendable {
         let id: EntryKey
         let title: String?
         let project: Bool
@@ -72,6 +93,8 @@ struct ProjectDelivery: Sendable {
         let linkedTasks: Int
     }
 
+    let projectID: String
+    let projectFilter: OmniTodayIndex.Filter
     let name: String
     let records: [Record]
     let materials: [Material]
@@ -81,9 +104,10 @@ struct ProjectDelivery: Sendable {
     let parents: Int
 
     init(context: ReportContext, catalog: OmniCatalog, items: [PlanItem], work: PlanWorkScope = .init(),
-         documents: [EntryKey] = [], shelves: [Shelf] = [], now: Date) throws {
+         settings: PlanCapacitySettings = .init(), documents: [EntryKey] = [], shelves: [Shelf] = [], now: Date) throws {
         try context.validate()
         try PlanPolicy.validateDate(now)
+        try settings.validate()
         let filter = context.filter
         guard context.kind == .project, let id = filter.projectID, context.date <= now,
               context.zone == TimeZone.current.identifier, items.count <= PlanPolicy.maxItems,
@@ -93,6 +117,8 @@ struct ProjectDelivery: Sendable {
         let page = try index.page(selection: .project(id), scope: .all, collapsed: [], now: now,
                                   projectFolderID: filter.folderID)
         guard page.projectIDs == [id], page.sources == filter.sources else { throw PlanArchivePolicy.stale }
+        projectID = project.id
+        projectFilter = filter
         name = project.name
         cancelled = page.counts[.cancelled, default: .zero]
         missing = items.filter { $0.missing && $0.project?.id == id && filter.sources.includes($0.origin) }.count
@@ -118,16 +144,20 @@ struct ProjectDelivery: Sendable {
             selected.append(item)
             let done = item.status == .done
             records.append(Record(id: item.reviewIdentity, title: item.title, origin: item.origin,
-                                  planned: done ? item.planned : row.schedule?.day,
+                                  followUp: .init(item: item, project: project, catalog: catalog),
+                                  planned: done ? item.planned : row.schedule?.day, due: item.due,
                                   completed: item.completed.flatMap { $0 <= now ? $0 : nil },
                                   done: done, overdue: !done && item.due.map { $0 < now } == true,
-                                  milestone: item.milestone == true, extra: item.extra,
-                                  actual: item.actualMinutes, estimate: item.estimatedMinutes,
-                                  changes: item.moves.count, materials: item.documentKeys))
+                                  milestone: GanttScheduleSpan.isMilestone(item, settings: settings), extra: item.extra,
+                                  actual: item.actualMinutes,
+                                  estimate: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog),
+                                  changes: item.moves.count,
+                                  rescheduled: try DossierTimelineMoves.rescheduledCount(for: item, now: now),
+                                  materials: item.documentKeys))
         }
         parents = page.rows.count - records.count
         self.records = records
-        totals = try DeliveryTotals(items: selected, now: now)
+        totals = try DeliveryTotals(items: selected, catalog: catalog, settings: settings, now: now)
         let references = try ReportMaterials.references(keys: Set(keys), shelves: shelves)
         var names = [UUID: String]()
         for shelf in shelves {

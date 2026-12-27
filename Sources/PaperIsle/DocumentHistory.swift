@@ -62,13 +62,17 @@ enum DocumentHistory {
     static func save(_ document: Document, in library: Library, importing files: [URL] = [],
                      removing removedIDs: Set<UUID> = [], links: WikiLinks.Resolution = .automatic,
                      images: [NoteImage] = [], imagePolicy: ImageMovePolicy = .move,
-                     at home: URL = Desktop.home, writer: any DocumentWriting.Type = LibraryStore.self) throws -> Library {
+                     at home: URL = Desktop.home, writer: any DocumentWriting.Type = LibraryStore.self,
+                     beforeWrite: () throws -> Void = {}) throws -> Library {
         func write() throws -> Library {
             try writer.save(document, in: library, importing: files, removing: removedIDs,
                             links: links, images: images, imagePolicy: imagePolicy)
         }
-        guard let original = library.documents.first(where: { $0.id == document.id }) else { return try write() }
-        return try change(original, in: library, at: home) { _ in try write() }
+        guard let original = library.documents.first(where: { $0.id == document.id }) else {
+            try beforeWrite()
+            return try write()
+        }
+        return try change(original, in: library, at: home, beforeWrite: beforeWrite) { _ in try write() }
     }
 
     static func restore(_ record: Record, in library: Library, at home: URL = Desktop.home) throws -> Library {
@@ -85,6 +89,7 @@ enum DocumentHistory {
     // Publish the old state before changing the live manifest. A crash can leave a redundant copy,
     // but never a newly committed edit without a corresponding checkpoint.
     private static func change(_ old: Document, in library: Library, at home: URL,
+                               beforeWrite: () throws -> Void = {},
                                write: (HistoryDirectory) throws -> Library) throws -> Library {
         let trace = UUID().uuidString
         let key = EntryKey(library: library.id, document: old.id)
@@ -99,6 +104,9 @@ enum DocumentHistory {
             var keep = false
             defer { if !keep { directory.retire(snapshot) } }
             try Task.checkCancellation()
+            // A rejected check after a slow export has never entered the writer.
+            // Retire only this tentative checkpoint, even for native Markdown.
+            try beforeWrite()
             let result: Library
             do {
                 result = try write(directory)
@@ -106,7 +114,8 @@ enum DocumentHistory {
                 // A native writer can fail on readback after replacing the file.
                 // Retire the checkpoint only if we can confirm the prior revision.
                 if library.markdownNative {
-                    let disk = try? LibraryStore.load(at: library.root)
+                    let disk = try? LibraryStore.loadSelection(at: library.root, ids: [old.id],
+                                                               expectedLibraryID: library.id)
                     keep = disk?.markdownNative != true || disk?.id != library.id || disk?.revision != library.revision
                     PolicyValues.log.info("History verification after failure \(trace, privacy: .public), kept \(keep)")
                 }

@@ -38,6 +38,11 @@ final class FocusSessionState {
     let taskID: UUID
     let reviewIdentity: UUID
     let returnFilter: PlanFilter
+    let hasFocusScope: Bool
+    let focusGroup: PlanGroup?
+    var savingDaily = false
+    let childDraft = FocusChildrenDraft()
+    @ObservationIgnored private var verifiedScope: (version: UUID, enabled: Bool)?
     private(set) var mode: Mode = .stopwatch
     var running = false
     var elapsedSeconds = 0
@@ -49,14 +54,33 @@ final class FocusSessionState {
     @ObservationIgnored private var carry = Duration.zero
     var collapsed = false
     var noteDraft: String
+    @ObservationIgnored var jot: FocusJotDraft?
+    @ObservationIgnored private var taskPosition: Int?
+
+    /// A running clock may redraw the rail every second. Cache only the
+    /// position, never task content or authorization. Check the live identity
+    /// even at the cached position after reorders and repeating occurrences.
+    func liveTask(in store: PlanStore) -> PlanItem? {
+        let rows = store.items
+        if let index = taskPosition, rows.indices.contains(index), rows[index].id == taskID {
+            let value = rows[index]
+            return !value.missing && value.reviewIdentity == reviewIdentity ? value : nil
+        }
+        taskPosition = rows.firstIndex { $0.id == taskID }
+        guard let index = taskPosition else { return nil }
+        let value = rows[index]
+        return !value.missing && value.reviewIdentity == reviewIdentity ? value : nil
+    }
     @ObservationIgnored private var baseNote: String
     @ObservationIgnored private var lastTick: ContinuousClock.Instant?
     @ObservationIgnored private var ticker: Task<Void, Never>?
 
-    init(item: PlanItem, returnFilter: PlanFilter) {
+    init(item: PlanItem, returnFilter: PlanFilter, focusGroup: PlanGroup? = nil) {
         self.taskID = item.id
         self.reviewIdentity = item.reviewIdentity
         self.returnFilter = returnFilter
+        self.focusGroup = focusGroup
+        hasFocusScope = true
         self.noteDraft = item.note
         self.baseNote = item.note
     }
@@ -64,7 +88,9 @@ final class FocusSessionState {
     init(resuming value: FocusResume) {
         taskID = value.taskID
         reviewIdentity = value.identity
-        returnFilter = PlanFilter(scope: .day)
+        hasFocusScope = value.scope != nil
+        focusGroup = nil
+        returnFilter = value.scope?.filter ?? PlanFilter(scope: .day)
         baseNote = value.original
         noteDraft = value.draft
         mode = value.countdown.map { .countdown(minutes: $0) } ?? .stopwatch
@@ -79,7 +105,27 @@ final class FocusSessionState {
         if case .countdown(let count) = mode { minutes = count } else { minutes = nil }
         return FocusResume(schema: FocusPolicy.version, taskID: taskID, identity: reviewIdentity,
                            original: baseNote, draft: noteDraft, elapsed: elapsedSeconds,
-                           banked: bankedSeconds, countdown: minutes, sleep: sleepSeconds)
+                           banked: bankedSeconds, countdown: minutes, sleep: sleepSeconds,
+                           scope: hasFocusScope ? FocusReturnScope(returnFilter) : nil)
+    }
+
+    /// Rebuild the directory only when the plan or extension changes. The
+    /// caller still verifies the live task, session and permit on every use.
+    func validateMaterialScope(_ model: Workspace, item: PlanItem) throws {
+        guard hasFocusScope else { throw FocusPolicy.unverifiedScope }
+        guard returnFilter.source == nil || returnFilter.source == item.origin
+        else { throw PlanWorkScope.outside }
+        guard returnFilter.selected.isEmpty || focusGroup == model.plans.preferences.group
+        else { throw FocusPolicy.unverifiedScope }
+        let version = model.plans.generation
+        let enabled = model.omniEnabled
+        if let verifiedScope, verifiedScope.version == version, verifiedScope.enabled == enabled { return }
+        let catalog = enabled ? model.plans.catalog : nil
+        let work = try model.plans.preferences.workScope.resolve(catalog: catalog)
+        let customer = try returnFilter.customerResolution(in: catalog, work: work)
+        if let tag = customer?.tagID { try catalog?.checkTagSelection([tag]) }
+        guard work.includes(item), customer?.includes(item) != false else { throw PlanWorkScope.outside }
+        verifiedScope = (version, enabled)
     }
 
     var hasPendingDraft: Bool { pendingSeconds > .zero || sleepSeconds > .zero || noteDraft != baseNote }

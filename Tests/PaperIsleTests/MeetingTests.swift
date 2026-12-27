@@ -149,9 +149,25 @@ struct MeetingActionTests {
         let body = ["- [ ] 不在行动区", "## 行动项", "- [x] 完成", "- [ ] 核对发布",
                     "~~~", "- [ ] 示例", "~~~", "- [ ] 核对发布", "* [ ] 检查", "## 资料", "- [ ] 忽略"]
         let rows = try MeetingActions.parse(body.joined(separator: "\r\n"))
-        #expect(rows.map(\.title) == ["核对发布", "检查"])
-        #expect(rows.map(\.id) == [4, 9])
+        #expect(rows.map(\.title) == ["检查"])
+        #expect(rows.map(\.id) == [9])
         #expect(try MeetingActions.parse("## 讨论\n- [ ] 不收集").isEmpty)
+    }
+
+    @Test func extractionMatchesBindingForCheckedRowsAndAmbiguousTitles() throws {
+        let heading = MeetingNotePolicy.actions
+        let pending = "- [ ] 核对 Alpha"
+        let same = [heading, "- [x] 核对 ALPHA", pending].joined(separator: "\n")
+        let ambiguous = try MeetingActions.parse(same)
+        #expect(ambiguous.isEmpty)
+        let completed = (1..<MeetingActionPolicy.limit).map { "- [x] 第\($0)项" }
+        let atLimit = ([heading] + completed + [pending]).joined(separator: "\n")
+        let allowed = try MeetingActions.parse(atLimit)
+        #expect(allowed.count == 1)
+        #expect(allowed.first?.id == MeetingActionPolicy.limit + 1)
+        #expect(throws: Problem.self) { try MeetingActions.parse(atLimit + "\n- [x] 另一项") }
+        let invalid = "- [x] " + String(repeating: "字", count: MeetingActionPolicy.titleLimit + 1)
+        #expect(throws: Problem.self) { try MeetingActions.parse([heading, invalid, pending].joined(separator: "\n")) }
     }
 
     @Test func refuseOversize() throws {

@@ -160,7 +160,7 @@ struct MaterialReviewSession: Sendable {
     }
 
     @MainActor static func load(_ model: Workspace, stamp: MaterialReviewStamp,
-                                hintOnly: Bool = false) async throws -> Self? {
+                                hintOnly: Bool = false, excluding: Set<EntryKey> = []) async throws -> Self? {
         guard stamp.ready, stamp == MaterialReviewStamp(model, customer: stamp.customer) else { throw Rule.stale }
         let store = model.plans, files = model.files, permit = model.omniRefresh.permit
         let items = store.items, directory = store.catalog, preferences = store.preferences
@@ -179,7 +179,8 @@ struct MaterialReviewSession: Sendable {
                 guard projected == items else { throw TaskLinkArchivePolicy.stale }
             }
             let index = try MaterialReviewIndex(items: items, catalog: directory, preferences: preferences,
-                documents: documents, customer: stamp.customer, enabled: stamp.enabled, shelves: shelves, blocked: stamp.blocked)
+                documents: documents, customer: stamp.customer, enabled: stamp.enabled, shelves: shelves,
+                blocked: stamp.blocked, excluding: excluding)
             let page = try MaterialReviewPage(index: index, journal: journal)
             try Task.checkCancellation()
             try checkPlans()

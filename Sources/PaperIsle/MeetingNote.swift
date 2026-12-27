@@ -85,6 +85,17 @@ struct MeetingBook: Sendable {
     private let records: [String: MeetingNote]
     subscript(_ row: Meeting) -> MeetingNote? { records[row.id] }
 
+    /// Reservations also have to be withheld from ordinary material lists.
+    /// Only completed documents can be looked up by their occurrence.
+    func briefBindings() -> (registered: Set<EntryKey>, saved: [EntryKey: String]) {
+        var registered = Set<EntryKey>(), saved = [EntryKey: String]()
+        for note in records.values {
+            registered.insert(note.key)
+            if note.draft == nil { saved[note.key] = note.occurrence }
+        }
+        return (registered, saved)
+    }
+
     init(home: URL) throws {
         self.home = home
         baseline = try File(home: home).read()
@@ -165,7 +176,8 @@ extension MeetingBook {
     }
 
     static func verify(_ entry: Entry) throws {
-        let disk = try LibraryStore.loadSelection(at: entry.library.root, ids: [entry.doc.id])
+        let disk = try LibraryStore.loadSelection(at: entry.library.root, ids: [entry.doc.id],
+            expectedLibraryID: entry.library.id)
         guard let doc = disk.documents.first(where: { $0.id == entry.doc.id }),
               CitationDocument(entry: entry).matches(Entry(library: disk, mode: entry.mode, doc: doc))
         else { throw Rule.stale }

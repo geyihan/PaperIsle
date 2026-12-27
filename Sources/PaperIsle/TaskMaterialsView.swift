@@ -106,14 +106,19 @@ struct MaterialPreview: View {
     let quote: String?
     let canOpen: Bool
     @ObservedObject var model: Workspace
+    var flexible = false
     private enum Layout {
         static let width: CGFloat = 420
         static let height: CGFloat = 300
+        static let titleLines = 2
+        static let libraryLines = 1
     }
     var body: some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             Text(verbatim: entry.doc.title).font(.headline)
+                .lineLimit(flexible ? Layout.titleLines : nil)
             Text(verbatim: entry.libraryName).font(.caption).foregroundStyle(Ink.secondary)
+                .lineLimit(flexible ? Layout.libraryLines : nil)
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
@@ -139,6 +144,8 @@ struct MaterialPreview: View {
                     model.openReference(entry)
                 }
             }
-        }.padding().frame(width: Layout.width, height: Layout.height)
+        }
+        .padding()
+        .frame(width: flexible ? nil : Layout.width, height: flexible ? nil : Layout.height)
     }
 }

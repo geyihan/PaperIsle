@@ -1,5 +1,42 @@
 import SwiftUI
 import IsleCore
+import OSLog
+
+/// The sheet can outlive the source preview. Keep the original mount grants
+/// and permission token through version comparisons and queued file exports.
+struct DeliveryAccess: Sendable {
+    private let stamp: MaterialReviewStamp
+    private let files: WorkspaceFiles
+    private let permit: OmniAutomation.Permit
+
+    @MainActor init(_ model: Workspace) {
+        stamp = MaterialReviewStamp(model, customer: nil)
+        files = model.files
+        permit = model.omniRefresh.permit
+    }
+
+    func checkAccess() throws {
+        try Task.checkCancellation()
+        guard stamp.enabled, permit.current else { throw ExtensionPreferences.unavailable }
+        try stamp.checkAccess(files)
+        guard permit.current else { throw ExtensionPreferences.unavailable }
+    }
+
+    @MainActor func check(_ model: Workspace, input: DeliveryInput, history: ReportSourceStamp? = nil) throws {
+        guard model.companionEnabled, !model.omniRefresh.requiresRefresh, model.files.home == files.home,
+              model.omniRefresh.permit.identity == permit.identity, input.version == stamp.version,
+              model.plans.generation == input.version else { throw ReportPolicy.stale }
+        if let history, history != input.source {
+            try history.check(store: model.plans, shelves: model.shelves)
+        }
+        try input.source.check(store: model.plans, shelves: model.shelves)
+        try checkAccess()
+    }
+
+    @MainActor func monitor() async throws {
+        try await stamp.monitorAccess(files)
+    }
+}
 
 struct DeliverySheet: View {
     private typealias UI = DeliveryUI
@@ -10,6 +47,7 @@ struct DeliverySheet: View {
     let onNote: (ReportTransfer) -> Void
     @Environment(\.dismiss) private var dismiss
     @StateObject private var session: ReportSession
+    @UIState private var access: DeliveryAccess
     @UIState private var page: ProjectDelivery?
     @UIState private var draft = DeliveryDraft()
     @UIState private var output: PlanReport?
@@ -29,6 +67,7 @@ struct DeliverySheet: View {
         self.input = input
         self.onNote = onNote
         _session = StateObject(wrappedValue: ReportSession(home: model.plans.reportHome, book: book))
+        _access = UIState(initialValue: DeliveryAccess(model))
         if case .delivery(let saved) = book?.current.content { _draft = UIState(initialValue: saved) }
     }
 
@@ -62,6 +101,9 @@ struct DeliverySheet: View {
                             }
                             Text(input.context.filter.sources.label + PlanReport.Format.separator +
                                  UI.status + PlanReport.Format.date(input.synced, time: true)).font(.caption)
+                            if !preview && draft.audience == .team {
+                                DossierButton(model: model, input: input, page: page)
+                            }
                             DeliveryMetrics(page: page)
                             Text(UI.boundary).font(.caption).foregroundStyle(.secondary)
                         }
@@ -80,7 +122,13 @@ struct DeliverySheet: View {
                           valid: valid && page != nil, verify: verifyHistory, restore: restore)
             if valid, page != nil {
                 HStack {
-                    Button(preview ? UI.back : UI.preview) { preview.toggle(); approved = false }
+                    Button(preview ? UI.back : UI.preview) {
+                        do {
+                            if !preview { try access.checkAccess() }
+                            preview.toggle()
+                            approved = false
+                        } catch { invalid = true }
+                    }
                     Spacer()
                     Group {
                         Button(CloseoutUI.menu) { prepareCloseout() }
@@ -109,11 +157,24 @@ struct DeliverySheet: View {
             do { try await store.taskLinks.monitorRevision() }
             catch { if !Task.isCancelled { invalid = true } }
         }
+        .task {
+            do { try await access.monitor() }
+            catch { if !Task.isCancelled { invalid = true } }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in invalid = true }
         .onChange(of: model.shelves.map(CustomerWorkbenchDocuments.Revision.init)) { _, _ in
             do { try check() } catch { invalid = true }
         }
-        .onChange(of: valid) { _, valid in if !valid { approved = false; invalid = true } }
+        .onChange(of: valid) { _, valid in
+            if !valid {
+                approved = false
+                preview = false
+                output = nil
+                page = nil
+                invalid = true
+                ReportPolicy.log.warning("Retired delivery preview after a source or permission change")
+            }
+        }
     }
 
     private var previewPanel: some View {
@@ -179,13 +240,12 @@ struct DeliverySheet: View {
 
     private func check() throws {
         guard valid else { throw ReportPolicy.stale }
-        try input.source.check(store: store, shelves: model.shelves)
+        try access.check(model, input: input)
     }
 
     private func verifyHistory(_ item: ReportEntry) throws {
         guard valid, item.context == input.context, item.deliveryAudience == draft.audience else { throw ReportPolicy.stale }
-        try item.source.check(store: store, shelves: model.shelves)
-        if item.source != input.source { try check() }
+        try access.check(model, input: input, history: item.source)
     }
 
     private func restore(_ item: ReportEntry) throws {
@@ -264,7 +324,8 @@ struct DeliverySheet: View {
                 guard preview, approved, output?.markdown == report.markdown else { throw ReportPolicy.stale }
                 try check()
                 let excluded = model.shelves.map(\.library.root) + [Desktop.home]
-                try await Task.detached(priority: .userInitiated) {
+                try await Task.detached(priority: .userInitiated) { [access] in
+                    try access.checkAccess()
                     try MarkdownExport.report.write(report.markdown, to: file, excluding: excluded)
                 }.value
                 message = UI.saved

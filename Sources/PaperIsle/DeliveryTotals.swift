@@ -18,9 +18,10 @@ struct DeliveryTotals: Equatable, Sendable {
     let estimatedCount: Int
     let milestones: Int
 
-    init(items: [PlanItem], now: Date) throws {
+    init(items: [PlanItem], catalog: OmniCatalog? = nil, settings: PlanCapacitySettings = .init(), now: Date) throws {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
+        try settings.validate()
         guard items.count <= PlanPolicy.maxItems else {
             throw PlanPolicy.invalid
         }
@@ -79,15 +80,15 @@ struct DeliveryTotals: Equatable, Sendable {
                 actualCount = try Self.adding(actualCount, Constants.unitIncrement)
             }
 
-            if let estimated = item.estimatedMinutes {
-                guard estimated >= Constants.minimumMinutes else {
+            if let estimated = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
+                guard PlanCapacitySettings.estimatedRange.contains(estimated) else {
                     throw PlanPolicy.invalid
                 }
                 estimatedMinutes = try Self.adding(estimatedMinutes, estimated)
                 estimatedCount = try Self.adding(estimatedCount, Constants.unitIncrement)
             }
 
-            if item.milestone == true {
+            if GanttScheduleSpan.isMilestone(item, settings: settings) {
                 milestones = try Self.adding(milestones, Constants.unitIncrement)
             }
         }

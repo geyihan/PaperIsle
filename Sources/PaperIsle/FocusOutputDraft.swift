@@ -3,6 +3,7 @@ import Observation
 import IsleCore
 import IsleStorage
 import OSLog
+import os
 
 /// An in-memory draft. Normal editor autosaving must not create a file before
 /// the explicit save. Once committed only the separate local link may be retried.
@@ -14,6 +15,7 @@ final class FocusOutputDraft: Identifiable {
     private let mount: Mount
     private let revision: UUID
     private let original: Document
+    private let access: MaterialReviewStamp
     var title: String
     var body: String
     private(set) var saving = false
@@ -24,8 +26,12 @@ final class FocusOutputDraft: Identifiable {
 
     init(model: Workspace, target: FocusMaterialTarget) throws {
         try target.validate(model)
-        guard let focus = model.focusSession, let shelf = model.writable.first(where: { $0.mode == .local })
+        let access = MaterialReviewStamp(model, customer: nil)
+        guard target.item.origin != .omniFocus || access.enabled,
+              let focus = model.focusSession, let shelf = model.writable.first(where: { $0.mode == .local })
         else { throw WritingPolicy.stale }
+        try access.checkAccess(model.files)
+        self.access = access
         self.target = target
         libraryName = shelf.displayName
         mount = shelf.mount
@@ -39,6 +45,26 @@ final class FocusOutputDraft: Identifiable {
         guard let shelf = model.writable.first(where: { $0.mount == mount }),
               shelf.library.revision == revision else { return nil }
         return shelf.library
+    }
+
+    // Capture the current receipt separately for each decision. A plan edit
+    // between save and link is allowed, but a stale primary link is not.
+    private func verification(in model: Workspace) throws -> @Sendable () throws -> Void {
+        let remote = target.item.origin == .omniFocus
+        if remote {
+            var projected = [target.item]
+            ExistingTaskLink.project(model.taskLinks.items, onto: &projected)
+            guard model.companionEnabled, !model.taskTransfer.busy, model.taskLinks.issue == nil,
+                  projected == [target.item] else { throw TaskLinkArchivePolicy.stale }
+        }
+        let links = remote ? model.taskLinks.reviewRevisionCheck() : nil
+        let permit = remote ? model.omniRefresh.permit : nil
+        return { [access, files = model.files] in
+            try links?()
+            try access.checkAccess(files)
+            try Task.checkCancellation()
+            guard permit?.current != false else { throw PlanArchivePolicy.stale }
+        }
     }
 
     func save(in model: Workspace) async throws {
@@ -55,9 +81,20 @@ final class FocusOutputDraft: Identifiable {
         input.title = title
         input.body = body
         let document = try input.document(from: original)
+        let verify = try verification(in: model), checkPlan = model.plans.reviewRevisionCheck()
+        let active = OSAllocatedUnfairLock(initialState: true)
+        withObservationTracking {
+            _ = model.focusSession?.id
+        } onChange: {
+            active.withLock { $0 = false }
+        }
         saving = true
         defer { saving = false }
-        try await model.save(document, in: library, files: [])
+        try await model.saveFocusOutput(document, in: library) {
+            try checkPlan()
+            try verify()
+            guard active.withLock({ $0 }) else { throw PlanArchivePolicy.stale }
+        }
         committed = true
         let key = EntryKey(library: mount.id, document: document.id)
         guard let entry = model.materialEntry(key), entry.mode == .local,
@@ -75,6 +112,8 @@ final class FocusOutputDraft: Identifiable {
         // Unrelated plan edits are safe only after rechecking the exact task,
         // occurrence, current scope, session and original authorization.
         try target.validate(model, allowUnrelatedEdits: true)
+        let verify = try verification(in: model)
+        try verify()
         let key = EntryKey(library: mount.id, document: saved.id)
         guard let entry = model.materialEntry(key), entry.mode == .local,
               entry.library.root.path == mount.path, entry.doc == saved else { throw FocusOutputUI.unverified }
@@ -85,7 +124,7 @@ final class FocusOutputDraft: Identifiable {
         let root = entry.library.root
         let expectedRevision = entry.library.revision
         let disk = try await Task.detached(priority: .userInitiated) {
-            try LibraryStore.loadSelection(at: root, ids: [key.document])
+            try LibraryStore.loadSelection(at: root, ids: [key.document], expectedLibraryID: key.library)
         }.value
         try Task.checkCancellation()
         try target.validate(model, allowUnrelatedEdits: true)
@@ -94,8 +133,12 @@ final class FocusOutputDraft: Identifiable {
               model.isTaskSourceCurrent(entry), model.materialEntry(key)?.doc == saved else {
             throw FocusOutputUI.unverified
         }
+        // Hold the settings lease through the final access check and plan
+        // replacement. The verifier only reads snapshots under the plan lock.
+        let lease = try SettingsWriteLease.acquire(home: model.files.home)
+        defer { withExtendedLifetime(lease) {} }
         try model.plans.setMaterial(.init(key: key, anchor: nil), on: target.item,
-                                    linked: true, version: model.plans.generation)
+                                    linked: true, version: model.plans.generation, verifyBeforeCommit: verify)
         linked = true
         PlanArchivePolicy.log.info("Focus output linked to local plan")
     }

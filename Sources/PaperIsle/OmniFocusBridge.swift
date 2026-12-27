@@ -66,6 +66,16 @@ struct OmniFocusBridge: TaskDestination {
         let items: [Item]?
     }
 
+    /// A project action carries only the approved fields. Validate the route
+    /// independently of the meeting view and never accept an update or a note.
+    func createMeetingTask(_ change: OmniTaskChange) async throws -> TaskReceipt {
+        guard change.id == nil, change.before == nil, change.note == nil,
+              let target = change.execution?.destination, target.modified != nil, change.after.projectID == target.id,
+              change.after.parentID == nil, !change.after.completed, change.after.recurrence == nil, change.after.flagged == nil,
+              change.reviewCreation == nil else { throw TaskNotCreated(MeetingActionPolicy.changed.message) }
+        return try await writer.write(change)
+    }
+
     func create(_ request: TaskSubmission) async throws -> TaskReceipt {
         do { try request.validate() }
         catch { throw TaskNotCreated(error.localizedDescription) }
@@ -105,7 +115,8 @@ struct OmniFocusBridge: TaskDestination {
         log.info("OmniFocus start \(trace, privacy: .public) operation=\(op, privacy: .public)")
         do {
             // Once sent, always collect the receipt, even if the panel closes.
-            let output = try await OmniAutomation.perform { try transport(data) }
+            let kind: OmniAutomation.Request = input.operation == .create ? .taskWrite : .standard
+            let output = try await OmniAutomation.perform(kind) { try transport(data) }
             guard output.count <= OmniFocusScript.outputLimit,
                   let reply = try? JSONDecoder().decode(Reply.self, from: output),
                   reply.failure == nil || (reply.id == nil && reply.items == nil) else {

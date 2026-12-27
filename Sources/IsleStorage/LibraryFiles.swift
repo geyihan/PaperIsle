@@ -260,10 +260,18 @@ final class LibraryFiles {
 
     func authorize(_ grant: MCPAccess.Grant) { self.grant = grant }
 
-    private func manifestBytes() throws -> Data {
+    /// All supported manifests share the marker's schema, id and name fields.
+    /// Check the raw header under this root lock before a native Markdown
+    /// volume can scan articles, sidecars or images to derive its revision.
+    func manifestBytes(expectedLibraryID: UUID? = nil) throws -> Data {
         let bytes = try disk.read(Policy.manifest, limit: Policy.maxManifest)
-        if let marker = try? JSONDecoder().decode(MarkdownPolicy.Marker.self, from: bytes),
-           marker.schema == MarkdownPolicy.schema {
+        let marker = try? JSONDecoder().decode(MarkdownPolicy.Marker.self, from: bytes)
+        if let expectedLibraryID, marker?.id != expectedLibraryID {
+            Policy.logger.warning("Library identity mismatch before reading document content")
+            throw LibraryFormat.changed
+        }
+        if let marker, marker.schema == MarkdownPolicy.schema {
+            guard try MarkdownPolicy.encoded(marker) == bytes else { throw MarkdownPolicy.invalid }
             let volume = try MarkdownVolume(disk: disk, marker: marker, grant: grant)
             if markdown == nil { markdown = volume }
             return try volume.manifest.encoded()

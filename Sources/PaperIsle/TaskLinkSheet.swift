@@ -34,6 +34,9 @@ enum TaskPanelLayout {
     static let emptyLinks = "可新建任务，或在“关联已有”中选择已同步的任务。"
     static let discard = "放弃未提交的输入？", confirmDiscard = "放弃并关闭", keepEditing = "继续编辑"
     static let removeHint = "OmniFocus 任务会保留。若任务中已有回链，移除后仍可打开文档，但无法再定位选区。"
+    static let removePendingHint = TaskLinkPolicy.confirmUnknown + "若任务来自纪要，移除后仍需单独核对行动项占位。"
+    static let removePending = "已核对未找到任务，移除待核对记录"
+    static let removeLink = "移除关联"
     static let showPlan = "在计划中心查看任务", planIcon = "calendar"
     static let finishInput = "请先处理未提交的输入，再离开此面板。"
 }
@@ -143,7 +146,7 @@ struct TaskLinkSheet: View {
         }
         .confirmationDialog("移除本机关联？", isPresented: Binding(get: { removing != nil },
                             set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { link in
-            Button("移除关联", role: .destructive) {
+            Button(link.remoteID == nil ? Layout.removePending : Layout.removeLink, role: .destructive) {
                 perform {
                     try model.removeDocumentLink(link)
                     if recovering?.id == link.id { recovering = nil }
@@ -151,8 +154,8 @@ struct TaskLinkSheet: View {
                 }
             }
             Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text(Layout.removeHint)
+        } message: { link in
+            Text(link.remoteID == nil ? Layout.removePendingHint : Layout.removeHint)
         }
     }
 

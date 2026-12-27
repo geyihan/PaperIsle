@@ -84,6 +84,51 @@ struct FocusMaterialTests {
         try await fixture.settled()
     }
 
+    @Test("子任务标题未确认时，结束、切换和退出均保留当前会话")
+    func protectPendingChild() async throws {
+        try await isolated { f in
+            let draft = f.session.childDraft
+            let id = UUID()
+            try draft.begin(id)
+            try draft.edit("待确认的子任务", for: id)
+            f.model.endFocusSession(reopenPlanner: false)
+            #expect(f.model.focusSession === f.session)
+            #expect(!f.model.allowFocusSwitch(f.session))
+            #expect(!f.model.stageFocusExit())
+            #expect(f.session.message == FocusPolicy.childBlocked)
+            _ = try draft.start(id)
+            draft.clear(id)
+            #expect(!f.model.stageFocusExit())
+            draft.finish(id, saved: false)
+            #expect(draft.title == "待确认的子任务")
+            draft.clear(id)
+            #expect(f.model.stageFocusExit())
+        }
+    }
+
+    @Test("专注恢复保留来源限制，缺少范围证据不会获得资料权限")
+    func materialScopeOnRecovery() async throws {
+        try await isolated { f in
+            let item = try f.target().item
+            let local = FocusSessionState(item: item, returnFilter: PlanFilter(scope: .day, source: .local))
+            var checkpoint = local.checkpoint()
+            let session = FocusSessionState(resuming: checkpoint)
+            f.model.installFocus(session)
+            try FocusMaterialTarget(model: f.model, session: session, item: item).validate(f.model)
+            #expect(session.returnFilter.source == .local)
+            for scope: FocusReturnScope? in [nil, .source(.omniFocus)] {
+                checkpoint.scope = scope
+                let restored = FocusSessionState(resuming: checkpoint)
+                f.model.installFocus(restored)
+                let target = FocusMaterialTarget(model: f.model, session: restored, item: item)
+                #expect(throws: (any Error).self) { try target.validate(f.model) }
+                #expect(restored.checkpoint().scope == scope)
+            }
+            checkpoint.scope = .customer(.init(folderID: "branch", sources: .omni), source: .local)
+            #expect(throws: (any Error).self) { try checkpoint.validate() }
+        }
+    }
+
     @Test func appendRevealRemoveAndSaveDoNotTouchSourceOrDraft() async throws {
         try await isolated { f in
             let model = f.model
@@ -212,6 +257,91 @@ struct FocusMaterialTests {
             #expect(item.key == f.primary && item.anchor == target.item.anchor)
             #expect(item.materials?.first?.key == EntryKey(library: before.id, document: saved.id))
             #expect(f.session.noteDraft == "本轮备注，保持不变" && item.note.isEmpty)
+        }
+    }
+
+    enum OutputRevocation: CaseIterable, Sendable {
+        case beforeSave, beforeLink
+    }
+
+    @Test(arguments: OutputRevocation.allCases)
+    func outputHonorsExternalRevocationWithoutRewritingSettings(_ stage: OutputRevocation) async throws {
+        try await isolated(remote: true) { f in
+            let model = f.model, target = try f.target()
+            let library = try #require(model.materialEntry(f.primary)?.library)
+            let last = model.local.last
+            f.session.noteDraft = target.item.title
+            let draft = try FocusOutputDraft(model: model, target: target)
+            if stage == .beforeLink {
+                try await draft.save(in: model)
+                try await f.settled()
+                try #require(draft.committed && draft.saved != nil)
+                #expect(model.local.last == last)
+            }
+            var settings = try LocalState.read(from: model.files.settings)
+            settings.extensions?.set(.omniFocus, enabled: false)
+            try settings.save(to: model.files.settings)
+            try #require(model.companionEnabled)
+            switch stage {
+            case .beforeSave:
+                await #expect(throws: (any Error).self) { try await draft.save(in: model) }
+                #expect(!draft.committed && draft.saved == nil)
+                #expect(try LibraryStore.load(at: library.root).revision == library.revision)
+            case .beforeLink:
+                await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+                let saved = try #require(draft.saved)
+                #expect(try LibraryStore.load(at: library.root).documents.contains(saved))
+            }
+            let disk = try LocalState.read(from: model.files.settings)
+            #expect(disk.extensions?.enabled.contains(.omniFocus) == false)
+            #expect(!draft.saving && !draft.linking && !draft.linked)
+            #expect(model.plans.generation == target.version && model.plans.items == [target.item])
+            #expect(PlanStore(home: f.home).items == [target.item] && model.taskLinks.items.isEmpty)
+        }
+    }
+
+    @Test func outputLinkCanRetryAfterConcurrentSettingsWrite() async throws {
+        try await isolated(remote: true) { f in
+            let model = f.model, target = try f.target()
+            f.session.noteDraft = target.item.title
+            let draft = try FocusOutputDraft(model: model, target: target)
+            try await draft.save(in: model)
+            try await f.settled()
+            let saved = try #require(draft.saved)
+            let library = try #require(model.materialEntry(f.primary)?.library)
+            do {
+                let lease = try SettingsWriteLease.acquire(home: f.home)
+                defer { withExtendedLifetime(lease) {} }
+                await #expect(throws: Problem.self) { try await draft.link(in: model) }
+                #expect(draft.committed && !draft.linked && !draft.linking)
+                try model.plans.checkRevision(target.version)
+            }
+            try await draft.link(in: model)
+            let key = EntryKey(library: library.id, document: saved.id)
+            #expect(draft.linked && model.plans.items.first?.documentKeys == [key])
+            #expect(try LibraryStore.load(at: library.root).revision == library.revision)
+        }
+    }
+
+    @Test func finalAccessCheckRejectsMaterialCommitWithoutChangingThePlan() async throws {
+        try await isolated(remote: true) { f in
+            let model = f.model, target = try f.target()
+            let access = MaterialReviewStamp(model, customer: nil)
+            try access.checkAccess(model.files)
+            var settings = try LocalState.read(from: model.files.settings)
+            settings.extensions?.set(.omniFocus, enabled: false)
+            try settings.save(to: model.files.settings)
+            var checked = false
+            #expect(throws: Problem.self) {
+                _ = try model.plans.setMaterial(.init(key: f.local, anchor: nil), on: target.item,
+                                                linked: true, version: target.version) {
+                    checked = true
+                    try access.checkAccess(model.files)
+                }
+            }
+            #expect(checked)
+            try model.plans.checkRevision(target.version)
+            #expect(model.plans.items == [target.item] && PlanStore(home: f.home).items == [target.item])
         }
     }
 
@@ -609,6 +739,27 @@ extension FocusMaterialTests {
             try settings.save(to: model.files.settings)
             await #expect(throws: Problem.self) { try await review.attach(f.shared, from: result, in: model) }
             #expect(model.plans.items == [item])
+        }
+    }
+}
+
+extension FocusMaterialTests {
+    @Test func focusDestinationsDoNotTransferDraftOrTimerOnPresentation() async throws {
+        try await isolated { f in
+            let target = try f.target()
+            let plans = f.model.plans, generation = plans.generation
+            f.session.noteDraft = "任务备注与随手记相互独立"
+            let before = f.session.checkpoint()
+            for scheme in [ColorScheme.light, .dark] {
+                let rail = NSHostingView(rootView: FocusSplitRail(model: f.model, session: f.session)
+                    .environment(\.colorScheme, scheme).frame(height: MeetingUI.height))
+                let send = NSHostingView(rootView: FocusSendSheet(model: f.model, target: target, text: "仅增量正文")
+                    .environment(\.colorScheme, scheme))
+                #expect(rail.fittingSize.width > .zero && send.fittingSize.height.isFinite)
+            }
+            #expect(f.session.checkpoint() == before)
+            #expect(plans.generation == generation && plans.items.first == target.item)
+            #expect(f.model.panel == nil && !f.model.omniWrites.busy)
         }
     }
 }

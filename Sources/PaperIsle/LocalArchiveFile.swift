@@ -49,6 +49,40 @@ private enum ArchiveMode {
     static let privateFile = mode_t(S_IRUSR | S_IWUSR)
 }
 
+/// Settings are replaced atomically, so the lease must live on a stable sibling
+/// inode. Never unlink it. This lock is independent of the home directory lock
+/// held by a report or a verified document write.
+enum SettingsWriteLease: LocalArchivePolicy {
+    static let file = Desktop.settings.lastPathComponent
+    static let maxBytes = Desktop.maxSettings
+    static let unavailable = Problem("无法安全写入或核对本机设置。")
+    static let stale = Problem("本机设置或所在目录已变化，未覆盖原文件。")
+    static let busy = Problem("本机设置正在保存或核对，请稍后重试。")
+    private static let suffix = ".lock"
+    static let lockName = name(for: file)
+
+    fileprivate static func name(for filename: String) -> String {
+        ImportScan.Limits.dot + filename + suffix
+    }
+
+    static func acquire(home: URL) throws -> LocalExclusiveLock {
+        try LocalArchiveFile<Self>(home: home).acquireSettingsLock()
+    }
+
+    static func check(_ lease: LocalExclusiveLock, home: URL) throws {
+        try LocalArchiveFile<Self>(home: home).checkSettingsLock(lease)
+    }
+
+    static func save(_ data: Data, to url: URL) throws {
+        let archive = try LocalArchiveFile<Self>(settingsURL: url)
+        let lease = try archive.acquireSettingsLock()
+        defer { withExtendedLifetime(lease) {} }
+        try archive.replaceLocked(data, replacing: archive.read()) {
+            try archive.checkSettingsLock(lease)
+        }
+    }
+}
+
 /// One private regular file per feature. Keep the directory descriptor pinned for
 /// compare-and-replace. A publisher also holds the lock between its two writes.
 final class LocalArchiveFile<Settings: LocalArchivePolicy> {
@@ -58,8 +92,12 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
 
     private let filename: String
 
-    init(home: URL, record: UUID? = nil) throws {
-        filename = record.map { $0.uuidString + Settings.file } ?? Settings.file
+    convenience init(home: URL, record: UUID? = nil) throws {
+        try self.init(home: home, filename: record.map { $0.uuidString + Settings.file } ?? Settings.file)
+    }
+
+    private init(home: URL, filename: String) throws {
+        self.filename = filename
         typealias Limits = ImportScan.Limits
         let raw = home.path
         guard home.isFileURL, home.host == nil || home.host == "" || home.host == Limits.allowedHost,
@@ -101,10 +139,17 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         filename = record.uuidString + Settings.file
     }
 
-    func forkLocked(_ data: Data, record: UUID, baseline: Data) throws where Settings == ReportPolicy {
+    func forkLocked(_ data: Data, record: UUID, baseline: Data,
+                    validateBeforeRename: (() throws -> Void)? = nil) throws where Settings == ReportPolicy {
         guard owns(directory, in: AT_FDCWD, name: path), try read() == baseline else { throw Settings.stale }
         let copy = try LocalArchiveFile(pinnedDirectory: directory, path: path, record: record)
-        try copy.replaceLocked(data, replacing: nil)
+        guard let validateBeforeRename else { return try copy.replaceLocked(data, replacing: nil) }
+        try copy.replaceLocked(data, replacing: nil) {
+            try validateBeforeRename()
+            // The new draft's destination is absent. Its original must also
+            // still match the revision on which the fork was based.
+            guard try self.read() == baseline else { throw Settings.stale }
+        }
     }
 
     deinit { close(directory) }
@@ -210,7 +255,8 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
               unlinkat(directory, filename, 0) == 0 else { throw Settings.stale }
     }
 
-    func replaceLocked(_ data: Data, replacing baseline: Data?) throws {
+    func replaceLocked(_ data: Data, replacing baseline: Data?,
+                       validateBeforeRename: (() throws -> Void)? = nil) throws {
         guard !data.isEmpty, data.count <= Settings.maxBytes else { throw Settings.unavailable }
         let temp = ImportScan.Limits.dot + UUID().uuidString
         let fd = openat(directory, temp, Mode.staging, Mode.privateFile)
@@ -223,33 +269,65 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         try handle.write(contentsOf: data)
         try handle.synchronize()
+        try validateBeforeRename?()
         let flags = baseline == nil ? UInt32(RENAME_EXCL) : 0
         guard try read() == baseline, owns(directory, in: AT_FDCWD, name: path),
               owns(fd, in: directory, name: temp),
               renameatx_np(directory, temp, directory, filename, flags) == 0 else { throw Settings.stale }
         committed = true
     }
-}
 
-extension LocalArchiveFile where Settings == OmniWriteCheckpoint.Policy {
-    /// Only the OmniFocus checkpoint has a long-lived lease. Its fixed sibling
-    /// is opened relative to the same pinned directory as the reservation.
-    func acquireOmniWriteLock() throws -> LocalExclusiveLock {
-        guard owns(directory, in: AT_FDCWD, name: path) else { throw Settings.unavailable }
-        let fd = openat(directory, Settings.lockName, Mode.lock, Mode.privateFile)
-        guard fd >= .zero else { throw Settings.unavailable }
+    private func validLockFile(_ fd: Int32) -> Bool {
         var info = stat()
-        guard fstat(fd, &info) == .zero, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == geteuid(), info.st_nlink == 1, info.st_size == .zero,
-              info.st_mode & (S_IRWXG | S_IRWXO) == .zero else {
+        return fstat(fd, &info) == .zero && info.st_mode & S_IFMT == S_IFREG &&
+            info.st_uid == geteuid() && info.st_nlink == 1 && info.st_size == .zero &&
+            info.st_mode & (S_IRWXG | S_IRWXO) == .zero
+    }
+
+    private func acquireFileLock(named name: String, busy: Problem, log: Logger) throws -> LocalExclusiveLock {
+        guard owns(directory, in: AT_FDCWD, name: path) else { throw Settings.unavailable }
+        let fd = openat(directory, name, Mode.lock, Mode.privateFile)
+        guard fd >= .zero else { throw Settings.unavailable }
+        guard validLockFile(fd) else {
             close(fd)
             throw Settings.unavailable
         }
-        let lock = try LocalExclusiveLock(taking: fd, busy: Settings.concurrent,
-                                          unavailable: Settings.unavailable, log: OmniWritePolicy.log)
-        guard owns(directory, in: AT_FDCWD, name: path),
-              owns(fd, in: directory, name: Settings.lockName) else { throw Settings.unavailable }
+        let lock = try LocalExclusiveLock(taking: fd, busy: busy, unavailable: Settings.unavailable, log: log)
+        guard validLockFile(fd), owns(directory, in: AT_FDCWD, name: path),
+              owns(fd, in: directory, name: name) else { throw Settings.unavailable }
         return lock
     }
 }
 
+extension LocalArchiveFile where Settings == OmniWriteCheckpoint.Policy {
+    func acquireOmniWriteLock() throws -> LocalExclusiveLock {
+        try acquireFileLock(named: Settings.lockName, busy: Settings.concurrent, log: OmniWritePolicy.log)
+    }
+}
+
+extension LocalArchiveFile where Settings == SettingsWriteLease {
+    /// A standalone settings file can use another name alongside unrelated
+    /// settings in the same directory. Only a single path component is valid.
+    fileprivate convenience init(settingsURL url: URL) throws {
+        typealias Limits = ImportScan.Limits
+        let name = url.lastPathComponent, home = url.deletingLastPathComponent()
+        guard url.isFileURL, !url.hasDirectoryPath, !name.isEmpty,
+              name != Limits.dot, name != Limits.parent, !name.contains(Limits.root),
+              name.rangeOfCharacter(from: .controlCharacters) == nil,
+              Settings.name(for: name).utf8.count <= Int(NAME_MAX),
+              url.path.utf8.elementsEqual(home.appending(path: name).path.utf8)
+        else { throw Settings.unavailable }
+        try self.init(home: home, filename: name)
+    }
+
+    fileprivate func acquireSettingsLock() throws -> LocalExclusiveLock {
+        try acquireFileLock(named: Settings.name(for: filename), busy: Settings.busy, log: Desktop.log)
+    }
+
+    fileprivate func checkSettingsLock(_ lock: LocalExclusiveLock) throws {
+        guard validLockFile(lock.descriptor), owns(directory, in: AT_FDCWD, name: path),
+              owns(lock.descriptor, in: directory, name: Settings.name(for: filename)) else {
+            throw Settings.stale
+        }
+    }
+}

@@ -470,6 +470,11 @@ struct OmniProjectsView: View {
                 if let key = data.current?.id, key != .inbox, model.omniEnabled {
                     OmniWindowFocusButton(model: model, key: key)
                         .disabled(rendered != request || inline != nil)
+                    if let customer = briefingScope(key, page: page) {
+                        CustomerBriefingButton(model: model, customer: customer)
+                            .labelStyle(.iconOnly)
+                            .disabled(rendered != request || inline != nil || model.omniRefresh.requiresRefresh)
+                    }
                 }
                 progress(total: page.total, finished: page.finished)
                 if inbox, model.omniEnabled {
@@ -713,6 +718,17 @@ struct OmniProjectsView: View {
                 .buttonStyle(.plain).accessibilityAddTraits(option == scope ? .isSelected : [])
             }
         }.fixedSize()
+    }
+
+    private func briefingScope(_ key: Index.Key, page: Index.Page) -> OmniCustomerScope? {
+        switch key {
+        case .inbox: return nil
+        case .folder(let id): return OmniCustomerScope(folderID: id, sources: page.sources)
+        case .project(let id):
+            guard let folder = page.projectFolderID ?? store.catalog?.projects.first(where: { $0.id == id })?.folderID
+            else { return nil }
+            return OmniCustomerScope(folderID: folder, projectID: id, sources: page.sources)
+        }
     }
 
     private var projectID: String? {

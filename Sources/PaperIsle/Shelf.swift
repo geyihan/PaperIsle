@@ -203,8 +203,9 @@ struct LocalState: Codable {
             bytes = try encoder.encode(smaller)
         }
         guard bytes.count <= Desktop.maxSettings else { throw Problem("本机设置超过容量上限。") }
-        try bytes.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: Desktop.privateFileMode], ofItemAtPath: url.path)
+        // Stage with owner-only permissions under the same lease used by
+        // writers that depend on the current mount and extension settings.
+        try SettingsWriteLease.save(bytes, to: url)
     }
 }
 

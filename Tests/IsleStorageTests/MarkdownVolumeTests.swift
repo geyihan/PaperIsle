@@ -19,6 +19,13 @@ struct MarkdownVolumeTests {
         static let fieldKeys: Set<String> = ["attributes", "references", "position"]
         static let media = "sources", photo = "石桥.png", side = 8, bits = 8, images = 1
         static let start = "![\(NoteImage.label)](", end = ")", space = "%20"
+        static let linkTitle = "abcdefgh", newline = "\n", fence = "~~~"
+
+        static func label(_ mask: Int) -> String {
+            linkTitle.enumerated().map { offset, letter in
+                (mask & (1 << offset)) == .zero ? String(letter) : letter.uppercased()
+            }.joined()
+        }
 
         static func replacement(_ id: UUID) -> Data {
             let tags = editedTags.map { "  - " + $0 }.joined(separator: "\r\n")
@@ -240,6 +247,95 @@ struct MarkdownVolumeTests {
         try #require(location.deletingLastPathComponent().path == expected.path)
         #expect(try Data(contentsOf: location) == image.bytes)
         return location
+    }
+
+    private func expectRejected(_ library: Library, article: URL, reason: Problem,
+                                _ save: () throws -> Library) throws {
+        let bytes = try Data(contentsOf: article)
+        do {
+            _ = try save()
+            Issue.record("原生库接受了无法按预览内容重开的改动")
+        } catch let problem as Problem {
+            #expect(problem.message == reason.message)
+        }
+        #expect(try Data(contentsOf: article) == bytes)
+        let reopened = try LibraryStore.load(at: library.root)
+        #expect(reopened.revision == library.revision && reopened.documents == library.documents)
+    }
+
+    @Test("保留现有绑定时按原生库重新推导的双链总数检查上限")
+    func projectedLinkLimit() throws {
+        try fixture { base, wiki in
+            let target = Document(title: Sample.linkTitle, body: Sample.note)
+            let initial = try LibraryStore.save(target, in: base)
+            let doc = Document(title: Sample.title, body: Sample.body)
+            let saved = try LibraryStore.save(doc, in: initial)
+            var note = try #require(saved.documents.first { $0.id == doc.id })
+            for index in 0..<Policy.maxReferences {
+                note.body = WikiLinks.appending(Sample.label(index), to: note.body)
+            }
+            let full = try LibraryStore.save(note, in: saved, links: .preserve)
+            var extra = try #require(full.documents.first { $0.id == doc.id })
+            try #require(extra.references.count == Policy.maxReferences)
+            #expect(extra.references.values.allSatisfy { $0 == target.id })
+            extra.body = WikiLinks.appending(Sample.label(Policy.maxReferences), to: extra.body)
+            try expectRejected(full, article: file(wiki), reason: WikiLinks.tooMany) {
+                try LibraryStore.save(extra, in: full, links: .preserve)
+            }
+        }
+    }
+
+    @Test("未解析的双链不占绑定容量，新增目标前也复核原有文章")
+    func resolvingEarlierLinks() throws {
+        try fixture { base, wiki in
+            var doc = Document(title: Sample.title, body: Sample.body)
+            for index in 0...Policy.maxReferences {
+                doc.body = WikiLinks.appending(Sample.label(index), to: doc.body)
+            }
+            let saved = try LibraryStore.save(doc, in: base)
+            try #require(saved.documents.first?.references.isEmpty == true)
+            let target = Document(title: Sample.linkTitle, body: Sample.note)
+            try expectRejected(saved, article: file(wiki), reason: WikiLinks.tooMany) {
+                try LibraryStore.save(target, in: saved)
+            }
+            #expect(!fs.fileExists(atPath: file(wiki, title: target.title).path))
+        }
+    }
+
+    @Test("原生相对图片行不能改变回读正文或引用未输出的配图，代码示例和内部图片可保留")
+    func projectedImageLinks() throws {
+        try fixture { base, wiki in
+            let image = try makeImage()
+            let doc = Document(title: Sample.title, body: image.markdown)
+            let saved = try LibraryStore.save(doc, in: base, images: [image])
+            let article = file(wiki)
+            let visible = try header(article).body
+            let asset = try picture(wiki, image: image)
+            var note = try #require(saved.documents.first)
+            note.body += Sample.newline + visible
+            try expectRejected(saved, article: article, reason: MarkdownPolicy.imageConflict) {
+                try LibraryStore.save(note, in: saved, links: .preserve)
+            }
+            #expect(try Data(contentsOf: asset) == image.bytes)
+
+            note.body = Sample.body
+            let plain = try LibraryStore.save(note, in: saved)
+            var edited = try #require(plain.documents.first)
+            try #require(edited.sources.first?.digest == image.digest && !fs.fileExists(atPath: asset.path))
+            edited.body += Sample.newline + visible
+            try expectRejected(plain, article: article, reason: MarkdownPolicy.imageConflict) {
+                try LibraryStore.save(edited, in: plain, links: .preserve)
+            }
+            #expect(!fs.fileExists(atPath: asset.path))
+
+            edited.body = [Sample.body, Sample.fence, visible, Sample.fence, image.markdown]
+                .joined(separator: Sample.newline)
+            let valid = try LibraryStore.save(edited, in: plain, links: .preserve)
+            let reopened = try LibraryStore.load(at: valid.root)
+            let current = try #require(reopened.documents.first)
+            #expect(current.body.utf8.elementsEqual(edited.body.utf8))
+            #expect(try Data(contentsOf: asset) == image.bytes)
+        }
     }
 
     @Test("原生库移动保留宽度，外部改宽后重新读取仍指向原图")

@@ -21,6 +21,7 @@ enum TaskLinkArchivePolicy: LocalArchivePolicy {
     static let duplicateID = Problem("这个任务已关联，请检查已有记录。")
     static let mismatch = Problem("任务状态与当前文档的关联不一致，已保留上次结果。")
     static let invalidAnchor = Problem("原文位置与当前文档不一致，请重新选择文字。")
+    static let meetingAction = Problem("纪要行动项仍在使用此链接。请先在「核对行动项关联」中核实并解除关联。")
 }
 
 struct TaskLink: Identifiable, Codable, Equatable, Sendable {
@@ -167,8 +168,32 @@ final class TaskLinkStore: ObservableObject {
     }
 
     func reserve(id: UUID, key: EntryKey, anchor: Clipping?, title: String) throws {
+        _ = try reserve(id: id, key: key, anchor: anchor, title: title, verify: {})
+    }
+
+    func reserve(id: UUID, key: EntryKey, anchor: Clipping?, title: String,
+                 verify: () throws -> Void) throws -> TaskLink {
         let link = TaskLink(id: id, key: key, anchor: anchor, title: title, created: Date())
-        try insert(link, operation: .reserve)
+        try insert(link, operation: .reserve, verify: verify)
+        return link
+    }
+
+    /// The store may have reloaded while the request waited. A reused UUID
+    /// or a recovered receipt must never be removed or bound by the old job.
+    /// Recovery must never compete with the host reply still in flight
+    /// in a different window or process.
+    func beginRecovery(_ original: TaskLink) throws -> OmniWriteCheckpoint.Lease {
+        let lease = try OmniWriteCheckpoint(home: home).acquire()
+        guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+        try checkRevision()
+        try checkReservation(original)
+        return lease
+    }
+
+    func checkReservation(_ original: TaskLink) throws {
+        guard original.remoteID == nil, let live = items.first(where: { $0.id == original.id }),
+              live == original, live.title.utf8.elementsEqual(original.title.utf8)
+        else { throw Settings.stale }
     }
 
     /// Already synchronized tasks have a verified identity. Never create a
@@ -232,6 +257,38 @@ final class TaskLinkStore: ObservableObject {
         }
         guard updated == statuses.count else { throw Settings.mismatch }
         try publish(next, operation: .refresh)
+    }
+
+    /// Both user-facing removals share the dispatch lease. A preflight rollback
+    /// already owns that lease and uses remove(id:) after checking its reservation.
+    func removeDocumentLink(_ link: TaskLink, verify: () throws -> Void = {}) throws {
+        // Presentation rows can use a newer title and status. A pending row,
+        // however, must still be the exact reservation the user confirmed.
+        guard let saved = items.first(where: { $0.id == link.id }),
+              saved.key == link.key, saved.remoteID == link.remoteID, saved.anchor == link.anchor
+        else { throw Settings.stale }
+        if saved.remoteID == nil { try checkReservation(link) }
+        let lease = try OmniWriteCheckpoint(home: home).acquire()
+        defer { withExtendedLifetime(lease) {} }
+        try remove(id: saved.id) {
+            try verify()
+            guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+            // Read the ledger under the same directory lock as the link commit.
+            // A receipt may have been saved before the ledger advanced.
+            let ledger = try MeetingActionLedger(home: home)
+            for row in ledger.rows {
+                guard case .remote(let id, _) = row.task, id == saved.id else { continue }
+                guard row.state == .reserved, saved.remoteID == nil else {
+                    Settings.log.warning("Retained task link referenced by a meeting action")
+                    throw Settings.meetingAction
+                }
+                // Removing an unconfirmed outbox entry leaves the ledger
+                // reservation intact for a separate, explicit orphan review.
+                guard row.key == saved.key, saved.anchor == nil,
+                      row.anchor.titleDigest == LibraryFormat.sha(Data(Organization.key(saved.title).utf8))
+                else { throw Settings.stale }
+            }
+        }
     }
 
     func remove(id: UUID, verify: () throws -> Void = {}) throws {

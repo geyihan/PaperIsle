@@ -257,14 +257,17 @@ extension PlanCenter {
                             .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
                     }
                 }
+                Button(FocusPolicy.recoverJots) { dialog = .focusJotRecovery }
                 Button(ReportDraftUI.title) { dialog = .drafts }
                 if reportDraft != nil {
                     Button(ReportTransferUI.retry) { openReportDraft() }
                 }
                 Button(OmniSyncUI.reload) { clearFeedback(); store.reload() }
                 if model.omniEnabled {
-                    Button("清除 OmniFocus 计划副本…", role: .destructive) { confirmClear = true }
-                        .disabled(store.lastSync == nil || store.issue != nil)
+                    let request = store.remoteCleanup
+                    Button(request?.historyOnly == true ? Layout.Cleanup.historyMenu : Layout.Cleanup.copyMenu,
+                           role: .destructive) { pendingClear = request }
+                        .disabled(request == nil || writes.busy)
                 }
             } label: {
                 Image(systemName: updateCount > .zero ? "ellipsis.circle.fill" : "ellipsis.circle")

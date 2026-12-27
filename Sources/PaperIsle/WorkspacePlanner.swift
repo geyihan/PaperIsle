@@ -74,7 +74,13 @@ extension Workspace {
 
     func startFocusSession(_ item: PlanItem, returnFilter: PlanFilter) {
         if let active = focusSession {
-            if active.taskID == item.id && active.reviewIdentity == item.reviewIdentity {
+            // A second entry may narrow the same task to a customer or tag.
+            // Preserve a running session only for the same effective selection.
+            if active.taskID == item.id, active.reviewIdentity == item.reviewIdentity,
+               active.hasFocusScope, active.returnFilter.customer == returnFilter.customer,
+               active.returnFilter.source == returnFilter.source,
+               active.returnFilter.selected == returnFilter.selected,
+               returnFilter.selected.isEmpty || active.focusGroup == plans.preferences.group {
                 active.collapsed = false
                 panel = nil
                 return
@@ -84,7 +90,7 @@ extension Workspace {
         guard let live = plans.items.first(where: {
             $0.id == item.id && !$0.missing && $0.reviewIdentity == item.reviewIdentity
         }) else { report(PlanArchivePolicy.stale); return }
-        installFocus(FocusSessionState(item: live, returnFilter: returnFilter))
+        installFocus(FocusSessionState(item: live, returnFilter: returnFilter, focusGroup: plans.preferences.group))
         planner.returnFilter = returnFilter
         panel = nil
         if !live.documentKeys.isEmpty {
@@ -93,6 +99,7 @@ extension Workspace {
     }
 
     func endFocusSession(reopenPlanner: Bool) {
+        if let session = focusSession, !protectFocusDrafts(session) { return }
         let savedFilter = planner.focusSession?.returnFilter ?? planner.returnFilter
         planner.focusSession?.stop()
         planner.focusSession = nil

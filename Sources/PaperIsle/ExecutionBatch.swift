@@ -8,6 +8,9 @@ struct ExecutionRoute: Codable, Equatable, Sendable {
         let id: String
         let name: String
         let folders: [String]
+        // Optional pre-write guard. Creating a task can itself advance the
+        // project revision, so the post-write verify checks identity and path.
+        var modified: Date? = nil
     }
     let source: Project?
     let destination: Project?
@@ -28,6 +31,11 @@ struct ExecutionRoute: Codable, Equatable, Sendable {
             !Project.Status || Project.Status.Active == null || p.status !== Project.Status.Active ||
             p.repetitionRule !== null || p.effectiveDropDate != null || p.effectiveCompletionDate != null ||
             !Array.isArray(expected.folders) || expected.folders.length > \#(PlanPolicy.maxDepth)) return false
+        if (expected.modified != null) {
+            const revision = p.modified ?? (p.task && p.task.modified)
+            if (!Number.isFinite(expected.modified) || !revision || typeof revision.getTime !== 'function' ||
+                revision.getTime() !== Math.round(expected.modified)) return false
+        }
         let folder = p.parentFolder
         for (const parent of expected.folders) {
             if (!folder || folder.id.primaryKey !== parent) return false

@@ -46,7 +46,7 @@ struct SOPSource: Sendable {
 
     func verifyDisk(home: URL) throws {
         try Task.checkCancellation()
-        let library = try LibraryStore.loadSelection(at: mount.url, ids: [key.document])
+        let library = try LibraryStore.loadSelection(at: mount.url, ids: [key.document], expectedLibraryID: key.library)
         guard library.id == key.library, library.revision == revision,
               library.pendingIdentities[key.document] == nil,
               let row = library.documents.first(where: { $0.id == key.document }), matches(row)

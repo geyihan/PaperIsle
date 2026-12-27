@@ -176,6 +176,16 @@ struct TaskTransferTests {
             await #expect(throws: Problem.self) { try await transfer.recover(pending, pasted: "omnifocus:///add") }
             #expect(await target.queries.isEmpty)
             await #expect(throws: Problem.self) { try await transfer.recover(pending, pasted: "omnifocus:///task/deleted") }
+            do {
+                let active = try OmniWriteCheckpoint(home: home).acquire()
+                defer { withExtendedLifetime(active) {} }
+                let queries = await target.queries
+                await #expect(throws: Problem.self) {
+                    try await transfer.recover(pending, pasted: "omnifocus:///task/verified")
+                }
+                #expect(await target.queries == queries)
+                #expect(store.items == [pending])
+            }
             try await transfer.recover(pending, pasted: "omnifocus:///task/verified")
             #expect(store.items.first?.status == .completed && store.items.first?.remoteID == "verified")
             #expect(store.items.first?.id == form.route.id)

@@ -149,10 +149,14 @@ struct FollowUpLedger: Sendable {
         return Pending(data: data, baseline: baseline)
     }
 
-    static func clear(home: URL) throws {
+    static func clear(home: URL, checking: () throws -> Void = {}) throws {
+        let current = try Self(home: home)
+        guard !current.records.isEmpty, let data = current.baseline else { return }
         let file = try File(home: home)
-        guard let data = try file.read() else { return }
         let empty = try JSONEncoder().encode(Archive(schema: Policy.schema, logs: []))
-        try file.publish(empty, replacing: data)
+        try file.exclusively {
+            try checking()
+            try file.replaceLocked(empty, replacing: data)
+        }
     }
 }

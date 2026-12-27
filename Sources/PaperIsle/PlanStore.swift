@@ -41,6 +41,54 @@ enum PlanUpgradeBackup: LocalArchivePolicy {
     static let stale = unavailable
 }
 
+/// Count growth against both archives. A pending submission can already
+/// exist on the host. A newer full import supersedes an earlier receipt.
+struct PlanCreationCapacity: Sendable {
+    let local: Int
+    let reserved: Int
+    let remote: Int?
+    private let available: Bool
+
+    @MainActor init(plans: PlanStore) {
+        self.init(items: plans.items, catalog: plans.catalog, links: plans.taskLinks.items,
+                  lastSync: plans.lastSync, available: plans.issue == nil && plans.taskLinks.issue == nil)
+    }
+
+    init(items: [PlanItem], catalog: OmniCatalog?, links: [TaskLink], lastSync: Date?,
+         available: Bool = true) {
+        self.available = available && items.count <= PlanPolicy.maxItems &&
+            links.count <= TaskLinkArchivePolicy.maxItems && (catalog?.taskIDs.count ?? .zero) <= PlanPolicy.maxRemote
+        guard self.available else {
+            local = .zero
+            reserved = .zero
+            remote = catalog == nil ? nil : .zero
+            return
+        }
+        var pending = Int.zero, receipts = Set<String>()
+        for link in links {
+            guard let id = link.remoteID else { pending += OmniWritePolicy.one; continue }
+            guard link.status != .missing else { continue }
+            if let lastSync, let observed = link.observedAt, observed < lastSync { continue }
+            receipts.insert(id)
+        }
+        // A missing plan item can reappear remotely without taking a second
+        // local slot. The remote catalog may still need space for that ID.
+        var newItems = receipts
+        if !newItems.isEmpty { newItems.subtract(items.lazy.compactMap(\.remoteID)) }
+        reserved = pending + newItems.count
+        local = max(.zero, PlanPolicy.maxItems - items.count - reserved)
+        remote = catalog.map { catalog in
+            let extra = receipts.isEmpty ? Int.zero : receipts.subtracting(catalog.taskIDs).count
+            return max(.zero, PlanPolicy.maxRemote - catalog.taskIDs.count - pending - extra)
+        }
+    }
+
+    func allows(remote requiresRemote: Bool, additional: Int = OmniWritePolicy.one) -> Bool {
+        available && additional > .zero && additional <= local &&
+            (!requiresRemote || additional <= (remote ?? .zero))
+    }
+}
+
 /// The planner owns its local timeline. Document links have a separate,
 /// authoritative archive and are joined to the live plan by exact task ID.
 @MainActor
@@ -536,7 +584,21 @@ final class PlanStore: ObservableObject {
         try publish(snapshot(items: next, dependencies: nextDeps), operation: .save, checking: lags)
     }
 
-    func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "") throws {
+    /// Capture the receipt revision used for the count. Reread those exact
+    /// bytes under the archive lock or on the external writer's serial lane.
+    func checkCreationCapacity(remote: Bool, additional: Int = OmniWritePolicy.one) throws
+        -> @Sendable () throws -> Void {
+        guard issue == nil else { throw Config.unavailable }
+        try taskLinks.checkRevision()
+        guard PlanCreationCapacity(plans: self).allows(remote: remote, additional: additional) else {
+            Config.log.warning("Creation blocked by plan or remote capacity including outstanding receipts")
+            throw Config.full
+        }
+        return taskLinks.reviewRevisionCheck()
+    }
+
+    func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "",
+              verifyBeforeCommit: () throws -> Void = {}) throws {
         guard issue == nil else { throw Config.unavailable }
         try WeekSchedule.checkReason(reason)
         try PlanPolicy.validateDate(item.planned)
@@ -548,7 +610,9 @@ final class PlanStore: ObservableObject {
             guard LocalTaskTree.open(parent.status) else { throw LocalTaskTree.Rule.inactive }
             guard parent.project?.id == item.project?.id else { throw LocalTaskTree.Rule.project }
         }
+        let checkCapacity: (@Sendable () throws -> Void)?
         if let original {
+            checkCapacity = nil
             guard let index = items.firstIndex(where: { $0.id == item.id }), items[index] == original,
                   original.origin == item.origin, original.original == item.original,
                   original.moves == item.moves, original.markdown == item.markdown,
@@ -573,9 +637,9 @@ final class PlanStore: ObservableObject {
             try schedule(&updated, previous: original.planned, reason: reason.clean, at: Date())
             next[index] = updated
         } else {
-            guard items.count < PlanPolicy.maxItems else { throw Config.full }
             guard item.origin != .omniFocus else { throw Config.remoteOnly }
             guard item.original == nil, item.moves.isEmpty else { throw Config.stale }
+            checkCapacity = try checkCreationCapacity(remote: false)
             if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: nil, reason: reason.clean, at: Date())
             if updated.localParentID == nil { next.insert(updated, at: .zero) }
@@ -584,7 +648,10 @@ final class PlanStore: ObservableObject {
         let nextDependencies = updated.status.countsAsWork
             ? dependencies
             : PlanDependencyValidator.pruning(removedIDs: [updated.id], from: dependencies)
-        try publish(snapshot(items: next, dependencies: nextDependencies), operation: .save)
+        try publish(snapshot(items: next, dependencies: nextDependencies), operation: .save) {
+            try verifyBeforeCommit()
+            try checkCapacity?()
+        }
         if item.localParentID != original?.localParentID {
             Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
         }
@@ -857,14 +924,38 @@ final class PlanStore: ObservableObject {
         }
     }
 
+    /// Pin the action shown in the confirmation. A later sync must never turn
+    /// a request to remove leftover history into a full plan deletion.
+    struct RemoteCleanup: Equatable {
+        let version: UUID
+        let historyOnly: Bool
+    }
+
+    var remoteCleanup: RemoteCleanup? {
+        guard issue == nil, baseline != nil else { return nil }
+        return RemoteCleanup(version: generation, historyOnly: lastSync == nil)
+    }
+
     @discardableResult
     func clearRemote() throws -> Bool {
+        try clearRemote(RemoteCleanup(version: generation, historyOnly: false))
+    }
+
+    @discardableResult
+    func clearRemote(_ request: RemoteCleanup) throws -> Bool {
         guard issue == nil else { throw Config.unavailable }
         let lease = try OmniWriteCheckpoint(home: home).acquire()
         defer { withExtendedLifetime(lease) {} }
         guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
         let journal = AwaitJournal(home: home)
         guard try journal.read().pending == nil else { throw AwaitJournal.Policy.stale }
+        guard request == remoteCleanup else { throw Config.stale }
+        if request.historyOnly {
+            guard lastSync == nil, catalog == nil else { throw Config.stale }
+            try checkRevision(request.version)
+            Config.log.info("Retrying local OmniFocus history cleanup without modifying plans")
+            return clearRemoteHistory(journal)
+        }
         let removedIDs = Set(items.lazy.filter { $0.origin == .omniFocus }.map(\.id))
         let next = items.filter { $0.origin != .omniFocus }
         let sanitized = weeks.map { $0.removingRemote() }
@@ -881,17 +972,28 @@ final class PlanStore: ObservableObject {
         try publish(.init(items: next, preferences: retained, weeks: sanitized, catalog: nil,
                           dependencies: nextDependencies), operation: .clearRemote)
         syncActivity.clear()
-        // The plan transaction has already committed. Report a separate
-        // history failure so clients can still drop their stale selection.
+        return clearRemoteHistory(journal)
+    }
+
+    // Each file holds its own directory lock. Recheck the cleared plan inside
+    // that lock so a newer sync cannot lose its history between commits.
+    private func clearRemoteHistory(_ journal: AwaitJournal) -> Bool {
+        let check = reviewRevisionCheck()
+        var cleared = true
         do {
-            try journal.clearHistory()
-            try FollowUpLedger.clear(home: home)
-            return true
-        }
-        catch {
+            try journal.clearHistory(checking: check)
+            try FollowUpLedger.clear(home: home, checking: check)
+        } catch {
             Config.log.error("Remote cache cleared, waiting history cleanup failed")
-            return false
+            cleared = false
         }
+        do { try ProjectDossierHistory.clear(home: home, checking: check) }
+        catch {
+            Config.log.error("Remote cache cleared, dossier history cleanup failed")
+            cleared = false
+        }
+        if cleared { Config.log.info("Verified local OmniFocus history cleanup") }
+        return cleared
     }
 
     func setCustomerDirectories(_ folders: [CustomerDirectory], customer: String, version: UUID) throws {
@@ -907,8 +1009,10 @@ final class PlanStore: ObservableObject {
     }
 
     @discardableResult
-    func setMaterial(_ material: TaskMaterial, on task: PlanItem, linked: Bool, version: UUID) throws -> PlanItem {
-        try changeMaterials(linked ? .append([material]) : .remove(material), on: task, version: version)
+    func setMaterial(_ material: TaskMaterial, on task: PlanItem, linked: Bool, version: UUID,
+                     verifyBeforeCommit: () throws -> Void = {}) throws -> PlanItem {
+        try changeMaterials(linked ? .append([material]) : .remove(material), on: task, version: version,
+                            verifyBeforeCommit: verifyBeforeCommit)
     }
 
     enum MaterialChange {
@@ -918,9 +1022,10 @@ final class PlanStore: ObservableObject {
 
     /// One validated mutation and one archive publish, including multi-selection.
     @discardableResult
-    func changeMaterials(_ change: MaterialChange, on task: PlanItem, version: UUID) throws -> PlanItem {
+    func changeMaterials(_ change: MaterialChange, on task: PlanItem, version: UUID,
+                         verifyBeforeCommit: () throws -> Void = {}) throws -> PlanItem {
         let (archive, item) = try changedMaterials(change, on: task, version: version)
-        try publish(archive, operation: .material)
+        try publish(archive, operation: .material, verifyBeforeCommit: verifyBeforeCommit)
         return item
     }
 
@@ -1280,7 +1385,8 @@ final class PlanStore: ObservableObject {
     }
 
     private func publish(_ snapshot: Archive, operation: Operation,
-                         checking lags: GanttLagArchive.Snapshot? = nil) throws {
+                         checking lags: GanttLagArchive.Snapshot? = nil,
+                         verifyBeforeCommit: () throws -> Void = {}) throws {
         let trace = UUID().uuidString
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
@@ -1291,6 +1397,9 @@ final class PlanStore: ObservableObject {
                     guard lags.version == generation else { throw GanttLagPolicy.stale }
                     try GanttLagArchive(home: home).check(lags)
                 }
+                // Compare related receipts under the same directory lock. The
+                // verifier may only read baselines, never acquire another lock.
+                try verifyBeforeCommit()
                 try commitLocked(data, schema: snapshot.schema, file: file)
             }
             install(snapshot, baseline: data)

@@ -4,6 +4,7 @@ import IsleCore
 import IsleStorage
 import UniformTypeIdentifiers
 import OSLog
+import os
 
 enum Panel: Identifiable {
     case drafts(EntryKey?)
@@ -714,6 +715,97 @@ final class Workspace: ObservableObject {
             try verify()
             try book.check()
             return try DocumentHistory.save(document, in: shelf.library, imagePolicy: policy, at: book.home)
+        }
+    }
+
+    /// Save a new local focus note without navigating away or consuming an
+    /// editor draft. Linking the note remains a separate explicit operation.
+    func saveFocusOutput(_ document: Document, in library: Library,
+                         verify: @escaping @Sendable () throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard settingsPhase == .ready, !changingDrafts, markdownNotices[library.id] == nil,
+              let shelf = writable.first(where: { $0.mode == .local && $0.id == library.id }),
+              shelf.library.revision == library.revision,
+              shelf.library.root.path.utf8.elementsEqual(library.root.path.utf8),
+              !shelf.library.documents.contains(where: { $0.id == document.id }),
+              document.sources.isEmpty, document.references.isEmpty, document.folderID == nil,
+              document.tags.isEmpty, document.attributes.isEmpty, document.position == nil
+        else { throw WritingPolicy.stale }
+        let stamp = MaterialReviewStamp(self, customer: nil), files = self.files
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        try await withTaskCancellationHandler {
+            try await commitDocument(document.id, in: shelf.library, destination: .stay,
+                                     imageChange: .save(document, removing: [])) { policy in
+                try LocalArchiveFile<DraftPolicy>(home: files.home).exclusively {
+                    try verify()
+                    let lease = try SettingsWriteLease.acquire(home: files.home)
+                    defer { withExtendedLifetime(lease) {} }
+                    try stamp.checkAccess(files)
+                    try SettingsWriteLease.check(lease, home: files.home)
+                    guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
+                    return try DocumentHistory.save(document, in: shelf.library, imagePolicy: policy, at: files.home)
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    /// A confirmed action can change one checkbox or append to the exact
+    /// edition shown. Resolve all other document fields from the live shelf.
+    func saveVerifiedBody(_ body: String, source: SOPSource,
+                          verify: @escaping @Sendable () throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard settingsPhase == .ready, writable.contains(where: { $0.mount == source.mount })
+        else { throw InlineEdit.stale }
+        let stamp = MaterialReviewStamp(self, customer: nil), files = self.files
+        try await MaterialReviewPage.background {
+            try MarkdownPolicy.validate(body)
+            let original = source.body.utf8
+            let appended = body.utf8.starts(with: original) &&
+                !String(decoding: body.utf8.dropFirst(original.count), as: UTF8.self).clean.isEmpty
+            guard appended || ChecklistParser.isSingleToggle(from: source.body, to: body)
+            else { throw SOPPreview.sourceChanged }
+            try stamp.checkAccess(files)
+        }
+        try source.check(self)
+        guard settingsPhase == .ready, markdownNotices[source.key.library] == nil,
+              let entry = materialEntry(source.key), entry.mode.writable,
+              entry.library.root.path.utf8.elementsEqual(source.mount.path.utf8)
+        else { throw InlineEdit.stale }
+        guard editor(for: source.key) == nil, editors.draftWrites.reserve() else { throw InlineEdit.busy }
+        defer { editors.draftWrites.release() }
+        var document = entry.doc
+        document.body = body
+        // The writer is detached. Forward cancellation only until the final
+        // preflight, leaving publication and native Markdown readback intact.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await commitDocument(document.id, in: entry.library, destination: .stay,
+                                     imageChange: .save(document, removing: [])) { [document] policy in
+                // Other processes publish drafts and action bindings under this
+                // directory lock. The history lock belongs to the document alone.
+                try LocalArchiveFile<DraftPolicy>(home: files.home).exclusively {
+                    guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
+                    var lease: LocalExclusiveLock?
+                    defer { withExtendedLifetime(lease) {} }
+                    return try DocumentHistory.save(document, in: entry.library, links: .preserve,
+                                                    imagePolicy: policy, at: files.home) {
+                        try verify()
+                        let settings = try SettingsWriteLease.acquire(home: files.home)
+                        lease = settings
+                        try stamp.checkAccess(files)
+                        try source.verifyDisk(home: files.home)
+                        try stamp.checkAccess(files)
+                        try SettingsWriteLease.check(settings, home: files.home)
+                        guard !cancelled.withLock({ $0 }) else { throw CancellationError() }
+                        try Task.checkCancellation()
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 

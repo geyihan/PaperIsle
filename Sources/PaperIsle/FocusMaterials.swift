@@ -24,7 +24,7 @@ struct FocusMaterialTarget {
               session.taskID == item.id, session.reviewIdentity == item.reviewIdentity,
               !item.missing, model.panel == nil, model.canSwitchEditor, !model.editingPlan,
               (allowUnrelatedEdits || model.plans.generation == version), model.plans.issue == nil,
-              model.plans.items.first(where: { $0.id == item.id }) == item else {
+              session.liveTask(in: model.plans) == item else {
             throw PlanArchivePolicy.stale
         }
         if item.origin == .omniFocus {
@@ -33,8 +33,7 @@ struct FocusMaterialTarget {
                   let id = item.remoteID, let catalog = model.plans.catalog, catalog.taskIDs.contains(id),
                   ExistingTaskLink.canAttach(item, catalog: catalog) else { throw PlanArchivePolicy.stale }
         }
-        let scope = try model.plans.preferences.workScope.resolve(catalog: model.omniEnabled ? model.plans.catalog : nil)
-        guard scope.includes(item) else { throw PlanWorkScope.outside }
+        try session.validateMaterialScope(model, item: item)
     }
 
     @MainActor func selection(in model: Workspace) throws -> FocusMaterialSelection {

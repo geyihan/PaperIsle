@@ -94,9 +94,13 @@ final class OmniRefreshController: ObservableObject {
         if due == nextAttempt && timer != nil { return }
         clearTimer()
         nextAttempt = due
-        let delay = due.timeIntervalSince(current)
+        // Measure from the scheduling decision, including time waiting for
+        // the main actor. check() still verifies the wall clock and grants.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(due.timeIntervalSince(current)))
         timer = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            if ContinuousClock.now < deadline {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            }
             guard !Task.isCancelled, let self else { return }
             self.timer = nil
             self.check()

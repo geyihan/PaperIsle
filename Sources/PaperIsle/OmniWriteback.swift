@@ -445,7 +445,8 @@ final class OmniWriteback: ObservableObject {
 
     func apply(_ draft: OmniEditDraft, store: PlanStore, sync: OmniRefreshController,
                preferences: () -> ExtensionPreferences,
-               writer: OmniTaskWriter, reader: OmniPlanReader, links: () throws -> [TaskLink],
+               writer: OmniTaskWriter, reader: OmniPlanReader,
+               validateReadback: ((OmniSnapshot, String) throws -> Void)? = nil, links: () throws -> [TaskLink],
                direct: Bool = false, sop: SOPDispatch? = nil) async throws -> Outcome {
         guard !busy else { throw Rule.busy }
         let access = preferences()
@@ -455,10 +456,17 @@ final class OmniWriteback: ObservableObject {
         var change = try draft.change(direct: direct)
         change.sop = sop?.target
         try change.sop?.validate(change)
+        let checkGrowth: (@Sendable () throws -> Void)?
         if change.id == nil || change.completion?.state.repeating == true {
             let additional = Rule.one + (change.completion?.descendants.count ?? .zero)
-            guard let catalog = store.catalog, catalog.taskIDs.count + additional <= PlanPolicy.maxRemote,
-                  store.items.count + additional <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+            let checkLinks = try store.checkCreationCapacity(remote: true, additional: additional)
+            let checkPlan = store.reviewRevisionCheck()
+            checkGrowth = {
+                try checkPlan()
+                try checkLinks()
+            }
+        } else {
+            checkGrowth = nil
         }
         try sync.beginWrite(direct ? .completion : .editor)
         defer {
@@ -469,7 +477,8 @@ final class OmniWriteback: ObservableObject {
         busy = true
         let outcome = try await writeAndVerify(change, version: draft.version, store: store,
                                                access: access, permit: sync.permit, preferences: preferences, writer: writer,
-                                               reader: reader, links: links, sop: sop)
+                                               reader: reader, validateReadback: validateReadback, links: links, sop: sop,
+                                               checkGrowth: checkGrowth)
         // Record uncertainty immediately, even if the editor has not closed.
         sync.wroteTask(outcome)
         return outcome
@@ -479,14 +488,21 @@ final class OmniWriteback: ObservableObject {
                                 access: ExtensionPreferences, permit: OmniAutomation.Permit,
                                 preferences: () -> ExtensionPreferences,
                                 writer: OmniTaskWriter, reader: OmniPlanReader,
-                                links: () throws -> [TaskLink], sop: SOPDispatch?) async throws -> Outcome {
+                                validateReadback: ((OmniSnapshot, String) throws -> Void)?,
+                                links: () throws -> [TaskLink], sop: SOPDispatch?,
+                                checkGrowth: (@Sendable () throws -> Void)?) async throws -> Outcome {
+        let previousReceipts = change.id == nil ? Set(store.taskLinks.items.compactMap(\.remoteID)) : []
         let receipt: TaskReceipt
         do {
             receipt = try await permit.scoped {
-                guard let sop else { return try await writer.write(change) }
-                // Check the durable reservation at the front of the lane.
-                // A subsequent read uses a different, receipt-bearing snapshot.
-                return try await OmniAutomation.checkingBeforeDispatch(sop.reservationCheck()) {
+                let reservation = sop?.reservationCheck()
+                guard reservation != nil || checkGrowth != nil else { return try await writer.write(change) }
+                // Pin the inputs for this mutation only. Read-back merges
+                // actual host records, including receipts counted above.
+                return try await OmniAutomation.checkingBeforeDispatch({
+                    try reservation?()
+                    try checkGrowth?()
+                }) {
                     try await writer.write(change)
                 }
             }
@@ -501,12 +517,24 @@ final class OmniWriteback: ObservableObject {
             guard change.id == receipt.id || !store.items.contains(where: { $0.remoteID == receipt.id }) else {
                 throw PlanArchivePolicy.invalidSync
             }
+            if change.id == nil {
+                guard !previousReceipts.contains(receipt.id),
+                      !store.taskLinks.items.contains(where: { $0.remoteID == receipt.id }) else {
+                    throw PlanArchivePolicy.invalidSync
+                }
+            }
             try sop?.record(receipt.id)
+            // Preserve a new SOP receipt even when a concurrent change
+            // requires a separate reconciliation instead of this read-back.
+            if change.id == nil { try checkGrowth?() }
             guard permit.current, preferences() == access else { throw ExtensionPreferences.unavailable }
             try store.checkRevision(version)
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
                                            verifyingWrite: true, permit: permit, validateReadback: { snapshot in
                 guard snapshot.catalog.taskIDs.contains(receipt.id) else { throw Rule.unavailable }
+                // Additional checks run before merging, inside the same write
+                // reservation. They cannot replace standard verification.
+                try validateReadback?(snapshot, receipt.id)
                 try sop?.validateReadback(snapshot)
                 if let execution = change.execution {
                     try execution.verify(snapshot.catalog)

@@ -93,6 +93,7 @@ struct DeliverySelection: View {
         else if row.done { fields.append(UI.unknown) }
         else { fields.append(row.overdue ? UI.overdue : UI.pending) }
         if let minutes = row.actual { fields.append(UI.actual + String(minutes) + UI.minutes) }
+        if let minutes = row.estimate { fields.append(UI.estimate + String(minutes) + UI.minutes) }
         return fields.joined(separator: PlanReport.Format.separator)
     }
 }

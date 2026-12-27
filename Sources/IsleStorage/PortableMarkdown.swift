@@ -97,8 +97,8 @@ package struct PortableMarkdown: Sendable {
         let target = parent.appending(path: name, directoryHint: .isDirectory)
         let roots = [library.root] + protected
         let folder = try LibraryFiles(publication: library.root)
-        let before = try folder.read(Policy.manifest, limit: Policy.maxManifest)
-        let live = try LibraryStore.loadSelection(at: library.root, ids: [document.id])
+        let before = try folder.manifestBytes(expectedLibraryID: library.id)
+        let live = try LibraryStore.loadSelection(at: library.root, ids: [document.id], expectedLibraryID: library.id)
         guard live.id == library.id, live.revision == library.revision, let current = live.documents.first,
               current == document, current.body.utf8.elementsEqual(document.body.utf8),
               current.title.utf8.elementsEqual(document.title.utf8) else { throw Rule.stale }
@@ -122,7 +122,7 @@ package struct PortableMarkdown: Sendable {
             }
             try Self.write(text, path: markdown, in: handle, root: stage)
             try folder.verifyDirectories()
-            guard try folder.read(Policy.manifest, limit: Policy.maxManifest) == before else { throw Rule.stale }
+            guard try folder.manifestBytes(expectedLibraryID: library.id) == before else { throw Rule.stale }
         }
         Policy.logger.info("Exported Markdown, linked images: \(pictures.count, privacy: .public)")
         return target

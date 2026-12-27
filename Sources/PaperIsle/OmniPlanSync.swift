@@ -25,7 +25,8 @@ enum OmniPlanSync {
                     reader: OmniPlanReader, verifyingWrite: Bool = false, permit: OmniAutomation.Permit = .init(),
                     polling: OmniPollingWindow? = nil,
                     probe: () async throws -> OmniPollingHint? = { try await OmniPollingHint.probe() },
-                    recheck: () throws -> Void = {}, validateReadback: (OmniSnapshot) throws -> Void = { _ in },
+                    recheck: () throws -> Void = {}, verifyReadbackFiles: (@Sendable () throws -> Void)? = nil,
+                    validateReadback: (OmniSnapshot) throws -> Void = { _ in },
                     links: () throws -> [TaskLink]) async throws -> Result {
         let initial = preferences()
         guard trigger.permitted(initial) else { throw ExtensionPreferences.unavailable }
@@ -49,6 +50,11 @@ enum OmniPlanSync {
             }
         }
         let snapshot = try await permit.scoped { try await reader.readSnapshot() }
+        // A post-read disk check may suspend. Keep all the original authority,
+        // plan and snapshot checks after it and adjacent to the merge.
+        if let verifyReadbackFiles {
+            try await MaterialReviewPage.background(verifyReadbackFiles)
+        }
         try Task.checkCancellation()
         guard permit.current else { throw CancellationError() }
         guard initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }

@@ -160,22 +160,13 @@ final class MarkdownVolume {
                 try item.validate()
                 sources.append(Source(id: item.id, name: item.name, digest: item.digest, segments: []))
             }
-            let parts = (path as NSString).deletingLastPathComponent.components(separatedBy: Rule.separator)
-            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-            let slot = record.slot ?? WikiSlot(ordinal: WikiLayout.ordinals.lowerBound)
-            try slot.validate()
-            let entry = WikiLayout.Entry(folder: Array(parts.dropFirst()), stem: stem, slot: slot)
-            let body = try decodeImages(header.body, entry: entry, originals: record.sources ?? [])
-            var links = [String: UUID]()
-            let names = try WikiLinks.counts(in: body).keys
-            for name in names {
-                if let prior = record.references?[name] {
-                    links[name] = prior
-                } else if !restricted, let matches = targets[Organization.key(name)], matches.count == 1,
-                          let target = matches.first, id != target {
-                    links[name] = target
-                    inferred[id, default: []].insert(name)
-                }
+            let body = try Self.decodeImages(header.body, path: path, record: record) { location, item in
+                let bytes = try disk.read(location, limit: Policy.maxBytes)
+                guard Format.sha(bytes) == item.digest else { throw Rule.conflict }
+                pictures[location] = item.digest
+            }
+            let links = try Self.bindings(in: body, id: id, record: record, targets: restricted ? nil : targets) {
+                inferred[id, default: []].insert($0)
             }
             let document = Document(id: id, title: title, body: body, modified: modified,
                                     sources: sources, folderID: folder, tags: header.tags,
@@ -197,19 +188,40 @@ final class MarkdownVolume {
         missing = Set(manifest.documents.flatMap { Array(($0.references ?? [:]).values) }).subtracting(ids)
     }
 
-    private func decodeImages(_ body: String, entry: WikiLayout.Entry,
-                              originals: [Format.Original]) throws -> String {
+    /// The projected bytes must resolve the same way as an unrestricted reopen.
+    /// A restricted reader supplies no title lookup and keeps only explicit links.
+    static func bindings(in body: String, id: UUID, record: Rule.Record, targets: [String: [UUID]]?,
+                         didInfer: (String) -> Void = { _ in }) throws -> [String: UUID] {
+        var links = [String: UUID]()
+        for name in try WikiLinks.counts(in: body).keys {
+            if let prior = record.references?[name] {
+                links[name] = prior
+            } else if let matches = targets?[Organization.key(name)], matches.count == 1,
+                      let target = matches.first, id != target {
+                links[name] = target
+                didInfer(name)
+            }
+        }
+        return links
+    }
+
+    /// Use the actual article path, including names retained after external edits.
+    static func decodeImages(_ body: String, path: String, record: Rule.Record,
+                             verify: (String, Format.Original) throws -> Void) throws -> String {
+        let parts = (path as NSString).deletingLastPathComponent.components(separatedBy: Rule.separator)
+        let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        let slot = record.slot ?? WikiSlot(ordinal: WikiLayout.ordinals.lowerBound)
+        try slot.validate()
+        let entry = WikiLayout.Entry(folder: Array(parts.dropFirst()), stem: stem, slot: slot)
         var owned = [String: Format.Original]()
-        for source in originals where NoteImage.isImage(source.name) {
+        for source in record.sources ?? [] where NoteImage.isImage(source.name) {
             owned[try entry.imageLink(source)] = source
         }
+        guard !owned.isEmpty else { return body }
         return try NoteImage.rewriting(body, matches: { owned[$0] != nil }) { link in
             guard let item = owned[link] else { throw Rule.invalid }
-            let path = entry.images + Rule.separator + entry.imageName(item)
-            let bytes = try disk.read(path, limit: Policy.maxBytes)
-            guard Format.sha(bytes) == item.digest else { throw Rule.conflict }
-            pictures[path] = item.digest
-            return "../" + item.path
+            try verify(entry.images + Rule.separator + entry.imageName(item), item)
+            return MarkdownDisk.Rule.parent + Rule.separator + item.path
         }
     }
 }

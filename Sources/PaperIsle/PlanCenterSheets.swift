@@ -44,6 +44,7 @@ enum PlanDialog: Identifiable {
     case period(WorkWeekInput, ReportContext, ReportJournal?)
     case resumeReview(ReviewInput)
     case drafts
+    case focusJotRecovery
     case resumeDay(WorkDayInput, ReportJournal)
     case resumeWeek(WorkWeekInput, ReportJournal)
     case workDay(WorkDayInput)
@@ -80,6 +81,7 @@ enum PlanDialog: Identifiable {
         case .delivery: DeliveryUI.title
         case .period: PeriodUI.entry
         case .resumeReview(let input): input.id.uuidString
+        case .focusJotRecovery: FocusPolicy.recoverJots
         case .drafts: ReportDraftUI.title
         case .resumeDay(_, let book), .resumeWeek(_, let book): book.id.uuidString
         case .workDay: WorkDayUI.dialog
@@ -248,6 +250,7 @@ extension PlanCenter {
             PeriodSheet(model: model, input: .work(input), scope: scope, book: book, onNote: acceptReportDraft)
         case .resumeReview(let input):
             WeekCenter(model: model, focus: input.context.date, review: input, onNote: acceptReportDraft)
+        case .focusJotRecovery: FocusJotRecoverySheet(model: model)
         case .drafts:
             ReportBrowser(model: model, sync: sync) { dialog = $0 }
         case let .resumeDay(input, book):

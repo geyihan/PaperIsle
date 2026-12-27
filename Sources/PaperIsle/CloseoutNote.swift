@@ -19,7 +19,19 @@ struct CloseoutSource: Sendable {
     let book: UUID
     let revision: ReportJournal.Revision
     let permit: OmniAutomation.Permit
+    let authority: SOPAccess
     let references: [EntryKey: String]
+
+    // This one local change advances the plan only. The approved report,
+    // original access token, links and library scope stay fixed.
+    @MainActor func afterLink(_ store: PlanStore) -> Self {
+        var updated = ReportSourceStamp(plan: store.reportDigest, links: stamp.links)
+        updated.libraries = stamp.libraries
+        return Self(home: home, destination: destination, originalRevision: originalRevision,
+                    key: key, project: project, projectLabel: projectLabel, version: store.generation,
+                    context: context, stamp: updated.restricted(to: stamp.scope), book: book,
+                    revision: revision, permit: permit, authority: authority, references: references)
+    }
 
     @MainActor static func localShelf(_ model: Workspace) throws -> Shelf {
         let locals = model.shelves.filter { $0.mode == .local }
@@ -30,14 +42,15 @@ struct CloseoutSource: Sendable {
     }
 
     @MainActor static func access(_ model: Workspace, version: UUID, permit: OmniAutomation.Permit) throws {
-        guard model.companionEnabled, permit.current, model.plans.generation == version,
+        guard model.companionEnabled, permit.current, model.omniRefresh.permit.identity == permit.identity,
+              model.plans.generation == version,
               model.plans.issue == nil, model.omniRefresh.reading == nil, !model.omniRefresh.requiresRefresh,
               !model.omniWrites.busy, model.canSwitchEditor, model.drafts != nil else {
             throw CloseoutUI.unavailable
         }
     }
 
-    @MainActor func check(_ model: Workspace, saved: UUID?) throws -> Shelf {
+    @MainActor func checkLocalState(_ model: Workspace, saved: UUID?) throws -> Shelf {
         try Self.access(model, version: version, permit: permit)
         let local = try Self.localShelf(model)
         guard model.files.home == home, local.mount == destination,
@@ -47,6 +60,11 @@ struct CloseoutSource: Sendable {
               let drafts = model.drafts, !drafts.items.contains(where: {
                   $0.libraryID == key.library && $0.documentID == key.document
               }) else { throw CloseoutUI.unavailable }
+        return local
+    }
+
+    @MainActor func check(_ model: Workspace, saved: UUID?) throws -> Shelf {
+        let local = try checkLocalState(model, saved: saved)
         let store = model.plans
         guard let catalog = store.catalog, catalog.projects.contains(where: { $0.id == project }),
               try store.preferences.workScope.resolve(catalog: catalog).allowsProject(project)
@@ -76,11 +94,13 @@ struct CloseoutSource: Sendable {
         if note != nil { groups[key.library, default: []].append(key) }
         for (libraryID, keys) in groups {
             try Task.checkCancellation()
-            guard let shelf = shelves.first(where: { $0.id == libraryID }),
+            guard permit.current, let shelf = shelves.first(where: { $0.id == libraryID }),
                   shelf.library.root.isFileURL, keys.count <= Policy.maxTopics else { throw CloseoutUI.unavailable }
             let ids = Set(keys.map(\.document))
-            let current = try LibraryStore.loadSelection(at: shelf.library.root, ids: ids)
-            guard current.id == libraryID, current.revision == shelf.library.revision else {
+            try authority.check()
+            let current = try LibraryStore.loadSelection(at: shelf.library.root, ids: ids, expectedLibraryID: libraryID)
+            try authority.check()
+            guard permit.current, current.id == libraryID, current.revision == shelf.library.revision else {
                 throw CloseoutUI.unavailable
             }
             var remaining = ids
@@ -90,7 +110,8 @@ struct CloseoutSource: Sendable {
                     throw CloseoutUI.unavailable
                 }
                 if entry == key, let note {
-                    guard doc.title.utf8.elementsEqual(note.title.utf8), doc.body.utf8.elementsEqual(note.body.utf8)
+                    guard doc == note, doc.title.utf8.elementsEqual(note.title.utf8),
+                          doc.body.utf8.elementsEqual(note.body.utf8)
                     else { throw CloseoutUI.unavailable }
                 } else {
                     guard let title = references[entry], title.utf8.elementsEqual(doc.title.utf8) else {
@@ -104,6 +125,7 @@ struct CloseoutSource: Sendable {
     }
 
     func verifyArchives() throws {
+        try authority.check()
         // The original entry was decoded and validated during preparation.
         // Compare its exact archive bytes without decoding the history again.
         let drafts = try DraftStore.load(home: home)
@@ -120,7 +142,7 @@ struct CloseoutSource: Sendable {
 final class CloseoutSession: ObservableObject, Identifiable {
     private typealias UI = CloseoutUI
 
-    struct Saved {
+    struct Saved: Sendable {
         let document: Document
         let revision: UUID
     }
@@ -134,7 +156,10 @@ final class CloseoutSession: ObservableObject, Identifiable {
     @Published var body: String
     @Published private(set) var busy = false
     @Published private(set) var saved: Saved?
-    @Published private(set) var linked = false
+    @Published private(set) var linkedSource: CloseoutSource?
+    @Published private(set) var completion: CloseoutCompletionProposal?
+    @Published private(set) var completionResult: CloseoutCompletionResult?
+    var linked: Bool { linkedSource != nil }
 
     var edited: Bool {
         !title.utf8.elementsEqual(initialTitle.utf8) || !body.utf8.elementsEqual(initialBody.utf8)
@@ -172,12 +197,14 @@ final class CloseoutSession: ObservableObject, Identifiable {
         try input.source.check(store: model.plans, shelves: model.shelves)
         let local = try CloseoutSource.localShelf(model)
         let shelves = model.shelves, home = model.files.home
+        let authority = SOPAccess(model, customer: nil)
         guard input.context.kind == .project, let project = input.context.filter.projectID,
               let catalog = model.plans.catalog,
               book.current.source == input.source, book.current.context == input.context,
               book.current.content == .delivery(draft), book.current.composition == nil,
               input.context.zone == TimeZone.current.identifier else { throw UI.unavailable }
         let job = Task.detached(priority: .userInitiated) {
+            try authority.check()
             let stored = try ReportArchive(home: home).read(book.id)
             guard stored.revision == book.revision, stored.current.id == book.current.id,
                   stored.current.context == input.context, stored.current.source == input.source,
@@ -199,7 +226,7 @@ final class CloseoutSession: ObservableObject, Identifiable {
                                         key: EntryKey(library: local.id, document: stored.current.id),
                                         project: project, projectLabel: label, version: input.version, context: input.context,
                                         stamp: input.source, book: book.id, revision: book.revision,
-                                        permit: permit, references: selected)
+                                        permit: permit, authority: authority, references: selected)
             try source.verifyFiles(shelves: shelves)
             return (source, verified, page.missing, unavailable)
         }
@@ -233,7 +260,9 @@ final class CloseoutSession: ObservableObject, Identifiable {
         guard title.utf8.elementsEqual(note.title.utf8), body.utf8.elementsEqual(note.body.utf8)
         else { throw UI.unavailable }
         let revision = try await model.saveCloseout(note, source: source)
-        saved = Saved(document: note, revision: revision)
+        // Storage assigns the modification date and resolves wiki links.
+        guard let entry = model.materialEntry(source.key), entry.library.revision == revision else { throw Problem(UI.failed) }
+        saved = Saved(document: entry.doc, revision: revision)
         ReportPolicy.log.info("Closeout note saved locally without project association")
     }
 
@@ -244,7 +273,49 @@ final class CloseoutSession: ObservableObject, Identifiable {
         defer { busy = false }
         _ = try await verify(model, saved: saved)
         try model.plans.setProjectDocument(source.key, projectID: source.project, linked: true, version: source.version)
-        linked = true
+        linkedSource = source.afterLink(model.plans)
         ReportPolicy.log.info("Closeout note linked to local project")
+    }
+
+    func prepareCompletion(in model: Workspace) async throws -> CloseoutCompletionProposal {
+        guard !busy, let saved, let linkedSource, completion == nil, completionResult == nil else {
+            throw UI.completionBlocked
+        }
+        busy = true
+        defer { busy = false }
+        let proposal = try await CloseoutCompletionProposal.prepare(source: linkedSource, saved: saved, in: model)
+        completion = proposal
+        ReportPolicy.log.info("Closeout project ready for separate confirmation")
+        return proposal
+    }
+
+    func cancelCompletion(_ id: UUID) {
+        guard completion?.id == id else { return }
+        completion = nil
+    }
+
+    func confirmCompletion(_ id: UUID, in model: Workspace, transport: OmniTaskWriter.Transport? = nil,
+                           reader: OmniPlanReader = .init()) async throws {
+        guard !busy, let proposal = completion, proposal.id == id, completionResult == nil,
+              saved != nil, linkedSource?.version == proposal.proof.version else { throw UI.completionBlocked }
+        busy = true
+        completion = nil
+        defer { busy = false }
+        do {
+            try await proposal.proof.preflight(in: model)
+            try await proposal.change.run(model: model, version: proposal.proof.version, permit: source.permit,
+                                          closeout: proposal.proof, transport: transport, reader: reader)
+            guard !model.omniRefresh.requiresRefresh else { throw OmniSafety.unknown }
+            completionResult = .verified
+            ReportPolicy.log.info("Closeout project completion verified")
+        } catch {
+            if (error as? Problem)?.message == OmniSafety.unknown.message {
+                completionResult = .unknown
+                ReportPolicy.log.warning("Closeout project outcome unverified, retained note and association")
+            } else {
+                ReportPolicy.log.info("Closeout project update withheld, retained note and association")
+            }
+            throw error
+        }
     }
 }

@@ -15,6 +15,10 @@ enum FocusPolicy: LocalArchivePolicy {
     static let customRound = 5...240
     static let sound = NSSound.Name("Glass")
     static let maxSeconds = PlanCapacitySettings.actualMinutesRange.upperBound * FocusTimerMath.secondsPerMinute
+    static let recoverJots = "找回专注随手记…"
+    static let unverifiedScope = Problem("无法恢复原筛选范围。请保留草稿，结束本次专注后从计划中心重新选择任务。")
+    static let dailyBlocked = "工作日报正在保存，请等待保存结果再结束或切换专注。"
+    static let childBlocked = "请先处理尚未提交的子任务标题，再结束或切换专注。"
     static let switchTitle = "切换专注任务前，处理当前记录"
     static let keepCurrent = "留在当前任务"
     static let save = "保存并切换"
@@ -22,6 +26,40 @@ enum FocusPolicy: LocalArchivePolicy {
     static let resumed = "已恢复上次专注，计时已暂停。"
     static let finished = "本轮专注已结束。"
     static let wake = "休眠期间已暂停。"
+}
+
+/// Preserve the branch, never its old set of descendants. A missing scope
+/// denotes a legacy draft or a group filter that cannot be safely restored.
+enum FocusReturnScope: Codable, Equatable {
+    case unfiltered
+    case source(PlanOrigin)
+    case customer(OmniCustomerScope, source: PlanOrigin?)
+
+    init?(_ filter: PlanFilter) {
+        guard filter.selected.isEmpty else { return nil }
+        if let customer = filter.customer { self = .customer(customer, source: filter.source) }
+        else if let source = filter.source { self = .source(source) }
+        else { self = .unfiltered }
+    }
+
+    var filter: PlanFilter {
+        var filter = PlanFilter(scope: .day)
+        switch self {
+        case .unfiltered: break
+        case .source(let source): filter.source = source
+        case .customer(let customer, let source):
+            filter.customer = customer
+            filter.source = source
+        }
+        return filter
+    }
+
+    func validate() throws {
+        if case .customer(let customer, let source) = self {
+            try customer.validate()
+            guard source == nil || source == customer.sources.planOrigin else { throw FocusPolicy.unavailable }
+        }
+    }
 }
 
 /// A paused, local-only draft, not a second source of recorded minutes.
@@ -36,8 +74,10 @@ struct FocusResume: Codable, Equatable {
     let banked: Int
     let countdown: Int?
     let sleep: Int
+    var scope: FocusReturnScope? = nil
 
     func validate() throws {
+        try scope?.validate()
         guard schema == FocusPolicy.version,
               (.zero...FocusPolicy.maxSeconds).contains(banked),
               (.zero...(FocusPolicy.maxSeconds - banked)).contains(elapsed),
@@ -95,9 +135,25 @@ extension Workspace {
         planner.focusSession = session
     }
 
+    func protectFocusDrafts(_ session: FocusSessionState) -> Bool {
+        guard !session.savingDaily else {
+            session.collapsed = false
+            session.message = FocusPolicy.dailyBlocked
+            return false
+        }
+        guard !session.childDraft.hasPendingDraft else {
+            session.collapsed = false
+            session.message = FocusPolicy.childBlocked
+            if case .planner = panel { panel = nil }
+            return false
+        }
+        return protectFocusJot(session)
+    }
+
     /// Run last, after the tab decision. A failed write cancels termination, leaving the editable session intact.
     func stageFocusExit() -> Bool {
         guard let session = focusSession else { return true }
+        guard protectFocusDrafts(session) else { return false }
         session.pause()
         do {
             guard session.hasPendingDraft else { return true }
@@ -114,6 +170,7 @@ extension Workspace {
     }
 
     func allowFocusSwitch(_ session: FocusSessionState) -> Bool {
+        guard protectFocusDrafts(session) else { return false }
         session.pause()
         guard session.hasPendingDraft else { return true }
         if session.sleepSeconds > .zero {

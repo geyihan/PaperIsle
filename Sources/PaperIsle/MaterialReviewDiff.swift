@@ -46,7 +46,8 @@ extension MaterialReviewSession {
 
     static func verifyDisk(_ expected: Entry) throws {
         try Task.checkCancellation()
-        guard let disk = try? LibraryStore.loadSelection(at: expected.library.root, ids: [expected.doc.id]),
+        guard let disk = try? LibraryStore.loadSelection(at: expected.library.root, ids: [expected.doc.id],
+            expectedLibraryID: expected.library.id),
               disk.id == expected.id.library, disk.documents.count == 1, let doc = disk.documents.first,
               CitationDocument(entry: expected).matches(Entry(library: disk, mode: expected.mode, doc: doc))
         else { throw Rule.stale }

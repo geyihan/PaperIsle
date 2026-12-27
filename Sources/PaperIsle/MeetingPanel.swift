@@ -60,6 +60,9 @@ struct MeetingPanel: View {
                                 Text(verbatim: row.title).font(.headline)
                                 Text(verbatim: UI.time(row))
                                 if !row.location.isEmpty { Text(verbatim: row.location).foregroundStyle(.secondary) }
+                                if model.companionEnabled {
+                                    CustomerBriefingButton(model: model, meeting: row, request: request)
+                                }
                                 MeetingNotePane(model: model, row: row, request: request)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.id(row.id)

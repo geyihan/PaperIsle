@@ -16,6 +16,18 @@ enum CloseoutUI {
     static let accept = "确认关联"
     static let saved = "笔记已保存。可单独关联到项目，也可直接关闭。"
     static let linked = "笔记已保存并关联到本机项目。"
+    static let complete = "完成 OmniFocus 项目…"
+    static let completeTitle = "在 OmniFocus 中完成这个项目？"
+    static let completeAccept = "确认完成项目"
+    static let completeHint = "项目仍保留原状态。仅在单独确认后，纸屿才会向 OmniFocus 提交完成请求。"
+    static let completed = "已回读并核实 OmniFocus 项目已完成。"
+    static let completionBlocked = Problem("未提交完成请求。请核对结案笔记、项目状态、授权和全部任务。已保存的笔记与关联保留。")
+    static let completionPending = Problem("存在未核对的操作或行动项。完成请求未发送，结案笔记与关联保留。")
+    static let completionUnknown = "项目结果尚未核实。笔记与关联保留，不会自动重发。请手动同步并在 OmniFocus 核对。"
+    static func completeDetail(project: String, members: Int) -> String {
+        project + PlanReport.Format.paragraph +
+            "已核对 \(members) 个 OmniFocus 项目成员，均无未结任务。仅将项目标记为完成，不发送笔记正文。"
+    }
     static let discard = "放弃尚未保存的笔记编辑？"
     static let cancel = "取消"
     static let symbol = "doc.badge.checkmark"
@@ -37,9 +49,9 @@ enum CloseoutUI {
 
 struct CloseoutSheet: View {
     private typealias UI = CloseoutUI
-    private enum Prompt: String, Identifiable {
-        case discard, attach
-        var id: String { rawValue }
+    private enum Prompt: Hashable, Identifiable {
+        case discard, attach, complete(UUID, Int)
+        var id: Self { self }
     }
 
     @ObservedObject var model: Workspace
@@ -61,7 +73,7 @@ struct CloseoutSheet: View {
     }
 
     private var available: Bool {
-        let source = session.source
+        let source = session.linkedSource ?? session.source
         guard source.permit.current, model.companionEnabled, !sync.requiresRefresh, sync.reading == nil,
               store.generation == source.version, store.issue == nil, source.context.zone == TimeZone.current.identifier,
               let local = try? CloseoutSource.localShelf(model), local.mount == source.destination,
@@ -87,6 +99,17 @@ struct CloseoutSheet: View {
             if session.saved != nil {
                 Text(session.linked ? UI.linked : UI.saved)
                 if !session.linked && !available { Text(UI.linkFailed).foregroundStyle(.secondary) }
+                if session.linked {
+                    switch session.completionResult {
+                    case .verified: Text(UI.completed)
+                    case .unknown: Text(UI.completionUnknown).foregroundStyle(.secondary)
+                    case nil:
+                        if problem == nil && !session.busy {
+                            Text(available ? UI.completeHint : UI.completionBlocked.message)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             } else if available {
                 Text(UI.privacy).font(.callout).foregroundStyle(.secondary)
                 if let local = model.writable.first(where: { $0.mount == session.source.destination }) {
@@ -111,7 +134,9 @@ struct CloseoutSheet: View {
                 }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if session.busy { ProgressView().controlSize(.small) }
-                if available && !session.linked {
+                if available && session.linked && session.completionResult == nil {
+                    Button(UI.complete) { completeProject() }
+                } else if available && !session.linked {
                     if session.saved == nil {
                         Button(UI.save) { execute(attach: false) }.keyboardShortcut("s", modifiers: .command)
                     } else {
@@ -125,10 +150,23 @@ struct CloseoutSheet: View {
         .frame(height: UI.size.height)
         .interactiveDismissDisabled()
         .disabled(operation != nil || session.busy)
-        .onDisappear { operation?.cancel() }
-        .onChange(of: available) { if !available { prompt = nil } }
+        .onDisappear {
+            operation?.cancel()
+            if let proposal = session.completion { session.cancelCompletion(proposal.id) }
+        }
+        .onChange(of: available) {
+            if !available {
+                prompt = nil
+                if let proposal = session.completion { session.cancelCompletion(proposal.id) }
+            }
+        }
         .alert(item: $prompt) { action in
             switch action {
+            case let .complete(id, count):
+                let detail = UI.completeDetail(project: session.source.projectLabel, members: count)
+                return Alert(title: Text(UI.completeTitle), message: Text(verbatim: detail),
+                             primaryButton: .destructive(Text(UI.completeAccept)) { completeProject(id) },
+                             secondaryButton: .cancel(Text(UI.cancel)) { session.cancelCompletion(id) })
             case .attach:
                 let detail = session.source.projectLabel + PlanReport.Format.paragraph + UI.detail
                 return Alert(title: Text(UI.confirm), message: Text(verbatim: detail),
@@ -138,6 +176,35 @@ struct CloseoutSheet: View {
                 return Alert(title: Text(UI.discard),
                              primaryButton: .destructive(Text(ReportDraftUI.discard)) { dismiss() },
                              secondaryButton: .cancel(Text(ReportDraftUI.cancel)))
+            }
+        }
+    }
+
+    private func completeProject(_ confirmation: UUID? = nil) {
+        guard available, operation == nil, !session.busy, session.linked else {
+            if let confirmation { session.cancelCompletion(confirmation) }
+            return
+        }
+        problem = nil
+        operation = Task { @MainActor in
+            defer { operation = nil }
+            do {
+                if let confirmation {
+                    try await session.confirmCompletion(confirmation, in: model)
+                } else {
+                    let proposal = try await session.prepareCompletion(in: model)
+                    guard available, !Task.isCancelled, let exit = proposal.change.exit else {
+                        session.cancelCompletion(proposal.id)
+                        return
+                    }
+                    prompt = .complete(proposal.id, exit.dropped.count)
+                }
+            } catch {
+                ReportPolicy.log.warning("Closeout project operation stopped")
+                guard session.completionResult != .unknown else { return }
+                let known = [ProjectExit.blocked, UI.completionPending, OmniWritePolicy.pending]
+                problem = known.first { $0.message == (error as? Problem)?.message }?.message ??
+                    UI.completionBlocked.message
             }
         }
     }

@@ -100,6 +100,31 @@ struct FocusRoundTests {
         }
     }
 
+    @Test("同任务更换筛选重新建立范围，日报保存期间不能切换或退出")
+    func scopeChangeAndInFlightWrite() throws {
+        try isolated { root in
+            let model = Workspace(files: WorkspaceFiles(home: root))
+            let item = PlanItem(title: "测试切换专注")
+            try model.plans.save(item, replacing: nil)
+            model.startFocusSession(item, returnFilter: .init(scope: .week))
+            let active = try #require(model.focusSession)
+            model.startFocusSession(item, returnFilter: .init(scope: .day))
+            #expect(model.focusSession === active)
+            active.savingDaily = true
+            let filtered = PlanFilter(scope: .day, source: .local, selected: [PlanProjection.unassigned])
+            model.startFocusSession(item, returnFilter: filtered)
+            #expect(model.focusSession === active)
+            #expect(!model.stageFocusExit())
+            #expect(active.message == FocusPolicy.dailyBlocked)
+            active.savingDaily = false
+            model.startFocusSession(item, returnFilter: filtered)
+            let scoped = try #require(model.focusSession)
+            #expect(scoped !== active && scoped.returnFilter == filtered)
+            #expect(scoped.focusGroup == model.plans.preferences.group)
+            model.endFocusSession(reopenPlanner: false)
+        }
+    }
+
     @Test("从工作区退出再启动，发生备注冲突时保留双方记录")
     func workspaceRestart() throws {
         try isolated { root in

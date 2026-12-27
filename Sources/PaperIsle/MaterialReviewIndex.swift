@@ -56,7 +56,8 @@ struct MaterialReviewIndex: Sendable {
 
     init(items: [PlanItem], catalog: OmniCatalog? = nil, preferences: PlanPreferences = .init(),
          documents: [String: [EntryKey]] = [:], customer: OmniCustomerScope? = nil,
-         enabled: Bool = false, shelves: [Shelf], blocked: Set<UUID> = []) throws {
+         enabled: Bool = false, shelves: [Shelf], blocked: Set<UUID> = [],
+         excluding: Set<EntryKey> = []) throws {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems, documents.count <= PlanArchivePolicy.maxProjectDocuments,
               Set(shelves.map(\.id)).count == shelves.count else { throw PlanPolicy.invalid }
@@ -95,8 +96,10 @@ struct MaterialReviewIndex: Sendable {
             taskByID[item.id] = item
             if let id = item.project?.id { members[id, default: []].append(item.id) }
             let owner = Self.owner(item)
-            if let key = item.key { insert(key, owner: owner, role: .primary) }
-            for material in item.materials ?? [] { insert(material.key, owner: owner, role: .supplement) }
+            if let key = item.key, !excluding.contains(key) { insert(key, owner: owner, role: .primary) }
+            for material in item.materials ?? [] where !excluding.contains(material.key) {
+                insert(material.key, owner: owner, role: .supplement)
+            }
         }
         if let directory {
             var capacity = PlanArchivePolicy.maxProjectDocuments
@@ -114,7 +117,9 @@ struct MaterialReviewIndex: Sendable {
                 projectKeys[project.id] = unique
                 guard branch?.tagID == nil else { continue }
                 projects[project.id] = project
-                for key in keys { insert(key, owner: .project(project.id), role: .project) }
+                for key in keys where !excluding.contains(key) {
+                    insert(key, owner: .project(project.id), role: .project)
+                }
             }
         }
         for shelf in shelves where !blocked.contains(shelf.id) && shelf.mode != .example {
