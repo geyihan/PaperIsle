@@ -158,7 +158,7 @@ extension PlanCenter {
             PlanCreationView(model: model, request: input, finish: finishCreation)
                 .environment(\.planInsertion, insertionAction).id(input.id)
         case let .editor(item, old):
-            PlanEditor(model: model, item: item, original: old, write: compose, navigate: edit) { saved in
+            PlanEditor(model: model, item: item, original: old, write: compose, navigate: { inspect($0, from: active) }) { saved in
                 dialog = nil
                 guard let saved else { feedback = "已移除本机计划。"; return }
                 if old == nil { finishCreation(saved, nil); return }
@@ -221,7 +221,7 @@ extension PlanCenter {
                 dialog = nil
             }
         case .workload(let input):
-            WorkloadSheet(store: store, input: input, size: size, edit: edit)
+            WorkloadSheet(store: store, input: input, size: size) { inspect($0, from: active) }
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
         case .sopRecovery(let customer):

@@ -28,14 +28,16 @@ extension PlanCenter {
                     Button(CustomerUI.title) { dialog = .customer }
                 }
             } label: { Text("按" + group.label) }.planMenu(plain: plain)
-            pill("全部", page.count, selected: page.selected.isEmpty && !request.onlyUnfinished) {
+            pill("全部", page.count, selected: page.selected.isEmpty && !request.onlyUnfinished && request.activeBreakdown == nil) {
                 filter.selected.removeAll()
+                weekBreakdown = nil
                 if filter.scope != .review { onlyUnfinished = false }
             }.fixedSize()
             if filter.scope != .review {
                 pill(Layout.unfinished, unfinishedCount, selected: onlyUnfinished) {
                     clearFeedback()
                     focusedTaskID = nil
+                    weekBreakdown = nil
                     onlyUnfinished.toggle()
                     PlanArchivePolicy.log.debug("Calendar unfinished filter changed, active \(onlyUnfinished, privacy: .public)")
                 }.fixedSize().help(Layout.unfinishedHelp)
@@ -74,7 +76,7 @@ extension PlanCenter {
                     Text("时间轴").tag("timeline")
                 }
                 .navigationSegments().fixedSize()
-                if dayMode == PlanRequest.dayTimeline && size.width >= 940 {
+                if dayMode == PlanRequest.dayTimeline && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold {
                     Button { dayBacklogOpen.toggle() } label: {
                         Image(systemName: "sidebar.left")
                             .foregroundStyle(dayBacklogOpen ? Ink.accent : Ink.secondary)
@@ -99,34 +101,36 @@ extension PlanCenter {
                     Text("时间网格").tag("grid")
                 }
                 .navigationSegments().fixedSize()
-                if weekMode == "columns" {
-                    Button(action: toggleBacklogRail) {
-                        HStack(spacing: MistLayout.verticalInset) {
-                            Image(systemName: "sidebar.right")
-                            if !compact { Text("待排栏") }
-                            if backlogCount > .zero {
-                                Text("\(backlogCount)").font(.caption.monospacedDigit())
-                            }
-                        }
-                        .font(.callout)
-                        .padding(.horizontal, MistLayout.gap)
-                        .frame(height: Layout.stripHeight)
-                        .foregroundStyle(backlogVisible ? Ink.sheet : Ink.primary)
-                        .background(backlogVisible ? Ink.accent : Ink.sheet, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(backlogVisible ? Ink.accent : Ink.edge, lineWidth: MistLayout.separator)
+                Button(action: toggleBacklogRail) {
+                    HStack(spacing: MistLayout.verticalInset) {
+                        Image(systemName: "sidebar.right")
+                        if !compact { Text("待排栏") }
+                        if backlogCount > .zero {
+                            Text("\(backlogCount)").font(.caption.monospacedDigit())
                         }
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help("展开或收起右侧待排任务栏")
+                    .font(.callout)
+                    .padding(.horizontal, MistLayout.gap)
+                    .frame(height: Layout.stripHeight)
+                    .foregroundStyle(backlogVisible ? Ink.sheet : Ink.primary)
+                    .background(backlogVisible ? Ink.accent : Ink.sheet, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(backlogVisible ? Ink.accent : Ink.edge, lineWidth: MistLayout.separator)
+                    }
                 }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("展开或收起右侧待排任务栏")
+            }
+            if showsCalendarSync {
+                CalendarSyncIndicator(controller: calendarSync, compact: compact) { openCalendarSync(filter: $0) }
+                    .disabled(!canOpenCalendarSync)
             }
             if includeCalendar {
                 IconButton(CalendarBusyFeed.readable ? "calendar.badge.clock" : "calendar.badge.exclamationmark",
                            CalendarBusyFeed.readable ? "刷新日历忙碌时段" : "检查日历读取权限") {
                     if CalendarBusyFeed.readable {
-                        NotificationCenter.default.post(name: CalendarBusyFeed.refresh, object: nil)
+                        NotificationCenter.default.post(name: CalendarBusyFeed.refresh, object: calendarSync)
                     } else {
                         calendarFirst = true
                         capacityPopover = true
@@ -139,7 +143,7 @@ extension PlanCenter {
                     .navigationTarget()
             }
             .buttonStyle(.plain)
-            .help("每日容量与工作时段设置")
+            .help(PlanCapacityPopover.help)
             .accessibilityLabel("每日容量设置")
             IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
             if filter.customer == nil { sourceMenu }

@@ -421,7 +421,8 @@ struct WeekCenter: View {
               !draft.selected.isEmpty, draft.changes.isEmpty else { throw ReportPolicy.stale }
         try store.checkRevision(version)
         let board = try WeekSchedule(items: store.items, start: start, workScope: store.preferences.workScope,
-                                     catalog: model.omniEnabled ? store.catalog : nil)
+                                     catalog: model.omniEnabled ? store.catalog : nil,
+                                     constraintCatalog: store.catalog)
         let preview = try board.preview(draft)
         guard let first = board.days.first, Date.now < first,
               !preview.waiting.contains(where: { draft.selected.contains($0.id) && $0.conflicts(on: first) })

@@ -74,6 +74,11 @@ struct PlanCenter: View {
     @UIState var backlogFilter: WeekBacklogModel.Filter = .unscheduled
     @UIState var backlogQuery = ""
     @UIState var onlyUnfinished = false
+    @UIState var weekBreakdown: WeekPlanBreakdown?
+    @UIState var weekReflection = false
+    @UIState var smartSlot: SmartSlotRequest?
+    @UIState var pendingTimeCheck: PlannerTimeCheck?
+    @StateObject var inspector = PlanTaskInspectorState()
     @UIState var capacityPopover = false
     @UIState var calendarFirst = false
     @AppStorage(CalendarBusyFeed.preference) var includeCalendar = false
@@ -82,6 +87,7 @@ struct PlanCenter: View {
     private struct CalendarSyncTarget: Identifiable {
         let id = UUID()
         let taskID: UUID?
+        let filter: CalendarSyncPanelPage.Filter
     }
     var busySpans: [CalendarBusySpan] {
         guard includeCalendar, rendered == request, CalendarBusyFeed.readable else { return [] }
@@ -95,7 +101,7 @@ struct PlanCenter: View {
     @UIState var quickMoveToast: (token: PlanStore.QuickMoveUndo, message: String, canEditReason: Bool)?
     var isWideForBacklog: Bool { size.width >= WeekBacklogModel.wideThreshold }
     var backlogVisible: Bool {
-        filter.scope == .week && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
+        filter.scope == .week && inspector.item == nil && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
     }
     var viewingProjects: Bool { section == .projects && model.omniEnabled }
     var viewingToday: Bool { section == .today && model.omniEnabled }
@@ -151,7 +157,8 @@ struct PlanCenter: View {
                               (filter.scope == .week && weekMode == PlanRequest.weekGrid),
                     backlog: backlogFilter,
                     onlyUnfinished: viewingCalendar && filter.scope != .review && onlyUnfinished,
-                    calendarSyncOrigins: calendarSyncOrigins)
+                    calendarSyncOrigins: calendarSyncOrigins,
+                    weekBreakdown: viewingCalendar && filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil)
     }
     private var calendarSyncOrigins: Set<PlanOrigin> {
         guard viewingCalendar, includeCalendar, calendarSync.config.enabled else { return [] }
@@ -161,7 +168,7 @@ struct PlanCenter: View {
     }
     var group: PlanGroup { store.preferences.group }
     var plain: Bool { paperStyle == .plain }
-    var compact: Bool { size.width < Layout.workArea }
+    var compact: Bool { plannerWorkWidth < Layout.workArea }
     var compactHeader: Bool { size.width < Layout.base.width }
     var activeCustomer: OmniCustomerScope? {
         guard model.omniEnabled, !viewingProjects else { return nil }
@@ -177,14 +184,15 @@ struct PlanCenter: View {
     private var canShowSnapshot: Bool {
         guard request.calendarEnabled == rendered?.calendarEnabled, request.calendarRevision == rendered?.calendarRevision,
               request.omniEnabled == rendered?.omniEnabled, request.version == rendered?.version,
-              request.onlyUnfinished == rendered?.onlyUnfinished,
+              request.onlyUnfinished == rendered?.onlyUnfinished, request.activeBreakdown == rendered?.activeBreakdown,
               request.timeline == rendered?.timeline, request.filter.scope == rendered?.filter.scope else { return false }
         if request.restricted || rendered?.restricted == true { return rendered == request }
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
     }
     private var busyOutsideDialog: Bool {
-        if calendarSyncTarget != nil { return true }
+        if calendarSyncTarget != nil || smartSlot != nil || weekReflection || inspector.dirty ||
+            pendingTimeCheck != nil || meetingConfirmation != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
         if viewingGantt && ganttSheetPresented { return true }
         return entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed)
@@ -209,7 +217,7 @@ struct PlanCenter: View {
             !confirmSync && meetingConfirmation == nil
     }
 
-    func openCalendarSync(_ item: PlanItem? = nil) {
+    func openCalendarSync(_ item: PlanItem? = nil, filter: CalendarSyncPanelPage.Filter = .all) {
         guard showsCalendarSync, canOpenCalendarSync else { return }
         if let item {
             guard let calendarPage, calendarSyncAction(calendarPage)?.allows(item) == true,
@@ -220,7 +228,7 @@ struct PlanCenter: View {
             }
         }
         CalendarSyncPolicy.log.debug("Calendar preview opened, single task=\(item != nil, privacy: .public)")
-        calendarSyncTarget = CalendarSyncTarget(taskID: item?.id)
+        calendarSyncTarget = CalendarSyncTarget(taskID: item?.id, filter: filter)
     }
 
     var canReturnToCompanion: Bool {
@@ -309,16 +317,16 @@ struct PlanCenter: View {
         VStack(spacing: .zero) {
             Group {
                 if viewingCalendar { header } else { projectHeader }
-            }.disabled(entering)
+            }.disabled(entering || inspector.dirty || pendingTimeCheck != nil)
             if !plain { Divider() }
             if let activeCustomer {
                 CustomerScopeBar(store: store, scope: activeCustomer, showConditions: !viewingToday,
                                  choose: { dialog = .customer }, clear: { setCustomer(nil) },
                                  open: { showProjects(activeCustomer.folderID) }, switchSources: switchSources)
-                    .disabled(entering || importing || store.issue != nil)
+                    .disabled(entering || importing || store.issue != nil || inspector.dirty)
             }
             if model.omniEnabled {
-                AwaitRecoveryBar(model: model, store: store, sync: model.omniRefresh)
+                AwaitRecoveryBar(model: model, store: store, sync: model.omniRefresh).disabled(inspector.dirty)
             }
             sectionContent
             .environment(\.requestAwait, { item in
@@ -331,25 +339,43 @@ struct PlanCenter: View {
             }
             .sheet(item: $awaitItem) { item in AwaitPanel(model: model, item: item) }
             .environment(\.inlineTask, inlineAccess)
-            .disabled(inlinePreparation != nil)
+            .disabled(inlinePreparation != nil || inspector.dirty || pendingTimeCheck != nil)
             .environment(\.planInsertion, insertionAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(plain ? Ink.sheet : Ink.paper)
+            .padding(.trailing, inspectorInset)
+            .overlay(alignment: .trailing) { inspectorPane }
+            .overlay(alignment: .top) { timeCheckIndicator }
+            if let toast = quickMoveToast {
+                WeekQuickMoveToast(
+                    message: toast.message,
+                    canEditReason: toast.canEditReason,
+                    onUndo: undoQuickMove,
+                    onUpdateReason: updateQuickMoveReason,
+                    onDismiss: { quickMoveToast = nil }
+                ).padding(.horizontal, Layout.margin).disabled(inspector.dirty)
+            }
             if let inlineEntry {
                 InlineTaskBar(entry: inlineEntry, cancel: cancelInline)
             } else if inlinePreparation != nil {
                 ProgressView(InlinePlanUI.preparing).controlSize(.small).frame(height: Layout.footer)
             } else {
-                footer
+                footer.disabled(inspector.dirty || pendingTimeCheck != nil)
             }
         }
         .disabled(completing)
-        .interactiveDismissDisabled(completing || entering)
+        .interactiveDismissDisabled(completing || entering || inspector.dirty)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .onReceive(CalendarBusyFeed.changes) { change in
             if change.name == CalendarBusyFeed.refresh || includeCalendar || rendered?.zone != .current ||
                 rendered?.today != PlanPolicy.calendar.startOfDay(for: .now) { calendarRevision = UUID() }
+        }
+        .task(id: pendingTimeCheck?.id) {
+            if let check = pendingTimeCheck { await checkTimeProposal(check) }
+        }
+        .onChange(of: entering) { _, active in
+            if active, !inspector.dirty { inspector.reset() }
         }
         .task(id: viewingCalendar ? request : nil) {
             if viewingCalendar { await load(request) }
@@ -384,7 +410,14 @@ struct PlanCenter: View {
             do { try await Task.sleep(for: PlanCreationUI.highlightDuration) } catch { return }
             if createdID == id { createdID = nil }
         }
+        .onChange(of: inspectorScope) { _, _ in
+            if inspector.item != nil { inspector.close() }
+            quickMoveToast = nil
+        }
         .onChange(of: section) { _, current in
+            if !inspector.dirty { inspector.reset() }
+            pendingTimeCheck = nil
+            weekBreakdown = nil
             focusedTaskID = nil
             createdID = nil
             if current != .today { createdToday = nil }
@@ -400,6 +433,11 @@ struct PlanCenter: View {
             }
         }
         .onChange(of: model.omniEnabled) { _, enabled in
+            // Never widen a report or reschedule against a different directory after a toggle.
+            weekReflection = false
+            smartSlot = nil
+            pendingTimeCheck = nil
+            meetingConfirmation = nil
             if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
@@ -424,6 +462,7 @@ struct PlanCenter: View {
                 if case .sopRecovery = dialog { dialog = nil }
                 if case .materialReview = dialog { dialog = nil }
                 if filter.source == .omniFocus { filter.source = nil }
+                if inspector.item?.origin == .omniFocus { inspector.close() }
             }
         }
         .onChange(of: blocksSync) { _, blocked in
@@ -434,6 +473,12 @@ struct PlanCenter: View {
             model.plannerVisible = false
             sync.plannerClosed()
             model.editingPlan = false
+        }
+        .sheet(isPresented: $weekReflection) {
+            WeekReflectionView(store: store, filter: filter, omniEnabled: model.omniEnabled).paperTint()
+        }
+        .sheet(item: $smartSlot) { suggestion in
+            smartSlotPanel(suggestion).paperTint()
         }
         .sheet(item: $quickRescheduleTarget) { target in
             VStack(alignment: .leading, spacing: MistLayout.interval) {
@@ -458,10 +503,12 @@ struct PlanCenter: View {
         }
         // Keep the sheet mounted while accepting an event rebuilds the underlying day or week.
         .sheet(item: $calendarSyncTarget) { target in
-            CalendarSyncPanel(model: model, taskID: target.taskID).paperTint()
+            CalendarSyncPanel(model: model, taskID: target.taskID, initialFilter: target.filter).paperTint()
         }
         .onKeyPress(phases: .down) { press in
-            calendarSyncTarget == nil ? handlePlannerKeyPress(press) : .ignored
+            guard calendarSyncTarget == nil, !weekReflection, smartSlot == nil, inspector.item == nil,
+                  pendingTimeCheck == nil, meetingConfirmation == nil else { return .ignored }
+            return handlePlannerKeyPress(press)
         }
         .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
             sheet(active).paperTint()
@@ -474,6 +521,10 @@ struct PlanCenter: View {
             get: { meetingConfirmation != nil }, set: { if !$0 { meetingConfirmation = nil } }
         ), presenting: meetingConfirmation) { confirmation in
             Button(Layout.cancel, role: .cancel) {}
+            Button(PlannerTimeCheck.findSlot) {
+                guard request == confirmation.request else { problem = PlanArchivePolicy.stale.message; return }
+                suggestAlternative(confirmation.proposal)
+            }
             Button(MeetingSchedule.proceed) {
                 guard request == confirmation.request else { problem = MeetingSchedule.unknown; return }
                 applyTimeProposal(confirmation.proposal)

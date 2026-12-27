@@ -17,6 +17,11 @@ struct PlanRequest: Equatable, Sendable {
     let backlog: WeekBacklogModel.Filter
     var onlyUnfinished = false
     var calendarSyncOrigins = Set<PlanOrigin>()
+    var weekBreakdown: WeekPlanBreakdown? = nil
+
+    var activeBreakdown: WeekPlanBreakdown? {
+        filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil
+    }
 
     // Only list views host an InlineTaskRow. The weekly backlog has no dated row.
     var supportsInline: Bool { !timeline && filter.scope != .month && filter.scope != .review }
@@ -47,6 +52,9 @@ struct PlanCalendarSnapshot: Sendable {
 
     init(request: PlanRequest, items: [PlanItem], preferences: PlanPreferences, libraries: [UUID: String],
          catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result) throws {
+        try Task.checkCancellation()
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard Set(items.lazy.map(\.id)).count == items.count else { throw PlanArchivePolicy.invalidSync }
         let filter = request.filter
         // The toggle or permission can change while an earlier calendar read is in flight.
         let status: CalendarBusyFeed.Status = request.calendarEnabled ? feed.status : .off
@@ -62,13 +70,22 @@ struct PlanCalendarSnapshot: Sendable {
             visibleDays = page.days
         } else {
             unfinishedCount = Set(page.rows.lazy.filter(\.isUnfinished).map(\.id)).count
-            visibleDays = request.onlyUnfinished ? try page.days.map { day in
-                try PlanDay(filtering: day) { item in
-                    item.isUnfinished && (!filter.hideUnavailable || page.availabilities[item.id]?.isAvailable == true)
+            if let selected = request.activeBreakdown {
+                // A summary counts assignments, not inherited OmniFocus context.
+                let matching = Set(page.rows.lazy.filter { selected.matches($0, today: request.today) }.map(\.id))
+                visibleDays = try page.days.map { day in
+                    try PlanDay(filtering: day) { matching.contains($0.id) }
                 }
-            } : page.days
+            } else {
+                visibleDays = request.onlyUnfinished ? try page.days.map { day in
+                    try PlanDay(filtering: day) { item in
+                        item.isUnfinished && (!filter.hideUnavailable || page.availabilities[item.id]?.isAvailable == true)
+                    }
+                } : page.days
+            }
         }
-        visibleRows = request.onlyUnfinished && filter.scope != .review ? visibleDays.flatMap(\.items) : page.rows
+        let narrowed = request.activeBreakdown != nil || (request.onlyUnfinished && filter.scope != .review)
+        visibleRows = narrowed ? visibleDays.flatMap(\.items) : page.rows
         access = GanttMove.Access(catalog: catalog, items: items)
         if request.calendarEnabled && !request.calendarSyncOrigins.isEmpty && filter.scope != .review {
             let useOmni = request.omniEnabled && request.calendarSyncOrigins.contains(.omniFocus)
@@ -90,7 +107,12 @@ struct PlanCalendarSnapshot: Sendable {
         try Task.checkCancellation()
         if filter.scope == .week {
             let start = filter.interval.start
-            focus = WeekFocusModel.resolved(for: start, preferences: preferences, items: items)
+            // Keep pins removable after a move in the unrestricted calendar. Once
+            // scoped, only reveal assignments authorized by the base projection.
+            // The temporary card filters must not change the week's focus.
+            let scoped = page.workScope.active || filter.customer != nil || filter.source != nil ||
+                !filter.selected.isEmpty || filter.hideUnavailable
+            focus = WeekFocusModel.resolved(for: start, preferences: preferences, items: scoped ? page.rows : items)
             backlog = try WeekBacklogModel.items(in: items, weekStart: start, today: request.today,
                 filter: request.backlog, catalog: catalog, preferences: preferences,
                 planFilter: filter, timeIndex: page.timeIndex)

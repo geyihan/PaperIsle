@@ -1,0 +1,454 @@
+import SwiftUI
+import IsleCore
+
+private enum TaskInspectorUI {
+    static let width: CGFloat = 350
+    static let timeWidth: CGFloat = 62
+    static let nextDay = 1
+    static let noteLines = 2...6
+    static let titleLines = 1...3
+    static let timeFormat = "%02d"
+    static let heading = "任务详情", close = "关闭任务详情"
+    static let name = "任务名称", state = "任务状态"
+    static let focus = "专注", slot = "智能排期", advanced = "完整编辑…"
+    static let extra = "计划外任务", extraHelp = "单独统计完成量，不计入计划完成率。"
+    static let finished = "完成于", actual = "累计专注"
+    static let when = "排期", date = "计划日", today = "今天", tomorrow = "明天", clear = "清除排期"
+    static let time = "开始时间", hour = "时", minute = "分", untimed = "仅安排日期"
+    static let reason = "改期原因（必填）", due = "截止时间", noDue = "无截止时间"
+    static let estimate = "预计时长", unestimated = "未估时", presets = "常用时长"
+    static let project = "输入或选择项目", tags = "标签，用逗号分隔", removeTag = "移除标签 "
+    static let restoreProject = "恢复原项目"
+    static let note = "本机备注", placeholder = "记录学习进度、下一步或其他说明"
+    static let open = "打开原文", link = "关联原文", history = "改期记录", arrow = " → "
+    static let missing = "来源未找到", openOmni = "打开 OmniFocus", editOmni = "编辑并同步…"
+    static let remote = "排期和备注保存在本机。修改外部任务需单独确认。"
+    static let markdown = "保存在本机计划，Markdown 原文保持不变。"
+    static let save = "保存", edited = "有未保存的更改", needTitle = "请填写任务名称"
+    static let needReason = "请填写改期原因", discard = "放弃未保存的更改？", abandon = "放弃更改"
+    static let checking = "正在核对其他任务的时段…"
+    static let unchecked = "无法核对其他任务的时段，请手动检查。"
+    static let override = "仍然保存", overrideLocal = "仍保存到本机"
+    static let confirm = "已保存的任务保持不变。"
+    static let stale = "任务已更新。已保留输入，重新载入会放弃更改。"
+    static let removed = "当前任务已移除或进入下一周期，无法保存。"
+    static let focusIcon = "timer", slotIcon = "calendar.badge.clock", closeIcon = "xmark"
+    static let removeIcon = "xmark.circle.fill", fileIcon = "doc.text", tagIcon = "tag"
+}
+
+struct PlanTaskInspector: View {
+    private typealias UI = TaskInspectorUI
+    static let width = UI.width
+    @ObservedObject var model: Workspace
+    @ObservedObject var state: PlanTaskInspectorState
+    let focus: (PlanItem) -> Void
+    let more: (PlanItem) -> Void
+    let write: (OmniEditTarget) -> Void
+    let saved: (PlanItem) -> Void
+    var suggest: ((PlanItem) -> Void)? = nil
+    // SwiftUI may clear the presentation binding before invoking the alert action.
+    // Keep the pending request in the state until the matching action consumes it.
+    @UIState private var confirmation: PlanTaskInspectorState.Change?
+
+    var body: some View {
+        if let draft = state.draft {
+            InspectorFields(model: model, store: model.plans, state: state, draft: draft, focus: focus,
+                            more: more, write: write, saved: saved, suggest: suggest)
+                .id(draft.id)
+                .frame(width: Self.width)
+                .background(Ink.sheet)
+                .onChange(of: state.pending?.id, initial: true) { _, _ in confirmation = state.pending }
+                .alert(item: $confirmation) { change in
+                    Alert(title: Text(UI.discard), message: Text(UI.confirm),
+                          primaryButton: .destructive(Text(UI.abandon)) { state.discard(change, model: model) },
+                          secondaryButton: .cancel(Text(TaskPanelLayout.keepEditing)) { state.cancel(change) })
+                }
+        }
+    }
+}
+
+private struct InspectorFields: View {
+    typealias UI = TaskInspectorUI
+    @ObservedObject var model: Workspace
+    @ObservedObject var store: PlanStore
+    @ObservedObject var state: PlanTaskInspectorState
+    @ObservedObject var draft: PlanTaskInspectorDraft
+    let focus: (PlanItem) -> Void
+    let more: (PlanItem) -> Void
+    let write: (OmniEditTarget) -> Void
+    let saved: (PlanItem) -> Void
+    let suggest: ((PlanItem) -> Void)?
+    @UIState private var error: String?
+    @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
+    @UIState private var checkedTime: InspectorTimeChange?
+    @UIState private var conflict: String?
+
+    private var timeChange: InspectorTimeChange? {
+        guard !stale else { return nil }
+        return InspectorTimeChange(original: draft.original, proposed: item, version: store.generation,
+                                   omniEnabled: model.omniEnabled, settings: store.preferences.effectiveCapacity)
+    }
+    private var saveTitle: String {
+        if timeChange != nil, checkedTime == timeChange, conflict != nil {
+            return remote ? UI.overrideLocal : UI.override
+        }
+        return remote ? PlanCreationUI.localSave : UI.save
+    }
+
+    private var item: PlanItem { draft.form.item }
+    private var remote: Bool { draft.original.origin == .omniFocus }
+    private var current: PlanItem? { draft.current(in: store) }
+    private var stale: Bool { current != draft.original || draft !== state.draft }
+    private var blocked: Bool { stale || draft.dirty || state.pending != nil || model.inProgress }
+    private var historyFull: Bool { item.moves.count >= PlanPolicy.maxMoves }
+    private var directory: PlanTaskInspectorDraft.Directory { .init(model) }
+    private var validation: String? {
+        if draft.family && draft.changedProject { return PlanOutlineUI.locked }
+        if item.title.clean.isEmpty { return UI.needTitle }
+        if draft.needsReason && draft.form.reason.clean.isEmpty { return UI.needReason }
+        return nil
+    }
+
+    var body: some View {
+        VStack(spacing: .zero) {
+            HStack(spacing: MistLayout.gap) {
+                Text(UI.heading).font(.headline)
+                Text(item.origin.label).font(.caption).foregroundStyle(Ink.secondary)
+                Spacer()
+                IconButton(UI.closeIcon, UI.close, action: state.close).keyboardShortcut(.cancelAction)
+            }.padding(.horizontal, MistLayout.toolbarInset).padding(.vertical, MistLayout.gap)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: PlannerLayout.gap) {
+                    identity
+                    Divider()
+                    schedule
+                    Divider()
+                    classifications
+                    Divider()
+                    documents
+                    notes
+                    history
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textFieldStyle(.roundedBorder)
+                .padding(MistLayout.toolbarInset)
+            }.frame(maxHeight: .infinity)
+            Divider()
+            footer
+        }
+        .onChange(of: store.generation, initial: true) { _, _ in state.refresh(model: model) }
+        .task(id: directory) { await draft.loadDirectory(directory, model: model) }
+        .task(id: timeChange) { await checkTime(timeChange) }
+        .onChange(of: item) { _, _ in error = nil }
+    }
+
+    private func checkTime(_ change: InspectorTimeChange?) async {
+        checkedTime = nil
+        conflict = nil
+        guard let change else { return }
+        do {
+            try await Task.sleep(for: MeetingSchedule.debounce)
+            guard change == timeChange else { return }
+            let original = draft.original, items = store.items, preferences = store.preferences
+            let catalog = change.omniEnabled ? store.catalog : nil, dependencies = store.dependencies
+            let worker = Task.detached(priority: .userInitiated) {
+                try PlannerTimeConflicts.notice(for: change.proposal(original), items: items,
+                                                preferences: preferences, catalog: catalog,
+                                                dependencies: dependencies, omniEnabled: change.omniEnabled)
+            }
+            let result = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                onCancel: { worker.cancel() })
+            guard !Task.isCancelled, change == timeChange else { return }
+            conflict = result
+        } catch {
+            guard !Task.isCancelled, change == timeChange else { return }
+            conflict = UI.unchecked
+        }
+        checkedTime = change
+    }
+
+    @ViewBuilder private var identity: some View {
+        if remote {
+            Text(verbatim: item.title).font(.title3.weight(.semibold)).textSelection(.enabled)
+            HStack {
+                Text(item.missing ? UI.missing : item.status.label).foregroundStyle(Ink.secondary)
+                Spacer()
+                if model.omniEnabled && !item.missing {
+                    Button(UI.openOmni) {
+                        guard !blocked else { return }
+                        Task {
+                            do { try await model.openOmni(draft.original) }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }.disabled(blocked)
+                    if item.status != .cancelled, let catalog = store.catalog, catalog.supportsWriting,
+                       let id = item.remoteID, catalog.displayOnly?.contains(id) != true {
+                        Button(UI.editOmni) {
+                            if !blocked { write(.edit(draft.original)) }
+                        }.disabled(blocked || model.omniRefresh.requiresRefresh)
+                    }
+                }
+            }.controlSize(.small)
+            Text(UI.remote).font(.caption).foregroundStyle(Ink.secondary)
+        } else {
+            TextField(UI.name, text: $draft.form.item.title, axis: .vertical)
+                .font(.title3.weight(.semibold)).lineLimit(UI.titleLines)
+            Picker(UI.state, selection: Binding(get: { item.status }, set: { value in
+                perform { draft.form.item = try PlanWorkflow.updating(item, status: value) }
+            })) {
+                ForEach(PlanStatus.allCases) { Text($0.label).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            if item.origin == .markdown {
+                Text(UI.markdown).font(.caption).foregroundStyle(Ink.secondary)
+            }
+        }
+        if let completed = item.completed {
+            row(UI.finished) { Text(completed.formatted(TaskPanelLayout.date)) }
+        }
+        HStack {
+            Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp)
+            Spacer()
+            if let actual = item.actualMinutes {
+                Text(UI.actual + " " + PlanTimeModel.formatMinutes(actual)).monospacedDigit()
+                    .foregroundStyle(Ink.accent)
+            }
+        }.font(.callout)
+        if draft.original.isUnfinished {
+            HStack(spacing: MistLayout.interval) {
+                Button(UI.focus, systemImage: UI.focusIcon) {
+                    if !blocked { focus(draft.original) }
+                }
+                if let suggest {
+                    Button(UI.slot, systemImage: UI.slotIcon) {
+                        if !blocked { suggest(draft.original) }
+                    }
+                }
+            }.disabled(blocked)
+        }
+    }
+
+    @ViewBuilder private var schedule: some View {
+        HStack(spacing: MistLayout.interval) {
+            Text(UI.when).font(.headline)
+            Spacer()
+            Button(UI.today) { draft.setDay(.now) }
+            Button(UI.tomorrow) { draft.setDay(PlanPolicy.calendar.date(byAdding: .day, value: UI.nextDay, to: .now)) }
+            if item.planned != nil { Button(UI.clear) { draft.setDay(nil) } }
+        }.controlSize(.small).disabled(historyFull)
+        if historyFull {
+            Text(PlanArchivePolicy.historyFull.message).font(.caption).foregroundStyle(Ink.secondary)
+        }
+        if let day = item.planned {
+            row(UI.date) {
+                DatePicker(UI.date, selection: Binding(get: { day }, set: { draft.setDay($0) }),
+                           in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: .date)
+                    .labelsHidden().disabled(historyFull)
+            }
+            time
+        } else {
+            Text(PlanScope.unscheduled.rawValue).font(.callout).foregroundStyle(Ink.secondary)
+        }
+        if draft.needsReason { TextField(UI.reason, text: $draft.form.reason) }
+        estimate
+        row(UI.due) {
+            if remote {
+                Text(item.due?.formatted(TaskPanelLayout.date) ?? UI.noDue)
+            } else {
+                Toggle(UI.due, isOn: Binding(get: { item.due != nil }, set: {
+                    draft.form.item.due = $0 ? (draft.original.due ?? TaskPanelLayout.defaultDue) : nil
+                })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                if let due = item.due {
+                    DatePicker(UI.due, selection: Binding(get: { due }, set: { draft.form.item.due = $0 }),
+                               in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden().controlSize(.small)
+                }
+            }
+        }
+        if includeCalendar, let range = try? MeetingSchedule.interval(
+            for: item, catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity
+        ) {
+            MeetingWarningLabel(interval: range)
+        }
+    }
+
+    private var time: some View {
+        row(UI.time) {
+            Toggle(UI.time, isOn: Binding(get: { item.plannedClock != nil }, set: {
+                draft.form.item.plannedClock = $0 ? (draft.original.plannedClock ?? store.preferences.effectiveCapacity.workdayStart) : nil
+            })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            if let clock = item.plannedClock {
+                timePicker(UI.hour, value: clock.hour, maximum: PlanClock.maxHour) {
+                    draft.form.item.plannedClock = PlanClock(hour: $0, minute: clock.minute)
+                }
+                timePicker(UI.minute, value: clock.minute, maximum: PlanClock.maxMinute) {
+                    draft.form.item.plannedClock = PlanClock(hour: clock.hour, minute: $0)
+                }
+            } else { Text(UI.untimed).foregroundStyle(Ink.secondary) }
+        }
+    }
+
+    private func timePicker(_ name: String, value: Int, maximum: Int, update: @escaping @MainActor @Sendable (Int) -> Void) -> some View {
+        HStack(spacing: MistLayout.compact) {
+            Picker(name, selection: Binding(get: { value }, set: update)) {
+                ForEach(Int.zero...maximum, id: \.self) { Text(String(format: UI.timeFormat, $0)).tag($0) }
+            }.labelsHidden().frame(width: UI.timeWidth)
+            Text(name).font(.caption).foregroundStyle(Ink.secondary)
+        }
+    }
+
+    private var estimate: some View {
+        row(UI.estimate) {
+            if remote {
+                let value = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: model.omniEnabled ? store.catalog : nil)
+                Text(value.map(PlanTimeModel.formatMinutes) ?? UI.unestimated)
+            } else {
+                Menu {
+                    Button(UI.unestimated) { draft.form.item.estimatedMinutes = nil }
+                    ForEach(PlanCapacitySettings.blockChoices, id: \.self) { minutes in
+                        Button(PlanTimeModel.formatMinutes(minutes)) { draft.form.item.estimatedMinutes = minutes }
+                    }
+                } label: {
+                    Text(item.estimatedMinutes.map(PlanTimeModel.formatMinutes) ?? UI.unestimated).monospacedDigit()
+                }.fixedSize().help(UI.presets)
+                if let minutes = item.estimatedMinutes {
+                    Stepper(UI.estimate, value: Binding(get: { minutes }, set: { draft.form.item.estimatedMinutes = $0 }),
+                            in: PlanCapacitySettings.estimatedRange).labelsHidden()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var classifications: some View {
+        if remote || draft.family {
+            row(TaskPanelLayout.project) {
+                Text(verbatim: draft.original.project?.fullName ?? PlanGroup.project.unassigned)
+                    .help(draft.family ? PlanOutlineUI.locked : (item.project?.fullName ?? ""))
+                if draft.family && draft.changedProject {
+                    Button(UI.restoreProject) { error = nil; draft.restoreProject() }.fixedSize()
+                }
+            }
+        } else {
+            HStack {
+                TextField(UI.project, text: $draft.form.project)
+                PlanFacetButton(model: model, form: $draft.form, group: .project, error: $error)
+                    .disabled(draft.form.projects.isEmpty)
+            }.disabled(draft.directory != directory)
+        }
+        if !remote {
+            HStack {
+                TextField(UI.tags, text: $draft.form.tags)
+                    .onSubmit { perform { try draft.form.addTags() } }
+                PlanFacetButton(model: model, form: $draft.form, group: .tag, error: $error)
+                    .disabled(draft.form.labels.isEmpty)
+            }.disabled(draft.directory != directory)
+        }
+        ForEach(item.tags) { tag in
+            HStack(spacing: MistLayout.gap) {
+                Image(systemName: UI.tagIcon).foregroundStyle(Ink.accent)
+                Text(verbatim: tag.fullName)
+                Spacer()
+                if !remote {
+                    Button { draft.form.item.tags.removeAll { $0.id == tag.id } } label: {
+                        Image(systemName: UI.removeIcon)
+                    }.buttonStyle(.plain).accessibilityLabel(UI.removeTag + tag.name)
+                }
+            }.font(.callout)
+        }
+    }
+
+    @ViewBuilder private var documents: some View {
+        if let key = item.key {
+            let source = model.materialEntry(key)
+            HStack {
+                Image(systemName: UI.fileIcon).foregroundStyle(Ink.accent)
+                Text(verbatim: source?.doc.title ?? MaterialPolicy.unavailable)
+                    .lineLimit(PlannerLayout.periodLines).truncationMode(.middle)
+                Spacer()
+                Button(UI.open) {
+                    guard !blocked else { return }
+                    perform { try model.revealPlan(draft.original) }
+                }.disabled(blocked || source == nil)
+            }.accessibilityLabel(UI.link)
+            if let quote = item.anchor?.quote ?? item.markdown?.text {
+                Text(verbatim: quote).lineLimit(TaskPanelLayout.previewLines)
+                    .font(.caption).foregroundStyle(Ink.secondary).textSelection(.enabled)
+            }
+        }
+        TaskMaterialsView(model: model, item: $draft.form.item, picked: $draft.picked,
+                          canReveal: !blocked, canEdit: !stale && (!remote || model.omniEnabled))
+    }
+
+    private var notes: some View {
+        VStack(alignment: .leading, spacing: MistLayout.gap) {
+            Text(UI.note).font(.headline)
+            TextField(UI.placeholder, text: $draft.form.item.note, axis: .vertical)
+                .lineLimit(UI.noteLines).accessibilityLabel(UI.note)
+        }
+    }
+
+    @ViewBuilder private var history: some View {
+        if !item.moves.isEmpty {
+            DisclosureGroup(UI.history + " · " + String(item.moves.count)) {
+                LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
+                    ForEach(draft.historyPositions, id: \.self) { index in
+                        let move = item.moves[index]
+                        VStack(alignment: .leading, spacing: MistLayout.compact) {
+                            Text(dayLabel(move.from) + UI.arrow + dayLabel(move.to)).font(.callout.weight(.medium))
+                            Text(verbatim: move.reason)
+                            Text(move.at.formatted(TaskPanelLayout.date)).foregroundStyle(Ink.secondary)
+                        }.font(.caption)
+                    }
+                }.padding(.top, MistLayout.gap)
+            }
+        }
+    }
+
+    private func dayLabel(_ value: Date?) -> String {
+        value?.formatted(Desktop.dateFormat) ?? PlanScope.unscheduled.rawValue
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: MistLayout.gap) {
+            if stale {
+                Text(current == nil ? UI.removed : UI.stale).font(.caption).foregroundStyle(.orange)
+            } else if let error {
+                Text(verbatim: error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            } else if draft.dirty {
+                if let validation {
+                    Text(validation).font(.caption).foregroundStyle(Ink.secondary)
+                } else if timeChange != checkedTime {
+                    Text(UI.checking).font(.caption).foregroundStyle(Ink.secondary)
+                } else if timeChange != nil, let conflict {
+                    Text(conflict).font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text(UI.edited).font(.caption).foregroundStyle(Ink.secondary)
+                }
+            }
+            HStack {
+                if stale, let current {
+                    Button(TaskPanelLayout.reload) { state.open(current, model: model) }
+                } else {
+                    Button(UI.advanced) { if !blocked { more(draft.original) } }.disabled(blocked)
+                }
+                Spacer()
+                Button(saveTitle) {
+                    perform { saved(try state.save(draft, model: model)) }
+                }
+                .mistPrimaryAction().disabled(!draft.dirty || stale || validation != nil || model.inProgress || checkedTime != timeChange)
+            }
+        }.padding(.horizontal, MistLayout.toolbarInset).padding(.vertical, MistLayout.interval)
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: MistLayout.gap) {
+            Text(title).foregroundStyle(Ink.secondary).frame(width: TaskPanelLayout.fieldLabel, alignment: .leading)
+            content()
+        }.font(.callout)
+    }
+
+    private func perform(_ operation: () throws -> Void) {
+        error = nil
+        do { try operation() } catch { self.error = error.localizedDescription }
+    }
+}

@@ -14,6 +14,7 @@ struct DayTimelineTimeProposal: Identifiable, Equatable, Sendable {
     let targetClock: PlanClock?
     let targetEstimatedMinutes: Int?
     let version: UUID
+    var checkedLags: GanttLagArchive.Snapshot? = nil
 }
 
 struct DayTimelineView: View {
@@ -272,7 +273,7 @@ struct DayTimelineView: View {
                             .foregroundStyle(est != nil ? Ink.accent : Ink.secondary)
                         if let due = item.due {
                             Text("· \(due.formatted(Desktop.dateFormat))截止")
-                                .font(.caption2).foregroundStyle(due < today ? Layout.amber : Ink.secondary)
+                                .font(.caption2).foregroundStyle(PlanDeadline.hasPassed(item, at: today) ? Layout.amber : Ink.secondary)
                         }
                     }
                 }

@@ -72,6 +72,20 @@ enum PlanPolicy {
 enum PlanDeadline {
     static let exceeded = Problem("新计划日不能晚于截止日。截止时间保持不变。")
 
+    /// Local and Markdown dates at the start of a civil day include the whole day.
+    /// The same timestamp from OmniFocus still represents an exact deadline.
+    static func isDateOnly(_ item: PlanItem, calendar: Calendar = PlanPolicy.calendar) -> Bool {
+        guard item.origin != .omniFocus, let due = item.due,
+              due.timeIntervalSinceReferenceDate.isFinite else { return false }
+        return due == calendar.startOfDay(for: due)
+    }
+
+    static func hasPassed(_ item: PlanItem, at instant: Date, calendar: Calendar = PlanPolicy.calendar) -> Bool {
+        guard let due = item.due, due.timeIntervalSinceReferenceDate.isFinite,
+              instant.timeIntervalSinceReferenceDate.isFinite, instant > due else { return false }
+        return !isDateOnly(item, calendar: calendar) || !calendar.isDate(instant, inSameDayAs: due)
+    }
+
     static func conflicts(day: Date, due: Date?) -> Bool {
         guard let due else { return false }
         return day > due

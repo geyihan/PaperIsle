@@ -4,6 +4,15 @@
 
 尚未交付的功能见[开发计划与历史待办](Roadmap.md)，包括[钉钉与飞书直连](Roadmap.md#钉钉与飞书日历)。下表记录各版本实际交付的范围和验证结果。
 
+## 0.91.0 周计划与个人复盘（104）
+
+基于 0.90.0（103）。[交付范围](Roadmap.md#0910-交付范围)与[使用说明](Planner.md#从周计划到个人复盘0910)区分本机计划、外部任务写回和日历同步。
+
+- **周概览与详情**　[日历快照](../Sources/PaperIsle/PlanCalendarSnapshot.swift)按独立排期筛选可见行、键盘目标和网格内容，保留原统计与容量。右侧详情与完整编辑器共用保存校验，草稿按任务和执行实例核对。[筛选测试](../Tests/PaperIsleTests/UnfinishedCalendarTests.swift) · [侧栏测试](../Tests/PaperIsleTests/PlanTaskInspectorTests.swift)
+- **排期与冲突**　[智能排期](../Sources/PaperIsle/SmartSlotPlan.swift)在本机查找连续时段。按自然日扣减已合并的忙碌时长，按可用时段找空档。确认前重新核对依赖、任务与日历。仅在明确确认后调整目标任务。网格拖放与顺延均检查截止时刻和上级限制。[拖放测试](../Tests/PaperIsleTests/WeekBacklogGridTests.swift) · [排期测试](../Tests/PaperIsleTests/SmartSlotTests.swift) · [容量测试](../Tests/PaperIsleTests/MoveCapacityTests.swift)
+- **统计与输出**　[个人日报](../Tests/PaperIsleTests/DayPersonalReportTests.swift)分开计算所选日计划与实际完成。周复盘的[估时偏差](../Tests/PaperIsleTests/WeekReflectionTests.swift)只比较计划和完成时间均在当周、有估时和实耗的同一执行实例。沿用任务累计实耗，未引入独立分段工时账本。
+- **同步状态**　[日历同步入口](../Sources/PaperIsle/CalendarSyncIndicator.swift)使用当前同步范围的核对结果。计划或授权失效时不沿用旧计数。刷新忙碌时段与任务写入分开处理。[控制器测试](../Tests/PaperIsleTests/CalendarSyncControllerTests.swift) · [面板测试](../Tests/PaperIsleTests/CalendarSyncPanelTests.swift)
+
 ## 0.90.0 日历与当前页编辑（103）
 
 本轮基于 0.89.0（102）。详见[交付范围](Roadmap.md#0900-交付范围)和[发布复审](Checks.md#0900-发布复审)。

@@ -1,4 +1,7 @@
 import SwiftUI
+import AppKit
+import OSLog
+import IsleCore
 
 private enum WeekCalendarUI {
     static let inset: CGFloat = 2, stripe: CGFloat = 3, titleHeight: CGFloat = 32
@@ -8,6 +11,7 @@ private enum WeekCalendarUI {
     static let maxGapRatio: CGFloat = 0.12
     static let timeFormat = "%02d:%02d", range = "–"
     static let partial = "部分日历不可用，暂时无法读取会议详情"
+    static let releaseCheck: Duration = .milliseconds(150)
     static func summary(allDay: Int, timed: Int) -> String {
         allDay > .zero ? "\(MeetingUI.allDay) \(allDay)" : "日程 \(timed)"
     }
@@ -99,12 +103,22 @@ struct WeekTimeGridView: View {
     var meetingWorkspace: Workspace? = nil
     var calendarVisible = false
     var keyboardFocus: UUID? = nil
+    var catalog: OmniCatalog? = nil
+    var backlogSession: UUID? = nil
+    var backlogItems: [PlanItem] = []
+    var activeBacklogItem: PlanItem? = nil
+    var onDropFinished: () -> Void = {}
+    var onDropProblem: (String) -> Void = { _ in }
     @UIState private var meetingWindow: MeetingWindow?
 
     @AppStorage("PaperIsle.week.fiveDayMode") private var fiveDayPreferred = false
     @UIState private var untimedExpanded = false
     @UIState private var dragSession = UUID()
-    @UIState private var movingTarget: (id: UUID, day: Date, minute: Int)?
+    @UIState private var activeGridItem: PlanItem?
+    @UIState private var dragBounds: GanttDateBounds?
+    @UIState private var delivery = WeekGridDrop.Delivery.idle
+
+    private var dragSource: PlanItem? { activeBacklogItem ?? activeGridItem }
 
     private let hourHeight: CGFloat = 52
     private let gutterWidth: CGFloat = 46
@@ -180,15 +194,60 @@ struct WeekTimeGridView: View {
         .background(Ink.sheet)
         .clipShape(frame)
         .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
-        .onChange(of: storeGeneration) { _, _ in
-            movingTarget = nil
-            dragSession = UUID()
+        .onChange(of: storeGeneration) { _, _ in resetDropSession() }
+        .onChange(of: delivery) { _, state in
+            guard case .received(let drop) = state, delivery == state else { return }
+            accept(drop, visibleTasks: visibleTasks, dates: visibleDays.map(\.date))
         }
+        .task(id: dragSource?.id) {
+            guard let dragSource else { return }
+            // Build the ancestry index once per drag, never for each pointer update.
+            dragBounds = try? GanttDateBounds.timeBlock(for: dragSource, items: allItems, catalog: catalog)
+            // AppKit does not report an Esc or a release outside the window to a drop target.
+            do {
+                repeat { try await Task.sleep(for: WeekCalendarUI.releaseCheck) }
+                while NSEvent.pressedMouseButtons != .zero
+                try Task.checkCancellation()
+                finishDrag()
+            } catch { return }
+        }
+        .onDisappear { resetDropSession() }
         .sheet(item: $meetingWindow) { window in
             if calendarVisible, let meetingWorkspace { MeetingPanel(model: meetingWorkspace, window: window).paperTint() }
         }
-        .onChange(of: visibleDays.map(\.date)) { _, _ in meetingWindow = nil }
+        .onChange(of: visibleDays.map(\.date)) { _, _ in
+            meetingWindow = nil
+            resetDropSession()
+        }
         .onChange(of: detailsAvailable) { _, _ in meetingWindow = nil }
+    }
+
+    private func finishDrag() {
+        activeGridItem = nil
+        dragBounds = nil
+        if activeBacklogItem != nil { onDropFinished() }
+    }
+
+    private func resetDropSession() {
+        finishDrag()
+        delivery = .idle
+        dragSession = UUID()
+    }
+
+    private func accept(_ drop: WeekGridDrop.Receipt, visibleTasks: Set<UUID>, dates: [Date]) {
+        finishDrag()
+        delivery = .idle
+        do {
+            guard let proposal = try WeekGridDrop.resolve(drop, gridSession: dragSession,
+                backlogSession: backlogSession, backlogItems: backlogItems, visibleTasks: visibleTasks,
+                visibleDates: dates, items: allItems, version: storeGeneration, access: dragAccess,
+                catalog: catalog, settings: settings) else { return }
+            PlanArchivePolicy.log.debug("Week grid time proposed, rail=\(drop.payload?.sessionID == backlogSession, privacy: .public)")
+            commitBlock(proposal)
+        } catch {
+            PlanArchivePolicy.log.warning("Week grid drop rejected before schedule confirmation")
+            onDropProblem((error as? Problem)?.message ?? WeekGridDrop.stale.message)
+        }
     }
 
     private func capacityLabel(_ summary: DayCapacitySummary) -> some View {
@@ -315,10 +374,10 @@ struct WeekTimeGridView: View {
         .timelineFocus(item, selected: keyboardFocus)
         .contextMenu { PlanCalendarSyncButton(item: item) }
         if dragAccess.canSchedule(item) {
-            chip.draggable(PlanDragPayload(
+            chip.weekTaskDrag(PlanDragPayload(
                 sessionID: dragSession, storeGeneration: storeGeneration,
                 taskID: item.id, fromBacklog: true
-            ))
+            ), item: item) { activeGridItem = $0 }
         } else {
             chip
         }
@@ -437,12 +496,10 @@ struct WeekTimeGridView: View {
                 }
                 if let snapshot {
                     ForEach(snapshot.timedBlocks) { block in
-                        let isMoving = movingTarget?.id == block.id && calendar.isDate(movingTarget!.day, inSameDayAs: day.date)
-                        let startMin = isMoving ? movingTarget!.minute : block.startMinute
                         let slotW = block.columnCount > .zero ? max(.zero, colW - Layout.secondaryInset) / CGFloat(block.columnCount) : .zero
                         let gap = min(WeekCalendarUI.inset, slotW * WeekCalendarUI.maxGapRatio)
                         let x = WeekCalendarUI.inset + CGFloat(block.column) * slotW
-                        let y = DayTimelineLayout.y(forMinute: startMin, hourHeight: hourHeight)
+                        let y = DayTimelineLayout.y(forMinute: block.startMinute, hourHeight: hourHeight)
                         let h = DayTimelineLayout.height(forDuration: block.durationMinutes, hourHeight: hourHeight)
                         gridBlock(block, day: day.date, width: slotW - gap, height: h)
                             .offset(x: x, y: y)
@@ -451,18 +508,9 @@ struct WeekTimeGridView: View {
                 TimelineNowIndicator(day: day.date, hourHeight: hourHeight, fixedDate: fixedNow)
             }
             .contentShape(Rectangle())
-            .dropDestination(for: PlanDragPayload.self) { payloads, location in
-                guard let payload = payloads.first, payload.storeGeneration == storeGeneration,
-                      let item = allItems.first(where: { $0.id == payload.taskID }),
-                      dragAccess.canSchedule(item) else { return false }
-                let minute = DayTimelineLayout.snappedMinute(forY: location.y, hourHeight: hourHeight)
-                let clock = PlanClock(hour: minute / 60, minute: minute % 60)
-                commitBlock(DayTimelineTimeProposal(
-                    item: item, targetDay: day.date, targetClock: clock,
-                    targetEstimatedMinutes: nil, version: storeGeneration
-                ))
-                return true
-            }
+            .modifier(WeekGridDropTarget(day: day.date, snapshot: snapshot, calendarVisible: calendarVisible,
+                source: dragSource, bounds: dragBounds, catalog: catalog, settings: settings, session: dragSession,
+                hourHeight: hourHeight, delivery: $delivery))
         }
     }
 
@@ -519,10 +567,10 @@ struct WeekTimeGridView: View {
         .id(item.id)
 
         if canEdit {
-            card.draggable(PlanDragPayload(
+            card.weekTaskDrag(PlanDragPayload(
                 sessionID: dragSession, storeGeneration: storeGeneration,
                 taskID: item.id, fromBacklog: false
-            ))
+            ), item: item) { activeGridItem = $0 }
         } else {
             card
         }

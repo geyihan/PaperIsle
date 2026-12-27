@@ -27,6 +27,50 @@ struct PlanForm {
         !tags.isEmpty || !reason.isEmpty
     }
 
+    func requiresMoveReason(since original: PlanItem?) -> Bool {
+        guard let before = original?.planned else { return false }
+        guard let after = item.planned else { return true }
+        return !PlanPolicy.calendar.isDate(before, inSameDayAs: after)
+    }
+
+    /// Both editors commit the same validated snapshot. The archive owns the
+    /// normalized day, first scheduled day and move history.
+    @MainActor
+    func persist(in model: Workspace, replacing original: PlanItem?,
+                 picked: [EntryKey: CustomerWorkbenchDocuments.Revision],
+                 prepare: ((PlanItem) throws -> PlanItem)? = nil) throws -> PlanItem {
+        let checked = try checked()
+        let next = try prepare?(checked) ?? checked
+        let store = model.plans
+        let catalog = model.omniEnabled ? store.catalog : nil
+        if store.preferences.workScope.active {
+            let work = try store.preferences.workScope.resolve(catalog: catalog)
+            guard !work.unavailable else { throw PlanWorkScope.unavailable }
+            guard work.includes(next), original.map(work.includes) ?? true else { throw PlanWorkScope.outside }
+        }
+        // The full editor can change the parent and the schedule together.
+        // Resolve the proposed hierarchy, without blocking unrelated edits to a historical conflict.
+        if let day = next.planned, day != original?.planned || next.plannedClock != original?.plannedClock ||
+            next.due != original?.due || next.localParentID != original?.localParentID {
+            let bounds: GanttDateBounds
+            if next.origin == .omniFocus || next.localParentID != nil {
+                let index = try GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
+                bounds = try index.resolve(next)
+            } else {
+                bounds = GanttDateBounds()
+            }
+            try bounds.validateTimeBlock(for: next, day: day, clock: next.plannedClock)
+        }
+        if next.origin != .omniFocus {
+            try store.preferences.checkEditedTags(next.tags, replacing: original?.tags ?? [], catalog: catalog)
+        } else if !model.omniEnabled, next.materials != original?.materials {
+            throw ExtensionPreferences.unavailable
+        }
+        try model.validateMaterialChoices(next, picked: picked)
+        try store.save(next, replacing: original, reason: reason)
+        return store.items.first { $0.id == next.id } ?? next
+    }
+
     mutating func addTags() throws {
         guard tags.utf8.count <= PlanPolicy.maxTagsText * MemoryLayout<Unicode.Scalar>.size,
               tags.count <= PlanPolicy.maxTagsText, tags.rangeOfCharacter(from: PlanPolicy.singleLine) == nil else {
@@ -90,8 +134,6 @@ struct PlanEditor: View {
     private typealias TreeUI = PlanOutlineUI
     private enum UI {
         static let noteHeight: CGFloat = 64
-        static let panelWidth: CGFloat = 350
-        static let optionsHeight: CGFloat = 252
         static let titleLines = 3
         static let nextDay = 1
         static let independent = "开启后单独安排日期，关闭后继续随上级。"
@@ -127,8 +169,6 @@ struct PlanEditor: View {
     @UIState private var documentPicker: TaskDocumentSnapshot?
     @UIState private var detachVersion: UUID?
     @UIState private var pickedMaterials = [EntryKey: CustomerWorkbenchDocuments.Revision]()
-    @UIState private var picker: PlanGroup?
-    @UIState private var query = ""
 
     init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
          write: ((OmniEditTarget) -> Void)? = nil, navigate: ((PlanItem) -> Void)? = nil,
@@ -151,11 +191,7 @@ struct PlanEditor: View {
         managesSource && item.key == nil && ExistingTaskLink.canAttach(item, catalog: model.plans.catalog)
     }
     private var unsaved: Bool { form.hasChanges(since: original) }
-    private var changedDay: Bool {
-        guard let before = original?.planned else { return false }
-        guard let after = item.planned else { return true }
-        return !Layout.calendar.isDate(before, inSameDayAs: after)
-    }
+    private var changedDay: Bool { form.requiresMoveReason(since: original) }
 
     var body: some View {
         VStack(spacing: .zero) {
@@ -454,19 +490,10 @@ struct PlanEditor: View {
 
     private func save(then kind: PlanInsertion?) {
         perform {
-            let checked = try form.checked()
-            let next = try creation?.prepare(checked) ?? checked
-            if next.origin != .omniFocus {
-                try model.plans.preferences.checkEditedTags(next.tags, replacing: original?.tags ?? [],
-                                                            catalog: model.omniEnabled ? model.plans.catalog : nil)
-            }
-            try model.validateMaterialChoices(next, picked: pickedMaterials)
-            try model.plans.save(next, replacing: original, reason: form.reason)
-            // Use the normalized archive row, including its original date and
-            // move log. A form draft is not a valid snapshot after commit.
-            let saved = model.plans.items.first { $0.id == next.id }
-            commit(saved ?? next)
-            if let saved, let kind { insertion?.submit(saved, kind) }
+            let saved = try form.persist(in: model, replacing: original, picked: pickedMaterials,
+                                         prepare: creation?.prepare)
+            commit(saved)
+            if let kind { insertion?.submit(saved, kind) }
         }
     }
 
@@ -676,8 +703,30 @@ struct PlanEditor: View {
     }
 
     private func choose(_ group: PlanGroup) -> some View {
-        Button("选择…") { query = ""; picker = group }
-            .popover(isPresented: Binding(get: { picker == group }, set: { if !$0 { picker = nil } })) {
+        PlanFacetButton(model: model, form: $form, group: group, error: $error)
+    }
+
+    private func perform(_ operation: () throws -> Void) {
+        error = nil
+        do { try operation() } catch let failure { error = failure.localizedDescription }
+    }
+}
+
+struct PlanFacetButton: View {
+    private enum UI {
+        static let panelWidth: CGFloat = 350
+        static let optionsHeight: CGFloat = 252
+    }
+    @ObservedObject var model: Workspace
+    @Binding var form: PlanForm
+    let group: PlanGroup
+    @Binding var error: String?
+    @UIState private var showing = false
+    @UIState private var query = ""
+
+    var body: some View {
+        Button("选择…") { query = ""; showing = true }
+            .popover(isPresented: $showing) {
                 VStack(alignment: .leading) {
                     TextField("搜索" + group.label + "或上级路径", text: $query)
                         .textFieldStyle(.roundedBorder)
@@ -694,20 +743,20 @@ struct PlanEditor: View {
                                     if group == .project {
                                         form.project = choice.fullName
                                         form.item.project = choice
-                                    } else if !item.tags.contains(where: { $0.id == choice.id }) {
-                                        let previous = item.tags.map(\.id)
+                                    } else if !form.item.tags.contains(where: { $0.id == choice.id }) {
+                                        let previous = form.item.tags.map(\.id)
                                         if model.omniEnabled, let catalog = model.plans.catalog {
                                             let next = Set(catalog.selectingTag(previous + [choice.id], replacing: previous))
                                             guard next.contains(choice.id) else {
                                                 error = OmniWritePolicy.invalidChoice.localizedDescription
-                                                picker = nil
+                                                showing = false
                                                 return
                                             }
                                             form.item.tags.removeAll { !next.contains($0.id) }
                                         }
                                         form.item.tags.append(choice)
                                     }
-                                    picker = nil
+                                    showing = false
                                 } label: {
                                     let name = group == .project ? form.projectLabels?.fullLabel(for: choice) : nil
                                     Text(verbatim: name ?? choice.fullName).lineLimit(2)
@@ -717,12 +766,7 @@ struct PlanEditor: View {
                             }
                         }
                     }
-                }.padding(Layout.margin).frame(width: UI.panelWidth, height: UI.optionsHeight)
+                }.padding(PlannerLayout.margin).frame(width: UI.panelWidth, height: UI.optionsHeight)
             }
-    }
-
-    private func perform(_ operation: () throws -> Void) {
-        error = nil
-        do { try operation() } catch let failure { error = failure.localizedDescription }
     }
 }

@@ -19,11 +19,7 @@ struct CalendarSyncPanelPage {
         let term = query.clean
         rows = preview.filter { row in
             guard taskID == nil || row.taskID == taskID else { return false }
-            let canSync = row.canBatch(in: calendars)
-            switch filter {
-            case .changes where !canSync, .review where canSync || row.state == .current: return false
-            default: break
-            }
+            guard filter == .all || filter == row.syncFilter(in: calendars) else { return false }
             guard !term.isEmpty else { return true }
             let destination = row.calendarID.flatMap { calendars[$0] }
             let previous = row.remoteCalendarID.flatMap { calendars[$0] }
@@ -45,6 +41,13 @@ struct CalendarSyncPanelPage {
 }
 
 extension CalendarSyncRow {
+    /// A current occurrence is visible only in the full list. A missing or
+    /// read-only destination must not inflate the actionable batch count.
+    func syncFilter(in calendars: [String: String]) -> CalendarSyncPanelPage.Filter {
+        if state == .current { return .all }
+        return canBatch(in: calendars) ? .changes : .review
+    }
+
     func canBatch(in calendars: [String: String]) -> Bool {
         guard let calendarID, calendars[calendarID] != nil else { return false }
         return state == .create || state == .update || state == .receive
@@ -87,6 +90,9 @@ private enum SyncPanelCopy {
     static let scope = "手动同步只处理勾选的排期。筛选或刷新后需要重新勾选。"
     static let automatic = "自动同步已开启。改期只回到纸屿，不会改写 OmniFocus。"
     static let empty = "请核对任务来源、项目映射和搜索条件。"
+    static let noChanges = "本次核对没有待同步的排期。"
+    static let noReview = "本次核对没有需要处理的排期。"
+    static let stale = "同步状态需要重新核对，请点「刷新」。"
     static let loading = "正在核对任务和日历…"
     static let unavailable = "请在「扩展 → Apple 日历」核对权限与同步设置后重新打开。"
     static let unknown = CalendarWriteUI.unavailable
@@ -179,22 +185,36 @@ struct CalendarSyncPanel: View {
     @ObservedObject private var controller: CalendarSyncController
     private let taskID: UUID?
     @UIState private var opening: CalendarBusyFeed.Settings?
-    @UIState private var openingProblem: String?
     @UIState private var waiting = false
-    @UIState private var calendars = [String: String]()
     @UIState private var query = ""
-    @UIState private var filter = Page.Filter.all
+    @UIState private var filter: Page.Filter
     @UIState private var selected = Set<UUID>()
     @UIState private var confirmation: CalendarSyncPanelConfirmation?
     @UIState private var changed = false
 
-    init(model: Workspace, taskID: UUID? = nil) {
+    init(model: Workspace, taskID: UUID? = nil, initialFilter: CalendarSyncPanelPage.Filter = .all) {
         controller = model.calendarSync
         self.taskID = taskID
+        _filter = UIState(wrappedValue: taskID == nil ? initialFilter : .all)
     }
 
+    private var calendars: [String: String] { controller.report?.calendars ?? [:] }
+
     private var page: Page {
-        Page(controller.rows, taskID: taskID, filter: filter, query: query, calendars: calendars)
+        Page(controller.report == nil ? [] : controller.rows, taskID: taskID, filter: filter,
+             query: query, calendars: calendars)
+    }
+
+    private var emptyHint: String {
+        if controller.busy { return Copy.loading }
+        if let problem = controller.problem { return problem }
+        guard controller.report != nil else { return Copy.stale }
+        guard query.clean.isEmpty else { return Copy.empty }
+        switch filter {
+        case .all: return Copy.empty
+        case .changes: return Copy.noChanges
+        case .review: return Copy.noReview
+        }
     }
 
     private var authorized: Bool {
@@ -219,7 +239,7 @@ struct CalendarSyncPanel: View {
                 preview(page).disabled(controller.busy)
             } else {
                 BlankState(symbol: CalendarBusyFeed.warningIcon, title: Copy.unavailable,
-                           detail: openingProblem ?? controller.problem ?? "")
+                           detail: controller.problem ?? "")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -231,6 +251,7 @@ struct CalendarSyncPanel: View {
             else if waiting { waiting = false; refresh() }
         }
         .onChange(of: controller.rows) { clear() }
+        .onChange(of: controller.report == nil) { clear() }
         .onChange(of: controller.revision) { invalidate() }
         .onChange(of: filter) { clear() }
         .onChange(of: query) { clear() }
@@ -259,7 +280,7 @@ struct CalendarSyncPanel: View {
                 }.padding(.horizontal, PlannerLayout.margin).padding(.bottom, PlannerLayout.gap)
             }
             Divider()
-            PlanChoiceList(valid: page.valid, empty: page.rows.isEmpty, hint: controller.busy ? Copy.loading : Copy.empty) {
+            PlanChoiceList(valid: page.valid, empty: page.rows.isEmpty, hint: emptyHint) {
                 ForEach(page.rows) { row in entry(row) }
             }
             Divider()
@@ -322,12 +343,6 @@ struct CalendarSyncPanel: View {
     private func open() {
         let settings = CalendarBusyFeed.settings()
         guard opening == nil, controller.config.enabled, settings.enabled, CalendarBusyFeed.readable else { return }
-        do { calendars = try CalendarWriteDirectory(CalendarBusyFeed.sources()).labels }
-        catch {
-            openingProblem = error.localizedDescription
-            CalendarSyncPolicy.log.error("Unable to validate calendar names for preview")
-            return
-        }
         opening = settings
         if controller.busy { waiting = true } else { refresh() }
     }
@@ -339,7 +354,6 @@ struct CalendarSyncPanel: View {
 
     private func invalidate() {
         clear()
-        calendars.removeAll()
         opening = nil
         waiting = false
     }

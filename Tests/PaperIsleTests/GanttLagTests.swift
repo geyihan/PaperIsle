@@ -27,6 +27,14 @@ struct GanttLagTests {
         }
         let edited = try archive.set(3,edge:edge,replacing:input,store:store)
         #expect(edited.days == [edge.id:3])
+        // A smart suggestion made against the previous lag cannot bypass the locked comparison.
+        let day = try WeekPolicy.decode("2026-12-28")
+        let clock = PlanClock(hour: 9, minute: .zero)
+        #expect(throws: Problem.self) {
+            try store.updateTimeBlock(b, day: day, clock: clock, estimatedMinutes: nil, reason: "",
+                                      version: version, checking: input)
+        }
+        #expect(store.items.contains(b) && store.generation == version)
         #expect(throws: Problem.self) { try archive.set(1,edge:edge,replacing:input,store:store) }
         #expect(try Data(contentsOf:plan) == bytes)
         #expect(store.generation == version)

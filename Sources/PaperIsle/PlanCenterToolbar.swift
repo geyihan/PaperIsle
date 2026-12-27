@@ -190,6 +190,7 @@ extension PlanCenter {
         }
         .onChange(of: filter.scope) { _, _ in
             filter.reviewDay = false
+            weekBreakdown = nil
             if createdID == nil { clearFeedback() }
         }
         .onChange(of: filter.focus) { _, _ in if createdID == nil { clearFeedback() } }
@@ -261,7 +262,10 @@ extension PlanCenter {
     private var closeButton: some View {
         HStack {
             if canReturnToCompanion { Button("返回伴侣") { returnToCompanion() } }
-            Button("完成") { if !entering { dismiss() } }.keyboardShortcut(entering ? nil : .cancelAction)
+            Button("完成") {
+                if inspector.item != nil { inspector.close() }
+                else if !entering { dismiss() }
+            }.keyboardShortcut(entering || inspector.item != nil ? nil : .cancelAction)
         }
     }
 }

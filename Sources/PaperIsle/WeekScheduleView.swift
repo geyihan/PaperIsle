@@ -18,11 +18,12 @@ struct WeekScheduleView: View {
         static let reasonLabel = "改期原因"
         static let explanation = "下周数量包含临时工作，已完成、已取消及来源失联的任务不计入。"
         static let preview = "预览排期", apply = "确认应用", back = "返回调整"
-        static let deadline = "截止 ", conflict = "超过截止", extra = "临时", locked = "改期已满"
+        static let deadline = "截止 ", conflict = "时间受限", extra = "临时", locked = "改期已满"
         static let reasonRequired = "填写统一改期原因后可确认应用。"
+        static let changedDraft = "排期或原因已变化，请核对后重新确认。"
         static let invalidScope = "待排任务已变化或离开工作范围。请重置排期后重新选择。"
         static let lines = 1, pathDepth = 2
-        static func conflicts(_ count: Int) -> String { "\(count) 项超过截止日。请在预览中改选日期或移出本次调整。" }
+        static func conflicts(_ count: Int) -> String { "\(count) 项受开始时刻、延后或截止限制。请改选日期或移出本次调整。" }
         static func saved(_ count: Int) -> String { "已调整 \(count) 项排期。" }
         static let error = "排期不可用"
         static let dateFormat = "%d/%d"
@@ -108,8 +109,11 @@ struct WeekScheduleView: View {
         guard request.version == store.generation else { return }
         confirming = false
         let catalog = request.omniEnabled ? store.catalog : nil
-        let work = Task.detached(priority: .userInitiated) { [items = store.items, scope = store.preferences.workScope] in
-            try WeekSchedule(items: items, start: request.start, workScope: scope, catalog: catalog)
+        let work = Task.detached(priority: .userInitiated) { [
+            items = store.items, scope = store.preferences.workScope, constraints = store.catalog
+        ] in
+            try WeekSchedule(items: items, start: request.start, workScope: scope, catalog: catalog,
+                             constraintCatalog: constraints)
         }
         do {
             let value = try await withTaskCancellationHandler(operation: { try await work.value },
@@ -266,8 +270,8 @@ struct WeekScheduleView: View {
             Text(verbatim: row.title)
             HStack(spacing: MistLayout.gap) {
                 Text(verbatim: path ?? PlanGroup.project.unassigned).truncationMode(.middle)
-                if let due {
-                    Text(verbatim: conflict ? Layout.conflict : due)
+                if conflict || due != nil {
+                    Text(verbatim: conflict ? Layout.conflict : (due ?? PlanCalendarLayout.valueMissing))
                         .foregroundStyle(conflict ? Color.red : Ink.secondary).fixedSize()
                 }
             }.font(.caption).foregroundStyle(Ink.secondary)
@@ -311,6 +315,7 @@ struct WeekScheduleView: View {
     private func controls(_ index: WeekSchedule, _ page: WeekSchedule.Preview) -> some View {
         let incoming = page.changed.contains { $0.day < (index.days.first ?? index.start) }
         let hint = incoming || page.changed.isEmpty ? Layout.hint : Layout.sameWeek
+        let reviewed = draft
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(spacing: MistLayout.interval) {
                 TextField(Layout.reason, text: Binding(get: { draft.reason }, set: { value in
@@ -322,8 +327,6 @@ struct WeekScheduleView: View {
                 })).accessibilityLabel(Layout.reasonLabel)
                 if confirming {
                     Button(Layout.back) { clear(); confirming = false }
-                    Button(Layout.apply + " · \(draft.changes.count)") { save(index) }
-                        .themedPrimary().disabled(!draft.canApply || !page.conflicts.isEmpty)
                 } else {
                     Button(Layout.reset, action: reset).disabled(!draft.dirty && issue == nil)
                     Button(Layout.preview + " · \(draft.changes.count)") {
@@ -332,6 +335,15 @@ struct WeekScheduleView: View {
                         Layout.log.info("Weekly preview opened, changes=\(page.changed.count), conflicts=\(page.conflicts.count)")
                     }
                     .themedPrimary().disabled(draft.changes.isEmpty || !draft.selected.isEmpty)
+                }
+            }
+            if confirming {
+                MoveCapacityPreview(store: store, omniEnabled: query.omniEnabled, changes: reviewed.changes,
+                                    version: query.version, skipped: .zero,
+                                    applyTitle: Layout.apply + PlanCalendarLayout.separator + String(reviewed.changes.count),
+                                    enabled: reviewed.canApply && page.conflicts.isEmpty) {
+                    guard reviewed == draft else { issue = Layout.changedDraft; return }
+                    save(index)
                 }
             }
             if let issue = draft.reasonRejected ? PlanArchivePolicy.reason.message : issue {

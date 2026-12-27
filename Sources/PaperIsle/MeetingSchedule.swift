@@ -6,7 +6,7 @@ enum MeetingSchedule {
     static let warning = "与所选日历的会议重叠"
     static let unknown = "日历范围或权限已变，无法完整核对冲突。"
     static let proceed = "仍按此时间安排"
-    static let detail = "会议保持原时间。继续后按原流程确认任务排期。"
+    static let detail = "只调整当前任务，其他安排保持不变。"
     static let add = "加入日历占用", remove = "移除日历占用"
     static let privacy = "仅统计所选日历，排除「仅显示」的日历，不按客户筛选。不包含标题和地点，不计入任务工时。"
     static let heading = "## 会议占用（所选日历，不限客户）"

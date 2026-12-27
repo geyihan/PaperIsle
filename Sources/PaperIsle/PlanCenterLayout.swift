@@ -16,6 +16,7 @@ enum PlannerLayout {
     static let base = CGSize(width: 1_078, height: 656)
     static let min = CGSize(width: 840, height: 504)
     static let max = CGSize(width: 1_500, height: 910)
+    static let dayRailThreshold: CGFloat = 940
     static let margin: CGFloat = 18
     static let topHeight: CGFloat = 60
     static let footer: CGFloat = 38
@@ -78,13 +79,13 @@ enum PlannerLayout {
     static let back = "返回日历"
     static let backIcon = "chevron.left"
     static let empty = "按日期新建，或从文档加入计划。"
-    static let morning = "早规划", evening = "今日收尾…"
+    static let morning = "早规划", evening = "收尾与日报…"
     static let morningIcon = "sunrise", eveningIcon = "moon.stars"
     static let unfinished = "未完成"
     static let unfinishedHelp = "只看当前范围内未开始和进行中的任务，包含临时任务。再次点击恢复。"
     static let unfinishedHint = "只看未完成 · 进度、负荷和报告仍按原范围统计"
     static let noUnfinished = "当前范围没有未完成任务"
-    static let compactHint = "完成率不含取消项和临时工作"
+    static let compactHint = "完成率不含取消项和计划外任务"
     static let calendarHint = compactHint + " · 多选按任务去重"
     static let showCancelled = "显示已取消任务"
     static let hideCancelled = "隐藏已取消任务"

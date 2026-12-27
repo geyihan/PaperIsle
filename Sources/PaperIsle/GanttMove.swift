@@ -99,12 +99,15 @@ struct GanttMove: Identifiable {
         return day
     }
 
+    private func checkedLocalDay(_ date: Date) throws -> Date {
+        let target = try checkedDay(date)
+        try bounds.validateTimeBlock(for: item, day: target, clock: item.plannedClock, zone: zone)
+        return target
+    }
+
     func validate(day: Date, remote: Bool) throws {
         if remote { _ = try remoteDate(day: day) }
-        else {
-            let target = try checkedDay(day)
-            try bounds.validate(day: target, clock: item.plannedClock, due: item.due, zone: zone)
-        }
+        else { _ = try checkedLocalDay(day) }
     }
 
     /// Retain the original local clock, including fractions of a second.
@@ -141,9 +144,7 @@ struct GanttMove: Identifiable {
     @MainActor
     func saveLocal(day: Date, reason: String, store: PlanStore) throws {
         var updated = item
-        let target = try checkedDay(day)
-        try bounds.validate(day: target, clock: item.plannedClock, due: item.due, zone: zone)
-        updated.planned = target
+        updated.planned = try checkedLocalDay(day)
         try WeekSchedule.checkReason(reason)
         guard !reason.clean.isEmpty else { throw PlanArchivePolicy.reason }
         try store.checkRevision(version)
@@ -170,6 +171,11 @@ struct GanttMove: Identifiable {
         let targetDay = PlanPolicy.calendar.startOfDay(for: day)
         guard !PlanPolicy.calendar.isDate(originalDue, inSameDayAs: targetDay) else { throw Rule.unchanged }
         let instant = try Self.preservingTime(originalDue, on: targetDay, in: zone)
+        if item.origin != .omniFocus, let planned = item.planned {
+            var updated = item
+            updated.due = instant
+            try bounds.validateTimeBlock(for: updated, day: planned, clock: updated.plannedClock, zone: zone)
+        }
         if let planned = remoteTime ?? item.planned, planned > instant { throw Rule.lateTime }
         if let deferred = bounds.deferred, instant < deferred { throw GanttDateBounds.tooEarly }
         return instant
@@ -281,7 +287,7 @@ struct GanttMove: Identifiable {
             }
             updated.due = try Self.preservingTime(origDue, on: targetDueDay, in: zone)
         }
-        try bounds.validate(day: targetDay, clock: updated.plannedClock, due: updated.due, zone: zone)
+        try bounds.validateTimeBlock(for: updated, day: targetDay, clock: updated.plannedClock, zone: zone)
 
         var batch: [(before: PlanItem, after: PlanItem, reason: String)] = [(item, updated, reason)]
         try verifyCascade(cascade, source: updated, store: store, plan: review)

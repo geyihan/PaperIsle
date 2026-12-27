@@ -18,6 +18,13 @@ struct PlanKeyboardSelection {
 
 extension PlanCenter {
     func toggleBacklogRail() {
+        if inspector.item != nil {
+            guard !inspector.dirty else { inspector.close(); return }
+            inspector.reset()
+            if isWideForBacklog { backlogPreferredOpen = true }
+            else { narrowBacklogOpen = true }
+            return
+        }
         if isWideForBacklog { backlogPreferredOpen.toggle() }
         else { narrowBacklogOpen.toggle() }
     }
@@ -134,27 +141,6 @@ extension PlanCenter {
         }
     }
 
-    func handleTimeBlockProposal(_ proposal: DayTimelineTimeProposal) {
-        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
-        if includeCalendar, let clock = proposal.targetClock {
-            let minutes = proposal.targetEstimatedMinutes ??
-                PlanTimeModel.effectiveEstimatedMinutes(for: proposal.item, catalog: store.catalog) ??
-                store.preferences.effectiveCapacity.defaultBlockMinutes
-            guard let interval = try? MeetingSchedule.interval(day: proposal.targetDay, clock: clock, minutes: minutes)
-            else { problem = PlanPolicy.invalid.message; return }
-            let notice: String?
-            if rendered == request, CalendarBusyFeed.readable, let feed = calendarPage?.calendar,
-               interval.start >= filter.interval.start, interval.end <= filter.interval.end {
-                notice = MeetingSchedule.notice(for: interval, feed: feed)
-            } else { notice = MeetingSchedule.unknown }
-            if let notice {
-                meetingConfirmation = .init(proposal: proposal, notice: notice, request: request)
-                return
-            }
-        }
-        applyTimeProposal(proposal)
-    }
-
     func applyTimeProposal(_ proposal: DayTimelineTimeProposal) {
         guard dialog == nil, !importing, !writes.busy, store.issue == nil,
               proposal.version == store.generation else { problem = PlanArchivePolicy.stale.message; return }
@@ -172,7 +158,7 @@ extension PlanCenter {
             let token = try store.updateTimeBlock(
                 proposal.item, day: proposal.targetDay, clock: proposal.targetClock,
                 estimatedMinutes: proposal.targetEstimatedMinutes, reason: reason,
-                version: proposal.version
+                version: proposal.version, checking: proposal.checkedLags
             )
             let timeText = proposal.targetClock.map { " \($0.label)" } ?? "（未定时刻）"
             let msg = "已更新「\(proposal.item.title)」至 \(proposal.targetDay.formatted(Desktop.dateFormat))\(timeText)"
@@ -186,6 +172,10 @@ extension PlanCenter {
             guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
             guard !importing, !writes.busy else { throw OmniWritePolicy.busy }
             try store.checkRevision(proposal.version)
+            if let lags = proposal.checkedLags {
+                guard lags.version == proposal.version else { throw GanttLagPolicy.stale }
+                try GanttLagArchive(home: store.reportHome).check(lags)
+            }
             let targetInstant: Date
             if let clock = proposal.targetClock {
                 guard let resolved = clock.exactDate(on: proposal.targetDay) else {

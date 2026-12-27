@@ -24,10 +24,24 @@ enum DayRoutineModel {
     }
 
     struct EveningSnapshot: Equatable, Sendable {
+        let day: Date
+        let filter: PlanFilter
+        let group: PlanGroup
+        let workRestricted: Bool
+        let plan: PlanStats
         let completedToday: [PlanItem]
+        let completedElsewhere: [PlanItem]
+        let unknownCompletions: [PlanItem]
         let remainingToday: [PlanItem]
+        let catchUp: Int
+        let early: Int
+        let unscheduled: Int
         let totalEstimatedMinutes: Int
         let totalActualMinutes: Int
+        let estimatedCount: Int
+        let recordedCount: Int
+
+        var hasTasks: Bool { plan.hasReportRows || !completedToday.isEmpty }
     }
 
     static func nextMonday(after day: Date, calendar: Calendar = PlanPolicy.calendar) -> Date {
@@ -139,33 +153,74 @@ enum DayRoutineModel {
         catalog: OmniCatalog?,
         preferences: PlanPreferences,
         filter: PlanFilter,
-        calendar: Calendar = PlanPolicy.calendar
+        calendar: Calendar = PlanPolicy.calendar,
+        dependencies: [PlanDependency] = []
     ) throws -> EveningSnapshot {
+        try PlanPolicy.validateDate(today)
+        guard snapshot.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies,
+              let day = calendar.dateInterval(of: .day, for: today), day.end > day.start else {
+            throw PlanPolicy.invalid
+        }
+        // Never let a formerly selected, now hidden tag silently broaden an export.
+        guard preferences.group != .tag || preferences.hidden.isDisjoint(with: filter.selected) else {
+            throw PlanReport.Format.stale
+        }
+        // The same remote task may have historical occurrences. Their review
+        // identities must be unique before date or source filters hide a collision.
+        try WeekIdentities.validate(snapshot)
+        guard Set(snapshot.lazy.map(\.id)).count == snapshot.count else { throw PlanArchivePolicy.invalidSync }
         let (scoped, _) = try inScopeItems(snapshot, catalog: catalog, preferences: preferences, filter: filter)
-        let todayStart = calendar.startOfDay(for: today)
-        let todayEnd = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart
+        let time = filter.hideUnavailable && filter.scope != .review
+            ? PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies) : nil
+        let range = day.start..<day.end
+        var planned = [PlanItem](), completed = [PlanItem](), remaining = [PlanItem]()
+        var unknown = [PlanItem](), elsewhere = [PlanItem]()
+        var estimated = 0, recorded = 0, estimatedCount = 0, recordedCount = 0
+        var catchUp = 0, early = 0, unscheduled = 0
 
-        let completed = scoped.filter { item in
-            guard item.status == .done else { return false }
-            if let at = item.completed, at >= todayStart && at < todayEnd { return true }
-            if let planned = item.planned, calendar.isDate(planned, inSameDayAs: todayStart) { return true }
-            return false
-        }
-        let remaining = scoped.filter { item in
-            guard item.status == .todo || item.status == .doing, let planned = item.planned else { return false }
-            return calendar.isDate(planned, inSameDayAs: todayStart)
-        }
-        let estimated = (completed + remaining).reduce(Int.zero) { total, item in
-            total + (PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) ?? .zero)
-        }
-        let actual = (completed + remaining).reduce(Int.zero) { total, item in
-            total + (item.actualMinutes ?? .zero)
+        // Planned progress follows the current schedule. The completion ledger
+        // follows the timestamp only, so a late finish belongs to one day.
+        for item in scoped where item.status.countsAsWork {
+            let scheduled = item.planned.map(range.contains) == true
+            let finished = item.status == .done && item.completed.map(range.contains) == true
+            guard scheduled || finished else { continue }
+            if item.isUnfinished, let time,
+               !PlanTimeModel.availability(for: item, referenceDay: day.start, catalog: catalog,
+                                           projectStatuses: time.statuses, blockedByDependency: time.blocked,
+                                           calendar: calendar).isAvailable { continue }
+            if scheduled {
+                planned.append(item)
+                if !item.extra, let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
+                    guard PlanCapacitySettings.estimatedRange.contains(minutes) else { throw PlanPolicy.invalid }
+                    estimated += minutes
+                    estimatedCount += 1
+                }
+            }
+            if finished {
+                completed.append(item)
+                if let date = item.planned {
+                    if date < day.start { catchUp += 1 }
+                    if date >= day.end { early += 1 }
+                } else { unscheduled += 1 }
+                if let minutes = item.actualMinutes {
+                    guard PlanCapacitySettings.actualMinutesRange.contains(minutes) else { throw PlanPolicy.invalid }
+                    recorded += minutes
+                    recordedCount += 1
+                }
+            } else if item.isUnfinished {
+                remaining.append(item)
+            } else if item.completed == nil {
+                unknown.append(item)
+            } else {
+                elsewhere.append(item)
+            }
         }
         return EveningSnapshot(
-            completedToday: completed,
-            remainingToday: remaining,
-            totalEstimatedMinutes: estimated,
-            totalActualMinutes: actual
+            day: day.start, filter: filter, group: preferences.group, workRestricted: preferences.workScope.active,
+            plan: PlanStats(planned), completedToday: completed, completedElsewhere: elsewhere,
+            unknownCompletions: unknown, remainingToday: remaining, catchUp: catchUp, early: early,
+            unscheduled: unscheduled, totalEstimatedMinutes: estimated, totalActualMinutes: recorded,
+            estimatedCount: estimatedCount, recordedCount: recordedCount
         )
     }
 }
@@ -311,7 +366,8 @@ struct DayMorningSheet: View {
                         }
                         if let due = item.due {
                             Text("截止 \(due.formatted(Desktop.dateFormat))")
-                                .font(.caption).foregroundStyle(due < today ? PlanCalendarLayout.amber : Ink.secondary)
+                                .font(.caption)
+                                .foregroundStyle(PlanDeadline.hasPassed(item, at: today) ? PlanCalendarLayout.amber : Ink.secondary)
                         }
                     }
                     HStack(spacing: MistLayout.compact) {

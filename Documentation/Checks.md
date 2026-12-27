@@ -2,6 +2,19 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.91.0 发布复审
+
+本轮基于 0.90.0（103），对应[周计划与个人复盘](Planner.md#从周计划到个人复盘0910)。使用临时工作区、合成的学习任务和模拟日历，避免操作真实任务和日程。
+
+- **周概览与范围**　[周筛选](../Tests/PaperIsleTests/UnfinishedCalendarTests.swift)核对可见行、时间网格和键盘焦点同步变化，周总数与每天的进度不变。[周重点](../Tests/PaperIsleTests/WeekDashboardTests.swift)在客户和来源受限时不展示范围外任务。切换范围收起旧任务详情，保留未提交输入的确认流程。
+- **时间与容量**　[时间网格](../Tests/PaperIsleTests/WeekBacklogGridTests.swift)拒收延迟或重复的拖放结果。[排期](../Tests/PaperIsleTests/SmartSlotTests.swift)核对首个子任务、跨日负荷、周末、过期空档及依赖，[顺延](../Tests/PaperIsleTests/DeadlineTimeBlockTests.swift)按保留的开始时刻和上级约束检查目标日。本地和 Markdown 的全天截止可排在截止当天，OmniFocus 的零点截止仍是精确时刻。
+- **记录与输出**　[个人日报](../Tests/PaperIsleTests/DayPersonalReportTests.swift)按实际完成时间归属，完成时间未知时单列。[周复盘](../Tests/PaperIsleTests/WeekReflectionTests.swift)以相同执行实例比较估时和累计实耗，复制结果不含任务标题和备注。没有逐日工时明细时，不能据此推算某日实际投入。
+- **编辑与同步**　[侧栏](../Tests/PaperIsleTests/PlanTaskInspectorTests.swift)核对草稿切换、上级限制、范围变更与过期选择。[日历控制器](../Tests/PaperIsleTests/CalendarSyncControllerTests.swift)核对预览后日历改名、写权限变化及外部任务待核对等情况。刷新阅读范围不代表已写入日历。
+
+- **测试结果**　专项 26 组 192 项通过。默认并行和串行各 487 组 3,188 项通过，分别用时 32.970 秒和 113.327 秒。在上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂五个时区分别复测 14 组 104 项，全部通过。工程与分发脚本 31 项、插件模拟 11 项通过。独立严格并发构建有 23 条既有诊断，新增 0 条，原预算中 1 条未出现。
+- **界面与实机边界**　核对了离屏渲染的浅色和深色周概览、学习任务网格和右侧详情。合成拖放回执、任务快照和模拟日历不覆盖真实鼠标拖放、系统授权窗口、跨设备日历变化或真实 OmniFocus 写回。
+- **分发检查**　只读挂载正式镜像后，核对了主程序与助手的临时签名、版本、28 个文件与目录条目、6 篇示例及两个内置插件的摘要。20 个普通文件通过本机路径检查。镜像内的助手通过 305 帧标准输入输出回归，Python 和 TypeScript 客户端分别核验读权限及撤权。使用与镜像内助手逐字节一致的副本，计划工具与驻留进程授权共 2 组 13 项测试通过。
+
 ## 0.90.0 发布复审
 
 本轮基于 0.89.0（102），对应[日历、周计划与当前页编辑](Roadmap.md#0900-交付范围)。下列回归使用隔离工作区、模拟任务和日程。运行 `Scripts/test.sh` 可执行全部测试。

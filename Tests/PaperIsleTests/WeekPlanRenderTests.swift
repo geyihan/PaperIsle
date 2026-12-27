@@ -75,7 +75,8 @@ struct WeekPlanRenderTests {
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let board = VStack(spacing: WeekPlanStyle.sectionGap) {
-            WeekPlanSummary(stats: stats, rows: items, start: monday, edit: { _ in })
+            WeekPlanSummary(stats: stats, rows: items, start: monday, edit: { _ in },
+                            dayCapacities: page.dayCapacities, today: today, onSelect: { _ in }, reflect: {})
             PlanCalendarView(scope: .week, days: days, focus: monday, today: today, group: .tag,
                              selectDay: { _ in }, add: { _ in }, edit: { _ in }, toggle: { _ in }, reveal: { _ in },
                              dayCapacities: page.dayCapacities, availabilities: page.availabilities)

@@ -90,6 +90,48 @@ struct PlanCreationCapacity: Sendable {
     }
 }
 
+extension GanttDateBounds.Index {
+    /// Build once per batch, with parents from the full archive rather than the visible rows.
+    init(timeBlocks items: [PlanItem], catalog: OmniCatalog?) throws {
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        var records = [UUID:PlanItem](minimumCapacity: items.count)
+        for record in items {
+            guard records.updateValue(record, forKey: record.id) == nil else { throw PlanPolicy.invalid }
+        }
+        self.init(items: records, catalog: catalog)
+    }
+
+    func validateMove(_ item: PlanItem, to day: Date, zone: TimeZone = .current) throws {
+        try resolve(item).validateTimeBlock(for: item, day: day, clock: item.plannedClock, zone: zone)
+    }
+
+    func conflicts(_ item: PlanItem, on day: Date, zone: TimeZone = .current) -> Bool {
+        (try? validateMove(item, to: day, zone: zone)) == nil
+    }
+}
+
+extension GanttDateBounds {
+    /// Drop previews and the final save must use the same task and inherited limits.
+    static func timeBlock(for item: PlanItem, items: [PlanItem], catalog: OmniCatalog?) throws -> Self {
+        let index = try Index(timeBlocks: items, catalog: item.origin == .omniFocus ? catalog : nil)
+        guard index.items[item.id] == item else { throw PlanArchivePolicy.stale }
+        return try index.resolve(item)
+    }
+
+    func validateTimeBlock(for item: PlanItem, day: Date, clock: PlanClock?, zone: TimeZone = .current) throws {
+        try PlanPolicy.validateDate(day)
+        try PlanPolicy.validateDate(item.due)
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = zone
+        let target = calendar.startOfDay(for: day)
+        try PlanPolicy.validateDate(target)
+        // Only a remote deadline at midnight represents an exact instant.
+        // Local date-only deadlines include that day. A DST gap or fold is never a valid slot.
+        let exact = item.origin == .omniFocus ? clock?.exactDate(on: target, in: zone) : nil
+        try validate(day: target, clock: clock, due: item.due, zone: zone, exact: exact)
+    }
+}
+
 /// The planner owns its local timeline. Document links have a separate,
 /// authoritative archive and are joined to the live plan by exact task ID.
 @MainActor
@@ -469,8 +511,8 @@ final class PlanStore: ObservableObject {
     func quickMove(_ item: PlanItem, to target: Date?, reason: String, version: UUID) throws -> QuickMoveUndo {
         try checkRevision(version)
         if let target {
-            let day = PlanPolicy.calendar.startOfDay(for: target)
-            if PlanDeadline.conflicts(day: day, due: item.due) { throw PlanDeadline.exceeded }
+            let bounds = try GanttDateBounds.timeBlock(for: item, items: items, catalog: catalog)
+            try bounds.validateTimeBlock(for: item, day: target, clock: item.plannedClock)
         }
         var updated = item
         updated.planned = target.map(PlanPolicy.calendar.startOfDay)
@@ -517,27 +559,27 @@ final class PlanStore: ObservableObject {
         clock: PlanClock?,
         estimatedMinutes: Int?,
         reason: String,
-        version: UUID
+        version: UUID,
+        checking lags: GanttLagArchive.Snapshot? = nil
     ) throws -> QuickMoveUndo {
         try checkRevision(version)
-        let targetDay = PlanPolicy.calendar.startOfDay(for: day)
-        try PlanPolicy.validateDate(targetDay)
-        if let clock {
-            try clock.validate()
-            if let instant = clock.exactDate(on: targetDay), let due = item.due, instant > due {
-                throw PlanDeadline.exceeded
-            }
+        if let estimatedMinutes, !PlanCapacitySettings.estimatedRange.contains(estimatedMinutes) {
+            throw PlanPolicy.invalid
         }
-        if PlanDeadline.conflicts(day: targetDay, due: item.due) {
-            throw PlanDeadline.exceeded
-        }
+        let bounds = try GanttDateBounds.timeBlock(for: item, items: items, catalog: catalog)
+        try bounds.validateTimeBlock(for: item, day: day, clock: clock)
         var updated = item
-        updated.planned = targetDay
+        updated.planned = PlanPolicy.calendar.startOfDay(for: day)
         updated.plannedClock = clock
         if let estimatedMinutes, item.origin != .omniFocus {
             updated.estimatedMinutes = estimatedMinutes
         }
-        try save(updated, replacing: item, reason: reason)
+        try save(updated, replacing: item, reason: reason) {
+            if let lags {
+                guard lags.version == generation else { throw GanttLagPolicy.stale }
+                try GanttLagArchive(home: home).check(lags)
+            }
+        }
         guard let saved = items.first(where: { $0.id == item.id }) else { throw Config.stale }
         return QuickMoveUndo(before: item, after: saved, version: generation)
     }
@@ -570,15 +612,21 @@ final class PlanStore: ObservableObject {
                 allowed.actualMinutes = updated.actualMinutes
                 guard allowed == updated else { throw Config.remoteOnly }
             }
-            if let target = updated.planned {
-                let day = PlanPolicy.calendar.startOfDay(for: target)
-                if PlanDeadline.conflicts(day: day, due: updated.due) { throw PlanDeadline.exceeded }
-            } else {
-                updated.plannedClock = nil
-            }
+            try PlanPolicy.validateDate(updated.planned)
+            try PlanPolicy.validateDate(updated.due)
+            if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: entry.before.planned, reason: entry.reason.clean, at: now)
             if !updated.status.countsAsWork { cancelledIDs.insert(updated.id) }
             next[index] = updated
+        }
+        // A parent deadline can itself change in the batch. Check the final
+        // hierarchy before committing so the order of updates cannot bypass it.
+        let limits = try GanttDateBounds.Index(timeBlocks: next, catalog: catalog)
+        for entry in updates {
+            guard let task = limits.items[entry.after.id] else { throw Config.stale }
+            if let day = task.planned, task.status.countsAsWork {
+                try limits.validateMove(task, to: day)
+            }
         }
         let nextDeps = cancelledIDs.isEmpty
             ? dependencies
@@ -690,7 +738,7 @@ final class PlanStore: ObservableObject {
                       latest.items.lazy.filter({ original[$0.id] == $0 }).count == affected.count
                 else { throw WeekPolicy.taskConflict }
                 let board = try WeekSchedule(items: latest.items, start: start, workScope: latest.preferences.workScope,
-                                             catalog: omniEnabled ? latest.catalog : nil)
+                                             catalog: omniEnabled ? latest.catalog : nil, constraintCatalog: latest.catalog)
                 _ = try board.preview(draft)
             }
             if bytes != baseline { syncActivity.clear() }
@@ -806,7 +854,7 @@ final class PlanStore: ObservableObject {
         let explanation: String
         do {
             board = try WeekSchedule(items: items, start: start, workScope: preferences.workScope,
-                                     catalog: omniEnabled ? catalog : nil)
+                                     catalog: omniEnabled ? catalog : nil, constraintCatalog: catalog)
             explanation = try board.validate(changes: changes, reason: reason)
         } catch {
             Config.log.warning("Rejected weekly schedule before saving, count \(changes.count, privacy: .public)")

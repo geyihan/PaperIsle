@@ -250,7 +250,15 @@ enum DayTimelineLayout {
 
             let exceedsDue: Bool = {
                 guard let due = item.due else { return false }
-                return startDate > due || endDate > due
+                let bound: Date
+                if item.origin != .omniFocus && due == calendar.startOfDay(for: due),
+                   let civil = calendar.dateInterval(of: .day, for: due) {
+                    bound = civil.end
+                } else { bound = due }
+                // Compare the actual reservation, not the part visible before midnight.
+                let reserved = max(minBlockMinutes, est ?? settings.defaultBlockMinutes)
+                let finish = startDate.addingTimeInterval(TimeInterval(reserved) * TimeInterval(Seconds.perMinute) + offset)
+                return startDate >= bound || finish > bound
             }()
             let conflicts = meetingIntervals.labels(for: blockInterval)
             let avail = PlanTimeModel.availability(

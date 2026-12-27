@@ -43,7 +43,7 @@ struct GanttLagArchive: Sendable {
         let revision: UUID
         let entries: [Record]
     }
-    struct Snapshot: Sendable {
+    struct Snapshot: Equatable, Sendable {
         let version: UUID
         let days: [UUID:Int]
         fileprivate let bindings: [UUID:Binding]

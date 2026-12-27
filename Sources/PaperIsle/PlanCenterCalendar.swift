@@ -108,33 +108,11 @@ extension PlanCenter {
                     focus: { startFocus($0) },
                     createAt: { day, clock in createTimedTask(day: day, clock: clock) },
                     commitBlock: { handleTimeBlockProposal($0) },
-                    showBacklog: dayBacklogOpen && size.width >= 940, meetingWorkspace: meetingWorkspace,
+                    showBacklog: dayBacklogOpen && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold, meetingWorkspace: meetingWorkspace,
                     keyboardFocus: focusedTaskID, completion: completion
-                )
-            } else if filter.scope == .week && weekMode == PlanRequest.weekGrid {
-                WeekTimeGridView(
-                    days: snapshot.visibleDays, today: .now, allItems: store.items,
-                    snapshots: snapshot.timeline,
-                    settings: store.preferences.effectiveCapacity,
-                    dayCapacities: page.dayCapacities, dragAccess: dragAccess,
-                    storeGeneration: store.generation, availableWidth: size.width,
-                    selectDay: { showDayTimeline($0) }, edit: edit, toggle: toggle,
-                    focus: { startFocus($0) },
-                    createAt: { day, clock in createTimedTask(day: day, clock: clock) },
-                    commitBlock: { handleTimeBlockProposal($0) },
-                    meetingWorkspace: meetingWorkspace, calendarVisible: calendarVisible, keyboardFocus: focusedTaskID
                 )
             } else {
                 calendarColumns(snapshot, weekStart: weekStart, backlogItems: backlogItems)
-            }
-            if let toast = quickMoveToast {
-                WeekQuickMoveToast(
-                    message: toast.message,
-                    canEditReason: toast.canEditReason,
-                    onUndo: undoQuickMove,
-                    onUpdateReason: updateQuickMoveReason,
-                    onDismiss: { quickMoveToast = nil }
-                )
             }
         }
         .environment(\.planCalendarSync, calendarSyncAction(snapshot))
@@ -155,7 +133,10 @@ extension PlanCenter {
                 PlanSummary(stats: page.stats, onCollapse: { setDaySummaryCollapsed(true) })
             }
         } else if filter.scope == .week {
-            WeekPlanSummary(stats: page.stats, rows: page.rows, start: weekStart, edit: edit)
+            WeekPlanSummary(stats: page.stats, rows: page.rows, start: weekStart, edit: edit,
+                            dayCapacities: page.dayCapacities, today: request.today,
+                            selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
+                            reflect: { weekReflection = true })
                 .disabled(entering || rendered != request)
                 .padding(.bottom, compact ? .zero : max(.zero, WeekPlanStyle.sectionGap - Layout.gap))
         } else if filter.scope != .unscheduled {
@@ -163,21 +144,32 @@ extension PlanCenter {
         }
     }
 
+    private func selectWeekBreakdown(_ selection: WeekPlanBreakdown?) {
+        guard filter.scope == .week, !entering, rendered == request else { return }
+        clearFeedback()
+        focusedTaskID = nil
+        createdID = nil
+        onlyUnfinished = false
+        weekBreakdown = selection
+        PlanArchivePolicy.log.debug("Week breakdown filter changed, active \(selection != nil, privacy: .public)")
+    }
+
     private func calendarColumns(_ snapshot: PlanCalendarSnapshot, weekStart: Date, backlogItems: [PlanItem]) -> some View {
-        let page = snapshot.projection
-        let catalog = model.omniEnabled ? store.catalog : nil
-        let dragAccess = snapshot.access
+        let grid = filter.scope == .week && weekMode == PlanRequest.weekGrid
+        let defaultMinutes = store.preferences.effectiveCapacity.defaultBlockMinutes
         return TimelineView(.everyMinute) { time in
-            let calendar = makeCalendar(snapshot, today: time.date, weekStart: weekStart)
+            let calendar = weekSurface(snapshot, today: time.date, weekStart: weekStart, grid: grid, backlogItems: backlogItems)
             if backlogVisible {
                 let rail = WeekBacklogRail(
                     items: backlogItems, filter: $backlogFilter, query: $backlogQuery,
-                    today: time.date, catalog: catalog, timeIndex: page.timeIndex,
-                    dragAccess: dragAccess, dragSession: dragSession,
+                    today: time.date, catalog: model.omniEnabled ? store.catalog : nil, timeIndex: snapshot.projection.timeIndex,
+                    dragAccess: snapshot.access, dragSession: dragSession,
                     storeGeneration: store.generation, onDragStart: { activeDraggedItem = $0 },
-                    addUnscheduled: { add(nil) }, edit: edit, close: toggleBacklogRail
+                    addUnscheduled: { add(nil) }, edit: edit, close: toggleBacklogRail,
+                    gridDefaultMinutes: grid ? defaultMinutes : nil
                 )
-                if isWideForBacklog {
+                if grid || isWideForBacklog {
+                    // A modal backdrop would intercept the drop, especially on small displays.
                     HStack(spacing: Layout.gap) {
                         calendar
                         rail
@@ -195,6 +187,30 @@ extension PlanCenter {
             } else {
                 calendar
             }
+        }
+    }
+
+    @ViewBuilder
+    private func weekSurface(_ snapshot: PlanCalendarSnapshot, today: Date, weekStart: Date, grid: Bool,
+                             backlogItems: [PlanItem]) -> some View {
+        if grid {
+            let calendarVisible = includeCalendar && CalendarBusyFeed.readable && snapshot.calendar.status.showsBusy
+            let rail = backlogVisible ? WeekBacklogModel.railWidth + Layout.gap : .zero
+            WeekTimeGridView(
+                days: snapshot.visibleDays, today: today, allItems: store.items, snapshots: snapshot.timeline,
+                settings: store.preferences.effectiveCapacity, dayCapacities: snapshot.projection.dayCapacities,
+                dragAccess: snapshot.access, storeGeneration: store.generation,
+                availableWidth: max(.zero, plannerWorkWidth - Layout.margin - Layout.margin - rail),
+                selectDay: showDayTimeline, edit: edit, toggle: toggle, focus: startFocus,
+                createAt: createTimedTask, commitBlock: { handleTimeBlockProposal($0) },
+                meetingWorkspace: calendarVisible && snapshot.calendar.status == .ready ? model : nil,
+                calendarVisible: calendarVisible, keyboardFocus: focusedTaskID,
+                catalog: model.omniEnabled ? store.catalog : nil, backlogSession: dragSession,
+                backlogItems: backlogVisible ? backlogItems : [], activeBacklogItem: activeDraggedItem,
+                onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 }
+            )
+        } else {
+            makeCalendar(snapshot, today: today, weekStart: weekStart)
         }
     }
 

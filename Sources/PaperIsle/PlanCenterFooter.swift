@@ -3,6 +3,16 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+private enum WeekFilterHint {
+    static let summary = "已按周概览筛选"
+    static let restore = "再点选中项恢复"
+
+    static func label(_ visible: Int?) -> String {
+        guard let visible else { return summary }
+        return "\(summary) · \(visible) 项"
+    }
+}
+
 extension PlanCenter {
     var materialCustomer: OmniCustomerScope? {
         guard viewingProjects else { return activeCustomer }
@@ -29,7 +39,10 @@ extension PlanCenter {
     private var cancellationVisibility: Binding<Bool> {
         Binding(get: { filter.showCancelled }, set: { visible in
             clearFeedback()
-            if visible { onlyUnfinished = false }
+            if visible {
+                onlyUnfinished = false
+                weekBreakdown = nil
+            }
             filter.showCancelled = visible
             PlanArchivePolicy.log.info("Calendar cancellation visibility changed, visible \(visible, privacy: .public)")
         })
@@ -145,6 +158,13 @@ extension PlanCenter {
                 Text(includesInbox ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
+            } else if request.weekBreakdown != nil {
+                let summary = WeekFilterHint.label(calendarPage?.visibleRows.count)
+                let hint = summary + PlanCalendarLayout.separator + WeekFilterHint.restore
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: hint).fixedSize()
+                    Text(verbatim: summary).help(hint)
+                }
             } else if request.onlyUnfinished {
                 Text(calendarPage?.unfinishedCount == .zero ? Layout.noUnfinished : Layout.unfinishedHint)
                     .lineLimit(1).help(Layout.unfinishedHelp)

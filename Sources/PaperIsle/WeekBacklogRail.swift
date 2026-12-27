@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreTransferable
 import IsleCore
 
 enum WeekBacklogModel {
@@ -12,6 +13,10 @@ enum WeekBacklogModel {
     static let soonDays = PlanPolicy.weekDays
     static let railWidth: CGFloat = 250
     static let wideThreshold: CGFloat = 1_080
+    static let gridHint = "拖到对应日期和时刻，按 \(DayTimelineLayout.snapMinutes) 分钟对齐"
+    static let listHint = "拖动到左侧日期列进行排期"
+    static let detailHint = "点击查看详情"
+    static let defaultDuration = "默认 "
 
     static func items(
         in snapshot: [PlanItem],
@@ -123,6 +128,11 @@ struct WeekBacklogRail: View {
     let addUnscheduled: () -> Void
     let edit: (PlanItem) -> Void
     let close: () -> Void
+    var gridDefaultMinutes: Int? = nil
+
+    private var gridHint: String {
+        gridDefaultMinutes == nil ? WeekBacklogModel.listHint : WeekBacklogModel.gridHint
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
@@ -161,10 +171,19 @@ struct WeekBacklogRail: View {
                 .padding(.horizontal, Layout.columnInset)
                 .padding(.bottom, MistLayout.gap)
 
+            if gridDefaultMinutes != nil && !items.isEmpty {
+                Text(WeekBacklogModel.gridHint)
+                    .font(.caption)
+                    .foregroundStyle(Ink.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Layout.columnInset)
+                    .padding(.bottom, MistLayout.gap)
+            }
+
             Divider()
 
             if items.isEmpty {
-                BlankState(symbol: "tray", title: "暂无匹配任务", detail: "拖拽任务到左侧日期列即可排期。")
+                BlankState(symbol: "tray", title: "暂无匹配任务", detail: gridHint)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -211,15 +230,16 @@ struct WeekBacklogRail: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack(spacing: MistLayout.gap) {
-                    if let minutes {
-                        Text(PlanTimeModel.formatMinutes(minutes))
+                    if let duration = minutes ?? gridDefaultMinutes {
+                        let prefix = minutes == nil ? WeekBacklogModel.defaultDuration : ""
+                        Text(prefix + PlanTimeModel.formatMinutes(duration))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Ink.accent)
                     }
                     if let due = item.due {
                         Text(due.formatted(Desktop.dateFormat) + " 截止")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(due < today ? Layout.amber : Ink.secondary)
+                            .foregroundStyle(PlanDeadline.hasPassed(item, at: today) ? Layout.amber : Ink.secondary)
                     }
                     if !availability.isAvailable, let badge = availability.badge() {
                         Label(badge, systemImage: availability.symbol ?? "hourglass")
@@ -240,24 +260,38 @@ struct WeekBacklogRail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(draggable ? "拖动到左侧日期列进行排期，或点击查看详情" : "点击查看详情")
+        .help(draggable ? gridHint + Layout.separator + WeekBacklogModel.detailHint : WeekBacklogModel.detailHint)
 
         if draggable {
-            card.draggable(PlanDragPayload(
+            let payload = PlanDragPayload(
                 sessionID: dragSession,
                 storeGeneration: storeGeneration,
                 taskID: item.id,
                 fromBacklog: true
-            )) {
-                onDragStart(item)
-                return Text(verbatim: item.title)
-                    .font(.callout)
-                    .padding(.horizontal, MistLayout.interval)
-                    .padding(.vertical, MistLayout.compact)
-                    .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-            }
+            )
+            card.weekTaskDrag(payload, item: item, start: onDragStart)
         } else {
             card
+        }
+    }
+}
+
+extension View {
+    /// A preview may be built repeatedly. Set drag state only when the provider is requested.
+    func weekTaskDrag(_ payload: PlanDragPayload, item: PlanItem, start: @escaping (PlanItem) -> Void) -> some View {
+        onDrag {
+            let provider = NSItemProvider()
+            provider.register(payload)
+            start(item)
+            return provider
+        } preview: {
+            Text(verbatim: item.title)
+                .font(.callout)
+                .lineLimit(PlanCalendarLayout.secondaryLines)
+                .frame(maxWidth: WeekBacklogModel.railWidth, alignment: .leading)
+                .padding(.horizontal, MistLayout.interval)
+                .padding(.vertical, MistLayout.compact)
+                .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
         }
     }
 }

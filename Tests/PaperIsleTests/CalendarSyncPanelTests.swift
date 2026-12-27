@@ -17,6 +17,36 @@ struct CalendarSyncPanelTests {
         }
     }
 
+    @Test("状态按排期实例统计，入口数量、只读日历和清单筛选一致")
+    func statusMatchesPanel() {
+        let task = UUID()
+        let preview = [Fixture.row(.create, task: task), Fixture.row(.receive, task: task),
+                       Fixture.row(.current), Fixture.row(.conflict), Fixture.row(.pending)]
+        for calendars in [Fixture.calendars, [:]] {
+            let report = CalendarSyncReport(rows: preview, calendars: calendars)
+            let status = CalendarSyncStatus(report: report, busy: false, failed: false)
+            let review = Page(preview, filter: status.filter, calendars: calendars)
+            let changes = Page(preview, filter: .changes, calendars: calendars)
+            #expect(status == .review(calendars.isEmpty ? 4 : 2))
+            #expect(status.filter == .review)
+            #expect(report.total == preview.count)
+            #expect(report.review == review.rows.count)
+            #expect(report.changes == changes.rows.count)
+            #expect(CalendarSyncStatus(report: report, busy: false, failed: true) == status)
+        }
+    }
+
+    @Test("未核对、无排期和核对失败不会显示已同步")
+    func unverifiedStatus() {
+        let empty = CalendarSyncReport(rows: [], calendars: [:])
+        let current = CalendarSyncReport(rows: [Fixture.row(.current)], calendars: Fixture.calendars)
+        #expect(CalendarSyncStatus(report: nil, busy: false, failed: false) == .unknown)
+        #expect(CalendarSyncStatus(report: empty, busy: false, failed: false) == .empty)
+        #expect(CalendarSyncStatus(report: current, busy: true, failed: false) == .working)
+        #expect(CalendarSyncStatus(report: current, busy: false, failed: true) == .failed)
+        #expect(CalendarSyncStatus(report: current, busy: false, failed: false) == .current)
+    }
+
     @Test func scopeAndFilterRestrictEverySelectedOccurrence() {
         let task = UUID()
         let first = Fixture.row(.create, task: task), repeatTask = Fixture.row(.update, task: task)

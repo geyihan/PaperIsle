@@ -10,6 +10,8 @@ struct GanttMoveTests {
         static let id = "draft"
         static let title = "校对样稿"
         static let reason = "等待反馈"
+        static let morning = PlanClock(hour: 9, minute: .zero)
+        static let afternoon = PlanClock(hour: 17, minute: .zero)
         static let remote = OmniCatalog.CompletionState(repeating: false, past: false, modified: nil)
         static let enabled: ExtensionPreferences = {
             var preferences = ExtensionPreferences()
@@ -87,6 +89,53 @@ struct GanttMoveTests {
             #expect(result.moves.count == 1 && result.moves.first?.reason == S.reason)
             #expect(result.moves.first?.from == first && result.moves.first?.to == third)
             #expect(throws: Problem.self) { try move.saveLocal(day: second, reason: S.reason, store: store) }
+        }
+    }
+
+    @Test("本机保留的下午时刻不能越过 OmniFocus 零点截止，失败时不改档案")
+    func localOverrideAgainstMidnight() async throws {
+        try await isolated { store, home in
+            try store.mergeSnapshot(S.snapshot(planned: first, due: third), links: [])
+            let original = try #require(store.items.first)
+            try store.updateTimeBlock(original, day: first, clock: S.afternoon, estimatedMinutes: nil,
+                                      reason: "", version: store.generation)
+            let change = try move(store, to: third)
+            let archive = home.appending(path: PlanArchivePolicy.file)
+            let data = try Data(contentsOf: archive)
+            #expect(throws: Problem.self) { try change.validate(day: third, remote: false) }
+            #expect(throws: Problem.self) { try change.saveLocal(day: third, reason: S.reason, store: store) }
+            #expect(throws: Problem.self) {
+                try change.saveLocalShift(day: third, syncDue: false, durationDays: nil, reason: S.reason, store: store)
+            }
+            #expect(store.generation == change.version && store.items == [change.item])
+            #expect(try Data(contentsOf: archive) == data)
+            try change.validate(day: second, remote: false)
+            try change.saveLocal(day: second, reason: S.reason, store: store)
+            let saved = try #require(store.items.first)
+            #expect(saved.planned == second && saved.plannedClock == S.afternoon)
+            #expect(saved.remotePlan == first && saved.due == third)
+        }
+    }
+
+    @Test("本地全天截止当天可排，单独提前精确截止不能早于已排时刻")
+    func localTimedDeadline() async throws {
+        try await isolated { store, _ in
+            let task = PlanItem(title: S.title, planned: first, due: second, plannedClock: S.afternoon)
+            try store.save(task, replacing: nil)
+            let change = try move(store, to: second)
+            try change.validate(day: second, remote: false)
+            try change.saveLocalShift(day: second, syncDue: false, durationDays: nil, reason: S.reason, store: store)
+            let scheduled = try #require(store.items.first)
+            #expect(scheduled.planned == second && scheduled.plannedClock == S.afternoon)
+            let morning = try #require(S.morning.exactDate(on: third))
+            var updated = scheduled
+            updated.due = morning
+            try store.save(updated, replacing: scheduled)
+            let deadline = try GanttMove(item: updated, target: second, version: store.generation,
+                                         store: store, kind: .moveDue)
+            #expect(throws: Problem.self) { try deadline.remoteDueDate(day: second) }
+            #expect(throws: Problem.self) { try deadline.saveLocalDue(day: second, store: store) }
+            #expect(store.generation == deadline.version && store.items == [updated])
         }
     }
 

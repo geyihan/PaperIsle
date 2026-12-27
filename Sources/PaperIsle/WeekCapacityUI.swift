@@ -2,6 +2,9 @@ import SwiftUI
 import IsleCore
 
 struct PlanCapacityPopover: View {
+    static let windowLabel = "可用时段"
+    static let heading = "每日容量与" + windowLabel
+    static let help = heading + "设置"
     @ObservedObject var store: PlanStore
     let close: () -> Void
     @UIState private var openingVersion: UUID
@@ -36,7 +39,7 @@ struct PlanCapacityPopover: View {
     private var capacity: some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             HStack {
-                Text("每日容量与工作时段").font(.headline)
+                Text(Self.heading).font(.headline)
                 Spacer()
                 Picker("负荷模式", selection: $draft.mode) {
                     ForEach(PlanCapacitySettings.Mode.allCases) { Text($0.rawValue).tag($0) }
@@ -57,7 +60,7 @@ struct PlanCapacityPopover: View {
                 }
             }
             HStack {
-                Text("工作时段").frame(width: 96, alignment: .leading)
+                Text(Self.windowLabel).frame(width: 96, alignment: .leading)
                 Picker("开始", selection: Binding(
                     get: { draft.workdayStart.hour },
                     set: { draft.workdayStart = PlanClock(hour: $0, minute: 0) }

@@ -6,18 +6,39 @@ import UniformTypeIdentifiers
 /// Only open tasks from these two calendar weeks are eligible. The same index
 /// validates the preview and the store's final transaction.
 struct WeekSchedule: Sendable {
-    struct Row: Identifiable, Sendable {
-        let id: UUID
-        let title: String
+    final class Row: Identifiable, Sendable {
+        private let item: PlanItem
+        private let bounds: GanttDateBounds?
+        var id: UUID { item.id }
+        var title: String { item.title }
         let day: Date
-        let origin: PlanOrigin
-        let status: PlanStatus
-        let extra: Bool
-        let locked: Bool
+        var origin: PlanOrigin { item.origin }
+        var status: PlanStatus { item.status }
+        var extra: Bool { item.extra }
+        var locked: Bool { item.moves.count >= PlanPolicy.maxMoves }
         let project: PlanFacet?
         let due: Date?
 
-        func conflicts(on day: Date) -> Bool { PlanDeadline.conflicts(day: day, due: due) }
+        fileprivate init(item: PlanItem, day: Date, project: PlanFacet?, limits: GanttDateBounds.Index,
+                         showRemoteLimits: Bool) {
+            self.item = item
+            self.day = day
+            self.project = project
+            // A scoped review can omit a parent. Block that assignment only.
+            let resolved = try? limits.resolve(item)
+            bounds = resolved
+            due = item.origin == .omniFocus && !showRemoteLimits
+                ? item.due : (resolved?.deadline(item.due) ?? item.due)
+        }
+
+        fileprivate func validate(on day: Date) throws {
+            guard let bounds else { throw PlanArchivePolicy.stale }
+            try bounds.validateTimeBlock(for: item, day: day, clock: item.plannedClock)
+        }
+
+        func conflicts(on day: Date) -> Bool {
+            (try? validate(on: day)) == nil
+        }
     }
 
     struct Preview {
@@ -43,7 +64,8 @@ struct WeekSchedule: Sendable {
     private let next: Date
     private let zone = TimeZone.current
 
-    init(items: [PlanItem], start: Date, workScope: PlanWorkScope = .init(), catalog: OmniCatalog? = nil) throws {
+    init(items: [PlanItem], start: Date, workScope: PlanWorkScope = .init(), catalog: OmniCatalog? = nil,
+         constraintCatalog: OmniCatalog? = nil) throws {
         try Task.checkCancellation()
         let calendar = PlanPolicy.calendar
         try PlanPolicy.validateDate(start)
@@ -69,10 +91,12 @@ struct WeekSchedule: Sendable {
         // display path may predate a project rename or a change of customer.
         var projects = [String: PlanFacet]()
         for project in try catalog?.projectFacets() ?? [] { projects[project.id] = project }
-        var seen = Set<UUID>(), rows = [Row](), byID = [UUID: Row]()
+        // Retained local copies obey the same saved constraints as quickMove.
+        // The hidden directory cannot expand scope or provide project labels.
+        let limits = try GanttDateBounds.Index(timeBlocks: items, catalog: catalog ?? constraintCatalog)
+        var rows = [Row](), byID = [UUID: Row]()
         for item in items {
             try Task.checkCancellation()
-            guard seen.insert(item.id).inserted else { throw PlanArchivePolicy.stale }
             guard let planned = item.planned else { continue }
             try PlanPolicy.validateDate(planned)
             guard planned >= start, planned < following.end, !item.missing,
@@ -80,9 +104,8 @@ struct WeekSchedule: Sendable {
             try item.validate()
             guard work.includes(item) else { continue }
             let project = item.project.map { projects[$0.id] ?? $0 }
-            let row = Row(id: item.id, title: item.title, day: calendar.startOfDay(for: planned),
-                          origin: item.origin, status: item.status, extra: item.extra,
-                          locked: item.moves.count >= PlanPolicy.maxMoves, project: project, due: item.due)
+            let row = Row(item: item, day: calendar.startOfDay(for: planned), project: project, limits: limits,
+                          showRemoteLimits: catalog != nil)
             rows.append(row)
             byID[item.id] = row
         }
@@ -107,7 +130,7 @@ struct WeekSchedule: Sendable {
 
     /// An invalid assignment must never be displayed as valid. A deadline
     /// conflict, however, remains in the draft so it can be repaired in place.
-    private func checkChanges(_ changes: [UUID: Date]) throws -> Set<UUID> {
+    private func checkChanges(_ changes: [UUID: Date], preview: Bool) throws -> Set<UUID> {
         guard zone == .current else { throw PlanArchivePolicy.stale }
         var conflicts = Set<UUID>()
         guard changes.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
@@ -116,7 +139,11 @@ struct WeekSchedule: Sendable {
             let row = try movable(id)
             guard days.contains(target) else { throw Rules.invalidTarget }
             guard target != row.day else { throw Rules.unchanged }
-            if row.conflicts(on: target) { conflicts.insert(id) }
+            do { try row.validate(on: target) }
+            catch {
+                guard preview else { throw error }
+                conflicts.insert(id)
+            }
         }
         return conflicts
     }
@@ -128,13 +155,13 @@ struct WeekSchedule: Sendable {
         try Self.checkReason(reason)
         let cleaned = reason.clean
         guard !cleaned.isEmpty else { throw PlanArchivePolicy.reason }
-        guard try checkChanges(changes).isEmpty else { throw PlanDeadline.exceeded }
+        _ = try checkChanges(changes, preview: false)
         return cleaned
     }
 
     func preview(_ draft: WeekScheduleDraft) throws -> Preview {
         guard draft.selected.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
-        var result = Preview(conflicts: try checkChanges(draft.changes))
+        var result = Preview(conflicts: try checkChanges(draft.changes, preview: true))
         for row in rows {
             let date = draft.changes[row.id] ?? row.day
             if date < next {

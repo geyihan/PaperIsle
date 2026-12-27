@@ -112,6 +112,7 @@ struct CalendarSyncControllerTests {
         let archive: CalendarSyncStore
         let events = CalendarDouble()
         let grant: OSAllocatedUnfairLock<Feed.Settings>
+        var sources = S.sources
         let day = PlanPolicy.calendar.startOfDay(for: Date())
 
         init(workspace: Workspace, settings: Feed.Settings) {
@@ -123,7 +124,7 @@ struct CalendarSyncControllerTests {
         func open() -> CalendarSyncController {
             let controller = CalendarSyncController(model: workspace, events: events,
                 settings: { [grant] in grant.withLock { $0 } }, readable: { true },
-                sources: { S.sources }, live: false)
+                sources: { self.sources }, live: false)
             controller.start()
             return controller
         }
@@ -182,6 +183,93 @@ struct CalendarSyncControllerTests {
         defer { try? FileManager.default.removeItem(at: home) }
         let session = try seed(Workspace(files: WorkspaceFiles(home: home)))
         try await body(session)
+    }
+
+    @Test("关闭日历时启动状态观察不会提前装载计划归档")
+    func inactiveLaunch() throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let model = Workspace(files: WorkspaceFiles(home: home))
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let disabled = Feed.settings(in: defaults)
+        let controller = CalendarSyncController(model: model, events: CalendarDouble(),
+            settings: { disabled }, readable: { false }, sources: { [] })
+        controller.start()
+        #expect(controller.status == .unknown)
+        let item = PlanItem(title: S.title)
+        try PlanStore(home: home).save(item, replacing: nil)
+        #expect(model.plans.items.map(\.id) == [item.id])
+    }
+
+    @Test("状态读取不触发写入，重启、规则和任务变更后重新核对")
+    func passiveStatus() async throws {
+        try await isolated { session in
+            let controller = try session.configured()
+            #expect(controller.status == .unknown)
+            #expect(!controller.busy)
+            controller.preview()
+            #expect(controller.status == .working)
+            await controller.waitForIdle()
+            #expect(controller.status == .changes(1))
+            #expect(controller.status.filter == .changes)
+            #expect(session.events.snapshot.writes.isEmpty)
+            try session.moveLocal(to: S.noon)
+            #expect(controller.status == .unknown)
+            #expect(controller.report == nil)
+            await session.sync(controller)
+            #expect(controller.status == .current)
+            #expect(session.events.snapshot.writes.count == 1)
+            let reopened = session.open()
+            #expect(reopened.status == .unknown)
+            #expect(!reopened.busy)
+            var rules = controller.config
+            rules.defaultCalendarID = S.alternate
+            try controller.configure(rules, replacing: controller.revision)
+            #expect(controller.status == .unknown)
+            #expect(session.events.snapshot.writes.count == 1)
+        }
+    }
+
+    @Test("确认前改名或失去写权限时整批停止，不沿用同一个日历标识的旧预览", arguments: [false, true])
+    func staleDestination(readOnly: Bool) async throws {
+        try await isolated { session in
+            let other = PlanItem(title: S.otherTitle, planned: session.day, project: try PlanFacet.local(S.project),
+                                 plannedClock: S.noon, estimatedMinutes: S.minutes)
+            try session.workspace.plans.save(other, replacing: nil)
+            let controller = session.open()
+            var config = CalendarSyncConfig(enabled: true, automatic: true, defaultCalendarID: S.calendar)
+            let project = try #require(try controller.projection(for: config).projects.first)
+            config.mappings[project.id] = S.alternate
+            try controller.configure(config, replacing: controller.revision)
+            _ = try await session.row(controller)
+            let selected = Set(controller.rows.map(\.id))
+            #expect(selected.count == 2)
+            let target = try #require(session.sources.firstIndex { $0.id == S.alternate })
+            if readOnly { session.sources[target].writable = false }
+            else { session.sources[target].title = S.otherTitle }
+            controller.synchronize(ids: selected)
+            await controller.waitForIdle()
+            #expect(controller.status == .failed)
+            #expect(session.events.snapshot.writes.isEmpty)
+            #expect(try session.archive.read().value.links.isEmpty)
+
+            // A changed label can be confirmed on a fresh preview. A read-only
+            // destination stays out of automatic writes without starving others.
+            if readOnly {
+                await session.automatic(controller)
+                #expect(session.events.snapshot.writes.map(\.calendarID) == [S.calendar])
+                #expect(controller.status == .review(1))
+                #expect(try session.archive.read().value.links[other.reviewIdentity] == nil)
+            } else {
+                _ = try await session.row(controller)
+                controller.synchronize(ids: selected)
+                await controller.waitForIdle()
+                #expect(controller.status == .current)
+                #expect(session.events.snapshot.writes.count == selected.count)
+            }
+        }
     }
 
     @Test("自动创建仅限今天和未来，手动模式与暂停期间不会新增")
@@ -295,6 +383,10 @@ struct CalendarSyncControllerTests {
             #expect(repaired.links[restored.id]?.record?.eventID == event.eventID)
             #expect(repaired.links[moved.reviewIdentity] == nil)
             #expect(session.events.snapshot.events.count == 2 && session.events.snapshot.writes.count == 2)
+            let version = model.plans.generation
+            #expect(controller.report != nil)
+            model.omniRefresh.wroteTask(.needsRefresh(OmniWritePolicy.pending.message))
+            #expect(model.plans.generation == version && controller.report == nil)
         }
     }
 
@@ -434,6 +526,8 @@ struct CalendarSyncControllerTests {
             await session.sync(controller)
             let row = try await session.row(controller)
             #expect(row.state == .conflict && session.workspace.plans.items.first?.plannedClock == S.noon)
+            #expect(controller.status == .review(1))
+            #expect(controller.status.filter == .review)
             controller.resolve(row, action: .useCalendar)
             await controller.waitForIdle()
             #expect(session.workspace.plans.items.first?.plannedClock == S.afternoon)

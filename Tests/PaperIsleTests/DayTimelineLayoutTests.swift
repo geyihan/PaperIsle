@@ -12,6 +12,25 @@ struct DayTimelineLayoutTests {
         today = try WeekPolicy.decode("2026-12-28")
     }
 
+    @Test("本地全天截止在当天不误报超期，跨夜和精确时刻按实际结束时间判断")
+    func allDayResolution() throws {
+        enum Sample {
+            static let morning = PlanClock(hour: 9, minute: .zero)
+            static let night = PlanClock(hour: 23, minute: 30)
+            static let length = PlanClock.minutesPerHour
+        }
+        func flagged(_ clock: PlanClock, due: Date) throws -> Bool {
+            let item = PlanItem(title: "练习", planned: today, due: due, plannedClock: clock, estimatedMinutes: Sample.length)
+            let page = DayTimelineLayout.build(date: today, items: [item], catalog: nil)
+            guard let block = page.timedBlocks.first else { throw PlanPolicy.invalid }
+            return block.exceedsDue
+        }
+        #expect(try !flagged(Sample.morning, due: today))
+        #expect(try flagged(Sample.night, due: today))
+        let exact = try #require(Sample.morning.exactDate(on: today))
+        #expect(try flagged(Sample.morning, due: exact))
+    }
+
     @Test("夏令时切换日的日程和任务使用同一当地时刻坐标")
     func daylightSavingGrid() throws {
         var local = Calendar(identifier: .gregorian)

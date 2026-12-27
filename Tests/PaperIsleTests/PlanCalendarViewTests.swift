@@ -105,6 +105,31 @@ struct PlanCalendarViewTests {
         #expect(early.warning == nil)
     }
 
+    @Test("本地和 Markdown 全天截止包含当天，OmniFocus 零点仍是精确时刻",
+          arguments: PlanOrigin.allCases)
+    func deadlineWarnings(_ origin: PlanOrigin) throws {
+        let calendar = PlanPolicy.calendar
+        let evening = try #require(calendar.date(from: Fixture.original))
+        let day = calendar.startOfDay(for: evening)
+        let next = try #require(calendar.date(from: Fixture.next))
+        let midnight = calendar.startOfDay(for: next)
+        var item = PlanItem(title: Fixture.task, origin: origin, due: day)
+        let exact = origin == .omniFocus
+        #expect(PlanDeadline.isDateOnly(item) == !exact)
+        #expect(PlanCalendarMark(item: item, today: day).warning == nil)
+        #expect(PlanCalendarMark(item: item, today: evening).warning == (exact ? "已逾期" : nil))
+        #expect(PlanCalendarMark(item: item, today: midnight).warning == "已逾期")
+        item.status = .done
+        item.completed = evening
+        #expect(PlanCalendarMark(item: item, today: next).warning == (exact ? "逾期完成" : nil))
+        item.completed = midnight
+        #expect(PlanCalendarMark(item: item, today: next).warning == "逾期完成")
+        item.due = evening
+        #expect(!PlanDeadline.isDateOnly(item))
+        #expect(!PlanDeadline.hasPassed(item, at: evening))
+        #expect(PlanDeadline.hasPassed(item, at: midnight))
+    }
+
     @Test("周任务超期按当前计划的本地自然日计算，独立保留截止时刻判断",
           arguments: [PlanStatus.todo, .doing])
     func plannedDays(_ status: PlanStatus) throws {

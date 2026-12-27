@@ -106,11 +106,11 @@ struct PlanCalendarMark {
         if item.missing { return stateLabel }
         switch item.status {
         case .done:
-            if item.completed == nil { return "完成时间未知" }
+            guard let completed = item.completed else { return "完成时间未知" }
             if let lateDays, lateDays > .zero { return "晚 \(lateDays) 天" }
-            if let due = item.due, let completed = item.completed, completed > due { return "逾期完成" }
+            if PlanDeadline.hasPassed(item, at: completed) { return "逾期完成" }
         case .todo, .doing:
-            if let due = item.due, due < today { return "已逾期" }
+            if PlanDeadline.hasPassed(item, at: today) { return "已逾期" }
         case .cancelled: return nil
         }
         return nil
@@ -295,7 +295,7 @@ struct PlanCalendarTaskRow: View {
             }
             if !compact {
                 if let due = item.due {
-                    Text(due.formatted(TaskPanelLayout.date) + " 截止")
+                    Text(due.formatted(PlanDeadline.isDateOnly(item) ? Desktop.dateFormat : TaskPanelLayout.date) + " 截止")
                         .font(.callout).foregroundStyle(Ink.secondary).fixedSize()
                 }
                 if canReveal {

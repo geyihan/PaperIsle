@@ -1,201 +1,267 @@
 import SwiftUI
-
-/// The source is PlanProjection.rows, not the outline or the visible-only
-/// list. Each independent assignment contributes once to the selected week.
-enum WeekPlanBreakdown: String, Identifiable {
-    case running = "进行中", waiting = "没开始", extra = "超额完成"
-
-    var id: Self { self }
-    func matches(_ item: PlanItem) -> Bool {
-        guard !item.missing else { return false }
-        switch self {
-        case .running: return !item.extra && item.status == .doing
-        case .waiting: return !item.extra && item.status == .todo
-        case .extra: return item.extra && item.status == .done
-        }
-    }
-}
+import OSLog
 
 struct WeekPlanSummary: View {
     let stats: PlanStats
     let rows: [PlanItem]
     let start: Date
     let edit: (PlanItem) -> Void
+    var dayCapacities: [Date: DayCapacitySummary] = [:]
+    var today: Date = .now
+    var selection: WeekPlanBreakdown?
+    var onSelect: ((WeekPlanBreakdown?) -> Void)?
+    var reflect: (() -> Void)?
 
     private typealias Style = WeekPlanStyle
     private enum Layout {
         static let height: CGFloat = 112, inset: CGFloat = 16, narrowInset: CGFloat = 10
-        static let wide: CGFloat = 1000
-        static let mainShare = 0.266, middleShare = 0.177
-        static let titleSize: CGFloat = 12, mainSize: CGFloat = 31, middleSize: CGFloat = 21
-        static let titleHeight: CGFloat = 18, mainHeight: CGFloat = 39, middleHeight: CGFloat = 29
-        static let legendHeight: CGFloat = 22, top: CGFloat = 12, legendGap: CGFloat = 12
-        static let trackInset: CGFloat = 3, minimumScale = 0.78
-        static let unit = "项", times = "次", punctual = "按时完成", delayed = "延期"
-        static let rate = "本周完成率", noPlan = "暂无计划内任务", noFinish = "暂无已完成计划"
-        static let noDelays = "这周没有延期", prompt = "完成的都按时"
-        static let extraHint = "计划外完成单独统计", rateHelp = "计划内已完成项数除以计划内总项数，超额完成单列。"
-        static let delayHelp = "只统计从原有排期改到更晚日期的次数。"
-        static let star = "star.fill", arrow = "chevron.right"
-        static let detailWidth: CGFloat = 304, detailHeight: CGFloat = 280, detailGap: CGFloat = 10
+        static let minimumWidth: CGFloat = 680, wide: CGFloat = 1000
+        static let mainShare: CGFloat = 0.27, middleShare: CGFloat = 0.165
+        static let titleSize: CGFloat = 12, mainSize: CGFloat = 29, middleSize: CGFloat = 24
+        static let titleHeight: CGFloat = 18, valueHeight: CGFloat = 39
+        static let legendHeight: CGFloat = 22, top: CGFloat = 12, legendGap: CGFloat = 10
+        static let trackInset: CGFloat = 3, minimumScale = 0.72, arrowSize: CGFloat = 15
+        static let trackSpace = Style.trackHeight + trackInset * 2
+        static let unit = "项", times = "次", emptyOverdue = "暂无超期任务"
+        static let extraHint = "不计入完成率", overview = "复盘", reflectHelp = "查看所选周的计划与实际用时"
+        static let rateHelp = "仅统计计划内任务，临时完成单列。"
+        static let delayHelp = "改到更晚日期才计延期，同一任务多次延期只显示一行。"
+        static let runningHelp = "查看计划内正在进行的任务。", waitingHelp = "查看计划内还未开始的任务。"
+        static let overdueHelp = "查看已过当前计划日的未完成任务，含临时任务。与截止日期分开判断。"
+        static let extraHelp = "临时安排并已完成的任务，单独统计。"
+        static let loadHelp = "负荷按每日容量设置计算。点击筛选已排期的全部未完成任务，含临时任务。"
+        static let restore = "再次点击恢复全部", filter = "点击筛选任务", details = "查看明细"
+        static let star = "star.fill", arrow = "chevron.right", close = "xmark.circle.fill"
     }
     @UIState private var showing: WeekPlanBreakdown?
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Style.radius, style: .continuous)
+        let overdue = WeekDashboardOverdue(rows: rows, today: today)
+        let load = WeekDashboardLoad(start: start, capacities: dayCapacities)
         GeometryReader { proxy in
-            let width = proxy.size.width
-            let inset = width >= Layout.wide ? Layout.inset : Layout.narrowInset
-            HStack(alignment: .top, spacing: .zero) {
-                planned
-                    .padding(.horizontal, inset)
-                    .frame(width: width * Layout.mainShare, alignment: .leading)
-                metric(Layout.punctual, value: stats.onTime, note: timingNote)
-                    .padding(.horizontal, inset)
-                    .frame(width: width * Layout.middleShare, alignment: .leading)
-                    .weekDivider()
-                metric(Layout.delayed, value: stats.delayed, unit: Layout.times, note: delayNote)
-                    .padding(.horizontal, inset)
-                    .frame(width: width * Layout.middleShare, alignment: .leading)
-                    .help(Layout.delayHelp + "共改期 \(stats.postponed) 次。")
-                    .weekDivider()
-                Button { showing = .extra } label: {
-                    metric(WeekPlanBreakdown.extra.rawValue, value: stats.extras, note: extraNote, extra: true)
-                        .padding(.horizontal, inset)
-                        .frame(width: width * Layout.middleShare, alignment: .leading)
-                        .contentShape(Rectangle())
+            if proxy.size.width >= Layout.minimumWidth {
+                columns(width: proxy.size.width, overdue: overdue, load: load)
+            } else {
+                ScrollView(.horizontal) {
+                    columns(width: Layout.minimumWidth, overdue: overdue, load: load)
                 }
-                .buttonStyle(.plain).weekDivider()
-                .help(Layout.extraHint)
-                .accessibilityLabel("查看超额完成的 \(stats.extras) 项")
-                .popover(isPresented: presented(.extra)) { detail(.extra) }
-                rate
-                    .padding(.horizontal, inset)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .weekDivider()
             }
-            .frame(height: Layout.height)
         }
         .frame(height: Layout.height)
-        .background(Ink.sheet, in: shape)
+        .background(Ink.sheet)
+        .clipShape(shape)
         .overlay { shape.strokeBorder(Style.divider, lineWidth: Style.hairline).allowsHitTesting(false) }
         .font(.system(size: Style.caption))
         .foregroundStyle(Style.secondary)
         .monospacedDigit()
         .onChange(of: start) { _, _ in showing = nil }
+        .onChange(of: selection) { _, _ in showing = nil }
+    }
+
+    private func columns(width: CGFloat, overdue: WeekDashboardOverdue, load: WeekDashboardLoad) -> some View {
+        let inset = width >= Layout.wide ? Layout.inset : Layout.narrowInset
+        let middle = width * Layout.middleShare
+        return HStack(alignment: .top, spacing: .zero) {
+            planned
+                .weekMetric(width: width * Layout.mainShare, inset: inset, top: Layout.top,
+                            selected: selection == .finished || selection == .onTime || selection == .delayed)
+            progress
+                .weekMetric(width: middle, inset: inset, top: Layout.top,
+                            selected: selection == .running || selection == .waiting)
+                .weekDivider()
+            metric(.overdue, value: overdue.count, help: Layout.overdueHelp,
+                   note: overdue.count == .zero ? Layout.emptyOverdue : "最长 \(overdue.longest) 天")
+                .weekMetric(width: middle, inset: inset, top: Layout.top, selected: selection == .overdue)
+                .weekDivider()
+            metric(.extra, value: stats.extras, help: Layout.extraHelp,
+                   note: stats.unplanned == .zero ? Layout.extraHint : "共 \(stats.unplanned) 项临时任务")
+                .weekMetric(width: middle, inset: inset, top: Layout.top, selected: selection == .extra)
+                .weekDivider()
+            capacity(load)
+                .weekMetric(width: nil, inset: inset, top: Layout.top, selected: selection == .load)
+                .weekDivider()
+        }
+        .frame(width: width, height: Layout.height)
     }
 
     private var planned: some View {
-        let week = PlanPolicy.calendar.component(.weekOfYear, from: start)
-        let title = "第 \(week) 周完成"
-        return VStack(alignment: .leading, spacing: .zero) {
-            heading(title)
-            HStack(alignment: .firstTextBaseline, spacing: Style.gap) {
-                number(stats.total > .zero ? String(stats.finished) : PlanCalendarLayout.valueMissing)
-                if stats.total > .zero {
-                    Text("/ \(stats.total) 项").font(.body)
+        VStack(alignment: .leading, spacing: .zero) {
+            control(.finished, help: Layout.rateHelp + "取消 \(stats.cancelled) 项，来源未找到 \(stats.missing) 项。") {
+                VStack(alignment: .leading, spacing: .zero) {
+                    heading(.finished)
+                    value(stats.total > .zero ? String(stats.finished) : PlanCalendarLayout.valueMissing,
+                          suffix: stats.total > .zero ? "/ \(stats.total) 项" : nil,
+                          rate: stats.total > .zero ? stats.rate : nil, size: Layout.mainSize)
+                    WeekPlanTrack(fraction: stats.fraction).padding(.vertical, Layout.trackInset)
                 }
             }
-            .frame(height: Layout.mainHeight)
-            .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
-            .accessibilityElement(children: .combine)
-            WeekPlanTrack(fraction: stats.fraction).padding(.vertical, Layout.trackInset)
             HStack(spacing: Layout.legendGap) {
-                status(.running, count: stats.running, color: Style.running)
-                status(.waiting, count: stats.waiting, color: Style.waiting)
+                timing(.onTime, count: stats.onTime, unit: Layout.unit,
+                       help: "按原定日判断，晚完成 \(stats.late) 项，完成时间未知 \(stats.unknownTime) 项。")
+                timing(.delayed, count: stats.delayed, unit: Layout.times, help: Layout.delayHelp)
             }
             .frame(height: Layout.legendHeight)
         }
-        .padding(.top, Layout.top)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .help("计划内完成 \(stats.finished) / \(stats.total) 项，取消 \(stats.cancelled) 项，来源未找到 \(stats.missing) 项。")
     }
 
-    private func status(_ key: WeekPlanBreakdown, count: Int, color: Color) -> some View {
-        Button { showing = key } label: {
-            legend("\(key.rawValue) \(count)", color: color)
-                .frame(height: Layout.legendHeight).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("查看计划内\(key.rawValue)的 \(count) 项")
-        .popover(isPresented: presented(key)) { detail(key) }
-    }
-
-    private func legend(_ text: String, color: Color) -> some View {
-        HStack(spacing: MistLayout.compact) {
-            Circle().fill(color).frame(width: Style.dot, height: Style.dot).accessibilityHidden(true)
-            Text(text).lineLimit(1).minimumScaleFactor(Layout.minimumScale)
-        }
-    }
-
-    private var rate: some View {
-        VStack(alignment: .leading, spacing: .zero) {
-            heading(Layout.rate)
-            number(stats.rate).frame(height: Layout.mainHeight)
-            if stats.total > .zero {
-                legend("计划 \(stats.rate)", color: Style.done).frame(height: Layout.legendHeight)
-            } else {
-                Text(Layout.noPlan).frame(height: Layout.legendHeight)
+    private func timing(_ key: WeekPlanBreakdown, count: Int, unit: String, help: String) -> some View {
+        HStack(spacing: .zero) {
+            control(key, help: help) {
+                HStack(spacing: MistLayout.compact) {
+                    Text("\(key.rawValue) \(count) \(unit)")
+                    selectedIcon(key)
+                }
+                .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                .frame(height: Layout.legendHeight)
             }
-            WeekPlanTrack(fraction: stats.fraction, background: Style.divider,
-                          height: Style.rateTrack)
-                .padding(.top, Layout.trackInset)
+            detailButton(key) { arrow }
         }
-        .padding(.top, Layout.top)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .accessibilityElement(children: .combine)
-        .help(Layout.rateHelp)
     }
 
-    private func number(_ text: String) -> some View {
-        Text(text).font(.system(size: Layout.mainSize, weight: .medium))
-            .foregroundStyle(Ink.primary).lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+    private var progress: some View {
+        VStack(alignment: .leading, spacing: .zero) {
+            control(.running, help: Layout.runningHelp) {
+                VStack(alignment: .leading, spacing: .zero) {
+                    heading(.running, dot: Style.running)
+                    value(String(stats.running), suffix: Layout.unit)
+                }
+                .padding(.bottom, Layout.trackSpace)
+            }
+            control(.waiting, help: Layout.waitingHelp) {
+                HStack(spacing: Style.gap) {
+                    indicator(Style.waiting)
+                    Text("\(WeekPlanBreakdown.waiting.rawValue) \(stats.waiting) 项")
+                    selectedIcon(.waiting)
+                }
+                .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                .frame(maxWidth: .infinity, alignment: .leading).frame(height: Layout.legendHeight)
+            }
+        }
     }
 
-    private func heading(_ text: String) -> some View {
-        Text(text).font(.system(size: Layout.titleSize)).lineLimit(1)
-            .frame(height: Layout.titleHeight)
+    private func metric(_ key: WeekPlanBreakdown, value count: Int, help: String, note: String) -> some View {
+        control(key, help: help) {
+            VStack(alignment: .leading, spacing: .zero) {
+                heading(key, dot: key == .overdue ? Style.overdue : nil)
+                value(String(count), suffix: Layout.unit)
+                Text(note).lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                    .foregroundStyle(key == .overdue && count > .zero ? Style.amber : Style.secondary)
+                    .frame(height: Layout.legendHeight)
+                    .padding(.top, Layout.trackSpace)
+            }
+        }
     }
 
-    private func metric(_ title: String, value: Int, unit: String = Layout.unit, note: String,
-                        extra: Bool = false) -> some View {
-        let tint = extra ? Style.amber : Style.secondary
-        return VStack(alignment: .leading, spacing: .zero) {
+    private func capacity(_ load: WeekDashboardLoad) -> some View {
+        VStack(alignment: .leading, spacing: .zero) {
             HStack(spacing: Style.gap) {
-                if extra { Image(systemName: Layout.star).font(.caption2).foregroundStyle(Style.star) }
-                heading(title).foregroundStyle(tint)
-                if extra {
-                    Spacer(minLength: .zero)
-                    Image(systemName: Layout.arrow).font(.caption2).foregroundStyle(Style.star)
+                Button { select(.load) } label: { heading(.load) }.buttonStyle(.plain).help(Layout.loadHelp)
+                if let reflect {
+                    Button(Layout.overview, action: reflect)
+                        .buttonStyle(.plain).foregroundStyle(Style.running)
+                        .frame(height: Layout.titleHeight).help(Layout.reflectHelp)
                 }
             }
-            HStack(alignment: .firstTextBaseline, spacing: MistLayout.compact) {
-                Text(String(value)).font(.system(size: Layout.middleSize)).foregroundStyle(Ink.primary)
-                Text(unit).font(.callout)
+            control(.load, help: Layout.loadHelp) {
+                VStack(alignment: .leading, spacing: .zero) {
+                    value(load.amount, suffix: load.capacityLabel, rate: load.rate)
+                    WeekPlanTrack(fraction: load.fraction ?? .zero, background: Style.divider,
+                                  tint: load.overloadedDays > .zero ? Style.overdue : Style.running)
+                        .padding(.vertical, Layout.trackInset)
+                }
             }
-            .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
-            .frame(height: Layout.middleHeight)
-            Text(note).foregroundStyle(tint)
-                .lineLimit(2).minimumScaleFactor(Layout.minimumScale)
-                .multilineTextAlignment(.leading).padding(.top, Layout.trackInset)
+            detailButton(.load) {
+                HStack(spacing: .zero) {
+                    Text(load.note).lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                        .foregroundStyle(load.overloadedDays > .zero ? Style.amber : Style.secondary)
+                    Spacer(minLength: .zero)
+                    arrow
+                }
+            }
         }
-        .padding(.top, Layout.top)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .accessibilityElement(children: .combine)
     }
 
-    private var timingNote: String {
-        if stats.finished == .zero { return Layout.noFinish }
-        if stats.unknownTime > .zero { return "晚完成 \(stats.late) 项，时间未知 \(stats.unknownTime) 项" }
-        return stats.late == .zero ? Layout.prompt : "晚完成 \(stats.late) 项"
+    private func value(_ text: String, suffix: String?, rate: String? = nil,
+                       size: CGFloat = Layout.middleSize) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: MistLayout.compact) {
+            Text(text).font(.system(size: size, weight: .medium)).foregroundStyle(Ink.primary)
+            if let suffix { Text(suffix).font(.callout) }
+            if let rate {
+                Spacer(minLength: .zero)
+                Text(rate).font(.callout.weight(.medium)).foregroundStyle(Ink.primary)
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+        .frame(maxWidth: .infinity, alignment: .leading).frame(height: Layout.valueHeight)
     }
 
-    private var delayNote: String {
-        stats.postponed == .zero ? Layout.noDelays : "共改期 \(stats.postponed) 次"
+    private func heading(_ key: WeekPlanBreakdown, dot: Color? = nil) -> some View {
+        HStack(spacing: Style.gap) {
+            if let dot { indicator(dot) }
+            if key == .extra {
+                Image(systemName: Layout.star).font(.caption2).foregroundStyle(Style.star)
+            }
+            Text(key.rawValue).font(.system(size: Layout.titleSize))
+            selectedIcon(key)
+        }
+        .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+        .frame(maxWidth: .infinity, alignment: .leading).frame(height: Layout.titleHeight)
     }
 
-    private var extraNote: String {
-        stats.unplanned == .zero ? Layout.extraHint : "共 \(stats.unplanned) 项计划外任务"
+    private func indicator(_ color: Color) -> some View {
+        Circle().fill(color).frame(width: Style.dot, height: Style.dot).accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func selectedIcon(_ key: WeekPlanBreakdown) -> some View {
+        if selection == key {
+            Image(systemName: Layout.close).foregroundStyle(Style.running).accessibilityHidden(true)
+        }
+    }
+
+    private var arrow: some View {
+        Image(systemName: Layout.arrow).font(.caption2)
+            .frame(width: Layout.arrowSize, height: Layout.legendHeight).accessibilityHidden(true)
+    }
+
+    private func select(_ key: WeekPlanBreakdown) {
+        guard let onSelect else { showing = key; return }
+        let reset = selection == key
+        PlanArchivePolicy.log.debug("Week filter \(key.rawValue, privacy: .public), reset=\(reset)")
+        showing = nil
+        onSelect(reset ? nil : key)
+    }
+
+    private func control<Content: View>(_ key: WeekPlanBreakdown, help: String,
+                                        @ViewBuilder label: () -> Content) -> some View {
+        let action = onSelect == nil ? Layout.details : (selection == key ? Layout.restore : Layout.filter)
+        return Button { select(key) } label: {
+            label().contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selection == key ? Style.running : Style.secondary)
+        .accessibilityAddTraits(selection == key ? .isSelected : [])
+        .accessibilityHint(action)
+        .help(help + action)
+        .contextMenu { Button(Layout.details) { showing = key } }
+        .popover(isPresented: presented(key)) {
+            WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats,
+                                 load: WeekDashboardLoad(start: start, capacities: dayCapacities)) { item in
+                showing = nil
+                edit(item)
+            }
+        }
+    }
+
+    private func detailButton<Content: View>(_ key: WeekPlanBreakdown,
+                                             @ViewBuilder label: () -> Content) -> some View {
+        let hint = "查看\(key.rawValue)明细"
+        return Button { showing = key } label: {
+            label().contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hint)
+        .help(hint)
     }
 
     private func presented(_ key: WeekPlanBreakdown) -> Binding<Bool> {
@@ -203,42 +269,17 @@ struct WeekPlanSummary: View {
             if visible { showing = key } else if showing == key { showing = nil }
         })
     }
-
-    private func detail(_ key: WeekPlanBreakdown) -> some View {
-        let items = rows.filter(key.matches)
-        return VStack(alignment: .leading, spacing: Layout.detailGap) {
-            Text("\(key.rawValue) · \(items.count) 项").font(.headline)
-            if items.isEmpty {
-                Text("所选范围暂无此类任务。").font(.callout).foregroundStyle(Ink.secondary)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: Layout.detailGap) {
-                        ForEach(items) { item in
-                            Button {
-                                showing = nil
-                                edit(item)
-                            } label: {
-                                HStack(alignment: .firstTextBaseline, spacing: Style.gap) {
-                                    if let day = item.planned {
-                                        Text(PlanCalendarLayout.weekday(day)).foregroundStyle(Ink.secondary)
-                                    }
-                                    Text(verbatim: item.title).lineLimit(2).multilineTextAlignment(.leading)
-                                    Spacer(minLength: .zero)
-                                    Image(systemName: Layout.arrow).font(.caption).foregroundStyle(Ink.secondary)
-                                }
-                                .contentShape(Rectangle())
-                            }.buttonStyle(.plain).help(item.title)
-                        }
-                    }
-                }.frame(maxHeight: Layout.detailHeight)
-            }
-        }
-        .padding(Layout.inset).frame(width: Layout.detailWidth)
-        .font(.body).foregroundStyle(Ink.primary)
-    }
 }
 
 private extension View {
+    func weekMetric(width: CGFloat?, inset: CGFloat, top: CGFloat, selected: Bool) -> some View {
+        padding(.horizontal, inset)
+            .padding(.top, top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(width: width)
+            .background(selected ? WeekPlanStyle.selected : .clear)
+    }
+
     func weekDivider() -> some View {
         overlay(alignment: .leading) {
             Rectangle().fill(WeekPlanStyle.divider).frame(width: WeekPlanStyle.hairline).allowsHitTesting(false)

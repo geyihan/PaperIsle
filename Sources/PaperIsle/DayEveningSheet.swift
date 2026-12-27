@@ -1,7 +1,55 @@
 import SwiftUI
 import IsleCore
+import OSLog
 
 struct DayEveningSheet: View {
+    private enum Layout {
+        static let size = CGSize(width: 716, height: 496)
+        static let footer: CGFloat = 54, itemGap: CGFloat = 2, statGap: CGFloat = 4
+        static let title = "当日收尾", icon = "moon.stars"
+        static let unavailable = "无法核对所选范围", warning = "exclamationmark.triangle"
+        static let remaining = "当日未完成任务", complete = "当前范围没有待收尾的任务"
+        static let doneIcon = "checkmark.circle", empty = "所选日期和范围内没有排期或完成记录。"
+        static let review = "可在个人日报中核对当日成果和其他日期完成的任务。"
+        static let close = "关闭", work = "工作日报…"
+        static let workHelp = "打开 OmniFocus 工作日报，默认使用今天和当前客户范围。"
+        static let confirm = "确认顺延", cancel = "取消顺延", preview = "仅本机批量顺延"
+        static let conflicts = "剩余任务均有时间冲突，请核对开始时刻、截止时间和上级任务限制。"
+        static let batch = "仅本机批量调整", next = "全部移至次日…", monday = "全部移至下周一…", remove = "移回未排期"
+        static let write = "写回 OmniFocus…", remoteNext = "移至次日…", remoteMonday = "移至下周一…"
+        static let localNext = "本机移至次日", localRemove = "本机未排期"
+        static let deadline = "次日原时刻不可用，请核对截止时间和上级任务限制"
+        static let nextReason = "当日收尾顺延至次日", mondayReason = "当日收尾顺延至下周一"
+        static let removeReason = "当日收尾移回未排期"
+        static let removed = "已移回未排期。"
+        static let check = "标为已完成", checkIcon = "circle", external = "外部完成…"
+        static let confirmExternal = "在 OmniFocus 中标记完成？", cancelExternal = "取消", done = "确认完成"
+        static let externalNote = "\n只提交此项的完成状态。OmniFocus 可能联动完成上级任务。"
+        static let verified = "OmniFocus 已核实完成。"
+        static func completed(_ item: PlanItem) -> String { "已完成「\(item.title)」。" }
+        static func moved(_ date: Date) -> String { "已移至 \(date.formatted(Desktop.dateFormat))。" }
+        static func committed(_ count: Int, skipped: Int) -> String {
+            let suffix = skipped > .zero ? "（跳过 \(skipped) 项时间冲突）" : ""
+            return "已移动 \(count) 项任务\(suffix)。"
+        }
+        static func externalMoves(_ count: Int) -> String { "已核实 \(count) 项外部改期。" }
+        static func target(_ day: Date, count: Int) -> String {
+            "将 \(count) 项任务移至 \(day.formatted(Desktop.dateFormat))"
+        }
+    }
+
+    private struct MoveDraft: Identifiable {
+        typealias Update = (before: PlanItem, after: PlanItem, reason: String)
+        let id = UUID()
+        let zone = TimeZone.current
+        let version: UUID
+        let filter: PlanFilter
+        let target: Date?
+        let changes: [UUID: Date]
+        let updates: [Update]
+        let skipped: Int
+    }
+
     let model: Workspace
     @ObservedObject var store: PlanStore
     let today: Date
@@ -18,19 +66,21 @@ struct DayEveningSheet: View {
     @UIState private var completion: OmniEveningCompletion?
     @UIState private var saving = false
 
-    private var summary: DayRoutineModel.EveningSnapshot {
-        (try? DayRoutineModel.eveningSummary(
-            in: store.items, today: today, catalog: catalog,
-            preferences: store.preferences, filter: filter
-        )) ?? DayRoutineModel.EveningSnapshot(
-            completedToday: [], remainingToday: [],
-            totalEstimatedMinutes: 0, totalActualMinutes: 0
-        )
+    @UIState private var report: DayPersonalReportPreview.Input?
+    @UIState private var pending: MoveDraft?
+
+    private var summary: Result<DayRoutineModel.EveningSnapshot, Error> {
+        Result {
+            if let issue = store.issue { throw Problem(issue) }
+            return try DayRoutineModel.eveningSummary(
+                in: store.items, today: today, catalog: catalog,
+                preferences: store.preferences, filter: filter, dependencies: store.dependencies
+            )
+        }
     }
 
     private var tomorrow: Date {
-        let start = PlanPolicy.calendar.startOfDay(for: today)
-        return PlanPolicy.calendar.date(byAdding: .day, value: 1, to: start) ?? start
+        PlanPolicy.calendar.dateInterval(of: .day, for: today)?.end ?? today
     }
 
     private var nextMonday: Date {
@@ -38,11 +88,52 @@ struct DayEveningSheet: View {
     }
 
     var body: some View {
-        let data = summary
-        VStack(spacing: .zero) {
+        Group {
+            if let report {
+                DayPersonalReportPreview(model: model, store: store, sync: model.omniRefresh,
+                                         input: report, filter: filter, back: { self.report = nil })
+                    .id(report.id)
+            } else if let pending, let target = pending.target {
+                movePreview(pending, to: target)
+            } else {
+                switch summary {
+                case .success(let data):
+                    wrapUp(data)
+                case .failure(let failure):
+                    VStack {
+                        BlankState(symbol: Layout.warning, title: Layout.unavailable, detail: failure.localizedDescription)
+                        Button(Layout.close) { dismiss() }.keyboardShortcut(.cancelAction)
+                    }
+                }
+            }
+        }
+        .frame(width: Layout.size.width, height: Layout.size.height)
+        .mistSheet().foregroundStyle(Ink.primary)
+        .disabled(saving).interactiveDismissDisabled(saving)
+        .sheet(item: $batch) { draft in
+            OmniBatchPreview(model: model, batch: draft) { result in
+                message = Layout.externalMoves(result.verified)
+                error = result.complete ? nil : OmniBatch.Policy.unknown
+            }
+        }
+        .alert(Layout.confirmExternal, isPresented: Binding(get: { completion != nil },
+            set: { if !$0 { completion = nil } }), presenting: completion) { request in
+                Button(Layout.cancelExternal, role: .cancel) {}
+                Button(Layout.done) { complete(request) }
+        } message: { request in
+            Text(verbatim: request.item.title + Layout.externalNote)
+        }
+    }
+
+    private func wrapUp(_ data: DayRoutineModel.EveningSnapshot) -> some View {
+        let version = store.generation
+        let limits = try? GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
+        let needsCatalog = store.preferences.workScope.requiresCatalog || filter.customer != nil
+        return VStack(spacing: .zero) {
             HStack {
-                Label("今日收尾", systemImage: "moon.stars").font(.title3.weight(.semibold))
+                Label(Layout.title, systemImage: Layout.icon).font(.title3.weight(.semibold))
                 Spacer()
+                Text(data.scopeText).font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
                 Text(today.formatted(Desktop.dateFormat)).foregroundStyle(Ink.secondary)
             }
             .padding(PlannerLayout.margin)
@@ -50,66 +141,76 @@ struct DayEveningSheet: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
-                    // Completion & time summary card
-                    HStack(spacing: PlannerLayout.gap) {
-                        statBlock("今日已完成", "\(data.completedToday.count) 项", tone: Ink.completion)
-                        statBlock("剩余未完", "\(data.remainingToday.count) 项",
-                                  tone: data.remainingToday.isEmpty ? Ink.secondary : PlanCalendarLayout.amber)
-                        statBlock("预计耗时", PlanTimeModel.formatHours(data.totalEstimatedMinutes), tone: Ink.primary)
-                        statBlock("专注实际用时", PlanTimeModel.formatHours(data.totalActualMinutes), tone: Ink.accent)
+                    VStack(alignment: .leading, spacing: MistLayout.gap) {
+                        HStack(spacing: PlannerLayout.gap) {
+                            statBlock(DayReportText.planned, DayReportText.ratio(data.plan.finished, data.plan.total),
+                                      tone: Ink.primary)
+                            statBlock(DayReportText.completed, DayReportText.count(data.completedToday.count),
+                                      tone: Ink.completion)
+                            statBlock(DayReportText.unfinished, DayReportText.count(data.remainingToday.count),
+                                      tone: data.remainingToday.isEmpty ? Ink.secondary : PlanCalendarLayout.amber)
+                        }
+                        Text(DayReportText.completions(data))
+                        Text(DayReportText.progress(data))
+                        Divider()
+                        Text(DayReportText.times(data)).monospacedDigit()
+                        Text(DayReportText.timeNote).font(.caption).foregroundStyle(Ink.secondary)
                     }
+                    .font(.callout)
                     .padding(MistLayout.interval)
                     .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
 
                     if !data.remainingToday.isEmpty {
                         HStack {
-                            Text("今日剩余未完任务").font(.headline)
+                            Text(Layout.remaining).font(.headline)
                             Spacer()
-                            Menu("仅本机批量调整") {
-                                Button("全部移至明天") { moveAllRemaining(to: tomorrow, reason: "今日收尾顺延至明天") }
-                                Button("全部移至下周一") { moveAllRemaining(to: nextMonday, reason: "今日收尾顺延至下周一") }
-                                Button("移回未排期") { moveAllRemaining(to: nil, reason: "今日收尾移回未排期") }
+                            Menu(Layout.batch) {
+                                Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
+                                Button(Layout.monday) { moveAllRemaining(to: nextMonday, reason: Layout.mondayReason) }
+                                Button(Layout.remove) { moveAllRemaining(to: nil, reason: Layout.removeReason) }
                             }.fixedSize()
                             if model.omniEnabled, data.remainingToday.contains(where: { $0.origin == .omniFocus }) {
-                                Menu("写回 OmniFocus…") {
-                                    Button("移至明天…") { preview(data.remainingToday, to: tomorrow) }
-                                    Button("移至下周一…") { preview(data.remainingToday, to: nextMonday) }
+                                Menu(Layout.write) {
+                                    Button(Layout.remoteNext) { preview(data.remainingToday, to: tomorrow) }
+                                    Button(Layout.remoteMonday) { preview(data.remainingToday, to: nextMonday) }
                                 }.fixedSize().disabled(model.omniRefresh.requiresRefresh)
                             }
                         }
 
                         ForEach(data.remainingToday) { item in
-                            let tomorrowConflict = PlanDeadline.conflicts(day: tomorrow, due: item.due)
+                            let tomorrowConflict = limits?.conflicts(item, on: tomorrow) ?? true
                             HStack(spacing: MistLayout.gap) {
                                 if item.origin != .omniFocus {
                                     Button { markDone(item) } label: {
-                                        Image(systemName: "circle").foregroundStyle(Ink.secondary)
+                                        Image(systemName: Layout.checkIcon).foregroundStyle(Ink.secondary)
                                     }
                                     .buttonStyle(.plain)
-                                    .help("标为已完成")
+                                    .help(Layout.check)
                                 } else if model.omniEnabled {
-                                    Button("外部完成…") {
-                                        completion = OmniEveningCompletion(item: item, version: store.generation,
+                                    Button(Layout.external) {
+                                        completion = OmniEveningCompletion(item: item, version: version,
                                                                             day: today, filter: filter)
                                     }.disabled(model.omniRefresh.requiresRefresh)
                                 }
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: Layout.itemGap) {
                                     Text(verbatim: item.title).font(.callout.weight(.medium))
                                     if tomorrowConflict {
-                                        Text("移至明天将超过截止日，请手动处理")
+                                        Text(Layout.deadline)
                                             .font(.caption2).foregroundStyle(PlanCalendarLayout.amber)
                                     }
                                 }
                                 Spacer()
-                                Button("本机移至明天") { moveSingle(item, to: tomorrow, reason: "今日收尾顺延") }
+                                Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
                                     .disabled(tomorrowConflict)
-                                Button("本机未排期") { moveSingle(item, to: nil, reason: "今日收尾移回未排期") }
+                                Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
                             }
                             .padding(MistLayout.gap)
                             .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                         }
                     } else {
-                        BlankState(symbol: "checkmark.circle", title: "今日计划已全部清零", detail: "可以生成今日工作日报归档成果。")
+                        BlankState(symbol: Layout.doneIcon, title: Layout.complete,
+                                   detail: data.hasTasks ? Layout.review : Layout.empty)
+                            .frame(maxWidth: .infinity)
                     }
                 }
                 .padding(PlannerLayout.margin)
@@ -125,33 +226,24 @@ struct DayEveningSheet: View {
                     Text(message).font(.callout).foregroundStyle(Ink.accent).lineLimit(2)
                 }
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("生成今日工作日报") {
-                    dismiss()
-                    openWorkDayReport()
+                Button(Layout.close) { dismiss() }.keyboardShortcut(.cancelAction)
+                if model.omniEnabled {
+                    Button(Layout.work) {
+                        dismiss()
+                        openWorkDayReport()
+                    }
+                    .disabled(!canOpenWorkDay)
+                    .help(canOpenWorkDay ? Layout.workHelp : WorkDayInput.unavailable.message)
+                }
+                Button(DayReportText.preview) {
+                    report = .init(snapshot: data, version: version, needsCatalog: needsCatalog)
                 }
                 .mistPrimaryAction()
-                .disabled(!canOpenWorkDay)
-                .help(canOpenWorkDay ? "基于当前范围打开工作日报预览" : WorkDayInput.unavailable.message)
+                .disabled(!data.hasTasks)
+                .help(data.hasTasks ? DayReportText.scope : Layout.empty)
             }
             .padding(.horizontal, PlannerLayout.margin)
-            .frame(height: 54)
-        }
-        .frame(width: 680, height: 480)
-        .mistSheet().foregroundStyle(Ink.primary)
-        .disabled(saving).interactiveDismissDisabled(saving)
-        .sheet(item: $batch) { draft in
-            OmniBatchPreview(model: model, batch: draft) { result in
-                message = "已核实 \(result.verified) 项外部改期。"
-                error = result.complete ? nil : OmniBatch.Policy.unknown
-            }
-        }
-        .alert("在 OmniFocus 中标记完成？", isPresented: Binding(get: { completion != nil },
-            set: { if !$0 { completion = nil } }), presenting: completion) { request in
-                Button("取消", role: .cancel) {}
-                Button("确认完成") { complete(request) }
-        } message: { request in
-            Text(verbatim: request.item.title + "\n只提交此项的完成状态。OmniFocus 可能联动完成上级任务。")
+            .frame(height: Layout.footer)
         }
     }
 
@@ -174,7 +266,7 @@ struct DayEveningSheet: View {
                 let result = try await model.omniWrites.apply(form, store: store, sync: model.omniRefresh,
                     preferences: { model.extensions }, writer: .init(), reader: .init(), links: model.verifiedOmniLinks)
                 switch result {
-                case .saved: message = "OmniFocus 已核实完成。"
+                case .saved: message = Layout.verified
                 case .needsRefresh(let warning): error = warning
                 }
             } catch { self.error = error.localizedDescription }
@@ -182,7 +274,7 @@ struct DayEveningSheet: View {
     }
 
     private func statBlock(_ title: String, _ value: String, tone: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Layout.statGap) {
             Text(title).font(.caption).foregroundStyle(Ink.secondary)
             Text(value).font(.title3.weight(.semibold)).monospacedDigit().foregroundStyle(tone)
         }
@@ -194,7 +286,7 @@ struct DayEveningSheet: View {
         do {
             let next = try PlanWorkflow.updating(item, status: .done)
             try store.save(next, replacing: item)
-            message = "已完成「\(item.title)」。"
+            message = Layout.completed(item)
         } catch {
             self.error = error.localizedDescription
         }
@@ -204,7 +296,7 @@ struct DayEveningSheet: View {
         error = nil
         do {
             _ = try store.quickMove(item, to: target, reason: reason, version: store.generation)
-            message = target == nil ? "已移回未排期。" : "已移至 \(target!.formatted(Desktop.dateFormat))。"
+            message = target.map(Layout.moved) ?? Layout.removed
         } catch {
             self.error = error.localizedDescription
         }
@@ -212,31 +304,80 @@ struct DayEveningSheet: View {
 
     private func moveAllRemaining(to target: Date?, reason: String) {
         error = nil
-        let remaining = summary.remainingToday
-        var updates = [(before: PlanItem, after: PlanItem, reason: String)]()
-        var skipped = 0
-        for item in remaining {
-            if let target, PlanDeadline.conflicts(day: target, due: item.due) {
-                skipped += 1
-                continue
-            }
-            var next = item
-            next.planned = target.map(PlanPolicy.calendar.startOfDay)
-            if next.planned == nil { next.plannedClock = nil }
-            updates.append((item, next, reason))
-        }
-        guard !updates.isEmpty else {
-            error = skipped > 0 ? "剩余任务均与目标日期存在截止冲突，请逐项处理。" : nil
-            return
-        }
+        message = nil
         do {
-            try store.commitBatch(updates, version: store.generation)
-            let suffix = skipped > 0 ? "（跳过 \(skipped) 项截止冲突）" : ""
-            let msg = "已移动 \(updates.count) 项任务\(suffix)。"
-            message = msg
-            if skipped == 0 { finish(msg) }
+            try PlanPolicy.validateDate(target)
+            let data = try summary.get()
+            let day = target.map(PlanPolicy.calendar.startOfDay)
+            let limits = try GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
+            var updates = [MoveDraft.Update](), changes = [UUID: Date]()
+            var skipped = 0
+            for item in data.remainingToday {
+                if let day, limits.conflicts(item, on: day) {
+                    skipped += 1
+                    continue
+                }
+                var next = item
+                next.planned = day
+                if let day { changes[item.id] = day }
+                else { next.plannedClock = nil }
+                updates.append((item, next, reason))
+            }
+            guard !updates.isEmpty else {
+                error = skipped > .zero ? Layout.conflicts : nil
+                return
+            }
+            let draft = MoveDraft(version: store.generation, filter: filter, target: day,
+                                  changes: changes, updates: updates, skipped: skipped)
+            if day == nil { commit(draft) }
+            else { pending = draft }
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    private func movePreview(_ draft: MoveDraft, to target: Date) -> some View {
+        VStack(alignment: .leading, spacing: PlannerLayout.gap) {
+            HStack {
+                Text(Layout.preview).font(.title3.weight(.semibold))
+                Spacer()
+                Button(Layout.cancel) {
+                    pending = nil
+                    error = nil
+                }.keyboardShortcut(.cancelAction)
+            }
+            Text(Layout.target(target, count: draft.updates.count)).foregroundStyle(Ink.secondary)
+            MoveCapacityPreview(store: store, omniEnabled: model.omniEnabled, changes: draft.changes,
+                                version: draft.version, skipped: draft.skipped, applyTitle: Layout.confirm) {
+                guard pending?.id == draft.id else { return }
+                commit(draft)
+            }.id(draft.id)
+            if let error { Text(error).font(.callout).foregroundStyle(.red) }
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
+                    ForEach(draft.updates.map { $0.before }) { item in
+                        Text(verbatim: item.title).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .padding(PlannerLayout.margin)
+    }
+
+    private func commit(_ draft: MoveDraft) {
+        error = nil
+        do {
+            guard draft.zone == .current, draft.filter == filter else { throw PlanArchivePolicy.stale }
+            try store.commitBatch(draft.updates, version: draft.version)
+            pending = nil
+            let msg = Layout.committed(draft.updates.count, skipped: draft.skipped)
+            message = msg
+            Desktop.log.info("Committed local day wrap-up batch")
+            if draft.skipped == .zero { finish(msg) }
+        } catch {
+            self.error = error.localizedDescription
+            Desktop.log.warning("Rejected local day wrap-up batch")
         }
     }
 }

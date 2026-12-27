@@ -5,9 +5,9 @@ import SwiftUI
 struct WeekScheduleReview: View {
     private enum UI {
         static let title = "核对排期", task = "任务与项目", from = "原计划", to = "新计划", due = "截止日"
-        static let status = "检查结果", remove = "移出", removeHelp = "移出本次调整，保留原计划"
-        static let conflict = "超过截止", valid = "可安排", only = "只看冲突"
-        static let hint = "仅修改本机计划，截止时间保持不变。"
+        static let status = "时间限制", remove = "移出", removeHelp = "移出本次调整，保留原计划"
+        static let conflict = "时间受限", valid = "通过", only = "只看冲突"
+        static let hint = "核对原时刻、延后与截止限制。仅修改本机计划。"
         static let change = "重新选择计划日", returnOriginal = "原计划"
         static let columns: CGFloat = 92, picker: CGFloat = 128, check: CGFloat = 94
         static let action: CGFloat = 52, height: CGFloat = 52, lines = 1

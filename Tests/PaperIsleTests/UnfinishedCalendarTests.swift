@@ -77,6 +77,67 @@ struct UnfinishedCalendarTests {
         }
     }
 
+    @Test("周概览只切换任务列、时间网格与键盘目标，整周统计、日负荷和日历占用保持不变")
+    func breakdown() throws {
+        let study = PlanItem(title: "练习", status: .doing, planned: monday, plannedClock: Sample.clock)
+        let todo = PlanItem(title: "阅读", planned: monday)
+        let finished = PlanItem(title: "整理", status: .done, planned: monday, completed: monday)
+        let items = [study, todo, finished]
+        let original = request(.init(scope: .week, focus: monday))
+        let all = try page(original, items)
+        var active = original
+        active.weekBreakdown = .running
+        #expect(original != active)
+        let running = try page(active, items)
+        #expect(running.visibleRows == [study])
+        #expect(running.keyboardRows(timelineIDs: Set(items.map(\.id))) == [study])
+        #expect(running.visibleDays.flatMap(\.outline.rows).map(\.id) == [study.id])
+        #expect(running.visibleDays.map(\.stats) == all.visibleDays.map(\.stats))
+        #expect(running.projection.stats == all.projection.stats)
+        #expect(running.projection.dayCapacities == all.projection.dayCapacities)
+        #expect(running.unfinishedCount == all.unfinishedCount)
+        #expect(running.timeline[monday]?.meetingBlocks == all.timeline[monday]?.meetingBlocks)
+        active.weekBreakdown = .extra
+        let none = try page(active, items)
+        #expect(none.visibleRows.isEmpty && none.visibleDays.count == PlanPolicy.weekDays)
+        active.onlyUnfinished = true
+        #expect(active.activeBreakdown == nil)
+        #expect(try Set(page(active, items).visibleRows.map(\.id)) == [study.id, todo.id])
+        active = request(.init(scope: .day, focus: monday))
+        active.weekBreakdown = .extra
+        #expect(active.activeBreakdown == nil)
+        #expect(try page(active, items).visibleRows.count == items.count)
+    }
+
+    @Test("合并时间冲突只查目标时段，关闭日历不查询，过期请求直接停止")
+    func proposalValidation() throws {
+        let task = PlanItem(title: "练习")
+        let overlap = PlanItem(title: "阅读", planned: monday, plannedClock: Sample.clock)
+        let items = [task, overlap]
+        var input = request(.init(scope: .week, focus: monday))
+        let proposal = DayTimelineTimeProposal(item: task, targetDay: monday, targetClock: Sample.clock,
+                                               targetEstimatedMinutes: Sample.meetingMinutes, version: input.version)
+        func check(_ input: PlanRequest, queries: inout [DateInterval]) throws -> String? {
+            try PlannerTimeCheck(proposal: proposal, request: input)
+                .notice(items: items, preferences: .init(), catalog: nil, dependencies: []) { range in
+                    queries.append(range)
+                    return .init(status: .ready, spans: [meeting])
+                }
+        }
+        var queries = [DateInterval]()
+        let combined = try #require(check(input, queries: &queries))
+        #expect(queries == [DateInterval(start: meeting.start, end: meeting.end)])
+        #expect(combined.contains(MeetingSchedule.warning) && !combined.contains(overlap.title))
+        input = request(input.filter, calendarEnabled: false)
+        #expect(throws: (any Error).self) { _ = try check(input, queries: &queries) }
+        #expect(queries.count == 1)
+        let offline = PlanRequest(version: proposal.version, restricted: false, filter: input.filter, omniEnabled: false,
+                                  projectDisplay: .automatic, calendarEnabled: false, calendarRevision: UUID(),
+                                  zone: .current, today: monday, timeline: true, backlog: .unscheduled)
+        let tasksOnly = try #require(check(offline, queries: &queries))
+        #expect(queries.count == 1 && combined.contains(tasksOnly) && !tasksOnly.contains(MeetingSchedule.warning))
+    }
+
     @Test("旧请求带有未完成筛选时复盘仍保留完成和取消项")
     func review() throws {
         let items = [PlanItem(title: "原计划", planned: monday),

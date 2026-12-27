@@ -43,6 +43,18 @@ final class CalendarSyncController: ObservableObject {
     @Published private(set) var problem: String?
     @Published private(set) var rows = [CalendarSyncRow]()
     @Published private(set) var linkedOccurrences = Set<UUID>()
+    @Published private var verified: CalendarSyncReport?
+
+    // Reading the badge must never request permission, open EventKit or
+    // schedule a synchronization, even when the preview is out of date.
+    var report: CalendarSyncReport? {
+        guard let previewVersion, previewVersion == model?.plans.generation else { return nil }
+        return verified
+    }
+
+    var status: CalendarSyncStatus {
+        CalendarSyncStatus(report: report, busy: busy, failed: problem != nil)
+    }
 
     private weak var model: Workspace?
     private let store: CalendarSyncStore
@@ -55,6 +67,7 @@ final class CalendarSyncController: ObservableObject {
     private var opening: Feed.Settings?
     private var observation: EKEventStore?
     private var subscriptions = Set<AnyCancellable>()
+    private var previewChanges = Set<AnyCancellable>()
     private var planChanges: AnyCancellable?
     private var timer: Task<Void, Never>?
     private var job: Task<Void, Never>?
@@ -82,6 +95,11 @@ final class CalendarSyncController: ObservableObject {
         if live, subscriptions.isEmpty, let model {
             Feed.changes.sink { [weak self] notification in
                 guard let self, notification.object as? CalendarSyncController !== self else { return }
+                switch notification.name {
+                case .EKEventStoreChanged, .NSCalendarDayChanged, .NSSystemTimeZoneDidChange:
+                    self.expireReport()
+                default: break
+                }
                 self.refresh()
             }.store(in: &subscriptions)
             model.$local.map(\.extensions).removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -122,6 +140,7 @@ final class CalendarSyncController: ObservableObject {
     }
 
     private func accept(_ saved: Snapshot) {
+        expireReport()
         snapshot = saved
         linkedOccurrences = Set(saved.value.links.keys)
         reconcile(saved)
@@ -165,9 +184,29 @@ final class CalendarSyncController: ObservableObject {
         }
     }
 
+    private func observeReport(in model: Workspace) {
+        // Opening the app with calendar sync off must not load the plan archive.
+        // Manual previews with no links still need to expire on subsequent edits.
+        guard previewChanges.isEmpty else { return }
+        model.plans.$generation.dropFirst().sink { [weak self] _ in
+            self?.expireReport()
+        }.store(in: &previewChanges)
+        if config.origins.contains(.omniFocus), model.omniEnabled {
+            model.omniRefresh.$requiresRefresh.removeDuplicates().dropFirst().sink { [weak self] _ in
+                self?.expireReport()
+            }.store(in: &previewChanges)
+        }
+    }
+
+    private func expireReport() {
+        previewChanges.removeAll()
+        if verified != nil { verified = nil }
+    }
+
     private func invalidate() {
         access?.cancel()
         timer?.cancel()
+        expireReport()
         previewVersion = nil
         revision = UUID()
         decisions.removeAll()
@@ -325,6 +364,7 @@ final class CalendarSyncController: ObservableObject {
             guard requested == revision, !pauseRequested else { return }
             do { try await synchronize(mode) }
             catch {
+                expireReport()
                 decisions.removeAll()
                 rows.removeAll()
                 reload()
@@ -359,21 +399,32 @@ private extension CalendarSyncController {
         let result = try await Task.detached(priority: .utility) { try read.scan(input, snapshot: saved) }.value
         try permit.check()
         guard model.plans.generation == version, model.omniEnabled == input.omniEnabled else { throw Policy.changed }
+        if input.omniEnabled, input.config.origins.contains(.omniFocus), model.omniRefresh.requiresRefresh {
+            throw OmniWritePolicy.pending
+        }
         return result
     }
 
-    private func selected(_ mode: Mode, in latest: [Decision], version: UUID) throws -> [Decision] {
+    private func selected(_ mode: Mode, in latest: [Decision], version: UUID,
+                          calendars: [String: String]) throws -> [Decision] {
         let today = PlanPolicy.calendar.startOfDay(for: .now)
         if let ids = mode.ids {
-            guard !ids.isEmpty, ids.count <= Policy.batchLimit, previewVersion == version else { throw Policy.changed }
+            guard !ids.isEmpty, ids.count <= Policy.batchLimit, previewVersion == version,
+                  let report else { throw Policy.changed }
             let matches = latest.filter { ids.contains($0.row.id) }
             guard matches.count == ids.count else { throw Policy.changed }
             for entry in matches {
                 guard let old = decisions[entry.row.id], entry.samePreview(as: old) else { throw Policy.changed }
+                // An EventKit identifier can survive a rename or a permission change.
+                // Compare both ends of a move before dispatching any part of the batch.
+                for id in [entry.row.calendarID, entry.row.remoteCalendarID].compactMap({ $0 }) {
+                    guard calendars[id] == report.calendars[id] else { throw Policy.changed }
+                }
                 if case let .resolve(row, action) = mode {
-                    guard row == entry.row, entry.allows(action) else { throw Policy.changed }
+                    guard row == entry.row, entry.allows(action), row.reviewActions(in: calendars).contains(action)
+                    else { throw Policy.changed }
                 } else {
-                    guard entry.needsSync else { throw Policy.changed }
+                    guard entry.row.canBatch(in: calendars) else { throw Policy.changed }
                 }
             }
             return matches
@@ -383,10 +434,11 @@ private extension CalendarSyncController {
             // records verified facts on this Mac, even during manual preview.
             if entry.needsReceipt { return true }
             if case .preview = mode { return false }
+            guard entry.row.canBatch(in: calendars) else { return false }
             if case .automatic = mode, entry.row.state == .create {
                 return (entry.row.local?.start ?? .distantPast) >= today
             }
-            return entry.needsSync
+            return true
         }
     }
 
@@ -418,6 +470,9 @@ private extension CalendarSyncController {
               current.value.grant == opening?.grant else { throw Policy.unavailable }
         let permit = try authorized(model)
         access = permit
+        // Resolve writable destinations once per transaction. Use exactly
+        // this directory for both the status counts and the selection sheet.
+        let calendars = try CalendarWriteDirectory(sources()).labels
         let starting = current
         defer {
             if live, starting != snapshot {
@@ -426,7 +481,7 @@ private extension CalendarSyncController {
         }
         var version = model.plans.generation
         let initial = try await scan(model, permit: permit, version: version, saved: current)
-        let targets = try selected(mode, in: initial, version: version)
+        let targets = try selected(mode, in: initial, version: version, calendars: calendars)
         let action = mode.action
         var count = Int.zero
         var failed = false
@@ -480,18 +535,16 @@ private extension CalendarSyncController {
         decisions = Dictionary(uniqueKeysWithValues: final.map { ($0.row.id, $0) })
         rows = final.map(\.row)
         previewVersion = version
-        let review = final.filter { !$0.needsSync && $0.row.state != .current }.count
-        if case .preview = mode {} else { message = Policy.summary(count, review) }
+        let result = CalendarSyncReport(rows: rows, calendars: calendars)
+        observeReport(in: model)
+        verified = result
+        if case .preview = mode {} else { message = Policy.summary(count, result.review) }
         if case .automatic = mode, !failed, targets.contains(where: { $0.link?.status == .pending }) { schedule() }
-        Policy.log.info("Calendar sync finished, verified=\(count, privacy: .public), review=\(review, privacy: .public)")
+        Policy.log.info("Calendar sync finished, verified=\(count, privacy: .public), changes=\(result.changes, privacy: .public), review=\(result.review, privacy: .public)")
     }
 }
 
 private extension CalendarSyncDecision {
-    var needsSync: Bool {
-        row.state == .create || row.state == .update || row.state == .receive
-    }
-
     var needsReceipt: Bool {
         switch row.state {
         case .current: event != link?.record

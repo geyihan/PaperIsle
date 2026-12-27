@@ -183,6 +183,7 @@ extension PlanCenter {
             do {
                 if try filter.revealCreated(item, catalog: model.omniEnabled ? store.catalog : nil,
                                             items: store.items, preferences: store.preferences) {
+                    weekBreakdown = nil
                     createdID = item.id
                 } else {
                     feedback = !remote && filter.customer?.sources == .omni ? PlanCreationUI.localOnly : PlanCreationUI.outside
@@ -238,8 +239,9 @@ extension PlanCenter {
     }
 
     func edit(_ item: PlanItem) {
+        guard !entering, !importing, !writes.busy, dialog == nil, pendingTimeCheck == nil else { return }
         clearFeedback()
-        dialog = .editor(item, item)
+        inspector.open(item, model: model)
     }
 
     func toggle(_ item: PlanItem) {

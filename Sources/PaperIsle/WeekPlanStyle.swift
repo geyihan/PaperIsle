@@ -8,6 +8,7 @@ enum WeekPlanStyle {
     }
 
     static let running = tint(0x2563eb, 0x79a7ff)
+    static let selected = tint(0xeff6ff, 0x192f51)
     static let waiting = tint(0xadadad, 0x96989e)
     static let done = tint(0x059669, 0x48d9a2)
     static let overdue = tint(0xd97706, 0xffb453)
@@ -71,13 +72,14 @@ struct WeekPlanTrack: View {
     let fraction: Double
     var background = WeekPlanStyle.track
     var height = WeekPlanStyle.trackHeight
+    var tint = WeekPlanStyle.done
 
     var body: some View {
         GeometryReader { size in
             let ratio = fraction.isFinite ? min(1, max(.zero, fraction)) : .zero
             Capsule().fill(background)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(WeekPlanStyle.done).frame(width: size.size.width * ratio)
+                    Capsule().fill(tint).frame(width: size.size.width * ratio)
                 }
         }
         .frame(height: height).accessibilityHidden(true)
