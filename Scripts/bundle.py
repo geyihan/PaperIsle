@@ -81,6 +81,10 @@ class Product:
         self.policy = json.loads(read(CONFIG / "Distribution.json"))
         self.info = plistlib.loads(read(CONFIG / "Info.plist"))
         check_identity(self.info, self.policy)
+        # Older installations may predate calendar integration. Validate the
+        # build being distributed without tightening legacy rollback checks.
+        calendar = self.info.get("NSCalendarsFullAccessUsageDescription")
+        require(isinstance(calendar, str) and calendar.strip(), "缺少日历权限用途说明")
         self.name = self.info["CFBundleName"]
         self.identifier = self.info["CFBundleIdentifier"]
         self.version = self.info["CFBundleShortVersionString"]

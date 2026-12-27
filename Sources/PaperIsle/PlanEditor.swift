@@ -301,9 +301,10 @@ struct PlanEditor: View {
                             else { Text("不设置").foregroundStyle(Ink.secondary) }
                         }
                     }
-                    if let day = item.planned, let clock = item.plannedClock,
-                       let range = try? MeetingSchedule.interval(day: day, clock: clock,
-                           minutes: item.estimatedMinutes ?? model.plans.preferences.effectiveCapacity.defaultBlockMinutes) {
+                    if CalendarBusyFeed.enabled,
+                       let range = try? MeetingSchedule.interval(for: item,
+                           catalog: model.omniEnabled ? model.plans.catalog : nil,
+                           settings: model.plans.preferences.effectiveCapacity) {
                         MeetingWarningLabel(interval: range)
                     }
                     field("预计时长") {

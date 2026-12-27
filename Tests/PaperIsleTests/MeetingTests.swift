@@ -104,6 +104,7 @@ struct MeetingNoteTests {
             let saved = try MeetingBook(home: model.files.home)
             let note = try #require(saved[row])
             #expect(note.draft?.folder == badFolder && model.materialEntry(note.key) == nil)
+            #expect(note.destination(in: model.writable) == nil)
             #expect(throws: Problem.self) { try note.document(in: Shelf(library: entry.library, mode: .readOnly)) }
             #expect(throws: Problem.self) { try book.publish(note) }
             await #expect(throws: Problem.self) {
@@ -117,6 +118,8 @@ struct MeetingNoteTests {
         try await CitationFixture.run { model, _, entry in
             let row = try MeetingFixture.row()
             let note = try MeetingNote(row, library: entry.library, folder: nil)
+            #expect(note.destination(in: model.writable)?.library.root == entry.library.root)
+            #expect(note.destination(in: [Shelf(library: entry.library, mode: .readOnly)]) == nil)
             let reserved = try MeetingBook(home: model.files.home).publish(note)
             let count = entry.library.documents.count
             try await model.createMeetingNote(note, book: reserved, verify: {})
@@ -247,6 +250,47 @@ struct MeetingScheduleTests {
         #expect(MeetingSchedule.notice(for: range, feed: .init(status: .partial)) == MeetingSchedule.unknown)
         #expect(throws: Problem.self) {
             try MeetingSchedule.interval(day: start, clock: .init(hour: 25, minute: 0), minutes: 60)
+        }
+    }
+
+    @Test func occupiedTimeMatchesTimelineAndSyncedSeconds() throws {
+        let day = try WeekPolicy.decode("2026-12-28")
+        let clock = PlanClock(hour: 9, minute: 0)
+        let start = try #require(clock.exactDate(on: day))
+        let short = try MeetingSchedule.interval(day: day, clock: clock, minutes: 1)
+        #expect(short.duration == Double(DayTimelineLayout.minBlockMinutes) * 60)
+        let last = CalendarBusySpan(start: short.end.addingTimeInterval(-1), end: short.end, isAllDay: false)
+        #expect(MeetingSchedule.notice(for: short, feed: .init(status: .ready, spans: [last])) == MeetingSchedule.warning)
+        var task = PlanItem(title: "测试", origin: .omniFocus, planned: day, remoteID: "clock", remotePlan: day)
+        let exact = start.addingTimeInterval(23)
+        let catalog = OmniCatalog(folders: [], projects: [], taskIDs: ["clock"], parents: [:],
+                                  plannedDates: ["clock": exact], taskMeta: ["clock": .init(estimatedMinutes: 37)])
+        let remote = try #require(try MeetingSchedule.interval(for: task, catalog: catalog, settings: .init()))
+        #expect(remote.start == start && remote.end == exact.addingTimeInterval(37 * 60))
+        let tail = CalendarBusySpan(start: remote.end.addingTimeInterval(-1), end: remote.end, isAllDay: false)
+        let snapshot = DayTimelineLayout.build(date: day, items: [task], catalog: catalog, busy: [tail])
+        #expect(snapshot.timedBlocks.first?.overlappingMeetings.count == 1)
+        task.plannedClock = clock
+        task.estimatedMinutes = 1
+        #expect(try MeetingSchedule.interval(for: task, catalog: catalog, settings: .init()) == short)
+        task.plannedClock = nil
+        task.remotePlan = nil
+        #expect(try MeetingSchedule.interval(for: task, catalog: catalog, settings: .init()) == nil)
+    }
+
+    @Test func civilDaysWithMissingMidnightDoNotLeakIntoNextPeriod() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Santiago"))
+        let date = try #require(calendar.date(from: DateComponents(year: 2024, month: 9, day: 8, hour: 12)))
+        let request = try MeetingRequest(on: date, calendar: calendar, selection: MeetingFixture.sources)
+        #expect(calendar.component(.hour, from: request.day.start) == 1)
+        #expect(try MeetingSummary.period(request, weekly: false) == request.day)
+        let week = try MeetingSummary.period(request, weekly: true)
+        #expect(calendar.component(.hour, from: week.end) == 0)
+        #expect(calendar.component(.day, from: week.end) == 15)
+        let next = CalendarBusySpan(start: request.day.end, end: request.day.end.addingTimeInterval(1800), isAllDay: false)
+        #expect(throws: Problem.self) {
+            try MeetingSummary(request: request, weekly: false, feed: .init(status: .ready, spans: [next]))
         }
     }
 

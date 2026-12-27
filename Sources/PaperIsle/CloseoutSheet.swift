@@ -89,6 +89,9 @@ struct CloseoutSheet: View {
                 if !session.linked && !available { Text(UI.linkFailed).foregroundStyle(.secondary) }
             } else if available {
                 Text(UI.privacy).font(.callout).foregroundStyle(.secondary)
+                if let local = model.writable.first(where: { $0.mount == session.source.destination }) {
+                    MCPDestinationNotice(library: local.library, folderID: nil)
+                }
                 if let omissions = session.omissions { Text(omissions).font(.callout) }
                 TextField(UI.name, text: $session.title).accessibilityLabel(UI.name)
                 TextEditor(text: $session.body)

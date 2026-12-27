@@ -183,6 +183,7 @@ struct FocusMaterialTests {
 
             let draft = try FocusOutputDraft(model: model, target: target)
             #expect(draft.body == f.session.noteDraft)
+            #expect(draft.destination(in: model)?.root == before.root)
             draft.title = String(repeating: "x", count: Policy.maxName + 1)
             await #expect(throws: (any Error).self) { try await draft.save(in: model) }
             draft.title = "成果"
@@ -193,6 +194,7 @@ struct FocusMaterialTests {
             try await draft.save(in: model)
             let saved = try #require(draft.saved)
             #expect(draft.committed && !draft.linked && saved.body == draft.body)
+            #expect(draft.destination(in: model) == nil)
             #expect(model.plans.generation == target.version && model.plans.items == [target.item])
             await #expect(throws: (any Error).self) { try await draft.save(in: model) }
             try await f.settled()

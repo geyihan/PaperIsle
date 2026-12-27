@@ -35,23 +35,29 @@ final class FocusOutputDraft: Identifiable {
         original = Document(title: target.item.title, body: focus.noteDraft)
     }
 
+    func destination(in model: Workspace) -> Library? {
+        guard let shelf = model.writable.first(where: { $0.mount == mount }),
+              shelf.library.revision == revision else { return nil }
+        return shelf.library
+    }
+
     func save(in model: Workspace) async throws {
         guard !saving, !committed else { throw WritingPolicy.stale }
         try Task.checkCancellation()
         try target.validate(model)
         try model.plans.checkRevision(target.version)
-        guard let shelf = model.writable.first(where: { $0.mount == mount }),
-              shelf.library.revision == revision, !shelf.library.documents.contains(where: { $0.id == original.id })
+        guard let library = destination(in: model),
+              !library.documents.contains(where: { $0.id == original.id })
         else { throw WritingPolicy.stale }
         try PlanPolicy.checkInput(title, FocusOutputUI.title, limit: Policy.maxName)
         guard body.utf8.count <= Policy.maxRecord, !body.clean.isEmpty else { throw DraftPolicy.invalid }
-        var input = EditorInput(library: shelf.library, original: original, files: [], recovered: nil, asCopy: false)
+        var input = EditorInput(library: library, original: original, files: [], recovered: nil, asCopy: false)
         input.title = title
         input.body = body
         let document = try input.document(from: original)
         saving = true
         defer { saving = false }
-        try await model.save(document, in: shelf.library, files: [])
+        try await model.save(document, in: library, files: [])
         committed = true
         let key = EntryKey(library: mount.id, document: document.id)
         guard let entry = model.materialEntry(key), entry.mode == .local,
@@ -131,6 +137,11 @@ struct FocusOutputSheet: View {
                 Text(verbatim: draft.saved?.title ?? draft.title).font(.title3).lineLimit(UI.lines)
                 Text(draft.saved == nil ? UI.unverified.message : UI.saved)
             } else {
+                if let destination = draft.destination(in: model) {
+                    MCPDestinationNotice(library: destination, folderID: nil)
+                } else {
+                    Text(WritingPolicy.stale.message).foregroundStyle(.secondary)
+                }
                 TextField(UI.title, text: $draft.title).disabled(submitting)
                 TextEditor(text: $draft.body).accessibilityLabel(UI.body).disabled(submitting)
                 Text(UI.hint).font(.caption).foregroundStyle(Ink.secondary)
@@ -169,7 +180,7 @@ struct FocusOutputSheet: View {
                                 PlanArchivePolicy.log.warning("Focus output save or verification failed")
                             }
                         }
-                    }.disabled(submitting || model.inProgress)
+                    }.disabled(submitting || model.inProgress || draft.destination(in: model) == nil)
                 }
             }
         }

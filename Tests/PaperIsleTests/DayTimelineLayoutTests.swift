@@ -29,6 +29,22 @@ struct DayTimelineLayoutTests {
         }
     }
 
+    @Test("高密度匿名日程只保留汇总，相邻与全天日程不误报")
+    func denseCalendars() throws {
+        let start = try instant(9), end = try instant(10)
+        let span = CalendarBusySpan(start: start, end: end, isAllDay: false)
+        let count = GanttSlotPlan.maxEvents
+        var events = Array(repeating: span, count: count)
+        events.append(.init(start: try instant(8), end: start, isAllDay: false))
+        events.append(.init(start: end, end: try instant(11), isAllDay: false))
+        events.append(.init(start: start, end: end, isAllDay: true))
+        let task = PlanItem(title: "日程", planned: today, plannedClock: .init(hour: 9, minute: 0), estimatedMinutes: 60)
+        let snap = DayTimelineLayout.build(date: today, items: [task], catalog: nil, busy: events)
+        let block = try #require(snap.timedBlocks.first)
+        #expect(block.overlappingMeetings == ["\(count) 项日历日程"])
+        #expect(snap.meetingBlocks.count == count + 2)
+    }
+
     private func instant(_ hour: Int, _ minute: Int = 0) throws -> Date {
         try #require(calendar.date(bySettingHour: hour, minute: minute, second: 0, of: today))
     }

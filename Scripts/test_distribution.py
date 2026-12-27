@@ -1,6 +1,7 @@
 """No accounts, system installations, signed artifacts or uploads are used here."""
 import io
 import json
+import plistlib
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +37,21 @@ class Signing(OfflineCase):
                              ("CFBundleVersion", "0"), ("CFBundleShortVersionString", "1.2.3\n")):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bundle.check_identity(dict(product.info, **{field: value}), product.policy)
+
+    def test_calendar_permission_description_required_in_new_build(self):
+        product = bundle.Product()
+        original = bundle.read
+        for value in (None, " ", False):
+            info = dict(product.info)
+            field = "NSCalendarsFullAccessUsageDescription"
+            if value is None:
+                del info[field]
+            else:
+                info[field] = value
+            with self.subTest(value=value), patch.object(bundle, "read", side_effect=lambda path:
+                    plistlib.dumps(info) if path.name == "Info.plist" else original(path)):
+                with self.assertRaisesRegex(ValueError, "日历"):
+                    bundle.Product()
 
     def test_companion_has_its_own_verified_payload(self):
         info = bundle.Product().info

@@ -2,9 +2,13 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.71.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.71.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.81.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.81.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[会议纪要与行动项](Documentation/Planner.md#会议纪要与行动项)**　在日时间轴按需读取会议，核对保存位置后创建纪要。从行动项逐条创建任务，用[任务看板](Documentation/Planner.md#任务看板)跟踪进度，在[甘特图](Documentation/Planner.md#甘特图)核对依赖与空档。
+
+**[本机检索和库内问答](Documentation/Search.md)**　在选定范围内找相似文章、查原句并回到出处。可[核对专题引文](Documentation/Topic.md#核对已保存的引文)，或从新的 PDF 文字摘录[查看原页和批注](Documentation/Recognition.md#从摘录核对-pdf-原页)。
 
 **[项目回顾与今日聚焦](Documentation/Planner.md#今日聚焦)**　在今日任务和晨间规划查看推荐理由，从周复盘或客户工作台检查项目进展。绑定等待标签后，可在任务详情里选择「完成并等待」，中断时回到计划中心核对。
 
@@ -38,7 +42,9 @@
 
 ## 让本机客户端读取资料
 
-**从 0.60.0 或更早版本升级 MCP**　助手 2.0.0 采用独立授权。先停止旧助手，打开「知识库 → MCP 访问…」。在「连接客户端」为每个客户端生成专属配置，更新个人设置并重启服务。到「知识库授权」选中客户端，逐库确认转入旧授权或重新选择文件夹。图片预览单独授权。客户端可能将读取的文字或图片发给模型。
+**[计划快照授权](Documentation/MCP.md#计划快照授权)**　默认关闭。可为单个客户端选择项目，分别授权任务标题和状态、复盘统计或提交待审提案。提案由用户审核后保存为本机草稿。计划快照不会随同步自动更新，计划文件变化后需重新授权。
+
+**从 0.60.0 或更早版本升级 MCP**　助手 2.0.0 采用独立授权。先停止旧助手，打开「知识库 → MCP 访问…」。在「连接客户端」为每个客户端生成专属配置，更新个人设置并重启服务。到「授权管理」选中客户端，逐库确认转入旧授权或重新选择文件夹。图片预览单独授权。客户端可能将读取的文字或图片发给模型。
 
 **不要分享专属配置**　其中含有读取凭据。下方公共模板只能检测服务和发现工具。[迁移、换发和访问记录](Documentation/MCP.md#客户端独立授权)
 

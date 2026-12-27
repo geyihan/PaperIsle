@@ -100,8 +100,6 @@ enum DayTimelineLayout {
         return max(minBlockMinutes, min(maxAllowed, rounded))
     }
 
-    /// Resolve a task's clock time on `day`: explicit `plannedClock` first,
-    /// then OmniFocus synced exact timestamp (only if it belongs to `day`).
     private enum Seconds { static let perMinute = 60 }
     private static func civilMinute(_ date: Date, end: Date, roundUp: Bool, calendar: Calendar) -> Int {
         if date >= end { return PlanClock.minutesPerDay }
@@ -110,6 +108,35 @@ enum DayTimelineLayout {
         return (time.hour ?? .zero) * PlanClock.minutesPerHour + (time.minute ?? .zero) + (extra ? 1 : 0)
     }
 
+    /// Preserve named inputs. System calendars supply only anonymous spans.
+    /// Two sorted endpoints let each task count [start, end) conflicts without
+    /// scanning the entire calendar or copying a label for every overlap.
+    private struct BusyIndex {
+        static let anonymous = "日历日程"
+        var starts = [Date]()
+        var ends = [Date]()
+        var named = [(DateInterval, String)]()
+
+        private func prefixCount(_ dates: [Date], while matches: (Date) -> Bool) -> Int {
+            var low = dates.startIndex, high = dates.endIndex
+            while low < high {
+                let mid = low + (high - low) / 2
+                if matches(dates[mid]) { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+
+        func labels(for block: DateInterval) -> [String] {
+            var labels = named.compactMap { CalendarBusyEngine.overlaps(block, $0.0) ? $0.1 : nil }
+            let count = prefixCount(starts) { $0 < block.end } - prefixCount(ends) { $0 <= block.start }
+            if count > .zero {
+                labels.append(count == 1 ? Self.anonymous : "\(count) 项" + Self.anonymous)
+            }
+            return labels
+        }
+    }
+
+    /// Prefer a manual clock and only reuse a synced time on its original day.
     static func resolvedClock(
         for item: PlanItem,
         on day: Date,
@@ -124,6 +151,17 @@ enum DayTimelineLayout {
             return PlanClock(date: exact, in: calendar.timeZone)
         }
         return nil
+    }
+
+    /// The visible start rounds down to a minute. Reserve any remaining
+    /// synced seconds at the end, unless the user supplied a local clock.
+    static func syncedOffset(for item: PlanItem, start: Date, catalog: OmniCatalog?) throws -> TimeInterval {
+        guard item.plannedClock == nil, item.origin == .omniFocus,
+              let id = item.remoteID, let exact = catalog?.plannedDates?[id] else { return .zero }
+        try PlanPolicy.validateDate(exact)
+        let offset = exact.timeIntervalSince(start)
+        guard offset >= .zero, offset < TimeInterval(Seconds.perMinute) else { throw PlanPolicy.invalid }
+        return offset
     }
 
     static func build(
@@ -143,7 +181,7 @@ enum DayTimelineLayout {
 
         let allDayMeetings = busy.filter { $0.isAllDay && $0.end > dayStart && $0.start < dayEnd }
         var meetingBlocks = [DayTimelineMeetingBlock]()
-        var meetingIntervals = [(interval: DateInterval, title: String)]()
+        var meetingIntervals = BusyIndex()
         for (index, span) in busy.enumerated() where !span.isAllDay && span.end > span.start {
             let start = max(span.start, dayStart)
             let end = min(span.end, dayEnd)
@@ -155,15 +193,22 @@ enum DayTimelineLayout {
             let elapsed = Int((end.timeIntervalSince(start) / TimeInterval(Seconds.perMinute)).rounded(.up))
             let endMin = projectedEnd > startMin ? projectedEnd : startMin + max(1, elapsed)
             let label = span.title?.clean ?? ""
-            let title = label.isEmpty ? "日历日程" : label
+            let title = label.isEmpty ? BusyIndex.anonymous : label
             meetingBlocks.append(DayTimelineMeetingBlock(
                 id: "meeting-\(index)-\(startMin)",
                 title: title,
                 startMinute: max(0, min(PlanClock.minutesPerDay - 1, startMin)),
                 endMinute: max(1, min(PlanClock.minutesPerDay, endMin)), color: span.color
             ))
-            meetingIntervals.append((DateInterval(start: start, end: end), title))
+            if label.isEmpty {
+                meetingIntervals.starts.append(start)
+                meetingIntervals.ends.append(end)
+            } else {
+                meetingIntervals.named.append((DateInterval(start: start, end: end), title))
+            }
         }
+        meetingIntervals.starts.sort()
+        meetingIntervals.ends.sort()
         meetingBlocks.sort { $0.startMinute == $1.startMinute ? $0.endMinute < $1.endMinute : $0.startMinute < $1.startMinute }
 
         let universe = allItems ?? items
@@ -195,16 +240,15 @@ enum DayTimelineLayout {
                                                     est ?? settings.defaultBlockMinutes))
             let startDate = clock.exactDate(on: dayStart, in: calendar.timeZone)
                 ?? dayStart.addingTimeInterval(TimeInterval(clock.totalMinutes * 60))
-            let endDate = startDate.addingTimeInterval(TimeInterval(duration * 60))
+            let offset = (try? syncedOffset(for: item, start: startDate, catalog: catalog)) ?? .zero
+            let endDate = startDate.addingTimeInterval(TimeInterval(duration * Seconds.perMinute) + offset)
             let blockInterval = DateInterval(start: startDate, end: max(startDate, endDate))
 
             let exceedsDue: Bool = {
                 guard let due = item.due else { return false }
                 return startDate > due || endDate > due
             }()
-            let conflicts = meetingIntervals.compactMap { entry in
-                CalendarBusyEngine.overlaps(blockInterval, entry.interval) ? entry.title : nil
-            }
+            let conflicts = meetingIntervals.labels(for: blockInterval)
             let avail = PlanTimeModel.availability(
                 for: item, referenceDay: dayStart, catalog: catalog,
                 projectStatuses: projectStatuses, blockedByDependency: blockedByDep,

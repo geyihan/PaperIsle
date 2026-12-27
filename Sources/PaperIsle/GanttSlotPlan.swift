@@ -71,15 +71,8 @@ struct GanttSlotPlan: Sendable {
                     continue
                 }
                 guard let start = clock.exactDate(on: span.startDay, in: calendar.timeZone) else { throw PlanPolicy.invalid }
-                var anchor = start
-                if task.plannedClock == nil, let key = task.remoteID, let exact = catalog?.plannedDates?[key] {
-                    try PlanPolicy.validateDate(exact)
-                    guard exact >= start, exact.timeIntervalSince(start) < Self.secondsPerMinute else {
-                        throw PlanPolicy.invalid
-                    }
-                    anchor = exact
-                }
-                let blockEnd = anchor.addingTimeInterval(Double(held) * Self.secondsPerMinute)
+                let offset = try DayTimelineLayout.syncedOffset(for: task, start: start, catalog: catalog)
+                let blockEnd = start.addingTimeInterval(Double(held) * Self.secondsPerMinute + offset)
                 let end = span.durationDays > 1 ? min(blockEnd, tomorrow) : blockEnd
                 if end > first && start < last {
                     fixed.append(.init(start: start, end: end, isAllDay: false))

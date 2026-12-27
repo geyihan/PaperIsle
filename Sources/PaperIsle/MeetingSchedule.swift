@@ -18,9 +18,25 @@ enum MeetingSchedule {
         try PlanPolicy.validateDate(day)
         guard PlanCapacitySettings.estimatedRange.contains(minutes),
               let start = clock.exactDate(on: day, in: calendar.timeZone) else { throw PlanPolicy.invalid }
-        let end = start.addingTimeInterval(TimeInterval(minutes) * GanttSlotPlan.secondsPerMinute)
+        let reserved = max(minutes, DayTimelineLayout.minBlockMinutes)
+        let end = start.addingTimeInterval(TimeInterval(reserved) * GanttSlotPlan.secondsPerMinute)
         try PlanPolicy.validateDate(end)
         return DateInterval(start: start, end: end)
+    }
+
+    /// A local override wins. Keep the final seconds of a synced time block
+    /// reserved as in GanttSlotPlan, without moving the displayed minute.
+    static func interval(for item: PlanItem, catalog: OmniCatalog?, settings: PlanCapacitySettings,
+                         calendar: Calendar = PlanPolicy.calendar) throws -> DateInterval? {
+        guard let day = item.planned,
+              let clock = DayTimelineLayout.resolvedClock(for: item, on: day, catalog: catalog, calendar: calendar)
+        else { return nil }
+        let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) ?? settings.defaultBlockMinutes
+        let block = try interval(day: day, clock: clock, minutes: minutes, calendar: calendar)
+        let offset = try DayTimelineLayout.syncedOffset(for: item, start: block.start, catalog: catalog)
+        let end = block.end.addingTimeInterval(offset)
+        try PlanPolicy.validateDate(end)
+        return DateInterval(start: block.start, end: end)
     }
 
     static func notice(for interval: DateInterval, feed: CalendarBusyFeed.Result) -> String? {
@@ -79,8 +95,15 @@ struct MeetingSummary: Equatable, Sendable {
     static func period(_ request: MeetingRequest, weekly: Bool) throws -> DateInterval {
         var calendar = PlanPolicy.calendar
         calendar.timeZone = request.zone
-        guard let end = calendar.date(byAdding: .day, value: weekly ? PlanPolicy.weekDays : 1,
-                                      to: request.day.start) else { throw MeetingSchedule.unavailable }
+        // A civil day can begin at 01:00. Advancing that wall clock by a day
+        // would include the next day's first hour in the current report.
+        guard weekly else { return request.day }
+        var end = request.day.end
+        for _ in 1..<PlanPolicy.weekDays {
+            guard let next = calendar.dateInterval(of: .day, for: end)?.end, next > end
+            else { throw MeetingSchedule.unavailable }
+            end = next
+        }
         return DateInterval(start: request.day.start, end: end)
     }
 
@@ -105,7 +128,7 @@ struct MeetingSummary: Equatable, Sendable {
             let merged = CalendarBusyEngine.clampedIntervals(on: day, spans: feed.spans, calendar: calendar)
             let seconds = merged.reduce(TimeInterval.zero) { $0 + $1.duration }
             total += Int((seconds / GanttSlotPlan.secondsPerMinute).rounded())
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day
+            guard let next = calendar.dateInterval(of: .day, for: day)?.end, next > day
             else { throw MeetingSchedule.unavailable }
             day = next
         }

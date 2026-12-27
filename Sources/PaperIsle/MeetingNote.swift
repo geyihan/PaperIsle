@@ -13,7 +13,7 @@ enum MeetingNotePolicy: LocalArchivePolicy {
     static let topics = "## 会议议题", discussion = "## 讨论记录", result = "## 会议结论"
     static let actionHeading = "行动项", actions = "## " + actionHeading
     static let materials = "## 关联资料", paragraph = "\n\n"
-    static let library = "保存到", choose = "选择可写知识库", folder = "目录"
+    static let library = "保存到", choose = "选择可写知识库"
     static let create = "创建纪要", open = "打开已有纪要", resume = "继续保存原草稿"
     static let privacy = "仅保存所选会议的标题、时间和地点。共享目录中的纪要将对该目录的读者可见。"
     static let pending = "原目标未完成保存，恢复草稿仍在本机。"
@@ -53,12 +53,19 @@ struct MeetingNote: Codable, Equatable, Sendable {
         }
     }
 
+    /// Show permissions for exactly the destination that a retry can use.
+    func destination(in shelves: [Shelf]) -> Shelf? {
+        guard let draft, let shelf = shelves.first(where: { $0.id == key.library }), shelf.mode.writable,
+              draft.destination == LibraryFormat.sha(Data(shelf.library.root.path.utf8)),
+              draft.folder.map({ id in shelf.library.folders.contains { $0.id == id } }) ?? true
+        else { return nil }
+        return shelf
+    }
+
     func document(in shelf: Shelf) throws -> Document {
         try validate()
-        guard let draft, shelf.id == key.library, shelf.mode.writable,
-              draft.destination == LibraryFormat.sha(Data(shelf.library.root.path.utf8)),
-              !shelf.library.documents.contains(where: { $0.id == key.document }),
-              draft.folder.map({ id in shelf.library.folders.contains { $0.id == id } }) ?? true
+        guard let draft, destination(in: [shelf]) != nil,
+              !shelf.library.documents.contains(where: { $0.id == key.document })
         else { throw Rule.unavailable }
         return Document(id: key.document, title: draft.title, body: draft.body, folderID: draft.folder)
     }
@@ -192,7 +199,14 @@ struct MeetingNotePane: View {
                             Text(verbatim: draft.title).font(.headline)
                             Text(verbatim: draft.body).textSelection(.enabled)
                         }
-                        Button(UI.resume) { submit(book) }
+                        if let target = note.destination(in: model.writable), let draft = note.draft {
+                            Text(verbatim: target.displayName + " · " + target.library.folderPath(draft.folder))
+                            MCPDestinationNotice(library: target.library, folderID: draft.folder)
+                            Text(UI.privacy).font(.callout).foregroundStyle(.secondary)
+                            Button(UI.resume) { submit(book) }
+                        } else {
+                            Text(UI.unavailable.message).foregroundStyle(.secondary)
+                        }
                     }
                 } else {
                     Picker(UI.library, selection: $library) {
@@ -200,11 +214,8 @@ struct MeetingNotePane: View {
                         ForEach(model.writable) { Text(verbatim: $0.displayName).tag(Optional($0.id)) }
                     }.onChange(of: library) { _, _ in folder = nil }
                     if let shelf {
-                        Picker(UI.folder, selection: $folder) {
-                            ForEach(shelf.library.folderOptions()) { value in
-                                Text(verbatim: value.path).tag(value.id)
-                            }
-                        }
+                        FolderPicker(library: shelf.library, selection: $folder)
+                        MCPDestinationNotice(library: shelf.library, folderID: folder)
                     }
                     Text(UI.privacy).font(.callout).foregroundStyle(.secondary)
                     Button(UI.create) { submit(book) }.disabled(shelf == nil)
