@@ -411,6 +411,48 @@ extension OmniTaskValues {
     }
 }
 
+private extension OmniTaskChange {
+    /// A move or tag assignment may have been accepted before another client
+    /// changed the destination. Matching IDs alone no longer prove the edit.
+    func verifyPlacement(_ snapshot: OmniSnapshot, receipt: String, previous: OmniCatalog?) throws {
+        let current = snapshot.catalog
+        if Set(before?.tagIDs ?? []) != Set(after.tagIDs) {
+            try current.checkTagSelection(after.tagIDs)
+            if !after.tagIDs.isEmpty {
+                guard previous?.mutuallyExclusiveTagIDs == nil || current.mutuallyExclusiveTagIDs != nil,
+                      previous?.droppedTagIDs == nil || current.droppedTagIDs != nil else { throw OmniSafety.unknown }
+            }
+        }
+        guard let before, before.projectID != after.projectID || before.parentID != after.parentID else { return }
+        if execution == nil { try verifyExecution(snapshot, receipt: receipt) }
+        if let baseline = previous?.completionStates?[receipt]?.modified {
+            guard let observed = current.completionStates?[receipt]?.modified, observed >= baseline
+            else { throw OmniSafety.unknown }
+        }
+        if let parent = after.parentID {
+            // An open child may have inherited a closure from a higher group.
+            // The validated catalog bounds the walk and rejects cycles.
+            let closed = Set(snapshot.items.lazy.filter { $0.status != .open }.map(\.id))
+            var ancestor: String? = parent
+            while let key = ancestor {
+                guard !closed.contains(key) else { throw OmniSafety.unknown }
+                ancestor = current.parents[key]
+            }
+        }
+        let access = OmniCompletionAccess(enabled: true, catalog: current)
+        guard !current.parents.values.contains(receipt), !access.isHistorical(receipt),
+              previous?.completionStates == nil || current.completionStates != nil,
+              current.completionStates?[receipt]?.repeating != true || after.recurrence != nil,
+              after.parentID.map({ !access.belongsToSeries($0) }) ?? true else { throw OmniSafety.unknown }
+        if let destination = after.projectID {
+            guard let project = current.projects.first(where: { $0.id == destination }),
+                  project.repeating != true, project.status != .done, project.status != .dropped else {
+                throw OmniSafety.unknown
+            }
+        }
+    }
+}
+
 /// One explicit mutation, followed by a verified read. Neither a lost
 /// receipt nor a failed read is grounds to submit a second mutation.
 @MainActor
@@ -468,7 +510,10 @@ final class OmniWriteback: ObservableObject {
         } else {
             checkGrowth = nil
         }
-        try sync.beginWrite(direct ? .completion : .editor)
+        let operation: OmniSyncRecovery.Operation = change.id == nil ? .creation : (direct ? .completion : .edit)
+        let target = change.id.flatMap { id in store.items.first { $0.remoteID == id } }
+        try sync.beginWrite(direct ? .completion : .editor, operation: operation,
+                            items: target.map { [$0] } ?? [], store: store)
         defer {
             busy = false
             sync.endWrite()
@@ -532,6 +577,7 @@ final class OmniWriteback: ObservableObject {
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
                                            verifyingWrite: true, permit: permit, validateReadback: { snapshot in
                 guard snapshot.catalog.taskIDs.contains(receipt.id) else { throw Rule.unavailable }
+                try change.verifyPlacement(snapshot, receipt: receipt.id, previous: store.catalog)
                 // Additional checks run before merging, inside the same write
                 // reservation. They cannot replace standard verification.
                 try validateReadback?(snapshot, receipt.id)

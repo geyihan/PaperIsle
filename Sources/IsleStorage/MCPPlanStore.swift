@@ -176,13 +176,16 @@ extension MCPAccess.Registry {
         }
     }
 
-    func readPlan(for client: MCPAccess.Client) throws -> (MCPAccess.PlanSnapshot, MCPAccess.PlanSlot)? {
+    func readPlan(for client: MCPAccess.Client, pin: (MCPAccess.PlanSlot?) throws -> Void = { _ in })
+        throws -> (MCPAccess.PlanSnapshot, MCPAccess.PlanSlot)? {
         let pair: (Data, MCPAccess.PlanSlot)? = try withPlanDirectory(client: client, writing: false) { directory, check in
             guard let file = try File.stamp(File.name(client.id), in: directory), file.bytes > 0 else {
+                try pin(nil)
                 return nil
             }
             let slot = MCPAccess.PlanSlot(client: client.id, revision: client.revision, file: file,
                                           source: File.source(in: directory))
+            try pin(slot)
             let bytes = try File.read(slot, in: directory)
             try check()
             return (bytes, slot)
@@ -258,7 +261,6 @@ extension MCPAccess.Registry {
             guard staged.mode == Mode.file, staged.bytes == body.count else { throw File.failed }
             try withPlanDirectory(client: client, writing: true) { locked, check in
                 try Task.checkCancellation()
-                try beforeCommit()
                 try validate(File.slot(client, in: locked))
                 try check()
                 var prepared = false
@@ -275,10 +277,13 @@ extension MCPAccess.Registry {
                         try check()
                     }
                     prepared = true
-                    try Task.checkCancellation()
-                    try validate(File.slot(client, in: locked))
-                    try check()
                 }
+                // Preparing the inbox can block on disk. Recheck the caller's
+                // permission and cancellation after that work, before rename.
+                try beforeCommit()
+                try Task.checkCancellation()
+                try validate(File.slot(client, in: locked))
+                try check()
                 let flags = slot.file == nil ? UInt32(RENAME_EXCL) : 0
                 guard try LibraryFiles.Identity.file(directory) == LibraryFiles.Identity.file(locked),
                       try File.stamp(temporary, in: locked) == staged,

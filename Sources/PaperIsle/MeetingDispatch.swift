@@ -50,6 +50,7 @@ struct MeetingDispatch: Sendable {
     private let checkPlan: @Sendable () throws -> Void
     private let verifyMeeting: @Sendable () throws -> Void
     private let checkLive: @MainActor @Sendable () throws -> Void
+    let checkLease: OmniAutomation.Permit.WriteCheck
 
     /// A separate outbox records ambiguous results. Share the host lease
     /// with ordinary writes and reads without replacing their checkpoint.
@@ -64,6 +65,7 @@ struct MeetingDispatch: Sendable {
 
     @MainActor init(source: SOPSource, meeting: Meeting, book: MeetingBook,
                     model: Workspace, version: UUID, permit: OmniAutomation.Permit,
+                    lease: OmniWriteCheckpoint.Lease,
                     checkGrant: @escaping @MainActor @Sendable () throws -> Void,
                     verify: @escaping @Sendable () throws -> Void) throws {
         guard book.home == model.files.home, let note = book[meeting],
@@ -72,6 +74,7 @@ struct MeetingDispatch: Sendable {
         self.book = book
         access = SOPAccess(model, customer: nil)
         links = model.taskLinks
+        checkLease = lease.checkBeforeDispatch(nil)
         checkPlan = model.plans.reviewRevisionCheck()
         verifyMeeting = verify
         checkLive = {
@@ -111,7 +114,7 @@ struct MeetingDispatch: Sendable {
             try source.verifyDisk(home: book.home)
             try checkPlan()
             try access.check()
-            guard try OmniWriteCheckpoint(home: book.home).pending() == nil else { throw OmniWritePolicy.pending }
+            try checkLease()
             // Disk and calendar reads may themselves outlive an authorization
             // change or a new unsaved edit.
             try checkOnMain()

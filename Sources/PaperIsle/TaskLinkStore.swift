@@ -178,18 +178,25 @@ final class TaskLinkStore: ObservableObject {
         return link
     }
 
-    /// The store may have reloaded while the request waited. A reused UUID
-    /// or a recovered receipt must never be removed or bound by the old job.
-    /// Recovery must never compete with the host reply still in flight
-    /// in a different window or process.
-    func beginRecovery(_ original: TaskLink) throws -> OmniWriteCheckpoint.Lease {
+    /// Document sends and manual recovery share the same nonblocking lease.
+    /// Their pending records live in the link archive, not the plan checkpoint.
+    func beginDispatch() throws -> OmniWriteCheckpoint.Lease {
         let lease = try OmniWriteCheckpoint(home: home).acquire()
         guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
         try checkRevision()
+        return lease
+    }
+
+    /// Recovery must never compete with the host reply still in flight
+    /// in a different window or process.
+    func beginRecovery(_ original: TaskLink) throws -> OmniWriteCheckpoint.Lease {
+        let lease = try beginDispatch()
         try checkReservation(original)
         return lease
     }
 
+    /// The store may have reloaded while the request waited. A reused UUID
+    /// or a recovered receipt must never be removed or bound by the old job.
     func checkReservation(_ original: TaskLink) throws {
         guard original.remoteID == nil, let live = items.first(where: { $0.id == original.id }),
               live == original, live.title.utf8.elementsEqual(original.title.utf8)

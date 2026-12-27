@@ -41,6 +41,7 @@ enum OmniPlanSync {
             try Task.checkCancellation()
             guard permit.current else { throw CancellationError() }
             try recheck()
+            try permit.checkSettings()
             guard initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
             try store.checkRevision(version)
             let inbox = store.items.lazy.filter { $0.origin == .omniFocus && !$0.missing && $0.project == nil }.count
@@ -49,7 +50,16 @@ enum OmniPlanSync {
                 return Result(tasks: catalog.taskIDs.count, projects: catalog.projects.count, folders: catalog.folders.count)
             }
         }
-        let snapshot = try await permit.scoped { try await reader.readSnapshot() }
+        let snapshot: OmniSnapshot
+        do {
+            snapshot = try await permit.scoped { try await reader.readSnapshot() }
+        } catch {
+            // The reader deliberately sanitizes bridge errors. Distinguish a
+            // revoked queued read from malformed data returned by the host.
+            try Task.checkCancellation()
+            try permit.checkSettings()
+            throw error
+        }
         // A post-read disk check may suspend. Keep all the original authority,
         // plan and snapshot checks after it and adjacent to the merge.
         if let verifyReadbackFiles {
@@ -66,7 +76,9 @@ enum OmniPlanSync {
         try Task.checkCancellation()
         guard permit.current, initial.sameOmniSettings(as: preferences()) else { throw CancellationError() }
         let source: OmniSyncActivity.Source = verifyingWrite ? .verification : (trigger == .automatic ? .automatic : .manual)
-        try store.mergeSnapshot(snapshot, links: associations, source: source)
+        try permit.withMergeAccess {
+            try store.mergeSnapshot(snapshot, links: associations, source: source)
+        }
         if trigger == .automatic, !verifyingWrite { polling?.record(store.generation) }
         return Result(tasks: snapshot.items.count, projects: snapshot.catalog.projects.count,
                       folders: snapshot.catalog.folders.count)

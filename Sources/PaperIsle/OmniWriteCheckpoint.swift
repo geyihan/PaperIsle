@@ -32,25 +32,52 @@ struct OmniWriteCheckpoint {
     final class Lease {
         private let file: File
         private let lock: LocalExclusiveLock
+        private let home: URL
+        private let directory: File.DirectoryID
 
         fileprivate init(home: URL) throws {
+            self.home = home
             file = try File(home: home)
+            directory = try file.omniDirectoryID()
             lock = try file.acquireOmniWriteLock()
         }
 
-        func pending() throws -> Data? { try OmniWriteCheckpoint.decode(file.read()) }
+        func pending() throws -> Data? {
+            try file.checkOmniWriteLock(lock.descriptor)
+            return try OmniWriteCheckpoint.decode(file.read())
+        }
+
+        // Keep the locked descriptor alive on the automation lane. A path
+        // replacement can otherwise let a peer acquire a different inode.
+        func checkBeforeDispatch(_ expected: Data?) -> @Sendable () throws -> Void {
+            { [home, lock, directory] in
+                let current = try File(home: home)
+                guard try current.omniDirectoryID() == directory else { throw Policy.unavailable }
+                try current.checkOmniWriteLock(lock.descriptor)
+                guard try OmniWriteCheckpoint.decode(current.read()) == expected else { throw Policy.stale }
+            }
+        }
+
+        private func replace(_ data: Data, expected: Data?) throws {
+            try file.exclusively {
+                try file.replaceLocked(data, replacing: expected) {
+                    try self.file.checkOmniWriteLock(self.lock.descriptor)
+                }
+            }
+        }
 
         func reserve() throws -> Data {
             let before = try file.read()
             guard before == nil || before == Policy.ready else { throw Policy.stale }
             let token = Data(UUID().uuidString.utf8)
-            try file.publish(token, replacing: before)
+            try replace(token, expected: before)
             return token
         }
 
         func clear(_ token: Data) throws {
             // An older read-back must not clear a different write's reservation.
-            try file.publish(Policy.ready, replacing: token)
+            guard try OmniWriteCheckpoint.decode(token) != nil else { throw Policy.stale }
+            try replace(Policy.ready, expected: token)
         }
     }
 

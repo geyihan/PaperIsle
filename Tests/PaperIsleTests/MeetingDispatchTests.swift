@@ -11,6 +11,7 @@ struct MeetingDispatchTests {
     enum Change: CaseIterable, Sendable {
         case appearance, movedOccurrence, editedNote, unstagedEdit, changedBook, changedLedger
         case revokedExtension, restoredExtension, removedMount, changedPlan, boundReservation, replacedReservation
+        case replacedLease
     }
 
     private enum Sample {
@@ -96,6 +97,12 @@ struct MeetingDispatchTests {
             _ = try ledger.unlink(row).insert(row)
         case .changedPlan:
             try PlanStore(home: book.home).save(PlanItem(title: Sample.other), replacing: nil)
+        case .replacedLease:
+            // A replacement can have an empty checkpoint just like the original.
+            let path = book.home.appending(path: OmniWriteCheckpoint.Policy.lockName)
+            try FileManager.default.moveItem(at: path, to: book.home.appending(path: UUID().uuidString))
+            let replacement = try OmniWriteCheckpoint(home: book.home).acquire()
+            #expect(try replacement.pending() == nil)
         case .boundReservation:
             try model.taskLinks.bind(id: pending.id, remoteID: Sample.recovered)
         case .replacedReservation:

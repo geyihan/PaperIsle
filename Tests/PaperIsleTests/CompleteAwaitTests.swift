@@ -8,6 +8,12 @@ import IsleCore
 struct CompleteAwaitTests {
     static let follow = Date(timeIntervalSince1970: 2_000_000_000)
     static let title = "等待确认"
+    private enum AmbiguousReceipt {
+        static let rejected = "duplicateRejection", created = "duplicateCreation", completed = "duplicateCompletion"
+        static let rejection = Data(#"{"rejected":true,"rejected":true}"#.utf8)
+        static let creation = Data(#"{"id":"new","id":"new"}"#.utf8)
+        static let completion = Data(#"{"id":"item","id":"item"}"#.utf8)
+    }
     static func home() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
@@ -131,7 +137,8 @@ struct CompleteAwaitTests {
     }
 
     @MainActor @Test(arguments: ["ok","createTimeout","readError","finishTimeout","linkFailed","rejected","revoked",
-                               "expiredPreview","mismatch","moved","deadline","stillOpen","badReceipt"])
+                               "expiredPreview","mismatch","moved","deadline","stillOpen","badReceipt",
+                               AmbiguousReceipt.rejected, AmbiguousReceipt.created, AmbiguousReceipt.completed])
     func recovery(scenario: String) async throws {
         let home = try Self.home()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -162,6 +169,9 @@ struct CompleteAwaitTests {
             reader: reader, transport: { input in
                 let index = step.withLock { $0 += 1; return $0 }
                 if scenario == "rejected" { return Data(#"{"rejected":true}"#.utf8) }
+                if scenario == AmbiguousReceipt.rejected { return AmbiguousReceipt.rejection }
+                if scenario == AmbiguousReceipt.created { return AmbiguousReceipt.creation }
+                if scenario == AmbiguousReceipt.completed && index > OmniWritePolicy.one { return AmbiguousReceipt.completion }
                 if scenario == "revoked" { authorization.invalidate() }
                 if scenario == "badReceipt" { return Data(#"{"id":"item"}"#.utf8) }
                 if (scenario == "createTimeout" && index == 1) || (scenario == "finishTimeout" && index == 2) {
@@ -193,15 +203,16 @@ struct CompleteAwaitTests {
             #expect(step.withLock { $0 } == 1)
             #expect(store.generation == version)
         case "rejected": #expect(pending == nil && !permit.requiresRefresh)
-        case "createTimeout", "badReceipt":
+        case "createTimeout", "badReceipt", AmbiguousReceipt.rejected, AmbiguousReceipt.created:
             #expect(pending?.phase == .creating)
             #expect(step.withLock { $0 } == 1)
-        case "finishTimeout", "stillOpen": #expect(pending?.phase == .completing)
+        case "finishTimeout", "stillOpen", AmbiguousReceipt.completed: #expect(pending?.phase == .completing)
         case "linkFailed": #expect(pending?.phase == .linking)
         default: #expect(pending?.phase == .identified)
         }
         if pending != nil {
             #expect(permit.requiresRefresh)
+            #expect(try OmniWriteCheckpoint(home: home).pending() != nil)
             let count = step.withLock { $0 }
             await #expect(throws: (any Error).self) {
                 try await operation.start(item: item, title: Self.title, tag: "wait", follow: Self.follow,

@@ -236,7 +236,8 @@ struct OmniAction: Encodable, Sendable {
         guard output.count <= Limits.responseBytes else { throw Self.unsupported }
         struct Failure: Decodable { let failure: String }
         if let fault = try? JSONDecoder().decode(Failure.self, from: output) {
-            guard let obj = try JSONSerialization.jsonObject(with: output) as? [String: Any],
+            guard OmniReceiptEnvelope.matches(output, fields: OmniWritePolicy.one),
+                  let obj = try JSONSerialization.jsonObject(with: output) as? [String: Any],
                   obj.count == OmniWritePolicy.one else { throw Self.unsupported }
             switch fault.failure {
             case "stale": throw TaskNotCreated(Self.stale.message)
@@ -247,7 +248,10 @@ struct OmniAction: Encodable, Sendable {
             }
         }
         let expected: Set<String> = kind == .view ? ["id", "kind", "body"] : ["id", "kind"]
-        guard let object = try JSONSerialization.jsonObject(with: output) as? [String: Any],
+        // A read-only note can contain colons. Mutation replies contain only
+        // a validated identifier and a fixed operation name.
+        guard kind == .view || OmniReceiptEnvelope.matches(output, fields: expected.count),
+              let object = try JSONSerialization.jsonObject(with: output) as? [String: Any],
               Set(object.keys) == expected else { throw Self.unsupported }
         let reply = try JSONDecoder().decode(Reply.self, from: output)
         guard reply.id == target.id, reply.kind == kind.rawValue, (reply.body != nil) == (kind == .view),

@@ -20,6 +20,7 @@ struct CloseoutCompletionTests {
         case partial = #"{"failure":"partial"}"#
         case mixed = #"{"failure":"unavailable","id":"work"}"#
         case duplicate = #"{"failure":"unavailable","failure":"partial"}"#
+        case duplicateID = #"{"id":"work","id":"work"}"#
     }
 
     enum Conflict: CaseIterable, Sendable {

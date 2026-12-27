@@ -8,11 +8,15 @@ import IsleStorage
 @MainActor
 enum CitationFixture {
     static func run(mounted: Bool = false, _ action: (Workspace, Entry, Entry) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let home = try CompleteAwaitTests.home()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let files = WorkspaceFiles(home: home)
-        let root = mounted ? home.appending(path: "shared", directoryHint: .isDirectory) : files.myLibrary
+        try await WorkspaceTestStartup.run(prepare: { try prepare($0, mounted: mounted) }) { model, keys in
+            try #require(model.errorMessage == nil && !model.omniEnabled)
+            let entry = try #require(model.materialEntry(keys.note))
+            try await action(model, entry, #require(model.materialEntry(keys.source)))
+        }
+    }
+
+    private static func prepare(_ files: WorkspaceFiles, mounted: Bool) throws -> (note: EntryKey, source: EntryKey) {
+        let root = mounted ? files.home.appending(path: "shared", directoryHint: .isDirectory) : files.myLibrary
         let initial = try LibraryStore.create(at: root, name: "本机核对测试", hierarchical: true)
         let original = Document(title: "原稿", body: "当前文字\n新的第二段")
         let source = EntryKey(library: initial.id, document: original.id)
@@ -30,17 +34,7 @@ enum CitationFixture {
         extensions.set(.omniFocus, enabled: false)
         state.extensions = extensions
         try state.save(to: files.settings)
-        let model = Workspace(files: files)
-        defer { model.omniRefresh.stop(); model.markdownMonitor.synchronize([]) }
-        model.refresh()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        try #require(model.errorMessage == nil && !model.omniEnabled)
-        let entry = try #require(model.materialEntry(EntryKey(library: library.id, document: note.id)))
-        try await action(model, entry, #require(model.materialEntry(source)))
+        return (EntryKey(library: library.id, document: note.id), source)
     }
 
     static func settle(_ session: CitationPanelSession, _ model: Workspace) async throws {

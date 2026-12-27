@@ -47,6 +47,13 @@ final class TaskTransfer: ObservableObject {
         defer { busy = false }
         let request = try draft.submission()
         let route = draft.route
+        // MeetingSubmission already owns this lease for the entire ledger
+        // operation. Ordinary document sends acquire it before reserving.
+        let lease = meeting == nil ? try store.beginDispatch() : nil
+        defer { withExtendedLifetime(lease) {} }
+        guard let checkLease = meeting?.checkLease ?? lease?.checkBeforeDispatch(nil) else {
+            throw OmniWriteCheckpoint.Policy.unavailable
+        }
         let reservation = try store.reserve(id: route.id, key: route.key, anchor: draft.anchor, title: request.title) {
             try meeting?.checkBeforeReservation(in: store)
             try creation?.check()
@@ -63,6 +70,7 @@ final class TaskTransfer: ObservableObject {
                 // the initial ledger check. Pin both reservations at handoff.
                 try creation?.check()
                 try checkLinks()
+                try checkLease()
             }) {
                 try await authorization().scoped {
                     if let project {
@@ -106,9 +114,12 @@ final class TaskTransfer: ObservableObject {
         let ids = store.items.filter { $0.key == key }.compactMap(\.remoteID)
         guard !ids.isEmpty else { throw Problem("本文还没有可刷新的任务。") }
         let permit = authorization()
+        try permit.checkSettings()
         let statuses = try await permit.scoped { try await destination.statuses(ids) }
         guard permit.current, canAccess() else { throw ExtensionPreferences.unavailable }
-        try store.refresh(key: key, statuses: statuses)
+        try permit.withMergeAccess {
+            try store.refresh(key: key, statuses: statuses)
+        }
     }
 
     func recover(_ item: TaskLink, pasted: String) async throws {
@@ -121,15 +132,18 @@ final class TaskTransfer: ObservableObject {
         let lease = try store.beginRecovery(item)
         defer { withExtendedLifetime(lease) {} }
         let permit = authorization()
+        try permit.checkSettings()
         let reply = try await permit.scoped { try await destination.statuses([id]) }
         guard permit.current, canAccess() else { throw ExtensionPreferences.unavailable }
         guard reply.count == 1, let status = reply[id], status != .missing else {
             throw Problem("未找到此任务，请核对链接和当前 OmniFocus 数据库。")
         }
         guard ExistingTaskLink.isCurrent(id, catalog: catalog()) else { throw OmniCompletionAccess.history }
-        try store.checkReservation(item)
-        guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
-        try store.bind(id: item.id, remoteID: id, status: status)
+        try permit.withMergeAccess {
+            try store.checkReservation(item)
+            guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
+            try store.bind(id: item.id, remoteID: id, status: status)
+        }
     }
 }
 

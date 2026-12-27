@@ -6,7 +6,7 @@ import OSLog
 /// Takes ownership of an independently opened descriptor, including on error.
 /// Another process can inherit a reference before exec closes it. Explicitly
 /// release the flock at the end of this operation, even on validation failure.
-final class LocalExclusiveLock {
+final class LocalExclusiveLock: Sendable {
     let descriptor: Int32
     private let log: Logger
 
@@ -73,11 +73,13 @@ enum SettingsWriteLease: LocalArchivePolicy {
         try LocalArchiveFile<Self>(home: home).checkSettingsLock(lease)
     }
 
-    static func save(_ data: Data, to url: URL) throws {
+    static func save(_ data: Data, to url: URL, validate: ((Data?) throws -> Void)? = nil) throws {
         let archive = try LocalArchiveFile<Self>(settingsURL: url)
         let lease = try archive.acquireSettingsLock()
         defer { withExtendedLifetime(lease) {} }
-        try archive.replaceLocked(data, replacing: archive.read()) {
+        let baseline = try archive.read()
+        try validate?(baseline)
+        try archive.replaceLocked(data, replacing: baseline) {
             try archive.checkSettingsLock(lease)
         }
     }
@@ -300,8 +302,24 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
 }
 
 extension LocalArchiveFile where Settings == OmniWriteCheckpoint.Policy {
+    struct DirectoryID: Sendable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    func omniDirectoryID() throws -> DirectoryID {
+        var info = stat()
+        guard fstat(directory, &info) == .zero else { throw Settings.unavailable }
+        return DirectoryID(device: info.st_dev, inode: info.st_ino)
+    }
+
     func acquireOmniWriteLock() throws -> LocalExclusiveLock {
         try acquireFileLock(named: Settings.lockName, busy: Settings.concurrent, log: OmniWritePolicy.log)
+    }
+
+    func checkOmniWriteLock(_ descriptor: Int32) throws {
+        guard validLockFile(descriptor), owns(directory, in: AT_FDCWD, name: path),
+              owns(descriptor, in: directory, name: Settings.lockName) else { throw Settings.unavailable }
     }
 }
 

@@ -31,6 +31,13 @@ struct MCPPlanAuthorization: Sendable {
         try registry.revokePlan(for: client, replacing: slot)
     }
 
+    // Preview is read-only. A peer can leave a marker without changing
+    // the plan file or notifying the refresh controller in this window.
+    private static func checkSource(_ home: URL, permit: OmniAutomation.Permit) throws {
+        try permit.checkSettings()
+        guard try OmniWriteCheckpoint(home: home).pending() == nil else { throw OmniWritePolicy.pending }
+    }
+
     func pending(home: URL) throws -> [MCPAccess.PlanProposal] {
         try registry.checkPlanHome(home)
         guard active?.capabilities.contains(.proposals) == true else { throw Self.stale }
@@ -81,10 +88,13 @@ struct MCPPlanAuthorization: Sendable {
 
         func preview(_ choices: Choices) throws -> Preview {
             guard choices.ready, permit.current else { throw invalid }
+            try MCPPlanAuthorization.checkSource(home, permit: permit)
             let rights = Capability.allCases.filter(choices.rights.contains)
             let export = try projection.export(projects: choices.projects, capabilities: rights)
             let registry = authorization.registry
-            guard try registry.planSlot(for: authorization.client) == authorization.slot else { throw stale }
+            guard try registry.planSlot(for: authorization.client) == authorization.slot,
+                  permit.current else { throw stale }
+            try MCPPlanAuthorization.checkSource(home, permit: permit)
             return Preview(scope: self, rights: rights, export: export)
         }
     }
@@ -102,8 +112,22 @@ struct MCPPlanAuthorization: Sendable {
             let access = scope.authorization
             let job = Task.detached(priority: .userInitiated) {
                 try access.registry.checkPlanHome(scope.home)
+                // Match the writer's lock order. The commit callback only
+                // verifies this existing lease while the registry is locked.
+                let sync = try OmniWriteCheckpoint(home: scope.home).acquire()
+                defer { withExtendedLifetime(sync) {} }
+                let checkSync = sync.checkBeforeDispatch(nil)
+                try checkSync()
+                // Keep extension consent stable through the registry's atomic
+                // publication. Revocation of an existing grant never takes this lease.
+                let lease = try SettingsWriteLease.acquire(home: scope.home)
+                defer { withExtendedLifetime(lease) {} }
+                try scope.permit.checkSettings()
                 try access.registry.publishPlan(export, capabilities: rights, for: access.client,
                                                  replacing: access.slot) {
+                    try scope.permit.checkSettings()
+                    try SettingsWriteLease.check(lease, home: scope.home)
+                    try checkSync()
                     guard scope.permit.current else { throw stale }
                 }
             }
@@ -114,6 +138,7 @@ struct MCPPlanAuthorization: Sendable {
 
     @MainActor private static func check(_ model: Workspace, permit: OmniAutomation.Permit) throws {
         guard model.companionEnabled, permit.current, model.plans.issue == nil else { throw unavailable }
+        try checkSource(model.files.home, permit: permit)
         guard !model.inProgress, !model.omniWrites.busy, model.omniRefresh.reading == nil,
               !model.omniRefresh.requiresRefresh else { throw OmniWritePolicy.pending }
     }

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 import IsleCore
 @testable import PaperIsle
 
@@ -77,6 +78,12 @@ enum OmniActionFixture {
 @MainActor @Suite("单任务高级操作与临时备注")
 struct OmniActionTests {
     typealias F = OmniActionFixture
+    enum AmbiguousActionReply: String, CaseIterable, Sendable {
+        case empty = "{}"
+        case duplicateFailure = #"{"failure":"stale","failure":"stale"}"#
+        case duplicateID = #"{"id":"item","id":"item","kind":"drop"}"#
+        case duplicateKind = #"{"id":"item","kind":"drop","kind":"drop"}"#
+    }
 
     @Test func noteAccessAndConflicts() async throws {
         try await F.isolated { store, sync, item in
@@ -85,6 +92,10 @@ struct OmniActionTests {
                 sync: sync, preferences: { F.enabled }, reader: F.reader([]), transport: F.transport(), links: { [] })
             guard case .note(let text) = result else { throw PlanPolicy.invalid }
             #expect(text == "原始备注" && v == store.generation && !sync.requiresRefresh)
+            let note = "记录 09:30 会议，10:00 核对"
+            let action = try OmniAction(item: item, store: store, kind: .view)
+            let body = try await action.send(transport: F.transport(setup: "item.note='\(note)'"))
+            #expect(body == note)
             var checks = 0
             await #expect(throws: Problem.self) {
                 try await OmniAction.run(.view, date: nil, item: item, version: v, store: store, sync: sync,
@@ -111,17 +122,29 @@ struct OmniActionTests {
         }
     }
 
-    @Test func noReplayAfterLostReceipt() async throws {
+    @Test(arguments: AmbiguousActionReply.allCases)
+    func noReplayAfterLostReceipt(_ reply: AmbiguousActionReply) async throws {
         try await F.isolated { store, sync, item in
             let version = store.generation
+            let calls = OSAllocatedUnfairLock(initialState: Int.zero)
+            let reader = OmniPlanReader {
+                Issue.record("未核实的回执不能触发回读")
+                throw OmniSafety.unknown
+            }
             for _ in 0..<2 {
                 await #expect(throws: Problem.self) {
                     try await OmniAction.run(.drop, date: nil, item: item, version: version, store: store,
-                        sync: sync, preferences: { F.enabled }, reader: F.reader([]),
-                        transport: { _ in Data("{}".utf8) }, links: { [] })
+                        sync: sync, preferences: { F.enabled }, reader: reader,
+                        transport: { _ in
+                            calls.withLock { $0 += OmniWritePolicy.one }
+                            return Data(reply.rawValue.utf8)
+                        }, links: { [] })
                 }
                 #expect(sync.requiresRefresh && store.generation == version)
+                let pending = try OmniWriteCheckpoint(home: store.reportHome).pending()
+                #expect(pending != nil)
             }
+            #expect(calls.withLock { $0 } == OmniWritePolicy.one)
         }
     }
 

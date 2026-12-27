@@ -13,6 +13,12 @@ struct TaskBoardTagTests {
     static let wait = PlanFacet(id:"wait",path:["待回复"])
     static let group = PlanFacet(id:"group",path:["上级"])
     static let child = PlanFacet(id:"child",path:["上级","下级"])
+    private static let reboundOnQueue = "reboundOnQueue"
+    private enum AmbiguousReceipt {
+        static let rejected = "duplicateRejection", accepted = "duplicateID"
+        static let rejection = Data(#"{"rejected":true,"rejected":true}"#.utf8)
+        static let success = Data(#"{"id":"item","id":"item"}"#.utf8)
+    }
 
     static func data(after: Bool = false, missing: Bool = false, drift: String = "") throws -> Data {
         typealias Row = [String:Any]
@@ -108,7 +114,8 @@ struct TaskBoardTagTests {
     }
 
     @MainActor @Test(arguments:["ok","revoked","newBoard","diskRevoked","projectSeries","badReceipt","mismatch","rejected","timeout","disabled",
-                                "planned","due","flagged","estimatedMinutes"])
+                                "planned","due","flagged","estimatedMinutes", AmbiguousReceipt.rejected, AmbiguousReceipt.accepted,
+                                TaskBoardTagTests.reboundOnQueue])
     func verifiedOnly(scenario: String) async throws {
         let home = try CompleteAwaitTests.home()
         defer { try? FileManager.default.removeItem(at:home) }
@@ -156,9 +163,33 @@ struct TaskBoardTagTests {
                     guard !text.contains("测试"), !text.contains("无关"), !text.contains("待回复") else { throw PlanPolicy.invalid }
                     if scenario == "timeout" { throw CancellationError() }
                     if scenario == "rejected" { return Data(#"{"rejected":true}"#.utf8) }
+                    if scenario == AmbiguousReceipt.rejected { return AmbiguousReceipt.rejection }
+                    if scenario == AmbiguousReceipt.accepted { return AmbiguousReceipt.success }
                     if scenario == "badReceipt" { return Data(#"{"id":"wrong"}"#.utf8) }
                     return Data(#"{"id":"item"}"#.utf8)
                 },links:{ [] })
+        }
+        if scenario == Self.reboundOnQueue {
+            var rebound = snapshot.state
+            let lane = try #require(rebound.columns.firstIndex(where: { $0.id == .queue }))
+            rebound.columns[lane].tag = Self.kept.id
+            let file = try LocalArchiveFile<TaskBoardPolicy>(home: home)
+            let original = try #require(try file.read())
+            let peer = try archive.save(rebound, replacing: snapshot, store: store, version: version)
+            let replacement = try #require(try file.read())
+            try file.publish(original, replacing: replacement)
+            await #expect(throws: TaskNotCreated.self) {
+                try await OmniAutomation.checkingBeforeDispatch({
+                    try LocalArchiveFile<TaskBoardPolicy>(home: home).publish(replacement, replacing: original)
+                }) {
+                    try await apply()
+                }
+            }
+            #expect(try archive.read().state == peer.state)
+            #expect(store.generation == version && store.items.first == item && !sync.requiresRefresh)
+            #expect(try OmniWriteCheckpoint(home: home).pending() == nil)
+            #expect(calls.withLock { $0 } == .zero)
+            return
         }
         if scenario == "ok" {
             try await apply()
@@ -167,8 +198,11 @@ struct TaskBoardTagTests {
             #expect(!sync.requiresRefresh)
         } else {
             await #expect(throws: Problem.self) { try await apply() }
-            let uncertain = ["projectSeries","mismatch","timeout","badReceipt","planned","due","flagged","estimatedMinutes"].contains(scenario)
+            let uncertain = ["projectSeries","mismatch","timeout","badReceipt","planned","due","flagged","estimatedMinutes",
+                             AmbiguousReceipt.rejected, AmbiguousReceipt.accepted].contains(scenario)
             #expect(sync.requiresRefresh == uncertain)
+            let pending = try OmniWriteCheckpoint(home: home).pending()
+            #expect((pending != nil) == uncertain)
             if uncertain { await #expect(throws: Problem.self) { try await apply() } }
             #expect(store.generation == version && store.items.first == item)
         }

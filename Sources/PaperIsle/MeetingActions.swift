@@ -235,11 +235,11 @@ struct MeetingSubmission {
             guard model.companionEnabled, !model.omniRefresh.requiresRefresh else { throw ExtensionPreferences.unavailable }
             let draft = try Self.inboxDraft(action, entry: entry)
             let projectChange = try projectOptions?.change(title: action.title, store: store)
-            let dispatch = try MeetingDispatch(source: preview.source, meeting: meeting, book: book,
-                                               model: model, version: version, permit: originalPermit,
-                                               checkGrant: checkGrant, verify: verify)
             let lease = try MeetingDispatch.acquire(home: book.home)
             defer { withExtendedLifetime(lease) {} }
+            let dispatch = try MeetingDispatch(source: preview.source, meeting: meeting, book: book,
+                                               model: model, version: version, permit: originalPermit,
+                                               lease: lease, checkGrant: checkGrant, verify: verify)
             let creation = try MeetingCreation.reserve(meeting: meeting, key: entry.id, body: preview.source.body,
                 action: action, task: .remote(linkID: draft.route.id, remoteID: nil),
                 projectID: projectOptions?.projectID, customerID: projectOptions?.customerID, store: store, home: book.home)

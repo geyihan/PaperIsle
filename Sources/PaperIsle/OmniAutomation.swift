@@ -33,10 +33,45 @@ enum OmniAutomation {
     // A permission change invalidates already queued work even if the extension
     // is immediately re-enabled. This token never grants access by itself.
     struct Permit: Sendable {
+        typealias WriteCheck = @Sendable () throws -> Void
         let identity = UUID()
         private let valid = OSAllocatedUnfairLock(initialState: true)
+        private let writeCheck = OSAllocatedUnfairLock(initialState: WriteCheck?.none)
+        private let settingsHome: URL?
+        private let settings: ExtensionPreferences
+
+        init(settingsHome: URL? = nil, settings: ExtensionPreferences = .init()) {
+            self.settingsHome = settingsHome
+            self.settings = settings
+        }
+
         var current: Bool { valid.withLock { $0 } }
-        func invalidate() { valid.withLock { $0 = false } }
+        func invalidate() {
+            valid.withLock { $0 = false }
+            setWriteCheck(nil)
+        }
+
+        func setWriteCheck(_ check: WriteCheck?) { writeCheck.withLock { $0 = check } }
+        fileprivate var reservedCheck: WriteCheck? { writeCheck.withLock { $0 } }
+
+        func checkSettings() throws {
+            guard let settingsHome else { return }
+            guard settings.enabled.contains(.omniFocus) else { throw ExtensionPreferences.unavailable }
+            try settings.checkOmniSettings(in: LocalArchiveFile<SettingsWriteLease>(home: settingsHome).read())
+        }
+
+        /// Only the local commit holds the settings lease. Never keep it
+        /// over host I/O: revocation must remain possible during automation.
+        func withMergeAccess(_ commit: () throws -> Void) throws {
+            let lock = try settingsHome.map { try SettingsWriteLease.acquire(home: $0) }
+            defer { withExtendedLifetime(lock) {} }
+            try checkSettings()
+            try reservedCheck?()
+            if let lock, let settingsHome { try SettingsWriteLease.check(lock, home: settingsHome) }
+            try Task.checkCancellation()
+            guard current else { throw CancellationError() }
+            try commit()
+        }
 
         @MainActor func scoped<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
             try await OmniAutomation.$scope.withValue(self, operation: operation)
@@ -69,6 +104,9 @@ enum OmniAutomation {
                         _ operation: @escaping @Sendable () throws -> Data) async throws -> Data {
         let queued = ContinuousClock.now
         let permit = scope
+        // Pin this operation's reservation. A queued request must not
+        // accidentally validate against a subsequent write's token.
+        let reservedCheck = permit?.reservedCheck
         let checks = dispatchChecks
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         @Sendable func verify() throws {
@@ -80,11 +118,12 @@ enum OmniAutomation {
                 lane.async {
                     do {
                         try verify()
-                        if !checks.isEmpty {
-                            do { for check in checks { try check() } }
-                            catch { throw TaskNotCreated("来源或授权核对失败，未发送请求。") }
-                            try verify()
-                        }
+                        do {
+                            for check in checks { try check() }
+                            try reservedCheck?()
+                            try permit?.checkSettings()
+                        } catch { throw TaskNotCreated("来源或授权核对失败，未发送请求。") }
+                        try verify()
                     } catch {
                         OmniFocusScript.log.debug("Automation request withdrawn before dispatch")
                         continuation.resume(throwing: error)

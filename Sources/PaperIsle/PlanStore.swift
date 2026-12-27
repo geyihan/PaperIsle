@@ -18,6 +18,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let full = Problem("本机计划已达容量上限，请先清理不需要的计划或 OmniFocus 缓存。")
     static let duplicateSource = Problem("这条 Markdown 待办已经加入计划。")
     static let invalidSync = Problem("OmniFocus 数据或任务关联不完整，已保留上次结果。")
+    static let planFieldLost = Problem("当前 OmniFocus 无法读取原有计划日期，已保留上次同步和本机排期。请核对数据库和版本。")
     static let unknownProject = Problem("找不到对应的 OmniFocus 项目，无法保存关联。")
     static let tooManyDocuments = Problem("项目文档关联总数已达上限。请先移除不再使用的关联。")
     static let remoteOnly = Problem("OmniFocus 任务仅支持修改本机排期、临时标记和备注。")
@@ -1114,6 +1115,19 @@ final class PlanStore: ObservableObject {
     func mergeSnapshot(_ snapshot: OmniSnapshot, links: [TaskLink], at: Date = Date(),
                        source: OmniSyncActivity.Source = .manual) throws {
         try snapshot.catalog.validate(records: snapshot.items)
+        // A host without plannedDate reports null even for scheduled tasks.
+        // Never interpret that downgrade as a command to erase existing days,
+        // local overrides and clock times. Absent IDs still follow missing rules.
+        if snapshot.catalog.capabilities?.planned == false {
+            let incoming = Set(snapshot.catalog.taskIDs)
+            guard !snapshot.items.contains(where: { $0.planned != nil }),
+                  !items.contains(where: { item in
+                      item.remotePlan != nil && item.remoteID.map(incoming.contains) == true
+                  }) else {
+                Config.log.warning("Missing host plannedDate support, refused destructive schedule downgrade")
+                throw Config.planFieldLost
+            }
+        }
         try merge(snapshot.items, links: links, at: at, catalog: snapshot.catalog, source: source)
     }
 
@@ -1221,7 +1235,11 @@ final class PlanStore: ObservableObject {
                 next[index].reviewID = UUID()
                 uncertain += 1
             }
-            try update(&next[index], record: record, link: associations[id], at: at)
+            // A recurring source reuses its external ID. Only the same
+            // execution may carry a schedule across a change of time zone.
+            let previousInstant = next[index].reviewIdentity == items[index].reviewIdentity
+                ? self.catalog?.plannedDates?[id] : nil
+            try update(&next[index], record: record, link: associations[id], at: at, previousInstant: previousInstant)
         }
         guard next.count + byID.count <= PlanPolicy.maxItems else { throw Config.full }
         for record in records where byID[record.id] != nil {
@@ -1263,7 +1281,8 @@ final class PlanStore: ObservableObject {
         }
     }
 
-    private func update(_ item: inout PlanItem, record: OmniPlanRecord?, link: TaskLink?, at: Date) throws {
+    private func update(_ item: inout PlanItem, record: OmniPlanRecord?, link: TaskLink?, at: Date,
+                        previousInstant: Date? = nil) throws {
         ExistingTaskLink.apply(link, to: &item)
         item.missing = record == nil
         guard let record else { return }
@@ -1278,8 +1297,30 @@ final class PlanStore: ObservableObject {
         case .dropped: item.status = .cancelled
         case .missing: throw Config.invalidSync
         }
-        let remote = record.planned.map(PlanPolicy.calendar.startOfDay)
+        let calendar = PlanPolicy.calendar
+        let remote = record.planned.map(calendar.startOfDay)
         if item.remotePlan != remote {
+            // The archive stores midnight in the import zone. A different
+            // midnight alone is not evidence that the host rescheduled.
+            if let baseline = item.remotePlan, let remote, let previousInstant,
+               calendar.startOfDay(for: previousInstant) == remote {
+                if item.planned != baseline {
+                    // Keep local overrides verbatim, including an explicit
+                    // clear. The archive does not specify their original zone.
+                    item.remotePlan = remote
+                    return
+                }
+                if item.moves.isEmpty {
+                    // Rebase a pristine timeline without fabricating a move.
+                    item.remotePlan = remote
+                    item.planned = remote
+                    item.original = remote
+                    return
+                }
+                // The terminal move owns this value. Do not rewrite the chain
+                // or manufacture an override when its displayed day is valid.
+                if calendar.startOfDay(for: baseline) == remote { return }
+            }
             let previous = item.planned
             item.remotePlan = remote
             item.planned = remote

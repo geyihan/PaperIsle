@@ -115,7 +115,7 @@ extension PlanStore {
            ([plan.parent] + plan.children).contains(where: { $0.existing == milestone }) {
             throw Problem("标签组与当前里程碑标签冲突，未提交变更。")
         }
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .tags, store: store)
         defer { sync.endWrite() }
         OmniWritePolicy.log.info("Confirmed tag group request, additions=\(plan.additions), exclusive=\(plan.enableExclusive)")
         let permit = sync.permit

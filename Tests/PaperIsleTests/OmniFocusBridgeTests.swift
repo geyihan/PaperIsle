@@ -11,6 +11,16 @@ struct OmniFocusBridgeTests {
         static let request = TaskSubmission(title: title, note: "引用\npaperisle://task/测试",
                                             project: "交付", tags: ["核对", "查收"], due: due)
         static let timeout: Duration = .milliseconds(150)
+        static let ambiguousCreations = [
+            #"{"failure":"project","id":null}"#,
+            #"{"failure":"tag","extra":true}"#,
+            #"{"failure":"project","failure":"partial"}"#,
+            #"{"failure":"tag","failure":"tag"}"#,
+            #"{"id":"created","failure":null}"#,
+            #"{"id":"created","unknown":"value"}"#,
+            #"{"id":"created","id":"other"}"#,
+            #"{"id":"created.1"}"#
+        ]
 
         // Only the dictionary-shaped double exists here. The real Application()
         // entry point is intentionally absent. Use the actual stdin / JSON / JXA path.
@@ -143,6 +153,22 @@ struct OmniFocusBridgeTests {
                 #expect(!error.localizedDescription.contains(Fixture.title))
             }
         }
+    }
+
+    @MainActor @Test("普通文档创建的歧义回执不得删除占位或绑定未核实标识", arguments: Fixture.ambiguousCreations)
+    func ambiguousCreationRetainsReservation(_ response: String) async throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let doc = Document(title: Fixture.title, body: Fixture.title)
+        let library = Library(id: UUID(), name: Fixture.title, revision: UUID(), root: home, documents: [doc])
+        let draft = TaskDraft(entry: Entry(library: library, mode: .readOnly, doc: doc), anchor: nil)
+        let store = TaskLinkStore(home: home)
+        let bridge = OmniFocusBridge { _ in Data(response.utf8) }
+        let transfer = TaskTransfer(store: store, destination: bridge, canAccess: { true })
+        await #expect(throws: Problem.self) { try await transfer.submit(draft) }
+        let record = try #require(store.items.first)
+        #expect(record.id == draft.route.id && record.remoteID == nil)
+        #expect(TaskLinkStore(home: home).items == [record])
     }
 
     @Test("任务状态缺失、重复、越界及非法枚举不得覆盖旧状态")

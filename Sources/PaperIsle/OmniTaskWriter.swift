@@ -193,6 +193,17 @@ struct OmniTaskChange: Codable, Sendable {
     }
 }
 
+/// Fixed-field replies carry identifiers, codes, flags and counts. None can
+/// contain a colon. Count raw members too, since Foundation coalesces duplicate
+/// keys. Never apply this check to free text such as the body of a note.
+enum OmniReceiptEnvelope {
+    private static let separator = UInt8(ascii: ":")
+
+    static func matches(_ bytes: Data, fields: Int) -> Bool {
+        bytes.lazy.filter { $0 == separator }.count == fields
+    }
+}
+
 /// The caller authorizes one change, checks its receipt and refreshes the local
 /// snapshot. Never repeat a script automatically, even if the pipe times out.
 struct OmniTaskWriter: Sendable {
@@ -211,7 +222,7 @@ struct OmniTaskWriter: Sendable {
 
     init(transport: @escaping Transport) { self.transport = transport }
 
-    private enum Failure: String, Decodable {
+    private enum Failure: String {
         case unavailable, permission, stale, project, parent, tag, repeating, recurrence, group, planned, invalid, partial
 
         var message: String {
@@ -232,10 +243,8 @@ struct OmniTaskWriter: Sendable {
         }
     }
 
-    private struct Reply: Decodable {
-        let id: String?
-        let occurrenceID: String?
-        let failure: Failure?
+    private enum ReplyKey: String {
+        case id, occurrenceID, failure
     }
 
     func write(_ change: OmniTaskChange) async throws -> TaskReceipt {
@@ -250,23 +259,30 @@ struct OmniTaskWriter: Sendable {
         log.info("Task write started \(trace, privacy: .public), create \(change.id == nil, privacy: .public), recurrence changed \(change.changesRecurrence, privacy: .public)")
         do {
             let output = try await OmniAutomation.perform(.taskWrite) { try transport(data) }
+            // Only the exact failure envelope proves nothing was submitted.
+            // Decoding an optional-field struct would silently ignore an
+            // unknown receipt key or treat a null identifier as absent.
             guard output.count <= OmniFocusScript.outputLimit,
-                  let reply = try? JSONDecoder().decode(Reply.self, from: output) else { throw Self.uncertain }
-            if let failure = reply.failure {
-                guard reply.id == nil, reply.occurrenceID == nil, failure != .partial else { throw Self.uncertain }
+                  let reply = try? JSONDecoder().decode([String: String].self, from: output),
+                  OmniReceiptEnvelope.matches(output, fields: reply.count),
+                  reply.keys.allSatisfy({ ReplyKey(rawValue: $0) != nil }) else { throw Self.uncertain }
+            if let code = reply[ReplyKey.failure.rawValue] {
+                guard reply.count == OmniWritePolicy.one, let failure = Failure(rawValue: code),
+                      failure != .partial else { throw Self.uncertain }
                 log.warning("Task write rejected \(trace, privacy: .public), reason \(failure.rawValue, privacy: .public)")
                 throw TaskNotCreated(failure.message)
             }
-            guard let id = reply.id, TaskLinkPolicy.validID(id), !TaskLinkPolicy.isOccurrenceID(id),
+            guard let id = reply[ReplyKey.id.rawValue], TaskLinkPolicy.validID(id), !TaskLinkPolicy.isOccurrenceID(id),
                   change.id == nil || change.id == id else {
                 throw Self.uncertain
             }
-            if let occurrence = reply.occurrenceID {
+            let occurrenceID = reply[ReplyKey.occurrenceID.rawValue]
+            if let occurrence = occurrenceID {
                 guard change.completion?.state.repeating == true, change.after.completed,
                       TaskLinkPolicy.isOccurrence(occurrence, of: id) else { throw Self.uncertain }
             }
             log.info("Task write confirmed \(trace, privacy: .public)")
-            return TaskReceipt(id: reply.occurrenceID ?? id)
+            return TaskReceipt(id: occurrenceID ?? id)
         } catch let rejection as TaskNotCreated {
             throw rejection
         } catch {

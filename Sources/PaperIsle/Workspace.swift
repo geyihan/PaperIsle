@@ -605,7 +605,9 @@ final class Workspace: ObservableObject {
         case .invalid: throw Problem("本机设置损坏，已暂停更新设置以保护原文件。")
         case .ready: break
         }
-        try state.save(to: files.settings)
+        // A stale window must not restore an older grant while saving
+        // unrelated presentation or navigation settings.
+        try state.save(to: files.settings, checking: extensions)
         local = state
     }
 

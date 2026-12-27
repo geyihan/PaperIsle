@@ -142,7 +142,8 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
         try validate()
         let input = try OmniAutomation.Clock.encode(self)
         let response = try await OmniAutomation.perform { try transport(input) }
-        guard response.count <= OmniFocusScript.outputLimit else { throw OmniSafety.unknown }
+        guard response.count <= OmniFocusScript.outputLimit,
+              OmniReceiptEnvelope.matches(response, fields: OmniWritePolicy.one) else { throw OmniSafety.unknown }
         if (try? JSONDecoder().decode([String:Bool].self, from: response)) == ["rejected":true] { return false }
         guard (try? JSONDecoder().decode([String:String].self, from: response)) == ["id":target.id]
         else { throw OmniSafety.unknown }
@@ -236,13 +237,24 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
             try archive.check(snapshot)
         }
         try check()
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .board, items: [item], store: store)
         defer { sync.endWrite() }
         try check()
         try store.taskLinks.checkRevision()
         try command.validate()
+        let checkLinks = store.taskLinks.reviewRevisionCheck()
         let accepted: Bool
-        do { accepted = try await permit.scoped { try await command.send(transport) } }
+        do {
+            // A column can be rebound without advancing the plan revision.
+            // Recheck the same preview just before sending the mutation.
+            accepted = try await OmniAutomation.checkingBeforeDispatch({ [snapshot] in
+                try checkLinks()
+                try archive.check(snapshot)
+            }) {
+                try await permit.scoped { try await command.send(transport) }
+            }
+        }
+        catch let rejected as TaskNotCreated { throw rejected }
         catch {
             sync.wroteTask(.needsRefresh(OmniSafety.unknown.message))
             throw OmniSafety.unknown

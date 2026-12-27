@@ -41,9 +41,34 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
     private(set) var enabled: Set<BuiltInExtension> = []
     private(set) var refresh = OmniRefresh.manual
     private(set) var background = false
+    // Older settings have no grant identity. Issue one only when the user
+    // changes OmniFocus access, never while reading or re-saving a legacy file.
+    private var omniGrant: UUID?
     static let unavailable = Problem("OmniFocus 扩展未启用。")
     static let intervalRequired = Problem("后台自动同步需要定时刷新。")
     static let saveFailed = Problem("未能保存扩展设置，已保留原设置。")
+    static let changed = Problem("本机 OmniFocus 授权或同步设置已变化。请重新加载工作区后再操作。")
+
+    private struct Settings: Decodable {
+        let extensions: ExtensionPreferences?
+    }
+
+    /// Compare the grant alone. UI state, library selection and other
+    /// extensions may change without withdrawing a pending OmniFocus read.
+    func checkOmniSettings(in bytes: Data?) throws {
+        let saved: Self
+        if let bytes {
+            guard !bytes.isEmpty, bytes.count <= Desktop.maxSettings,
+                  let settings = try? JSONDecoder().decode(Settings.self, from: bytes) else { throw Self.changed }
+            saved = settings.extensions ?? Self()
+        } else {
+            saved = Self()
+        }
+        guard sameOmniSettings(as: saved) else {
+            Desktop.log.warning("OmniFocus settings changed on disk, operation stopped")
+            throw Self.changed
+        }
+    }
 
     init() {}
 
@@ -58,6 +83,15 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
             Desktop.log.warning("Invalid extension preferences, external actions disabled")
             return
         }
+        let grant: UUID?
+        if fields.contains(.omniGrant) {
+            guard values.contains(.omniFocus),
+                  let saved = try? fields.decode(UUID.self, forKey: .omniGrant) else {
+                Desktop.log.warning("Invalid OmniFocus grant, external actions disabled")
+                return
+            }
+            grant = saved
+        } else { grant = nil }
         // Earlier versions granted permission only while the planner was in front.
         // Absence is valid for those archives. Null or a malformed flag is not.
         if fields.contains(.background) {
@@ -70,6 +104,7 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
         }
         enabled = Set(values)
         refresh = cadence
+        omniGrant = grant
     }
 
     mutating func set(_ item: BuiltInExtension, enabled active: Bool) {
@@ -78,6 +113,7 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
             enabled.remove(item)
             switch item {
             case .omniFocus:
+                omniGrant = nil
                 refresh = .manual
                 background = false
             case .appleIntelligence: break
@@ -88,7 +124,11 @@ struct ExtensionPreferences: Codable, Equatable, Sendable {
     /// Other extensions can be switched while an OmniFocus read is in flight.
     func sameOmniSettings(as other: Self) -> Bool {
         enabled.contains(.omniFocus) == other.enabled.contains(.omniFocus) &&
-            refresh == other.refresh && background == other.background
+            refresh == other.refresh && background == other.background && omniGrant == other.omniGrant
+    }
+
+    fileprivate mutating func renewOmniGrant() {
+        omniGrant = enabled.contains(.omniFocus) ? UUID() : nil
     }
 
     mutating func setRefresh(_ interval: OmniRefresh) throws {
@@ -114,6 +154,7 @@ extension Workspace {
         try change(&next)
         guard next != extensions else { return }
         let refreshChanged = !extensions.sameOmniSettings(as: next)
+        if refreshChanged { next.renewOmniGrant() }
         update { $0.extensions = next }
         guard extensions == next else { throw ExtensionPreferences.saveFailed }
         Desktop.log.info("Extension preferences saved, enabled count \(next.enabled.count, privacy: .public), read interval \(next.refresh.rawValue, privacy: .public), background \(next.background, privacy: .public)")

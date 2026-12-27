@@ -98,6 +98,21 @@ struct OmniTagGroupTests {
         """#.utf8)
     }
 
+    @Test(arguments: [
+        #"{"failure":"permission","failure":"stale"}"#,
+        #"{"failure":"permission","parentID":null}"#,
+        #"{"parentID":"root","parentID":"root","childIDs":["t1","t2","t3","t4"],"mutuallyExclusiveApplied":true}"#,
+        #"{"parentID":"root","childIDs":["t1","t1","t3","t4"],"mutuallyExclusiveApplied":true}"#,
+        #"{"parentID":"root","childIDs":["t1","root","t3","t4"],"mutuallyExclusiveApplied":true}"#,
+        #"{"parentID":"root","childIDs":["t1","t2","t3","t4"],"mutuallyExclusiveApplied":true,"unknown":false}"#
+    ])
+    func ambiguousTagReceiptsRequireVerification(_ reply: String) async throws {
+        let plan = try proposal(catalog())
+        await #expect(throws: Problem.self) {
+            try await OmniTagWriteScript.send(plan, transport: { _ in Data(reply.utf8) })
+        }
+    }
+
     @MainActor @Test func confirmedCreationAndUncertainResultsRequireRecovery() async throws {
         let fs = FileManager.default
         for scenario in ["success", "partial", "mismatch", "permission", "disabled", "unreadable"] {

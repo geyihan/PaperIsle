@@ -54,6 +54,9 @@ struct OmniTagPlan: Encodable, Equatable, Sendable {
     }
 
     struct Receipt: Decodable, Sendable {
+        enum CodingKeys: String, CodingKey, CaseIterable {
+            case parentID, childIDs, mutuallyExclusiveApplied
+        }
         let parentID: String
         let childIDs: [String]
         let mutuallyExclusiveApplied: Bool
@@ -133,14 +136,22 @@ enum OmniTagWriteScript {
         guard output.count <= OmniFocusScript.outputLimit else { throw Problem(OmniTagPlan.uncertain) }
         let decoder = JSONDecoder()
         if let failure = try? decoder.decode(Failure.self, from: output) {
-            guard let object = try? JSONSerialization.jsonObject(with: output) as? [String: Any],
-                  object.count == OmniWritePolicy.one else { throw Problem(OmniTagPlan.uncertain) }
+            guard OmniReceiptEnvelope.matches(output, fields: OmniWritePolicy.one) else {
+                throw Problem(OmniTagPlan.uncertain)
+            }
             switch failure.failure {
             case "stale", "invalid": throw TaskNotCreated(OmniTagPlan.stale.message)
             case "unavailable", "permission": throw TaskNotCreated("无法访问 OmniFocus，请检查扩展和自动化授权。")
             default: throw Problem(OmniTagPlan.uncertain)
             }
         }
-        return try decoder.decode(OmniTagPlan.Receipt.self, from: output)
+        typealias Receipt = OmniTagPlan.Receipt
+        guard OmniReceiptEnvelope.matches(output, fields: Receipt.CodingKeys.allCases.count),
+              let receipt = try? decoder.decode(Receipt.self, from: output),
+              receipt.childIDs.count == plan.children.count,
+              TaskLinkPolicy.validID(receipt.parentID), receipt.childIDs.allSatisfy(TaskLinkPolicy.validID),
+              !receipt.childIDs.contains(receipt.parentID), Set(receipt.childIDs).count == receipt.childIDs.count
+        else { throw Problem(OmniTagPlan.uncertain) }
+        return receipt
     }
 }

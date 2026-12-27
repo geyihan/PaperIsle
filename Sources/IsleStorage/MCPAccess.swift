@@ -197,9 +197,16 @@ package enum MCPAccess {
         private var mixedRevisions = false
         private var plan: PlanSlot?
 
-        func record(_ slot: PlanSlot) {
-            lock.withLock {
-                if let plan, plan != slot { mixedRevisions = true }
+        /// Check the admission slot while holding the directory lock. A queued
+        /// request must never read a replacement snapshot, even if its reply
+        /// would be discarded by the later delivery check.
+        func pin(_ slot: PlanSlot?) throws {
+            try lock.withLock {
+                guard !mixedRevisions, plan == nil || plan == slot else {
+                    mixedRevisions = true
+                    PlanFile.log.notice("MCP plan changed since admission")
+                    throw ClientPolicy.stale
+                }
                 self.plan = slot
             }
         }
@@ -313,13 +320,13 @@ package enum MCPAccess {
         /// Pin the queue admission generation without decoding task data on
         /// the control thread. Regranting cannot upgrade an enqueued request.
         package func pinPlan() throws {
-            delivery.record(try registry.admittedPlan(for: client))
+            try delivery.pin(registry.admittedPlan(for: client))
         }
 
         package func submitProposal(_ proposal: PlanProposal) throws {
             try Task.checkCancellation()
-            guard let (snapshot, slot) = try registry.readPlan(for: client) else { throw ClientPolicy.denied }
-            delivery.record(slot)
+            guard let (snapshot, slot) = try registry.readPlan(for: client, pin: delivery.pin)
+            else { throw ClientPolicy.denied }
             try validateForDelivery()
             try registry.enqueue(proposal, client: client, slot: slot, grant: snapshot.grant) {
                 // The audit uses a distinct subdirectory lock. A failure must
@@ -329,9 +336,7 @@ package enum MCPAccess {
         }
 
         package func plan() throws -> PlanSnapshot? {
-            guard let (snapshot, slot) = try registry.readPlan(for: client) else { return nil }
-            delivery.record(slot)
-            return snapshot
+            try registry.readPlan(for: client, pin: delivery.pin)?.0
         }
 
         package func readers() throws -> [Reader] {

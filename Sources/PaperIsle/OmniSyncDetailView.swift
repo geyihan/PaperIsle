@@ -5,14 +5,24 @@ import OSLog
 enum OmniSyncUI {
     static let title = "OmniFocus 同步详情", shortTitle = "同步详情"
     static let symbol = "list.bullet.rectangle"
-    static let entryHint = "查看上次同步、任务变更和当前失联项"
-    static let width: CGFloat = 776, height: CGFloat = 482, tabs: CGFloat = 228
-    static let searchWidth: CGFloat = 218, picker: CGFloat = 122, kindWidth: CGFloat = 72
+    static let entryHint = "查看变更、本机差异、排期冲突和失联项"
+    static let width: CGFloat = 776, height: CGFloat = 496, tabs: CGFloat = 536
+    static let searchWidth: CGFloat = 218, picker: CGFloat = 136, kindWidth: CGFloat = 72
     static let rowHeight: CGFloat = 54, detailWidth: CGFloat = 256, headerInset: CGFloat = 20
     static let singleLine = 1, lines = 2, errorLines = 3
     static let close = "完成", read = "立即读取", retry = "重新读取", cancelRead = "取消读取"
     static let prompt = "从 OmniFocus 读取计划", confirm = "读取并更新"
-    static let changes = "最近变更", missing = "当前失联", kinds = "变更类型", all = "全部类型"
+    static let kinds = "变更类型", all = "全部类型"
+    static let difference = "差异", localIcon = "arrow.left.arrow.right", conflict = "冲突"
+    static let noDifferences = "没有可确认的本机差异", noConflicts = "最近变更中没有排期冲突"
+    static let differenceHelp = "按最近同步的任务对照计划日、时刻和预计时长。未知字段不单独计入。"
+    static let conflictHelp = "同一任务的本机计划日与外部计划日分别改到不同日期。同步后沿用外部日期。"
+    static let review = "核对写入…", reviewed = "上次核对…"
+    static let peerDelay = Duration.seconds(1)
+    static let peerPlan = "其他窗口或进程已更改本机计划，旧结果已隐藏。重新载入只读取本机存档。"
+    static let expired = "无法继续显示同步详情"
+    static let reviewNotice = "请先在 OmniFocus 核对原任务。读取成功后解除写入暂停，不会重发操作。"
+    static let staleAccess = "OmniFocus 授权或同步设置已变化。请重新打开纸屿以加载当前设置。"
     static let search = "搜索任务、旧名称或项目", clear = "清除搜索", reset = "清除筛选"
     static let separator = "  ·  ", line = "\n", inbox = "收件箱"
     static let searchIcon = "magnifyingglass", clearIcon = "xmark.circle.fill"
@@ -69,15 +79,9 @@ private extension OmniSyncChanges.Kind {
 struct OmniSyncDetailView: View {
     private typealias UI = OmniSyncUI
     private typealias Changes = OmniSyncChanges
-    private typealias Row = Changes.Row
-    private enum Tab: Hashable { case changes, missing }
-    private struct Request: Hashable {
-        let revision: UUID
-        let batch: UUID?
-        let tab: Tab
-        let kind: Changes.Kind?
-        let query: String
-    }
+    private typealias Row = OmniSyncPage.Row
+    private typealias Request = OmniSyncPage.Request
+    private typealias Tab = OmniSyncPage.Tab
 
     @ObservedObject private var model: Workspace
     @ObservedObject private var store: PlanStore
@@ -96,10 +100,15 @@ struct OmniSyncDetailView: View {
     @UIState private var issue: String?
     @UIState private var actionIssue: String?
     @UIState private var rendered: Request?
-    @UIState private var rows = [Row]()
-    @UIState private var missing = [Row]()
-    @UIState private var missingRevision: UUID?
-    @UIState private var displayedChanges: Changes?
+    @UIState private var page: OmniSyncPage?
+    @UIState private var staleVersion: UUID?
+    @UIState private var watchID = UUID()
+    @UIState private var accessID: UUID?
+    @UIState private var accessLost = false
+    @UIState private var checkpointIssue: String?
+    @UIState private var pendingReview: OmniSyncRecovery?
+    @UIState private var showReview = false
+    @UIState private var zone = TimeZone.current
     @UIState private var cleanup: OmniCleanupUI.Request?
     @UIState private var undo: PlanStore.MissingUndo?
 
@@ -115,38 +124,67 @@ struct OmniSyncDetailView: View {
     }
 
     private var batch: OmniSyncActivity.Batch? { activity.state.lastChanges }
+    private var expired: Bool { staleVersion == store.generation }
+    private var authorized: Bool { accessID == sync.permit.identity && !accessLost }
+    private var review: OmniSyncRecovery? { sync.requiresRefresh ? pendingReview : sync.lastRecovery }
+    private var rows: [Row] { page?.rows ?? [] }
     private var canClean: Bool {
-        OmniCleanupUI.available(model)
+        authorized && !expired && checkpointIssue == nil && OmniCleanupUI.available(model)
     }
 
     private var request: Request {
-        Request(revision: store.generation, batch: batch?.id, tab: tab,
+        Request(revision: store.generation, batch: batch?.id, zone: zone, tab: tab,
                 kind: tab == .changes ? kind : nil, query: query)
     }
 
     var body: some View {
         VStack(spacing: .zero) {
-            if model.omniEnabled {
+            if model.omniEnabled && authorized {
                 heading
                 Divider()
-                filters
-                Divider()
-                results.frame(maxWidth: .infinity, maxHeight: .infinity)
-                Divider()
-                footer
+                if expired {
+                    BlankState(symbol: UI.warning, title: UI.expired, detail: UI.peerPlan)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    filters
+                    Divider()
+                    results.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
+                    footer
+                }
             } else {
-                BlankState(symbol: UI.symbol, title: UI.title, detail: UI.unavailable)
+                if model.omniEnabled && !accessLost {
+                    ProgressView()
+                } else {
+                    BlankState(symbol: UI.symbol, title: UI.title,
+                               detail: model.omniEnabled ? UI.staleAccess : UI.unavailable)
+                }
                 Button(UI.close) { dismiss() }
             }
         }
         .frame(width: UI.width, height: UI.height)
         .foregroundStyle(Ink.primary).background(Ink.sheet).paperTint()
+        .task(id: sync.permit.identity) { await monitorAccess(sync.permit) }
+        .task(id: [store.generation, watchID]) { await monitorStore(store.generation) }
+        // A batch can finish without changing the opaque marker again.
+        // Observe the transition to an uncertain result independently.
+        .task(id: [sync.reading != nil, writes.busy, !authorized, sync.requiresRefresh]) {
+            if authorized, sync.reading == nil, !writes.busy { await monitorWrites() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in zone = .current }
+        .onChange(of: review?.id) { _, _ in showReview = false }
+        .onChange(of: tab) { _, _ in expanded = nil }
         .onChange(of: model.omniEnabled) { _, active in if !active { dismiss() } }
         .onChange(of: store.generation) { _, version in
             if undo?.version != version { undo = nil }
         }
         // A link to a removed copy can change without affecting the remaining plan rows.
         .onChange(of: links.items) { _, _ in undo = nil }
+        .sheet(isPresented: $showReview) {
+            if authorized, !expired, let review {
+                OmniSyncRecoveryView(review: review, pending: sync.requiresRefresh, store: store)
+            }
+        }
         .sheet(item: $cleanup) { input in
             OmniMissingCleanupSheet(model: model, request: input) { token in
                 undo = token
@@ -158,15 +196,16 @@ struct OmniSyncDetailView: View {
         .alert(UI.prompt, isPresented: $confirming) {
             Button(PlannerLayout.cancel, role: .cancel) {}
             Button(UI.confirm) {
-                guard model.omniEnabled, store.issue == nil, sync.canStartManual else { return }
+                guard model.omniEnabled, authorized, !expired, store.issue == nil, sync.canStartManual else { return }
                 actionIssue = nil
                 sync.startManual()
             }
-        } message: { Text(PlannerLayout.refreshNotice + (store.catalog == nil ? PlannerLayout.upgrade : "")) }
+        } message: { Text((sync.requiresRefresh ? UI.reviewNotice + UI.line : "") +
+            PlannerLayout.refreshNotice + (store.catalog == nil ? PlannerLayout.upgrade : "")) }
     }
 
     private var warning: String? {
-        if let issue = store.issue ?? actionIssue { return issue }
+        if let issue = store.issue ?? checkpointIssue ?? actionIssue { return issue }
         if sync.reading != nil { return nil }
         let error = sync.failure ?? sync.lastFailure
         if sync.requiresRefresh { return error ?? UI.pending }
@@ -175,7 +214,7 @@ struct OmniSyncDetailView: View {
     }
 
     private var canReload: Bool {
-        guard store.issue == nil else { return true }
+        guard store.issue == nil, !expired else { return true }
         guard let error = actionIssue ?? sync.lastFailure else { return false }
         return error == PlanArchivePolicy.stale.message || error == PlanArchivePolicy.unavailable.message ||
             error == TaskLinkArchivePolicy.stale.message || error == TaskLinkArchivePolicy.unavailable.message
@@ -205,6 +244,9 @@ struct OmniSyncDetailView: View {
             HStack(spacing: PlannerLayout.gap) {
                 Text(UI.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
+                if review != nil, !expired, store.issue == nil, sync.reading == nil {
+                    Button(sync.requiresRefresh ? UI.review : UI.reviewed) { showReview = true }
+                }
                 if sync.reading != nil {
                     ProgressView().controlSize(.small)
                     Button(UI.cancelRead) { sync.cancel() }
@@ -212,15 +254,23 @@ struct OmniSyncDetailView: View {
                     if canReload {
                         Button(UI.reload) {
                             store.reload()
+                            if store.issue == nil {
+                                staleVersion = nil
+                                watchID = UUID()
+                            }
                             actionIssue = nil
                         }.disabled(!sync.canStartManual)
                     }
                     Button(warning == nil ? UI.read : UI.retry) { confirming = true }
-                        .disabled(!sync.canStartManual || store.issue != nil)
+                        .disabled(!sync.canStartManual || store.issue != nil || expired || checkpointIssue == OmniWriteCheckpoint.Policy.concurrent.message)
                 }
                 Button(UI.close) { dismiss() }.keyboardShortcut(.cancelAction).themedPrimary()
             }
-            Text(status).font(.callout).foregroundStyle(Ink.secondary).lineLimit(UI.lines)
+            HStack(spacing: PlannerLayout.gap) {
+                Text(status).font(.callout).foregroundStyle(Ink.secondary).lineLimit(UI.lines).help(status)
+                Spacer(minLength: .zero)
+                searchField
+            }
             if let warning {
                 Label { Text(verbatim: warning) } icon: { Image(systemName: UI.warning) }
                     .font(.callout).foregroundStyle(.red).lineLimit(UI.errorLines).help(warning)
@@ -229,30 +279,34 @@ struct OmniSyncDetailView: View {
         .padding(.horizontal, UI.headerInset).padding(.vertical, PlannerLayout.gap)
     }
 
+    private var searchField: some View {
+        HStack(spacing: MistLayout.gap) {
+            Image(systemName: UI.searchIcon).foregroundStyle(Ink.secondary)
+            TextField(UI.search, text: $query).textFieldStyle(.plain).accessibilityLabel(UI.search)
+            if !query.isEmpty { IconButton(UI.clearIcon, UI.clear) { query = "" } }
+        }
+        .padding(.horizontal, MistLayout.interval)
+        .frame(width: UI.searchWidth, height: PlannerLayout.stripHeight)
+        .background(Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+    }
+
     private var filters: some View {
         HStack(spacing: PlannerLayout.gap) {
             Picker(UI.shortTitle, selection: $tab) {
-                Text(UI.count(UI.changes, displayedChanges?.rows.count ?? .zero)).tag(Tab.changes)
-                Text(UI.count(UI.missing, missing.count)).tag(Tab.missing)
+                ForEach(Tab.allCases, id: \.self) { value in
+                    Text(UI.count(value.rawValue, page?.count(value) ?? .zero)).tag(value)
+                }
             }.navigationSegments().frame(width: UI.tabs)
+            Spacer(minLength: .zero)
             if tab == .changes {
                 Picker(UI.kinds, selection: $kind) {
                     Text(UI.all).tag(Changes.Kind?.none)
                     ForEach(Changes.Kind.allCases) { category in
-                        Text(UI.count(category.label, displayedChanges?.count(category) ?? .zero))
+                        Text(UI.count(category.label, page?.changes?.count(category) ?? .zero))
                             .tag(Optional(category))
                     }
                 }.labelsHidden().frame(width: UI.picker).disabled(batch == nil)
             }
-            Spacer()
-            HStack(spacing: MistLayout.gap) {
-                Image(systemName: UI.searchIcon).foregroundStyle(Ink.secondary)
-                TextField(UI.search, text: $query).textFieldStyle(.plain).accessibilityLabel(UI.search)
-                if !query.isEmpty { IconButton(UI.clearIcon, UI.clear) { query = "" } }
-            }
-            .padding(.horizontal, MistLayout.interval)
-            .frame(width: UI.searchWidth, height: PlannerLayout.stripHeight)
-            .background(Ink.wash, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
         }.padding(.horizontal, UI.headerInset).padding(.vertical, MistLayout.interval)
     }
 
@@ -261,7 +315,7 @@ struct OmniSyncDetailView: View {
         return VStack(spacing: .zero) {
             if let error = store.issue {
                 BlankState(symbol: UI.warning, title: UI.failed, detail: error)
-            } else if rendered != input || (activity.state.comparing && tab == .changes && batch == nil) {
+            } else if rendered != input || (activity.state.comparing && (tab == .changes || tab == .conflicts)) {
                 ProgressView().controlSize(.small)
             } else if let issue {
                 BlankState(symbol: UI.warning, title: UI.failed, detail: issue)
@@ -288,6 +342,10 @@ struct OmniSyncDetailView: View {
             Button(UI.reset) { reset() }
         } else if tab == .missing {
             BlankState(symbol: UI.doneIcon, title: UI.noMissing, detail: UI.missingHelp)
+        } else if tab == .differences {
+            BlankState(symbol: UI.localIcon, title: UI.noDifferences, detail: UI.differenceHelp)
+        } else if tab == .conflicts && batch != nil && !activity.state.comparisonFailed {
+            BlankState(symbol: UI.doneIcon, title: UI.noConflicts, detail: UI.conflictHelp)
         } else if store.lastSync == nil {
             BlankState(symbol: UI.symbol, title: UI.waiting, detail: UI.waitingHelp)
         } else if activity.state.comparisonFailed {
@@ -308,29 +366,19 @@ struct OmniSyncDetailView: View {
 
     private func load(_ input: Request) async {
         guard model.omniEnabled, store.issue == nil, input == request else { return }
-        let tasks = store.items, source = batch?.changes
-        let cached = missingRevision == input.revision ? missing : nil
-        let compared = cached != nil && rendered?.batch == input.batch ? displayedChanges : nil
+        let tasks = store.items, catalog = store.catalog, source = batch, cached = page
         let work = Task.detached(priority: .userInitiated) {
-            let lost = try cached ?? Changes.missing(in: tasks)
-            let changes = try compared ?? source?.retainingMissing(lost)
-            let filtered = try Changes.search(input.query, in: input.tab == .changes ? changes?.rows ?? [] : lost,
-                                              kind: input.kind)
-            return (lost, changes, filtered)
+            try OmniSyncPage(input, items: tasks, catalog: catalog, batch: source, cache: cached)
         }
         let result = await withTaskCancellationHandler(operation: { await work.result }, onCancel: { work.cancel() })
-        guard !Task.isCancelled, model.omniEnabled, input == request else { return }
+        guard !Task.isCancelled, model.omniEnabled, authorized, !expired, input == request else { return }
         switch result {
-        case .success(let (lost, changes, filtered)):
+        case .success(let loaded):
             issue = nil
-            missing = lost
-            missingRevision = input.revision
-            displayedChanges = changes
-            rows = filtered
+            page = loaded
         case .failure(let error):
             issue = error.localizedDescription
-            displayedChanges = nil
-            rows = []
+            page = nil
         }
         if let expanded, !rows.contains(where: { $0.id == expanded }) { self.expanded = nil }
         actionIssue = nil
@@ -342,16 +390,15 @@ struct OmniSyncDetailView: View {
         return VStack(alignment: .leading, spacing: .zero) {
             Button { expanded = showing ? nil : row.id } label: {
                 HStack(spacing: PlannerLayout.gap) {
-                    Label(row.kind.label, systemImage: row.kind.symbol)
-                        .foregroundStyle(row.kind.tint).frame(width: UI.kindWidth, alignment: .leading)
+                    badge(row).frame(width: UI.kindWidth, alignment: .leading)
                     VStack(alignment: .leading, spacing: MistLayout.gap) {
                         Text(verbatim: row.title).fontWeight(.medium).lineLimit(showing ? nil : UI.lines)
                         Text(verbatim: row.project ?? UI.inbox).lineLimit(showing ? nil : UI.singleLine).truncationMode(.middle)
                             .font(.callout).foregroundStyle(Ink.secondary)
                     }
                     Spacer(minLength: .zero)
-                    if !showing, row.kind != .added {
-                        Text(verbatim: summary(row)).lineLimit(UI.lines).multilineTextAlignment(.trailing)
+                    if !showing, let summary = summary(row) {
+                        Text(verbatim: summary).lineLimit(UI.lines).multilineTextAlignment(.trailing)
                             .font(.callout).foregroundStyle(Ink.secondary)
                             .frame(maxWidth: UI.detailWidth, alignment: .trailing)
                     }
@@ -363,7 +410,18 @@ struct OmniSyncDetailView: View {
         }
     }
 
-    private func summary(_ row: Row) -> String {
+    @ViewBuilder private func badge(_ input: Row) -> some View {
+        switch input {
+        case .difference: Label(UI.difference, systemImage: UI.localIcon).foregroundStyle(Ink.accent)
+        case .change(let row) where row.scheduleConflict:
+            Label(UI.conflict, systemImage: UI.warning).foregroundStyle(.orange)
+        case .change(let row): Label(row.kind.label, systemImage: row.kind.symbol).foregroundStyle(row.kind.tint)
+        }
+    }
+
+    private func summary(_ input: Row) -> String? {
+        if case let .difference(row) = input { return row.summary }
+        guard case let .change(row) = input, row.kind != .added else { return nil }
         if row.fields.isEmpty { return row.detail }
         if row.fields == [.status] { return row.detail }
         return row.fields.map(\.label).joined(separator: UI.separator)
@@ -374,7 +432,7 @@ struct OmniSyncDetailView: View {
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             Text(verbatim: description(row, item: item))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if row.kind != .missing, item?.missing == false {
+            if !row.missing, item?.missing == false {
                 HStack {
                     if reveal != nil, store.catalog != nil {
                         Button(UI.locate) { navigate(row, input: input, local: true) }
@@ -388,7 +446,9 @@ struct OmniSyncDetailView: View {
         .padding(.bottom, PlannerLayout.gap)
     }
 
-    private func description(_ row: Row, item: PlanItem?) -> String {
+    private func description(_ input: Row, item: PlanItem?) -> String {
+        if case let .difference(row) = input { return row.details.joined(separator: UI.line) }
+        guard case let .change(row) = input else { return UI.stale }
         typealias Field = Changes.Field
         var lines = row.transitions
         if row.kind == .missing || (row.kind == .completed && row.fields.isEmpty) { lines.append(row.detail) }
@@ -401,14 +461,10 @@ struct OmniSyncDetailView: View {
         } else if !row.fields.contains(.status) {
             append(Field.status.label, item.status.label)
         }
-        if row.fields.contains(.parent) {
-            let parent = store.catalog?.parents[row.id].flatMap { id in store.items.first { $0.remoteID == id } }
-            append(Field.parent.label, parent?.title ?? UI.none)
+        if !row.fields.contains(.tags), !item.tags.isEmpty {
+            append(Field.tags.label, item.tags.map(\.fullName).joined(separator: UI.tagsSeparator))
         }
-        if row.fields.contains(.tags) || !item.tags.isEmpty {
-            append(Field.tags.label, item.tags.isEmpty ? UI.none : item.tags.map(\.fullName).joined(separator: UI.tagsSeparator))
-        }
-        if let state = store.catalog?.completionStates?[row.id], row.fields.contains(.recurrence) || state.repeating {
+        if let state = store.catalog?.completionStates?[row.id], !row.fields.contains(.recurrence), state.repeating {
             let rule = state.past ? UI.history : state.recurrence?.summary ?? (state.repeating ? UI.externalRule : UI.none)
             append(Field.recurrence.label, rule)
         }
@@ -423,12 +479,13 @@ struct OmniSyncDetailView: View {
 
     private func navigate(_ row: Row, input: Request, local: Bool) {
         Task { @MainActor in
-            guard model.omniEnabled, sync.reading == nil, input == request,
-                  rendered == input, row.kind != .missing, let item = current(row), !item.missing else {
+            guard model.omniEnabled, authorized, !expired, sync.reading == nil, input == request,
+                  rendered == input, !row.missing, let item = current(row), !item.missing else {
                 actionIssue = UI.stale
                 return
             }
             do {
+                try sync.permit.checkSettings()
                 try store.checkRevision(input.revision)
                 actionIssue = nil
                 if local { reveal?(item.id) }
@@ -446,6 +503,11 @@ struct OmniSyncDetailView: View {
                 } else {
                     Text(UI.missingHelp)
                 }
+            } else if tab == .differences {
+                Text(UI.differenceHelp)
+            } else if tab == .conflicts, let batch {
+                Text(batch.changes.at.formatted(UI.date))
+                Text(UI.conflictHelp)
             } else if let batch {
                 Text(batch.source.rawValue + UI.separator + batch.changes.at.formatted(UI.date)).help(UI.session)
                 if activity.state.latest?.changes.rows.isEmpty == true {
@@ -455,7 +517,7 @@ struct OmniSyncDetailView: View {
             Spacer()
             if rendered == request, issue == nil, store.issue == nil {
                 Text(UI.found(rows.count)).monospacedDigit()
-                if tab == .missing && !missing.isEmpty {
+                if tab == .missing && page?.missing.isEmpty == false {
                     Button(OmniCleanupUI.entry) {
                         guard canClean, rendered == request else { return }
                         actionIssue = nil
@@ -468,6 +530,69 @@ struct OmniSyncDetailView: View {
         }
         .font(.callout).foregroundStyle(Ink.secondary)
         .padding(.horizontal, UI.headerInset).padding(.vertical, PlannerLayout.gap)
+    }
+
+    private func monitorAccess(_ permit: OmniAutomation.Permit) async {
+        do {
+            try await LocalArchiveFile<SettingsWriteLease>.monitor(home: model.files.home, allowMissing: true) {
+                try permit.checkSettings()
+                guard permit.current else { throw CancellationError() }
+                accessLost = false
+                accessID = permit.identity
+            }
+        } catch {
+            guard !Task.isCancelled, permit.identity == sync.permit.identity else { return }
+            accessLost = true
+            page = nil
+            cleanup = nil
+            showReview = false
+            confirming = false
+        }
+    }
+
+    private func monitorStore(_ revision: UUID) async {
+        do { try await store.monitorRevision(revision) }
+        catch {
+            guard !Task.isCancelled, revision == store.generation else { return }
+            staleVersion = revision
+            cleanup = nil
+            undo = nil
+            showReview = false
+            confirming = false
+            page = nil
+            PlanArchivePolicy.log.warning("Sync detail expired after peer plan change")
+        }
+    }
+
+    private func monitorWrites() async {
+        typealias Policy = OmniWriteCheckpoint.Policy
+        do {
+            while !Task.isCancelled {
+                let (events, signal) = AsyncStream<Void>.makeStream()
+                let observer = try LocalArchiveFile<Policy>(home: model.files.home).observeChanges(allowMissing: true) {
+                    signal.finish()
+                }
+                defer { observer.cancel() }
+                do {
+                    pendingReview = try sync.inspectCheckpoint()
+                    checkpointIssue = nil
+                } catch {
+                    pendingReview = nil
+                    checkpointIssue = (error as? Problem)?.message ?? Policy.unavailable.message
+                    showReview = false
+                    // Releasing a lock after interruption does not modify the
+                    // marker. Only retry inspection, never the external call.
+                    if checkpointIssue == Policy.concurrent.message {
+                        try await Task.sleep(for: UI.peerDelay)
+                        continue
+                    }
+                }
+                var iterator = events.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        } catch {
+            if !Task.isCancelled { checkpointIssue = Policy.unavailable.message }
+        }
     }
 
     private func restore(_ token: PlanStore.MissingUndo) {

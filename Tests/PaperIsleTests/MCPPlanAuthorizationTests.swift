@@ -103,6 +103,49 @@ struct MCPPlanAuthorizationTests {
         }
     }
 
+    @Test func activePeerPreventsPublicationUntilItReleasesTheSyncLease() async throws {
+        try await SOPFixture.run { model, _ in
+            let (registry, access) = try session(model)
+            let scope = try await access.prepare(in: model, customerID: nil)
+            let preview = try scope.preview(selection)
+            let checkpoint = OmniWriteCheckpoint(home: model.files.home)
+            do {
+                let peer = try checkpoint.acquire()
+                defer { withExtendedLifetime(peer) {} }
+                #expect(try peer.pending() == nil)
+                await #expect(throws: Problem.self) { try await preview.confirm(in: model) }
+                #expect(try registry.currentPlan(for: access.client) == nil)
+            }
+            try await preview.confirm(in: model)
+            #expect(try registry.currentPlan(for: access.client)?.content == preview.export)
+            #expect(try checkpoint.pending() == nil)
+        }
+    }
+
+    @Test func interruptedPeerBlocksNewSnapshotsButCannotPreventRevocation() async throws {
+        try await SOPFixture.run { model, _ in
+            let (registry, access) = try session(model)
+            let home = model.files.home
+            let initial = try await access.prepare(in: model, customerID: nil)
+            try await initial.preview(selection).confirm(in: model)
+            let previous = try #require(try registry.currentPlan(for: access.client))
+            let current = try Session.load(client: access.client, registry: registry, home: home)
+            let scope = try await current.prepare(in: model, customerID: nil)
+            let preview = try scope.preview(selection)
+            let checkpoint = OmniWriteCheckpoint(home: home)
+            let token = try checkpoint.acquire().reserve()
+            #expect(!model.omniRefresh.requiresRefresh)
+            await #expect(throws: Problem.self) { try await current.prepare(in: model, customerID: nil) }
+            #expect(throws: Problem.self) { try scope.preview(selection) }
+            await #expect(throws: Problem.self) { try await preview.confirm(in: model) }
+            #expect(try registry.currentPlan(for: access.client) == previous)
+            let peer = try checkpoint.acquire()
+            try current.revoke()
+            #expect(try peer.pending() == token)
+            #expect(try registry.currentPlan(for: access.client) == nil)
+        }
+    }
+
     @Test func cancelledCommitKeepsPreviousSnapshot() async throws {
         try await SOPFixture.run { model, _ in
             let (registry, access) = try session(model)

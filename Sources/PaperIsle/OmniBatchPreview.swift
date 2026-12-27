@@ -55,7 +55,7 @@ struct OmniBatchPreview: View {
                                         .foregroundStyle(PlanCalendarLayout.amber)
                                 }
                                 if let due = row.due { Text("截止 \(due.formatted())") }
-                                if let state = outcome?.states[row.id] { Text(state.rawValue).bold() }
+                                if let state = outcome?.states[row.id] { Text(state.label).bold() }
                             }
                         }
                         .toggleStyle(.checkbox)

@@ -276,7 +276,7 @@ struct ProjectChange: Encodable, Identifiable, Sendable {
         let verifyFiles: (@Sendable () throws -> Void)?
         if let closeout { verifyFiles = { try closeout.verifyFiles() } }
         else { verifyFiles = nil }
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .project, store: store)
         defer { sync.endWrite() }
         // Only the first dispatch can prove the mutation never ran. A
         // withdrawn read-back must retain the durable verification marker.
@@ -296,6 +296,7 @@ struct ProjectChange: Encodable, Identifiable, Sendable {
                 }
                 awaitingVerification = true
                 guard permit.current, access.sameOmniSettings(as: model.extensions),
+                      OmniReceiptEnvelope.matches(response, fields: OmniWritePolicy.one),
                       (try JSONSerialization.jsonObject(with: response) as? [String:String]) == ["id": id]
                 else { throw OmniSafety.unknown }
                 try store.checkRevision(version)

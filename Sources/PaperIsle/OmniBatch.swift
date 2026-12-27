@@ -12,7 +12,16 @@ struct OmniBatch: Identifiable {
         static let conflict = Problem("外部预检冲突，本批未写入。请刷新并核对任务。")
         static let unknown = "本批结果未全部核实，请手动刷新并核对。不要重复提交。"
     }
-    enum State: String { case verified = "已核实", untouched = "未执行", unknown = "结果未知" }
+    enum State: String, Codable, Sendable {
+        case verified, untouched, unknown
+        var label: String {
+            switch self {
+            case .verified: "已核实"
+            case .untouched: "未执行"
+            case .unknown: "结果未知"
+            }
+        }
+    }
     struct Entry: Identifiable, Equatable, Encodable {
         let item: PlanItem
         let target: OmniTarget
@@ -121,8 +130,9 @@ struct OmniBatch: Identifiable {
     struct Receipt: Decodable {
         let attempted, applied: Int
         static func checked(_ bytes: Data, count: Int) throws -> Self {
-            guard bytes.count <= OmniFocusScript.outputLimit,
-                  let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+            guard (OmniWritePolicy.one...Policy.limit).contains(count), bytes.count <= OmniFocusScript.outputLimit,
+                  let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  OmniReceiptEnvelope.matches(bytes, fields: object.count) else {
                 throw Policy.stale
             }
             if object.count == OmniWritePolicy.one, let failure = object["failure"] as? String,
@@ -154,12 +164,12 @@ struct OmniBatch: Identifiable {
         let rows = try selected(ids, store: store)
         let bytes = try OmniAutomation.Clock.encode(rows, limitError: Policy.limitError)
         try Task.checkCancellation()
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .batch, items: rows.map(\.item), store: store)
         defer { sync.endWrite() }
         OmniWritePolicy.log.info("Batch schedule preflight count=\(rows.count, privacy: .public)")
         var receipt: Receipt?
         do {
-            let output = try await permit.scoped { try await OmniAutomation.perform { try transport(bytes) } }
+            let output = try await permit.scoped { try await OmniAutomation.perform(.taskWrite) { try transport(bytes) } }
             receipt = try Receipt.checked(output, count: rows.count)
         } catch let rejected as TaskNotCreated { throw rejected }
         catch { OmniWritePolicy.log.error("Batch response unavailable, no replay") }
@@ -171,12 +181,17 @@ struct OmniBatch: Identifiable {
             try store.checkRevision(version)
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
                                            verifyingWrite: true, permit: permit, validateReadback: { snapshot in
-                let returned = Set(snapshot.catalog.taskIDs)
-                guard rows.allSatisfy({ returned.contains($0.target.id) }) else { throw Policy.stale }
+                // The host can return an older replica after a successful
+                // setter. Never install that snapshot over a newer baseline.
+                guard let states = snapshot.catalog.completionStates, rows.allSatisfy({ row in
+                    guard let modified = states[row.target.id]?.modified else { return false }
+                    return modified >= row.target.modified
+                }) else { throw Policy.stale }
             }, links: links)
             verifiedIndex = try OmniTarget.Index(store)
         } catch { OmniWritePolicy.log.error("Batch readback unavailable") }
 
+        let repeatingProjects = Set(verifiedIndex?.catalog.projects.compactMap { $0.repeating == true ? $0.id : nil } ?? [])
         var states = [UUID: State]()
         for (offset, row) in rows.enumerated() {
             if let receipt, offset >= receipt.attempted { states[row.id] = .untouched; continue }
@@ -185,13 +200,17 @@ struct OmniBatch: Identifiable {
                   let item = index.current[row.id], let target = try? index.target(item),
                   target.id == row.target.id, target.parent == row.target.parent,
                   target.project == row.target.project, !target.group,
+                  target.project.map({ !repeatingProjects.contains($0) }) ?? true,
                   index.catalog.plannedDates?[target.id] == row.desired, item.due == row.due,
                   item.planned == PlanPolicy.calendar.startOfDay(for: row.desired) else { continue }
             states[row.id] = .verified
         }
         let outcome = Outcome(states: states)
         if outcome.complete { sync.wroteVerified() }
-        else { sync.wroteTask(.needsRefresh(Policy.unknown)) }
+        else {
+            sync.recordBatch(states)
+            sync.wroteTask(.needsRefresh(Policy.unknown))
+        }
         OmniWritePolicy.log.info("Batch schedule verified count=\(outcome.verified, privacy: .public)")
         return outcome
     }

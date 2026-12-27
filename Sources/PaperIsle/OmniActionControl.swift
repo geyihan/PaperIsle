@@ -22,9 +22,10 @@ extension OmniAction {
             try Task.checkCancellation()
             guard access.sameOmniSettings(as: preferences()) else { throw ExtensionPreferences.unavailable }
             try store.checkRevision(version)
+            try permit.checkSettings()
             return .note(body)
         }
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .action, items: [item], store: store)
         defer { sync.endWrite() }
         OmniWritePolicy.log.info("External action confirmed, operation \(kind.rawValue, privacy: .public)")
         do {
@@ -236,6 +237,7 @@ private struct OmniActionPanel: View {
 
     private func run(_ kind: Kind) {
         guard current, !busy, copying == nil else { return }
+        if kind == .view { note = nil }
         busy = true
         problem = nil
         let date = kind == .deferred && !cleared ? proposed : nil

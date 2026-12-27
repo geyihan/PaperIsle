@@ -73,13 +73,16 @@ struct AwaitCommand: Encodable, Sendable {
         try OmniCatalog.CompletionState.validateRevision(revision)
         if let title { try PlanPolicy.check(title, "等待任务名称", limit: PlanPolicy.maxTitle) }
         let input = try OmniAutomation.Clock.encode(self)
-        let response = try await OmniAutomation.perform { try transport(input) }
-        guard response.count <= OmniFocusScript.outputLimit else { throw OmniSafety.unknown }
+        let response = try await OmniAutomation.perform(.taskWrite) { try transport(input) }
+        // The dictionary decoder coalesces duplicate keys. Neither a refusal
+        // nor a new identifier is authoritative unless it is the only field.
+        guard response.count <= OmniFocusScript.outputLimit,
+              OmniReceiptEnvelope.matches(response, fields: OmniWritePolicy.one) else { throw OmniSafety.unknown }
         if (try? JSONDecoder().decode([String:Bool].self, from: response)) == ["rejected":true] {
             throw TaskNotCreated(Self.blocked.message)
         }
         let fields = try JSONDecoder().decode([String:String].self, from: response)
-        guard fields.count == 1, let id = fields["id"], TaskLinkPolicy.validID(id),
+        guard fields.count == OmniWritePolicy.one, let id = fields["id"], TaskLinkPolicy.validID(id),
               !TaskLinkPolicy.isOccurrenceID(id), (waiting == nil ? id != target.id : id == target.id)
         else { throw OmniSafety.unknown }
         return id
@@ -126,6 +129,20 @@ struct AwaitOperation {
         return target
     }
 
+    /// A read between creation and completion advances the local revision.
+    /// Capture the current stage separately for each outbound mutation.
+    private func dispatch(_ command: AwaitCommand, at stage: AwaitRecord,
+                          permit: OmniAutomation.Permit) async throws -> String {
+        let checkPlan = store.reviewRevisionCheck(), checkLinks = store.taskLinks.reviewRevisionCheck()
+        return try await OmniAutomation.checkingBeforeDispatch({ [journal] in
+            try checkPlan()
+            try checkLinks()
+            guard try journal.read().pending == stage else { throw AwaitJournal.Policy.stale }
+        }) {
+            try await permit.scoped { try await command.send(transport) }
+        }
+    }
+
     func start(item: PlanItem, title: String, tag: String, follow: Date, attach: Bool, version: UUID,
                permit: OmniAutomation.Permit) async throws {
         try store.checkRevision(version)
@@ -147,7 +164,7 @@ struct AwaitOperation {
                                  follow: date, titleDigest: AwaitRecord.digest(name),
                                  documents: documents, started: Date(),
                                  folders: try OmniSafety.ancestry(project, in: catalog, scope: store.preferences.workScope))
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .waiting)
         defer { sync.endWrite() }
         // Recheck local approvals and reference identities under the shared write lease.
         try settings.checkRevision()
@@ -156,10 +173,9 @@ struct AwaitOperation {
         try journal.change(nil, to: record)
         let created: String
         do {
-            created = try await permit.scoped {
-                try await AwaitCommand(target: target, tag: tag, follow: record.follow, title: name,
-                                       waiting: nil, revision: nil, folders: record.folders).send(transport)
-            }
+            let command = AwaitCommand(target: target, tag: tag, follow: record.follow, title: name,
+                                       waiting: nil, revision: nil, folders: record.folders)
+            created = try await dispatch(command, at: record, permit: permit)
         } catch let refusal as TaskNotCreated {
             try journal.change(record, to: nil)
             throw refusal
@@ -179,7 +195,7 @@ struct AwaitOperation {
     /// An uncertain completion is never sent a second time.
     func recover(_ record: AwaitRecord, permit: OmniAutomation.Permit) async throws {
         guard permit.current else { throw OmniSafety.stale }
-        try sync.beginWrite(.editor)
+        try sync.beginWrite(.editor, operation: .waiting)
         defer { sync.endWrite() }
         guard record.waiting != nil, try journal.read().pending == record else { throw AwaitJournal.Policy.stale }
         do { try await finish(record, access: preferences(), permit: permit) }
@@ -230,10 +246,9 @@ struct AwaitOperation {
             try checked()
             try store.checkRevision(store.generation)
             try advance(.completing)
-            _ = try await permit.scoped {
-                try await AwaitCommand(target: target, tag: record.tag, follow: record.follow, title: nil,
-                                       waiting: waiting, revision: revision, folders: record.folders).send(transport)
-            }
+            let command = AwaitCommand(target: target, tag: record.tag, follow: record.follow, title: nil,
+                                       waiting: waiting, revision: revision, folders: record.folders)
+            _ = try await dispatch(command, at: progress, permit: permit)
         }
         try await read(finished: true)
         if progress.phase == .completing { try advance(.linking) }

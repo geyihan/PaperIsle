@@ -86,7 +86,7 @@ struct OmniFocusBridge: TaskDestination {
             return try await writer.write(OmniTaskChange(id: nil, before: nil, after: values, note: request.note))
         }
         let reply = try await exchange(Input(request))
-        guard let id = reply.id, TaskLinkPolicy.validID(id), reply.items == nil else {
+        guard let id = reply.id, TaskLinkPolicy.validID(id), !TaskLinkPolicy.isOccurrenceID(id), reply.items == nil else {
             throw OmniFocusScript.uncertain
         }
         return TaskReceipt(id: id)
@@ -117,7 +117,11 @@ struct OmniFocusBridge: TaskDestination {
             // Once sent, always collect the receipt, even if the panel closes.
             let kind: OmniAutomation.Request = input.operation == .create ? .taskWrite : .standard
             let output = try await OmniAutomation.perform(kind) { try transport(data) }
+            // Creation returns one identifier or one failure code. Check the
+            // wire shape before decoding can hide null, extra or duplicate
+            // members and make an ambiguous receipt release the reservation.
             guard output.count <= OmniFocusScript.outputLimit,
+                  input.operation != .create || OmniReceiptEnvelope.matches(output, fields: OmniWritePolicy.one),
                   let reply = try? JSONDecoder().decode(Reply.self, from: output),
                   reply.failure == nil || (reply.id == nil && reply.items == nil) else {
                 throw OmniFocusScript.uncertain

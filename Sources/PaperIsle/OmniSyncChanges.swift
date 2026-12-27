@@ -14,6 +14,8 @@ struct OmniSyncChanges: Sendable, Equatable {
     enum Field: String, CaseIterable, Identifiable, Sendable {
         case planned = "计划时间", due = "截止时间", status = "状态", completed = "完成时间"
         case title = "标题", project = "项目", parent = "父任务", tags = "标签", recurrence = "重复规则"
+        case flagged = "旗标", estimatedMinutes = "预计时长", deferDate = "推迟时间"
+        case sequential = "子任务顺序", completedByChildren = "子任务全部完成时自动完成"
         var id: Self { self }
         var label: String { rawValue }
     }
@@ -24,6 +26,11 @@ struct OmniSyncChanges: Sendable, Equatable {
         static let unavailable = "本次未找到来源，保留本机副本"
         static let returned = "已重新找到来源"
         static let occurrence = "新增重复任务的完成记录"
+        static let conflict = "排期冲突 · 同步前本机计划日", unplanned = "未排期"
+        static let sameProjectName = "已移至同名的另一项目", sameParentName = "已移至同名的另一父任务"
+        static let sameTagName = "更换了同名标签", tagSeparator = "、"
+        static let enabled = "开启", disabled = "关闭", serial = "顺序", parallel = "并行"
+        static let history = "历史实例", externalRule = "重复（在 OmniFocus 中查看规则）"
         static let date = Desktop.dateFormat.year()
         static let instant = date.hour().minute()
         static let milliseconds = 3
@@ -37,16 +44,20 @@ struct OmniSyncChanges: Sendable, Equatable {
         let kind: Kind
         let previousTitle: String?
         let previousProject: String?
+        let scheduleConflict: Bool
+        private let previousLocalDay: Date?
         fileprivate let changes: [Change]
         var fields: [Field] { changes.map(\.field) }
+        private var conflictDetail: [String] {
+            guard scheduleConflict else { return [] }
+            return [Labels.conflict + Labels.space + (previousLocalDay?.formatted(Labels.date) ?? Labels.unplanned)]
+        }
         /// Titles and project paths are displayed separately in the expanded row.
         /// Return only fields with an actual before/after value here.
         var transitions: [String] {
-            changes.compactMap { change in
-                switch change {
-                case .date, .status: change.description
-                case .label: nil
-                }
+            conflictDetail + changes.compactMap { change in
+                if case .label = change { return nil }
+                return change.description
             }
         }
         var details: [String] {
@@ -54,12 +65,13 @@ struct OmniSyncChanges: Sendable, Equatable {
             case .missing: return [Labels.unavailable]
             case .restored: return [Labels.returned] + changes.map(\.description)
             case .completed where changes.isEmpty: return [Labels.occurrence]
-            default: return changes.isEmpty ? [kind.label] : changes.map(\.description)
+            default: return changes.isEmpty ? [kind.label] : conflictDetail + changes.map(\.description)
             }
         }
         var detail: String { details.joined(separator: Labels.separator) }
 
-        fileprivate init(id: String, item: PlanItem, kind: Kind, previous: PlanItem? = nil, changes: [Change] = []) throws {
+        fileprivate init(id: String, item: PlanItem, kind: Kind, previous: PlanItem? = nil, changes: [Change] = [],
+                         scheduleConflict: Bool = false) throws {
             // Only validate fields copied to the detail, not private scheduling
             // data or the entire catalog a second time.
             try PlanPolicy.check(item.title, Field.title.label, limit: PlanPolicy.maxTitle)
@@ -79,6 +91,8 @@ struct OmniSyncChanges: Sendable, Equatable {
             self.kind = kind
             previousTitle = previous?.title != title ? previous?.title : nil
             previousProject = previous?.project != item.project ? previous?.project?.fullName : nil
+            self.scheduleConflict = scheduleConflict
+            previousLocalDay = scheduleConflict ? previous?.planned : nil
             self.changes = changes
         }
     }
@@ -87,17 +101,35 @@ struct OmniSyncChanges: Sendable, Equatable {
     /// insufficient information to claim a change in time of day.
     fileprivate enum Change: Sendable, Equatable {
         case label(Field)
+        case text(Field, from: String, to: String)
+        case tags(from: [PlanFacet], to: [PlanFacet])
+        case note(Field, String)
         case status(PlanStatus, PlanStatus)
         case date(Field, from: Date?, to: Date?, exact: Bool = true)
 
         var field: Field {
             switch self {
-            case .label(let field), .date(let field, _, _, _): field
+            case .label(let field), .date(let field, _, _, _), .text(let field, _, _), .note(let field, _): field
+            case .tags: .tags
             case .status: .status
             }
         }
 
         var description: String {
+            if case let .note(_, text) = self { return field.label + Labels.space + text }
+            if case let .text(_, from, to) = self {
+                return field.label + Labels.space + from + Labels.arrow + to
+            }
+            if case let .tags(from, to) = self {
+                // Do not expand every path of a large batch until the row opens.
+                func names(_ tags: [PlanFacet]) -> String {
+                    tags.isEmpty ? Labels.unset : tags.map(\.fullName).joined(separator: Labels.tagSeparator)
+                }
+                let old = names(from), new = names(to)
+                let changedIdentity = Set(from.map(\.fullName)) == Set(to.map(\.fullName))
+                let hint = changedIdentity ? Labels.separator + Labels.sameTagName : ""
+                return field.label + Labels.space + old + Labels.arrow + new + hint
+            }
             if case let .status(from, to) = self {
                 return field.label + Labels.space + from.label + Labels.arrow + to.label
             }
@@ -204,7 +236,8 @@ struct OmniSyncChanges: Sendable, Equatable {
                 if !old.missing { append(try Row(id: id, item: item, kind: .missing)) }
                 continue
             }
-            let changes = compare(id: id, old: old, new: item, before: beforeCatalog, after: afterCatalog)
+            let changes = try compare(id: id, old: old, new: item, before: beforeCatalog, after: afterCatalog,
+                                      prior: prior, current: current)
             guard old.missing || !changes.isEmpty else { continue }
             let kind: Kind
             if old.missing { kind = .restored }
@@ -216,7 +249,10 @@ struct OmniSyncChanges: Sendable, Equatable {
                 case .todo, .doing: kind = old.status == .done || old.status == .cancelled ? .reopened : .modified
                 }
             }
-            append(try Row(id: id, item: item, kind: kind, previous: old, changes: changes))
+            let conflict = try changes.contains { $0.field == .planned } &&
+                conflictingDays(id: id, old: old, new: item, before: beforeCatalog, after: afterCatalog)
+            append(try Row(id: id, item: item, kind: kind, previous: old, changes: changes,
+                           scheduleConflict: conflict))
         }
         // The store normally retains missing rows. Also handle a pair of
         // complete external snapshots without locally retained tombstones.
@@ -228,30 +264,110 @@ struct OmniSyncChanges: Sendable, Equatable {
         return Self(at: at, firstRead: false, taskCount: current.live, rows: rows, counts: counts)
     }
 
+    // A different time on the same day does not replace a local day override.
+    // Compare the pre-merge value, since the merge may already have replaced it.
+    private static func conflictingDays(id: String, old: PlanItem, new: PlanItem,
+                                       before: OmniCatalog?, after: OmniCatalog?) throws -> Bool {
+        guard !old.missing, !new.missing, old.id == new.id, old.reviewIdentity == new.reviewIdentity,
+              old.planned != old.remotePlan, ExistingTaskLink.isCurrent(id, catalog: before),
+              ExistingTaskLink.isCurrent(id, catalog: after) else { return false }
+        for date in [old.planned, old.remotePlan, new.remotePlan] { try PlanPolicy.validateDate(date) }
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = .current
+        for day in [old.planned, old.remotePlan, new.remotePlan].compactMap({ $0 }) {
+            guard calendar.startOfDay(for: day) == day else { return false }
+        }
+        // A legacy reader may have lacked the property entirely. Absence
+        // needs positive evidence. A stored day alone can still prove a date.
+        func known(_ day: Date?, in catalog: OmniCatalog?) throws -> Bool {
+            guard catalog?.capabilities?.planned != false else { return false }
+            guard let day else { return catalog?.plannedDates != nil && catalog?.capabilities?.planned == true }
+            guard let instant = catalog?.plannedDates?[id] else { return true }
+            try PlanPolicy.validateDate(instant)
+            return calendar.isDate(day, inSameDayAs: instant)
+        }
+        guard try known(old.remotePlan, in: before), try known(new.remotePlan, in: after) else { return false }
+        let baseline = old.remotePlan.map(calendar.startOfDay)
+        let local = old.planned.map(calendar.startOfDay)
+        let remote = new.remotePlan.map(calendar.startOfDay)
+        return local != baseline && remote != baseline && local != remote
+    }
+
     private static func compare(id: String, old: PlanItem, new: PlanItem,
-                                before: OmniCatalog?, after: OmniCatalog?) -> [Change] {
+                                before: OmniCatalog?, after: OmniCatalog?, prior: Index, current: Index) throws -> [Change] {
         var changes = [Change]()
         let exact = !old.missing && before?.plannedDates != nil && after?.plannedDates != nil
         let from = exact ? before?.plannedDates?[id] : old.remotePlan
         let to = exact ? after?.plannedDates?[id] : new.remotePlan
-        if from != to { changes.append(.date(.planned, from: from, to: to, exact: exact)) }
+        if from != to, before?.capabilities?.planned != false, after?.capabilities?.planned != false {
+            changes.append(.date(.planned, from: from, to: to, exact: exact))
+        }
         if old.due != new.due { changes.append(.date(.due, from: old.due, to: new.due)) }
         if old.status != new.status { changes.append(.status(old.status, new.status)) }
         if old.completed != new.completed {
             changes.append(.date(.completed, from: old.completed, to: new.completed))
         }
         if old.title != new.title { changes.append(.label(.title)) }
-        if old.project != new.project { changes.append(.label(.project)) }
-        if old.tags != new.tags && Set(old.tags) != Set(new.tags) { changes.append(.label(.tags)) }
+        if old.project != new.project {
+            try old.project?.validate()
+            try new.project?.validate()
+            if old.project?.id != new.project?.id, old.project?.fullName == new.project?.fullName {
+                changes.append(.note(.project, Labels.sameProjectName))
+            } else { changes.append(.label(.project)) }
+        }
+        if old.tags != new.tags {
+            for tags in [old.tags, new.tags] {
+                guard Set(tags.map(\.id)).count == tags.count else { throw PlanArchivePolicy.invalidSync }
+                for tag in tags { try tag.validate() }
+            }
+            if Set(old.tags) != Set(new.tags) { changes.append(.tags(from: old.tags, to: new.tags)) }
+        }
         // An older reader or an absent task has no comparable parent or rule.
         if !old.missing, let before, let after {
-            if before.parents[id] != after.parents[id] { changes.append(.label(.parent)) }
+            if before.parents[id] != after.parents[id] {
+                let from = try prior.parentTitle(before.parents[id], child: id)
+                let to = try current.parentTitle(after.parents[id], child: id)
+                if let from, from == to { changes.append(.note(.parent, from + Labels.separator + Labels.sameParentName)) }
+                else { changes.append(.text(.parent, from: from ?? Labels.unset, to: to ?? Labels.unset)) }
+            }
             if let a = before.completionStates?[id], let b = after.completionStates?[id],
                a.repeating != b.repeating || a.recurrence != b.recurrence || a.past != b.past {
-                changes.append(.label(.recurrence))
+                try a.validate()
+                try b.validate()
+                changes.append(.text(.recurrence, from: rule(a), to: rule(b)))
+            }
+            if let a = before.taskMeta?[id], let b = after.taskMeta?[id], a != b {
+                try a.validate()
+                try b.validate()
+                if a.flagged != b.flagged { changes.append(toggle(.flagged, a.flagged, b.flagged)) }
+                if a.estimatedMinutes != b.estimatedMinutes {
+                    changes.append(.text(.estimatedMinutes, from: a.estimatedMinutes.map(PlanTimeModel.formatMinutes) ?? Labels.unset,
+                                         to: b.estimatedMinutes.map(PlanTimeModel.formatMinutes) ?? Labels.unset))
+                }
+                if a.deferDate != b.deferDate, before.capabilities?.deferred != false, after.capabilities?.deferred != false {
+                    changes.append(.date(.deferDate, from: a.deferDate, to: b.deferDate))
+                }
+                if a.sequential != b.sequential, before.capabilities?.sequential != false,
+                   after.capabilities?.sequential != false {
+                    changes.append(.text(.sequential, from: a.sequential ? Labels.serial : Labels.parallel,
+                                         to: b.sequential ? Labels.serial : Labels.parallel))
+                }
+                if let was = a.completedByChildren, let now = b.completedByChildren, was != now,
+                   before.capabilities?.autoComplete != false, after.capabilities?.autoComplete != false {
+                    changes.append(toggle(.completedByChildren, was, now))
+                }
             }
         }
         return changes
+    }
+
+    private static func toggle(_ field: Field, _ before: Bool, _ after: Bool) -> Change {
+        .text(field, from: before ? Labels.enabled : Labels.disabled, to: after ? Labels.enabled : Labels.disabled)
+    }
+
+    private static func rule(_ state: OmniCatalog.CompletionState) -> String {
+        let text = state.recurrence?.summary ?? (state.repeating ? Labels.externalRule : Labels.unset)
+        return state.past ? Labels.history + Labels.separator + text : text
     }
 
     // PlanStore has already validated the complete archive and catalog. Build
@@ -262,6 +378,13 @@ struct OmniSyncChanges: Sendable, Equatable {
         private(set) var order = [String]()
         private(set) var live = Int.zero
         subscript(_ id: String) -> PlanItem? { offsets[id].map { items[$0] } }
+
+        func parentTitle(_ parent: String?, child: String) throws -> String? {
+            guard let parent else { return nil }
+            guard parent != child, let item = self[parent], !item.missing else { throw PlanArchivePolicy.invalidSync }
+            try PlanPolicy.check(item.title, Field.parent.label, limit: PlanPolicy.maxTitle)
+            return item.title
+        }
 
         init(_ items: [PlanItem]) throws {
             try Task.checkCancellation()

@@ -14,10 +14,14 @@ final class OmniRefreshController: ObservableObject {
     private let now: () -> Date
     private let read: Read
     let polling = OmniPollingWindow()
-    private(set) var permit = OmniAutomation.Permit()
+    private let settingsHome: URL?
+    private(set) var permit: OmniAutomation.Permit
     private let checkpoint: OmniWriteCheckpoint?
     private var writeLease: OmniWriteCheckpoint.Lease?
     private var reservation: Data?
+    private var writePermit: OmniAutomation.Permit?
+    private var observation: OmniSyncRecovery?
+    @Published private(set) var lastRecovery: OmniSyncRecovery?
     private var options = ExtensionPreferences() { didSet { updateManualAvailability() } }
     private var foreground = false
     private var blocked = false { didSet { updateManualAvailability() } }
@@ -36,9 +40,12 @@ final class OmniRefreshController: ObservableObject {
     @Published private(set) var paused = false
     @Published private(set) var requiresRefresh = false
 
-    init(now: @escaping () -> Date = { Date() }, checkpoint: OmniWriteCheckpoint? = nil, read: @escaping Read) {
+    init(now: @escaping () -> Date = { Date() }, checkpoint: OmniWriteCheckpoint? = nil,
+         settingsHome: URL? = nil, read: @escaping Read) {
         self.now = now
         self.checkpoint = checkpoint
+        self.settingsHome = settingsHome
+        self.permit = .init(settingsHome: settingsHome)
         self.read = read
     }
 
@@ -60,7 +67,7 @@ final class OmniRefreshController: ObservableObject {
         self.blocked = blocked
         if changed {
             permit.invalidate()
-            permit = OmniAutomation.Permit()
+            permit = OmniAutomation.Permit(settingsHome: settingsHome, settings: prefs)
             operation?.cancel()
             lastAttempt = nil
             if !Trigger.manual.permitted(prefs) { lastFailure = nil }
@@ -133,7 +140,8 @@ final class OmniRefreshController: ObservableObject {
 
     // An editor sheet itself blocks refresh. Both entry points must reserve
     // the same slot and respect any still unverified remote mutation.
-    func beginWrite(_ source: WriteSource) throws {
+    func beginWrite(_ source: WriteSource, operation: OmniSyncRecovery.Operation? = nil,
+                    items: [PlanItem] = [], store: PlanStore? = nil) throws {
         guard !stopped, !writing, reading == nil, source == .editor || !blocked else {
             throw OmniWritePolicy.busy
         }
@@ -145,22 +153,62 @@ final class OmniRefreshController: ObservableObject {
         do {
             reservation = try lease?.reserve()
             writeLease = lease
+            writePermit = permit
+            let verifyLease = lease?.checkBeforeDispatch(reservation)
+            let verifyPlan = store?.reviewRevisionCheck()
+            writePermit?.setWriteCheck {
+                try verifyPlan?()
+                try verifyLease?()
+            }
         } catch {
             requireVerification(error.localizedDescription)
             clearTimer()
             throw error
         }
+        lastRecovery = nil
+        if let checkpoint, let reservation, let operation {
+            do {
+                let detail = try OmniSyncRecovery(token: reservation, operation: operation, items: items)
+                try detail.save(home: checkpoint.home)
+                observation = detail
+            } catch {
+                // The mandatory opaque reservation remains authoritative even
+                // with an unreadable supplementary file from a newer version.
+                OmniWritePolicy.log.warning("Write detail unavailable, retaining opaque checkpoint")
+            }
+        }
         writing = true
         clearTimer()
+    }
+
+    func recordBatch(_ states: [UUID: OmniBatch.State]) {
+        guard writing, let observation, let checkpoint else { return }
+        do {
+            let updated = try observation.recording(states)
+            try updated.save(home: checkpoint.home, replacing: observation)
+            self.observation = updated
+        } catch { OmniWritePolicy.log.warning("Could not save partial batch observations") }
+    }
+
+    private func clearDetail(_ detail: OmniSyncRecovery?) {
+        guard let detail, let checkpoint else { return }
+        do { try detail.clear(home: checkpoint.home) }
+        catch { OmniWritePolicy.log.warning("Stale write detail ignored") }
     }
 
     func endWrite() {
         // Verified success and explicit rejection both finish the reservation.
         // On uncertainty or shutdown, leave it in place across restarts.
         if !requiresRefresh, !stopped, let reservation {
-            do { try writeLease?.clear(reservation) }
+            do {
+                try writeLease?.clear(reservation)
+                clearDetail(observation)
+            }
             catch { requireVerification(error.localizedDescription) }
         }
+        writePermit?.setWriteCheck(nil)
+        writePermit = nil
+        observation = nil
         reservation = nil
         writeLease = nil
         writing = false
@@ -175,6 +223,29 @@ final class OmniRefreshController: ObservableObject {
         // Only an actual failure belongs in this session's failure history.
         if let reason, Trigger.manual.permitted(options) { lastFailure = reason }
         OmniWritePolicy.log.warning("OmniFocus writes paused pending verification")
+    }
+
+    /// An already open detail window may discover a reservation left by a
+    /// different process. Never clear it or unpause on a file event.
+    func inspectCheckpoint() throws -> OmniSyncRecovery? {
+        guard !writing, !stopped, Trigger.manual.permitted(options), let checkpoint else { return nil }
+        do {
+            guard let token = try checkpoint.pending() else { return nil }
+            let lease = try checkpoint.acquire()
+            defer { withExtendedLifetime(lease) {} }
+            guard try lease.pending() == token else { throw OmniWriteCheckpoint.Policy.concurrent }
+            if !requiresRefresh {
+                requireVerification()
+                clearTimer()
+            }
+            return try OmniSyncRecovery.read(home: checkpoint.home, token: token)
+        } catch {
+            if error.localizedDescription != OmniWriteCheckpoint.Policy.concurrent.message, !requiresRefresh {
+                requireVerification(OmniWriteCheckpoint.Policy.unavailable.message)
+                clearTimer()
+            }
+            throw error
+        }
     }
 
     func cancel() {
@@ -251,10 +322,19 @@ final class OmniRefreshController: ObservableObject {
                     }
                     guard trigger == .manual else { return }
                 }
+                let activePermit = self?.permit
+                activePermit?.setWriteCheck(lease?.checkBeforeDispatch(pending))
+                defer { activePermit?.setWriteCheck(nil) }
                 let summary = try await request(trigger)
                 try Task.checkCancellation()
-                guard let self, !self.stopped else { return }
-                if let pending { try lease?.clear(pending) }
+                guard let self, !self.stopped, activePermit?.current == true else { return }
+                guard try lease?.pending() == pending else { throw OmniWritePolicy.pending }
+                if let pending, let checkpoint = self.checkpoint {
+                    let detail = try? OmniSyncRecovery.read(home: checkpoint.home, token: pending)
+                    try lease?.clear(pending)
+                    self.lastRecovery = detail
+                    self.clearDetail(detail)
+                }
                 self.lastAttempt = self.now()
                 self.paused = false
                 self.requiresRefresh = false

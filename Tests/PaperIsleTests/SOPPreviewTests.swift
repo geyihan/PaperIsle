@@ -10,38 +10,15 @@ enum SOPFixture {
     static let body = "# 交付\n- 复核\n  - 确认\n- 复核\n- [x] 完成"
     static let project = ActionFixture.facet.id
 
-    // Opening a workspace also starts a filesystem monitor, an index and
-    // recognition. Bound only that startup burst across independent suites.
-    // Each operation, including its own write/cancellation races, remains free.
-    private static let startupLimit = 3
-    private static var starting = 0
-    private static var waiting = [CheckedContinuation<Void, Never>]()
-
-    private static func load(_ model: Workspace) async throws {
-        if starting < startupLimit {
-            starting += 1
-        } else {
-            await withCheckedContinuation { waiting.append($0) }
+    static func run(_ operation: (Workspace, Entry) async throws -> Void) async throws {
+        try await WorkspaceTestStartup.run(prepare: prepare) { model, key in
+            try #require(model.errorMessage == nil && model.omniEnabled)
+            let entry = try #require(model.materialEntry(key))
+            try await operation(model, entry)
         }
-        defer {
-            if waiting.isEmpty { starting -= 1 }
-            else { waiting.removeFirst().resume() }
-        }
-        try Task.checkCancellation()
-        model.refresh()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        try #require(model.errorMessage == nil && model.omniEnabled)
     }
 
-    static func run(_ operation: (Workspace, Entry) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let home = try CompleteAwaitTests.home()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let files = WorkspaceFiles(home: home)
+    private static func prepare(_ files: WorkspaceFiles) throws -> EntryKey {
         let seed = try LibraryStore.create(at: files.myLibrary, name: "本机测试", hierarchical: true)
         let source = Document(title: "示例 SOP", body: body)
         let library = try LibraryStore.save(source, in: seed)
@@ -51,13 +28,9 @@ enum SOPFixture {
         access.set(.omniFocus, enabled: true)
         state.extensions = access
         try state.save(to: files.settings)
-        let store = PlanStore(home: home)
+        let store = PlanStore(home: files.home)
         try store.mergeSnapshot(OmniSnapshot(items: [], catalog: ActionFixture.catalog([])), links: [])
-        let model = Workspace(files: files)
-        defer { model.omniRefresh.stop(); model.markdownMonitor.synchronize([]) }
-        try await load(model)
-        let entry = try #require(model.materialEntry(key))
-        try await operation(model, entry)
+        return key
     }
 }
 

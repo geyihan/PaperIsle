@@ -141,7 +141,12 @@ extension MCPAccess.Registry {
     func enqueue(_ proposal: MCPAccess.PlanProposal, client: MCPAccess.Client,
                  slot: MCPAccess.PlanSlot, grant: MCPAccess.PlanGrant, audit: () throws -> Void) throws {
         try grant.require(.proposals, client: client, generation: proposal.revision, project: proposal.project)
-        try withInbox(client: client, slot: slot, grant: grant, writing: true, beforeCommit: { _ in try audit() }) {
+        try withInbox(client: client, slot: slot, grant: grant, writing: true, beforeCommit: { _ in
+            try audit()
+            // The audit may have waited on another process. Only submission
+            // can still abort here: approval may already have saved a draft.
+            try Task.checkCancellation()
+        }) {
             _ = try $0.submit(proposal, grant: grant)
         }
     }

@@ -21,7 +21,7 @@ final class WorkspacePlanner {
     @ObservationIgnored private(set) lazy var plans = PlanStore(home: home)
     var taskLinks: TaskLinkStore { plans.taskLinks }
     @ObservationIgnored private(set) lazy var omniRefresh = OmniRefreshController(
-        checkpoint: .init(home: home), read: read
+        checkpoint: .init(home: home), settingsHome: home, read: read
     )
     @ObservationIgnored private(set) lazy var taskTransfer = TaskTransfer(
         store: taskLinks, destination: OmniFocusBridge(),

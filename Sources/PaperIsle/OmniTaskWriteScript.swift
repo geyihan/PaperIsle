@@ -226,13 +226,24 @@ enum OmniTaskWriteScript {
                 if (!direct && (moving || statusChange) && task.repetitionRule != null) {
                     return fail('repeating')
                 }
+                // A top-level task may have no parent task to walk. Check
+                // the actual source project as well as the destination.
+                if (moving) {
+                    const source = task.containingProject
+                    if (source && source.repetitionRule != null) return fail('repeating')
+                    if (source && (source.completed || source.effectiveCompletionDate != null ||
+                        source.dropDate != null || source.effectiveDropDate != null)) return fail('stale')
+                    if (task.effectiveCompletionDate != null &&
+                        (!task.completed || task.completionDate == null)) return fail('stale')
+                }
                 const origin = checkParent(task.parent, request.id, !direct && (statusChange || moving || reschedule))
                 if (origin) return fail(origin)
             }
             \#(ExecutionRoute.script)
             const project = after.projectID == null ? null : findProject(after.projectID)
             if (after.projectID != null && (!project || project.completed || project.dropDate !== null ||
-                                      project.effectiveDropDate != null)) return fail('project')
+                                      project.effectiveDropDate != null ||
+                                      (moving && project.effectiveCompletionDate != null))) return fail('project')
             if (request.execution != null) {
                 if (!executionProject(task ? task.containingProject : null, request.execution.source) ||
                     !executionProject(project, request.execution.destination) ||
@@ -287,7 +298,8 @@ enum OmniTaskWriteScript {
             const enablingRule = ruleChange && newRule != null
             if (enablingRule && task && !checkDescendants(task, child =>
                 past(child) || child.repetitionRule == null)) return fail('repeating')
-            if (project && !direct && (statusChange || enablingRule || reschedule) && project.repetitionRule != null) return fail('repeating')
+            if (project && !direct && (moving || statusChange || enablingRule || reschedule) &&
+                project.repetitionRule != null) return fail('repeating')
             let target = project
             if (after.parentID != null) {
                 target = findAction(after.parentID)

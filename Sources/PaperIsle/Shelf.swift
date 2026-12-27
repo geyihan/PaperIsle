@@ -194,7 +194,7 @@ struct LocalState: Codable {
         return state
     }
 
-    func save(to url: URL = Desktop.settings) throws {
+    func save(to url: URL = Desktop.settings, checking prior: ExtensionPreferences? = nil) throws {
         let encoder = JSONEncoder()
         var bytes = try encoder.encode(self)
         if bytes.count > Desktop.maxSettings && openFolders != nil {
@@ -205,7 +205,9 @@ struct LocalState: Codable {
         guard bytes.count <= Desktop.maxSettings else { throw Problem("本机设置超过容量上限。") }
         // Stage with owner-only permissions under the same lease used by
         // writers that depend on the current mount and extension settings.
-        try SettingsWriteLease.save(bytes, to: url)
+        try SettingsWriteLease.save(bytes, to: url) { baseline in
+            try prior?.checkOmniSettings(in: baseline)
+        }
     }
 }
 
