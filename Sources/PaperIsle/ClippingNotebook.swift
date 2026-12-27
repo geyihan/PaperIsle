@@ -19,11 +19,13 @@ struct ClippingEditor: View {
     let item: Clipping
     @UIState private var note: String
     private let existing: Bool
+    private let context: ClippingLocation?
     @UIState private var problem = ""
     @UIState private var discard = false
     @FocusState private var writing: Bool
 
-    init(item: Clipping, store: ClippingStore, existing: Bool = true) {
+    init(item: Clipping, store: ClippingStore, existing: Bool = true, context: ClippingLocation? = nil) {
+        self.context = context
         self.item = item
         self.store = store
         _note = UIState(initialValue: item.note)
@@ -54,6 +56,7 @@ struct ClippingEditor: View {
                 .overlay(alignment: .topLeading) {
                     if note.isEmpty { Text("写下想法，或直接保存引文").foregroundStyle(.secondary).padding(10).allowsHitTesting(false) }
                 }
+            if let issue = store.locations.issue { Text(issue).foregroundStyle(.red) }
             if let issue = store.issue { Text(issue).foregroundStyle(.red) }
             if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
             HStack {
@@ -82,6 +85,14 @@ struct ClippingEditor: View {
                 var value = item
                 value.note = note.clean
                 try store.save(value)
+                do {
+                    guard let context, context.method == .captured else { throw LocationPolicy.invalid }
+                    try store.relocate(value, to: context, expected: nil)
+                } catch {
+                    dismiss()
+                    workspace.notify("摘录已保存，未保存定位上下文。可在我的摘录中重新核对。")
+                    return
+                }
             }
             dismiss()
             workspace.notify(existing ? "批注已更新" : "已加入我的摘录")
@@ -98,6 +109,7 @@ struct ClippingNotebook: View {
     @UIState private var query = ""
     @UIState private var selected: UUID?
     @UIState private var editing: Clipping?
+    @UIState private var locating: Clipping?
     @UIState private var original: Clipping?
     @UIState private var deleting: Clipping?
     @UIState private var exporting = false
@@ -107,9 +119,10 @@ struct ClippingNotebook: View {
     @UIState private var problem = ""
     @UIState private var busy = false
 
-    init(store: ClippingStore, current: EntryKey?, filter: EntryKey?) {
+    init(store: ClippingStore, current: EntryKey?, filter: EntryKey?, focus: UUID? = nil) {
         self.store = store
-        self.current = current
+        self.current = filter ?? current
+        _selected = UIState(initialValue: focus)
         _localOnly = UIState(initialValue: filter != nil)
     }
 
@@ -150,11 +163,14 @@ struct ClippingNotebook: View {
         }
         .onChange(of: localOnly) { _, _ in clearFeedback() }
         .sheet(item: $editing) { item in ClippingEditor(item: item, store: store).paperTint() }
+        .sheet(item: $locating) { item in
+            LocationSheet(item: item, target: store.target(item)).environmentObject(workspace).paperTint()
+        }
         .sheet(item: $original) { item in PDFOriginalSheet(model: workspace, id: item.id).paperTint() }
         .confirmationDialog("从本机移除这条摘录及批注？", isPresented: Binding(get: { deleting != nil },
                             set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { item in
             Button("移除摘录", role: .destructive) {
-                do { try store.remove(item.id); clearFeedback() } catch { problem = error.localizedDescription }
+                do { try store.remove(item.id, expected: item); clearFeedback() } catch { problem = error.localizedDescription }
             }
             Button("取消", role: .cancel) {}
         } message: { _ in Text("仅移除本机摘录。原文仍然保留。") }
@@ -227,6 +243,16 @@ struct ClippingNotebook: View {
                     Text(item.quote).font(.system(size: 16)).lineSpacing(6)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 14)
                         .overlay(alignment: .leading) { Rectangle().fill(Ink.accent).frame(width: 2) }
+                    if !exporting, let target = store.relocated[item.id] {
+                        Divider()
+                        Text("已确认的位置").font(.headline)
+                        Text(verbatim: target.attribution)
+                        if !target.quote.utf8.elementsEqual(item.quote.utf8) { Text(verbatim: target.quote) }
+                        Button("撤销最近定位") {
+                            do { try store.relocate(item, to: nil, expected: store.locations.binding(item)) }
+                            catch { problem = LocationPolicy.stale.message }
+                        }
+                    }
                     if !item.note.isEmpty && (!exporting || notes) {
                         Divider()
                         Text("批注").font(.headline)
@@ -236,8 +262,9 @@ struct ClippingNotebook: View {
             }.id(item.id)
             if !exporting {
                 HStack {
+                    Button("核对位置…") { locating = item }.disabled(store.locations.issue != nil)
                     Button("回到原文") { reveal(item) }.themedPrimary()
-                    if item.pdfAnchor != nil {
+                    if store.target(item).pdfAnchor != nil {
                         Button(PDFOriginalUI.open) { original = item }
                     }
                     Button(item.note.isEmpty ? "添加批注" : "编辑批注") { editing = item }

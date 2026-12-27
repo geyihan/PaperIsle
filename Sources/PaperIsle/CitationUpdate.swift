@@ -7,6 +7,7 @@ import OSLog
 struct CitationUpdate: Sendable {
     struct Change: Identifiable, Sendable {
         let finding: CitationFinding
+        let header: String
         let after: String
         let updatedRange: NSRange
         var id: CitationLink.ID { finding.id }
@@ -46,10 +47,15 @@ struct CitationUpdate: Sendable {
         let text = original as NSString
         var result = ""
         var edits = [Change]()
+        var ordinary = OrdinaryCitationReview()
         var cursor = 0
         for old in chosen.sorted(by: { $0.id.location < $1.id.location }) {
             try Task.checkCancellation()
-            guard let fresh = current[old.id], fresh.canPropose,
+            guard var fresh = current[old.id] else { throw CitationPolicy.stale }
+            if case .clipping = fresh.link.citation.kind, let passage = old.passage {
+                fresh = try ordinary.propose(fresh, text: passage.text, confirmedBody: old.confirmedBody)
+            }
+            guard fresh.canPropose,
                   old.link.note.matches(owner.entry),
                   old.link.citation == fresh.link.citation,
                   case .available(let prior) = old.link.resolution,
@@ -59,20 +65,32 @@ struct CitationUpdate: Sendable {
                   previous == replacement, previous.text.utf8.elementsEqual(replacement.text.utf8)
             else { throw CitationPolicy.stale }
             let citation = fresh.link.citation
-            guard case .topic(let number, _, _, _, _) = citation.kind, numbers[number] == 1
-            else { throw Rule.duplicate }
+            let header: String
+            switch citation.kind {
+            case .topic(let number, _, _, _, _):
+                guard numbers[number] == 1 else { throw Rule.duplicate }
+                header = citation.attribution
+            case .clipping:
+                header = try OrdinaryCitationReview.header(citation, replacement)
+            }
             try MarkdownPolicy.check(citation.range, in: original)
             guard citation.range.location >= cursor, citation.range.length > 0,
                   text.substring(with: citation.range).utf8.elementsEqual(citation.markdown.utf8)
             else { throw Rule.duplicate }
-            let rendered = MarkdownFormat.quote.rawValue + ClippingMarkdown.literal(replacement.text)
-            let unchanged = text.substring(with: NSRange(cursor..<citation.range.location))
+            try MarkdownPolicy.check(citation.headerRange, in: original)
+            guard citation.headerRange.location >= cursor, NSMaxRange(citation.headerRange) <= citation.range.location,
+                  text.substring(with: citation.headerRange).utf8.elementsEqual(citation.attribution.utf8)
+            else { throw Rule.duplicate }
+            let rendered = ClippingMarkdown.lines(replacement.text, prefix: MarkdownFormat.quote.rawValue)
+                .replacingOccurrences(of: ClippingMarkdown.Format.newline, with: citation.newline)
+            let unchanged = text.substring(with: NSRange(cursor..<citation.headerRange.location)) + header
+                + text.substring(with: NSRange(NSMaxRange(citation.headerRange)..<citation.range.location))
             guard result.utf8.count + unchanged.utf8.count + rendered.utf8.count <= Policy.maxRecord
             else { throw MarkdownPolicy.limit }
             result.append(unchanged)
             let range = NSRange(location: result.utf16.count, length: rendered.utf16.count)
             result.append(rendered)
-            edits.append(Change(finding: fresh, after: rendered, updatedRange: range))
+            edits.append(Change(finding: fresh, header: header, after: rendered, updatedRange: range))
             cursor = NSMaxRange(citation.range)
         }
         result.append(text.substring(from: cursor))
@@ -94,17 +112,17 @@ struct CitationUpdate: Sendable {
         var next = changes.next()
         for (link, updated) in zip(index.links, parsed) {
             let original = link.citation
-            guard updated.source == original.source, updated.kind == original.kind,
-                  updated.attribution.utf8.elementsEqual(original.attribution.utf8),
-                  updated.newline == original.newline else { throw CitationPolicy.stale }
+            guard updated.source == original.source, updated.newline == original.newline else { throw CitationPolicy.stale }
             if let change = next, change.id == link.id {
                 try MarkdownPolicy.check(change.updatedRange, in: body)
                 guard updated.range == change.updatedRange,
+                      updated.attribution.utf8.elementsEqual(change.header.utf8),
                       updated.markdown.utf8.elementsEqual(change.after.utf8),
                       let passage = change.finding.passage, updated.quote.utf8.elementsEqual(passage.text.utf8)
                 else { throw CitationPolicy.stale }
                 next = changes.next()
-            } else if !updated.markdown.utf8.elementsEqual(original.markdown.utf8) {
+            } else if updated.kind != original.kind || !updated.attribution.utf8.elementsEqual(original.attribution.utf8)
+                        || !updated.markdown.utf8.elementsEqual(original.markdown.utf8) {
                 throw CitationPolicy.stale
             }
         }

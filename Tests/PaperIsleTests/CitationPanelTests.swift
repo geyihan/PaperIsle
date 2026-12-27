@@ -53,7 +53,7 @@ enum CitationFixture {
 }
 
 @MainActor
-@Suite("核对引文面板")
+@Suite("核对引文面板", .serialized)
 struct CitationPanelTests {
     @Test func scanCheckAndPreviewStayLocal() async throws {
         try await CitationFixture.run { model, note, _ in
@@ -163,6 +163,60 @@ struct CitationPanelTests {
                     }
                 }
             }
+        }
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct MaintenanceTests {
+    @Test func retainedVersionSurvivesRestartAndCanBeRevoked() async throws {
+        try await CitationFixture.run { model, _, _ in
+            model.showCitationReview()
+            let session = CitationPanelSession()
+            session.start(model)
+            try await CitationFixture.settle(session, model)
+            let picked = try #require(session.report?.findings.first)
+            session.mark(picked.id, included: true, in: model)
+            session.keep(picked.id, in: model)
+            try await CitationFixture.settle(session, model)
+            #expect(session.chosen.isEmpty)
+            #expect(session.report?.receipt(picked) != nil)
+            #expect(!session.allows(picked))
+            let path = model.files.home.appending(path: MaintenancePolicy.file)
+            let content = try String(contentsOf: path, encoding: .utf8)
+            #expect(!content.contains(picked.link.citation.quote) && !content.contains(picked.link.note.entry.doc.title))
+            session.start(model)
+            try await CitationFixture.settle(session, model)
+            let report = try #require(session.report)
+            #expect(report.analysis.scanned == 0)
+            #expect(report.receipt(picked) != nil)
+            #expect(!MaintenanceSection.pending.includes(picked, kept: true))
+            #expect(MaintenanceSection.handled.includes(picked, kept: true))
+            var changed = report.analysis.cache
+            changed.sourceVersions[picked.link.citation.source] = Data(repeating: 0, count: 32)
+            let newKey = try #require(MaintenanceJournal.key(picked, cache: changed))
+            #expect(report.journal.date(newKey) == nil)
+            session.keep(picked.id, in: model)
+            try await CitationFixture.settle(session, model)
+            #expect(session.report?.receipt(picked) == nil && session.allows(picked))
+        }
+    }
+
+    @Test func interruptedMountAndDamagedJournalNeverCertifyResults() async throws {
+        try await CitationFixture.run { model, note, _ in
+            let url = model.files.home.appending(path: MaintenancePolicy.file)
+            let data = Data("malformed".utf8)
+            try data.write(to: url)
+            model.showCitationReview()
+            model.markdownNotice("暂时离线", id: note.id.library)
+            let session = CitationPanelSession()
+            session.start(model)
+            try await CitationFixture.settle(session, model)
+            let report = try #require(session.report)
+            #expect(report.journal.issue != nil)
+            #expect(report.findings.allSatisfy { $0.state == .unavailable && !$0.canPropose })
+            #expect(try Data(contentsOf: url) == data)
         }
     }
 }

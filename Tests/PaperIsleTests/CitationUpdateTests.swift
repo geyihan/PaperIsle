@@ -133,3 +133,76 @@ struct CitationUpdateTests {
         await #expect(throws: CancellationError.self) { try await worker.value }
     }
 }
+
+struct OrdinaryUpdateTests {
+    private func setup(_ body: String = "## 新章节\n\n服务监听 9080 端口", writable: Bool = true,
+                       library: String = "运维 · 东区") throws -> (SemanticSelection, CitationFinding) {
+        let doc = Document(title: "部署", body: body)
+        let base = Library(id: UUID(), name: library, revision: UUID(), root: FileManager.default.temporaryDirectory,
+                           documents: [doc])
+        let source = Entry(library: base, mode: .local, doc: doc)
+        let clip = Clipping(id: UUID(), key: source.id, sourceID: nil, documentTitle: doc.title,
+                            libraryName: library, sourceName: nil, locator: "旧章节", quote: "8080",
+                            note: "不改批注", offset: 0, created: Date(), modified: doc.modified)
+        let md = try ClippingMarkdown.render([clip], includeNotes: true).replacingOccurrences(of: "\n", with: "\r\n")
+        let note = Document(title: "摘录", body: md)
+        let owner = Library(id: UUID(), name: "摘录库", revision: UUID(), root: base.root, documents: [note])
+        let scope = SemanticSelection(shelves: [Shelf(library: base, mode: .local),
+                                                Shelf(library: owner, mode: writable ? .editor : .readOnly)],
+                                      state: .init(), scope: .all)
+        let result = try CitationReview.run(CitationIndex(selection: scope))
+        return (scope, try #require(result.first))
+    }
+
+    @Test func verifiesTextAndLocatorWithEscapedSeparator() throws {
+        let (scope, item) = try setup()
+        #expect(item.canSelectPassage && !item.canPropose)
+        var engine = OrdinaryCitationReview()
+        let next = try engine.propose(item, text: "9080", confirmedBody: true)
+        let result = try CitationUpdate(chosen: [next], selection: scope)
+        let expected = item.link.note.entry.doc.body.replacingOccurrences(of: "8080", with: "9080")
+            .replacingOccurrences(of: "旧章节", with: "新章节")
+        #expect(result.body.utf8.elementsEqual(expected.utf8))
+        #expect(result.body.contains("不改批注"))
+        #expect(throws: Problem.self) { try engine.propose(item, text: "不可验证的内容", confirmedBody: true) }
+    }
+
+    @Test func loneLabelRequiresExplicitBodyChoiceAgainAtPreview() throws {
+        let (scope, item) = try setup()
+        var engine = OrdinaryCitationReview()
+        #expect(item.requiresBodyConfirmation)
+        #expect(throws: Problem.self) { try engine.propose(item, text: "9080") }
+        let valid = try engine.propose(item, text: "9080", confirmedBody: true)
+        let unconfirmed = CitationFinding(valid.link, valid.state, valid.passage)
+        #expect(throws: Problem.self) { try CitationUpdate(chosen: [unconfirmed], selection: scope) }
+    }
+
+    @Test func refusesDuplicateAndReadOnlyAndTruncated() throws {
+        var engine = OrdinaryCitationReview()
+        let (_, duplicate) = try setup("## 新章节\n\n9080 与 9080")
+        #expect(throws: Problem.self) { try engine.propose(duplicate, text: "9080", confirmedBody: true) }
+        let (_, locked) = try setup(writable: false)
+        #expect(throws: Problem.self) { try engine.propose(locked, text: "9080", confirmedBody: true) }
+        let (_, incomplete) = try setup("## 新章节\n\n9080...")
+        #expect(throws: Problem.self) { try engine.propose(incomplete, text: "9080...", confirmedBody: true) }
+    }
+
+    @Test func removedHeadingAndMultipleSeparatorsRoundTrip() throws {
+        let (scope, item) = try setup("新内容", library: "资料 · · 编辑")
+        var review = OrdinaryCitationReview()
+        let change = try review.propose(item, text: "新内容", confirmedBody: true)
+        let updated = try CitationUpdate(chosen: [change], selection: scope)
+        #expect(!updated.body.contains("旧章节"))
+        let parsed = try #require(try CitationScanner.scan(updated.body).first)
+        #expect(parsed.kind == .clipping(library: "资料 · · 编辑", labels: []))
+    }
+
+    @Test func positionOnlyChangesNoQuoteBytes() throws {
+        let (scope, item) = try setup("## 新章节\n\n服务监听 8080 端口")
+        var review = OrdinaryCitationReview()
+        let change = try review.propose(item, text: "8080", confirmedBody: true)
+        let updated = try CitationUpdate(chosen: [change], selection: scope)
+        #expect(updated.changes.first?.before == updated.changes.first?.after)
+        #expect(updated.body.contains("新章节"))
+    }
+}

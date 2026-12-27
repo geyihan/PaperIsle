@@ -21,8 +21,8 @@ enum Panel: Identifiable {
     case backup(Shelf?)
     case migration(Library)
     case recognition(OCRScope)
-    case capture(Clipping, existing: Bool)
-    case clippings(EntryKey?)
+    case capture(Clipping, existing: Bool, context: ClippingLocation? = nil)
+    case clippings(EntryKey?, focus: UUID? = nil)
     case taskLinks(Entry, Clipping?)
     case source(Entry, Source, String)
     case export(Library, selected: UUID? = nil)
@@ -204,8 +204,10 @@ final class Workspace: ObservableObject {
         return try await self.readOmni(trigger)
     }, canAccess: { [weak self] in self?.omniEnabled == true })
 
+    var citationCache = CitationCache()
     @Published private(set) var shelves: [Shelf] = [] {
         didSet {
+            if oldValue.map(\.mount) != shelves.map(\.mount) { citationCache = CitationCache() }
             pruneReadOnlyTabs()
             selection.synchronize(shelves, reload: reloading)
             editors.checkSources(in: shelves)
@@ -447,6 +449,7 @@ final class Workspace: ObservableObject {
 
     func markdownNotice(_ value: String?, id: UUID) {
         guard markdownNotices[id] != value else { return }
+        citationCache = CitationCache()
         markdownNotices[id] = value
         if let value { notify(value) }
     }

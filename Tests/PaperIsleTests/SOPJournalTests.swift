@@ -3,7 +3,7 @@ import Testing
 import IsleCore
 @testable import PaperIsle
 
-@Suite("SOP 恢复记录只保留执行所需标识")
+@Suite("SOP 恢复记录只保留执行所需标识", .serialized)
 @MainActor
 struct SOPJournalTests {
     typealias Snapshot = SOPJournal.Snapshot

@@ -16,11 +16,13 @@ extension Workspace {
 
 struct CitationPanelStamp: Equatable {
     private let directory: SemanticScopeStamp
+    private let notices: [UUID: String]
     let checked: Set<EntryKey>
     let ready: Bool
 
     @MainActor init(_ model: Workspace) {
         directory = SemanticScopeStamp(model)
+        notices = model.markdownNotices
         checked = model.checked
         if case .citationReview = model.panel {
             ready = SemanticScopeStamp.ready(model) && model.activeEditorID == nil && model.writingReader?.writing == nil
@@ -34,12 +36,19 @@ struct CitationPanelStamp: Equatable {
 @MainActor @Observable
 final class CitationPanelSession {
     struct Report: Sendable {
-        let inspected: Int
+        let analysis: CitationAnalysis
+        var inspected: Int { analysis.cache.notes.count }
         let findings: [CitationFinding]
+        var journal: MaintenanceJournal
+        func receipt(_ item: CitationFinding) -> Date? {
+            guard let token = MaintenanceJournal.key(item, cache: analysis.cache) else { return nil }
+            return journal.date(token)
+        }
     }
 
     private enum Output: Sendable {
         case report(Report)
+        case decision(Data, URL)
         case preview(CitationUpdate)
         case editor(CitationHandoff.Verified)
     }
@@ -78,14 +87,34 @@ final class CitationPanelSession {
         guard scope.ready else { issue = CitationUI.unavailable; return }
         stamp = scope
         let selection = SemanticPanelSession.capture(model)
+        let prior = model.citationCache
+        let blocked = Set(model.markdownNotices.keys)
+        let home = model.files.home
         perform(model, scope: scope) {
-            let index = try CitationIndex(selection: selection, checked: scope.checked.isEmpty ? nil : scope.checked)
-            return .report(Report(inspected: index.inspected, findings: try CitationReview.run(index)))
+            let result = try CitationAnalysis(selection: selection, checked: scope.checked.isEmpty ? nil : scope.checked,
+                                              prior: prior, blocked: blocked)
+            return .report(Report(analysis: result, findings: result.findings, journal: MaintenanceJournal(home: home)))
         }
     }
 
+    func keep(_ id: CitationLink.ID, in model: Workspace) {
+        let scope = CitationPanelStamp(model)
+        invalidateIfNeeded(scope)
+        guard let report, stamp == scope, scope.ready, !busy, preview == nil, report.journal.issue == nil,
+              let item = report.findings.first(where: { $0.id == id }),
+              let key = MaintenanceJournal.key(item, cache: report.analysis.cache) else { return }
+        chosen.remove(id)
+        let home = model.files.home
+        perform(model, scope: scope) {
+            try report.journal.verify(item)
+            return .decision(key, home)
+        }
+    }
+
+    func unmarkAll() { chosen.removeAll() }
+
     func allows(_ item: CitationFinding) -> Bool {
-        !busy && preview == nil && item.canPropose && (chosen.isEmpty || chosen.first?.note == item.id.note)
+        !busy && preview == nil && report?.receipt(item) == nil && item.canPropose && (chosen.isEmpty || chosen.first?.note == item.id.note)
     }
 
     func mark(_ id: CitationLink.ID, included: Bool, in model: Workspace) {
@@ -93,6 +122,20 @@ final class CitationPanelSession {
         guard let item = report?.findings.first(where: { $0.id == id }), allows(item) else { return }
         if included { chosen.insert(id) } else { chosen.remove(id) }
         issue = nil
+    }
+
+    func propose(_ id: CitationLink.ID, text: String, confirmedBody: Bool = false, in model: Workspace) {
+        let scope = CitationPanelStamp(model)
+        invalidateIfNeeded(scope)
+        guard let report, stamp == scope, scope.ready, preview == nil, !busy,
+              let index = report.findings.firstIndex(where: { $0.id == id }) else { return }
+        chosen.remove(id)
+        perform(model, scope: scope) {
+            var items = report.findings
+            var engine = OrdinaryCitationReview()
+            items[index] = try engine.propose(items[index], text: text, confirmedBody: confirmedBody)
+            return .report(Report(analysis: report.analysis, findings: items, journal: report.journal))
+        }
     }
 
     func prepare(_ model: Workspace) {
@@ -148,7 +191,14 @@ final class CitationPanelSession {
                 self.invalidateIfNeeded(CitationPanelStamp(model))
                 guard self.stamp == scope else { return }
                 switch output {
-                case .report(let value): self.report = value
+                case .report(let value):
+                    model.citationCache = value.analysis.cache
+                    self.report = value
+                case .decision(let key, let home):
+                    guard home == model.files.home, var report = self.report else { throw CitationPolicy.stale }
+                    do { try report.journal.toggle(key, in: home) }
+                    catch { self.issue = MaintenancePolicy.unavailable.message; return }
+                    self.report = report
                 case .preview(let value): self.preview = value
                 case .editor(let handoff):
                     try handoff.open(in: model)
@@ -160,6 +210,7 @@ final class CitationPanelSession {
                 guard self.stamp == scope else { return }
                 // Never expose file paths, source text or raw system errors.
                 switch (error as? Problem)?.message {
+                case OrdinaryCitationReview.cannotVerify.message: self.issue = OrdinaryCitationReview.cannotVerify.message
                 case CitationPolicy.oversized.message: self.issue = CitationPolicy.oversized.message
                 case CitationPolicy.stale.message: self.clear(); self.issue = CitationUI.stale
                 case CitationHandoff.blocked.message: self.clear(); self.issue = CitationHandoff.blocked.message

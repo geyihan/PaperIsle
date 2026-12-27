@@ -4,7 +4,7 @@ import IsleCore
 import Testing
 @testable import PaperIsle
 
-@Suite("OmniFocus 伴侣只读定位")
+@Suite("OmniFocus 伴侣只读定位", .serialized)
 struct OmniCompanionTests {
     typealias Route = OmniCompanionRoute
 

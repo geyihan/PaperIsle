@@ -17,6 +17,73 @@ struct CitationIndexTests {
         return Shelf(library: library, mode: mode)
     }
 
+    @Test func incrementalMatchesRebuildAfterEditsRemovalAndScopeChange() throws {
+        let id = UUID()
+        var source = Document(title: "来源", body: "原文", tags: ["可见"])
+        let key = EntryKey(library: id, document: source.id)
+        var owner = Document(title: "笔记", body: paragraph(key), tags: ["可见"])
+        let spare = Document(title: "无关", body: "普通笔记")
+        func run(_ docs: [Document], prior: CitationCache = .init(), mode: AccessMode = .local,
+                 filter: LibraryFilter = .init()) throws -> CitationAnalysis {
+            let selection = SemanticSelection(shelves: [shelf(id, docs, mode: mode)], state: .init(),
+                                              scope: .all, filter: filter)
+            let next = try CitationAnalysis(selection: selection, prior: prior)
+            let full = try CitationReview.run(CitationIndex(selection: selection))
+            #expect(next.findings.map(\.state) == full.map(\.state))
+            #expect(next.findings.map(\.id) == full.map(\.id))
+            #expect(next.findings.map(\.passage) == full.map(\.passage))
+            return next
+        }
+        let first = try run([owner, source, spare])
+        #expect(first.scanned == 3)
+        let warm = try run([owner, source, spare], prior: first.cache)
+        #expect(warm.scanned == 0 && warm.cache.reused == 1)
+        source.body = "另一个版本"
+        let changed = try run([owner, source, spare], prior: warm.cache)
+        #expect(changed.changedSources == [key])
+        #expect(changed.scanned == 1 && changed.cache.reused == 0)
+        owner.body = paragraph(key, "另一个版本")
+        let refreshed = try run([owner, source, spare], prior: changed.cache)
+        #expect(refreshed.scanned == 1 && refreshed.findings.first?.state == .matched)
+        let removed = try run([owner, spare], prior: refreshed.cache)
+        #expect(removed.findings.first?.state == .unavailable && removed.cache.sources.isEmpty)
+        source.tags = []
+        let hidden = try run([owner, source, spare], prior: refreshed.cache, filter: .init(tag: "可见"))
+        #expect(hidden.cache.notes.count == 1 && hidden.cache.sources.isEmpty)
+        let locked = try run([owner, source, spare], prior: refreshed.cache, mode: .readOnly)
+        #expect(locked.scanned == 3 && locked.findings.first?.link.canEditNote == false)
+    }
+
+    @Test func cacheBudgetAccountsForUnselectedAttachmentText() throws {
+        let file = Source(id: UUID(), name: "资料.txt", digest: "demo",
+                          segments: [Segment(locator: "正文", text: "附加内容")])
+        let doc = Document(title: "来源", body: "正文", sources: [file])
+        let entry = Entry(library: shelf(UUID(), [doc]).library, mode: .local, doc: doc)
+        var budget = doc.body.utf8.count
+        let skipped = try CitationCache.sourceVersion(entry, budget: &budget)
+        #expect(skipped == nil && budget == doc.body.utf8.count)
+        budget += file.segments[0].text.utf8.count + file.segments[0].locator.utf8.count
+        let digest = try CitationCache.sourceVersion(entry, budget: &budget)
+        #expect(digest != nil && budget == 0)
+    }
+
+    @Test func decisionIsBoundToOwnerMountAndPermission() throws {
+        let id = UUID(), ownerID = UUID()
+        let source = Document(title: "原文", body: "变更")
+        let owner = Document(title: "摘录", body: paragraph(EntryKey(library: id, document: source.id)))
+        func key(_ mode: AccessMode, _ root: URL? = nil) throws -> Data {
+            let scope = SemanticSelection(shelves: [shelf(id, [source]), shelf(ownerID, [owner], mode: mode, root: root)],
+                                          state: .init(), scope: .all)
+            let analysis = try CitationAnalysis(selection: scope, prior: .init())
+            let finding = try #require(analysis.findings.first)
+            return try #require(MaintenanceJournal.key(finding, cache: analysis.cache))
+        }
+        let original = try key(.local)
+        #expect(try key(.local) == original)
+        #expect(try key(.readOnly) != original)
+        #expect(try key(.local, FileManager.default.temporaryDirectory) != original)
+    }
+
     @Test func sameNameAndIDAcrossLibrariesUseCompositeKey() throws {
         let local = UUID(), remote = UUID(), identifier = UUID()
         let source = EntryKey(library: remote, document: identifier)

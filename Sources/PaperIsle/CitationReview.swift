@@ -19,12 +19,14 @@ struct CitationFinding: Identifiable, Sendable {
     let link: CitationLink
     let state: State
     let passage: Passage?
+    let confirmedBody: Bool
     var id: CitationLink.ID { link.id }
     var canPropose: Bool {
         state == .possibleChange && link.canEditNote && passage?.complete == true
     }
 
-    fileprivate init(_ link: CitationLink, _ state: State, _ passage: Passage? = nil) {
+    init(_ link: CitationLink, _ state: State, _ passage: Passage? = nil, confirmedBody: Bool = false) {
+        self.confirmedBody = confirmedBody
         self.link = link
         self.state = state
         self.passage = passage
@@ -48,16 +50,52 @@ enum CitationReview {
     /// Group by document to reuse rendered pages and excerpt tables. Release
     /// all of a document's scratch data before inspecting the next one.
     static func run(_ index: CitationIndex) throws -> [CitationFinding] {
+        var scratch = CitationCache()
+        return try run(index, prior: nil, next: &scratch)
+    }
+
+    static func run(_ index: CitationIndex, prior: CitationCache?, next: inout CitationCache) throws -> [CitationFinding] {
         try Task.checkCancellation()
         var remaining = Rule.maxWork
+        var fingerprintBudget = Rule.maxWork
         var visited = Set<EntryKey>()
         var findings = [CitationLink.ID: CitationFinding]()
         for item in index.links where visited.insert(item.citation.source).inserted {
+            let key = item.citation.source
+            let links = index.references(to: key)
+            var version: Data?
+            if let prior, case .available(let source) = item.resolution, links.allSatisfy({
+                if case .available = $0.resolution { return true }
+                return false
+            }), let digest = try CitationCache.sourceVersion(source.entry, budget: &fingerprintBudget) {
+                version = digest
+                next.sourceVersions[key] = digest
+                if let group = prior.sources[key], group.version == digest, group.cost <= remaining,
+                   group.results.count == links.count, group.ids == links.map(\.id),
+                   links.allSatisfy({ link in
+                       guard let note = index.parsed[link.id.note] else { return false }
+                       return prior.notes[link.id.note]?.version == note.version
+                   }) {
+                    for (link, result) in zip(links, group.results) {
+                        findings[link.id] = CitationFinding(link, result.state, result.passage)
+                    }
+                    next.sources[key] = group
+                    next.reused += 1
+                    remaining -= group.cost
+                    continue
+                }
+            }
+            let budget = remaining
             var review = SourceReview()
-            for link in index.references(to: item.citation.source) {
+            var values = [CitationCache.Result]()
+            for link in links {
                 try Task.checkCancellation()
                 let finding = try review.inspect(link, remaining: &remaining)
                 guard findings.updateValue(finding, forKey: link.id) == nil else { throw CitationPolicy.invalid }
+                if version != nil { values.append(.init(state: finding.state, passage: finding.passage)) }
+            }
+            if let version, !values.contains(where: { $0.state == .limited }) {
+                next.sources[key] = .init(version: version, ids: links.map(\.id), cost: budget - remaining, results: values)
             }
         }
         try Task.checkCancellation()
@@ -187,7 +225,7 @@ enum CitationReview {
 
         private mutating func reserve(_ entry: Entry, file: Source?, remaining: inout Int) -> Bool {
             if oversized.contains(file?.id) { return false }
-            guard let bytes = Self.cost(entry, file: file), bytes <= remaining else {
+            guard let bytes = CitationReview.cost(entry, file: file), bytes <= remaining else {
                 oversized.insert(file?.id)
                 return false
             }
@@ -195,21 +233,22 @@ enum CitationReview {
             return true
         }
 
-        private static func cost(_ entry: Entry, file: Source?) -> Int? {
-            var bytes = 0
-            if let file {
-                guard file.segments.count <= Rule.maxPositions else { return nil }
-                for segment in file.segments {
-                    guard segment.text.utf8.count <= Rule.maxOriginBytes - bytes else { return nil }
-                    bytes += segment.text.utf8.count
-                    guard segment.locator.utf8.count <= Rule.maxOriginBytes - bytes else { return nil }
-                    bytes += segment.locator.utf8.count
-                }
-            } else {
-                bytes = entry.doc.body.utf8.count
+    }
+
+    static func cost(_ entry: Entry, file: Source?) -> Int? {
+        var bytes = 0
+        if let file {
+            guard file.segments.count <= Rule.maxPositions else { return nil }
+            for segment in file.segments {
+                guard segment.text.utf8.count <= Rule.maxOriginBytes - bytes else { return nil }
+                bytes += segment.text.utf8.count
+                guard segment.locator.utf8.count <= Rule.maxOriginBytes - bytes else { return nil }
+                bytes += segment.locator.utf8.count
             }
-            return bytes <= Rule.maxOriginBytes ? bytes : nil
+        } else {
+            bytes = entry.doc.body.utf8.count
         }
+        return bytes <= Rule.maxOriginBytes ? bytes : nil
     }
 
     private enum Slot {
@@ -247,6 +286,104 @@ enum CitationReview {
             let key = Data(text.utf8), label = Data(locator.utf8)
             byText[key] = byText[key] == nil ? .single(item) : .repeated
             byLocation[label] = byLocation[label] == nil ? .single(item) : .repeated
+        }
+    }
+}
+
+/// An explicit new selection must be reproducible from the visible source.
+/// A filename alone cannot identify an attachment that lost its page label.
+struct OrdinaryCitationReview {
+    private var remaining = Policy.maxIndexedText
+    private static let attachmentFieldCount = 2
+    private var rendered: (document: CitationDocument, content: ClippingAnchor.Content)?
+    static let cannotVerify = Problem("无法唯一核实新原句。请检查完整原文、出处和当前范围。")
+
+    mutating func propose(_ old: CitationFinding, text: String, confirmedBody: Bool = false) throws -> CitationFinding {
+        try Task.checkCancellation()
+        let link = old.link
+        guard old.canSelectPassage, case .available(let document) = link.resolution,
+              document.stable, document.id == link.citation.source, document.id != link.note.id,
+              case .clipping(let library, let labels) = link.citation.kind,
+              library.utf8.elementsEqual(document.entry.libraryName.utf8),
+              text.utf8.count <= ClippingPolicy.maxQuote * MemoryLayout<Unicode.Scalar>.size,
+              !text.clean.isEmpty, text == text.clean, text.count <= ClippingPolicy.maxQuote,
+              !text.hasSuffix(TopicPolicy.ellipsis), !text.hasSuffix("...") else { throw Self.cannotVerify }
+        let entry = document.entry
+        let files = entry.doc.sources
+        guard files.count <= Policy.maxFiles, Set(files.map(\.id)).count == files.count else { throw Self.cannotVerify }
+        let matches = files.filter { $0.name == labels.first }
+        let file: Source?
+        if labels.count == Self.attachmentFieldCount {
+            guard matches.count == 1, let match = matches.first, let name = labels.first,
+                  match.name.utf8.elementsEqual(name.utf8) else { throw Self.cannotVerify }
+            file = match
+        } else {
+            // A missing file with no page label looks like a renamed heading.
+            // Never silently reinterpret it as text from the parent document.
+            guard matches.isEmpty, labels.count < Self.attachmentFieldCount,
+                  !old.requiresBodyConfirmation || confirmedBody else { throw Self.cannotVerify }
+            file = nil
+        }
+        let content: ClippingAnchor.Content
+        if let rendered, rendered.content.page.sourceID == file?.id, rendered.document.matches(entry) {
+            content = rendered.content
+        } else {
+            guard let bytes = CitationReview.cost(entry, file: file), bytes <= remaining else {
+                throw CitationPolicy.oversized
+            }
+            remaining -= bytes
+            let page = ReadingPage(entry: entry, sourceID: file?.id)
+            guard page.sourceID == file?.id, let current = ClippingAnchor.Content(entry, page)
+            else { throw Self.cannotVerify }
+            content = current
+            rendered = (document, current)
+        }
+        let page = content.page
+        let unit = MemoryLayout<UInt16>.stride
+        guard content.text.length <= remaining / unit else { throw CitationPolicy.oversized }
+        remaining -= content.text.length * unit
+        guard let span = content.uniqueMatch(text) else { throw Self.cannotVerify }
+        let result = try ClippingAnchor.capture(entry: entry, page: page, selection: span)
+        guard result.quote.utf8.elementsEqual(text.utf8),
+              result.locator != nil || file == nil,
+              !text.utf8.elementsEqual(link.citation.quote.utf8) || result.locator != labels.last else {
+            throw Self.cannotVerify
+        }
+        let passage = CitationFinding.Passage(sourceID: file?.id, position: span.location,
+                                              locator: result.locator ?? "", text: result.quote, complete: true)
+        try Task.checkCancellation()
+        return CitationFinding(link, .possibleChange, passage, confirmedBody: old.requiresBodyConfirmation && confirmedBody)
+    }
+
+    static func header(_ citation: NoteCitation, _ passage: CitationFinding.Passage) throws -> String {
+        guard case .clipping(let library, var labels) = citation.kind else { throw cannotVerify }
+        if passage.sourceID == nil {
+            labels = passage.locator.isEmpty ? [] : [passage.locator]
+        } else {
+            guard labels.count == attachmentFieldCount, !passage.locator.isEmpty else { throw cannotVerify }
+            labels[labels.count - 1] = passage.locator
+        }
+        let link = ClippingMarkdown.Format.documentLink + "(" + citation.source.link + ")"
+        return (([library] + labels).map(ClippingMarkdown.field) + [link])
+            .joined(separator: ClippingMarkdown.Format.separator)
+    }
+}
+
+extension CitationFinding {
+    var requiresBodyConfirmation: Bool {
+        guard case .clipping(_, let labels) = link.citation.kind else { return false }
+        return labels.count == 1
+    }
+
+    var canSelectPassage: Bool {
+        guard case .clipping(_, let labels) = link.citation.kind, case .available(let source) = link.resolution,
+              link.canEditNote else { return false }
+        if requiresBodyConfirmation, source.entry.doc.sources.contains(where: { $0.name == labels.first }) {
+            return false
+        }
+        switch state {
+        case .missing, .moved, .possibleChange, .unavailable: return true
+        default: return false
         }
     }
 }

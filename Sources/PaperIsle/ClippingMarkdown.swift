@@ -77,13 +77,21 @@ enum ClippingMarkdown {
         return document + Format.newline
     }
 
-    private static func attribution(_ item: Clipping) -> String {
+    static func attribution(_ item: Clipping) -> String {
         let filename = item.sourceName.map {
             ($0.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
         }
-        var labels = [item.libraryName, filename, item.locator].compactMap { $0 }.map(literal)
+        var labels = [item.libraryName, filename, item.locator].compactMap { $0 }.map(field)
         labels.append("\(Format.documentLink)(\(item.key.link))")
         return labels.joined(separator: Format.separator)
+    }
+
+    // Encode the separator only in fields. Plain quoted text keeps its old grammar.
+    static let middleDot = "·", encodedDot = "&#183;"
+    static func field(_ value: String) -> String {
+        let escaped = literal(value)
+        return value.contains(Format.separator)
+            ? escaped.replacingOccurrences(of: middleDot, with: encodedDot) : escaped
     }
 
     /// Decode just the writer's literal grammar. Re-encoding must reproduce

@@ -44,6 +44,8 @@ extension Clipping {
 final class ClippingStore: ObservableObject {
     @Published private(set) var items: [Clipping] = []
     @Published private(set) var issue: String?
+    @Published private(set) var relocated = [UUID: Clipping]()
+    let locations: ClippingLocationStore
     private let file: URL
     private var baseline: Data?
 
@@ -76,6 +78,7 @@ final class ClippingStore: ObservableObject {
 
     init(file: URL = Desktop.home.appending(path: ClippingPolicy.fileName)) {
         self.file = file
+        locations = ClippingLocationStore(home: file.deletingLastPathComponent())
         do {
             guard let bytes = try ClippingFile.load(file) else { return }
             let archive = try JSONDecoder().decode(Archive.self, from: bytes)
@@ -88,6 +91,11 @@ final class ClippingStore: ObservableObject {
             }
             baseline = bytes
             items = archive.items.sorted(by: Self.newestFirst)
+            for item in items {
+                if let current = locations.binding(item)?.current, current.method == .confirmed {
+                    relocated[item.id] = current.target
+                }
+            }
             Self.log.info("Loaded \(self.items.count) local clippings")
         } catch {
             issue = (error as? Problem ?? Self.malformed).message
@@ -134,21 +142,50 @@ final class ClippingStore: ObservableObject {
         try commit(next)
     }
 
-    func remove(_ id: UUID) throws {
-        if let issue { throw Problem(issue) }
-        guard let index = items.firstIndex(where: { $0.id == id }) else { throw Problem("摘录已不存在。") }
-        var next = items
-        next.remove(at: index)
-        try commit(next)
+    func target(_ item: Clipping) -> Clipping { relocated[item.id] ?? item }
+
+    func relocate(_ item: Clipping, to location: ClippingLocation?, expected: ClippingBinding?) throws {
+        guard issue == nil, items.contains(item) else { throw LocationPolicy.stale }
+        let archive = try LocalArchiveFile<LocationPolicy>(home: file.deletingLastPathComponent())
+        try archive.exclusively {
+            guard try ClippingFile.load(file) == baseline else { throw LocationPolicy.stale }
+            if let location {
+                try locations.set(location, for: item, expected: expected, live: items, locked: archive)
+            } else if let expected {
+                try locations.undo(item, expected: expected, live: items, locked: archive)
+            } else { throw LocationPolicy.stale }
+        }
+        let next = locations.binding(item)?.current
+        relocated[item.id] = next?.method == .confirmed ? next?.target : nil
     }
 
-    private func commit(_ next: [Clipping]) throws {
+    func remove(_ id: UUID, expected: Clipping? = nil) throws {
+        if let issue { throw Problem(issue) }
+        guard let index = items.firstIndex(where: { $0.id == id }) else { throw Problem("摘录已不存在。") }
+        if let expected {
+            guard items[index] == expected, items[index].note.utf8.elementsEqual(expected.note.utf8) else {
+                throw LocationPolicy.stale
+            }
+        }
+        var next = items
+        next.remove(at: index)
+        try commit(next, removing: id)
+        relocated[id] = nil
+    }
+
+    private func commit(_ next: [Clipping], removing id: UUID? = nil) throws {
         let trace = UUID().uuidString
         Self.log.info("Clippings commit started \(trace, privacy: .public)")
         do {
             let bytes = try JSONEncoder().encode(Archive(schema: Archive.version, items: next))
             guard bytes.count <= ClippingPolicy.maxFileBytes else { throw Problem("本机摘录文件已达到容量上限。") }
-            try ClippingFile.publish(bytes, to: file, replacing: baseline)
+            try ClippingFile.publish(bytes, to: file, replacing: baseline) { directory, publish in
+                if let id {
+                    try locations.removeLocked(id, directory: directory, publish: publish)
+                } else {
+                    try publish()
+                }
+            }
             baseline = bytes
             items = next
             Self.log.info("Clippings commit complete \(trace, privacy: .public)")
@@ -208,7 +245,8 @@ private enum ClippingFile {
             && (opened.st_mode & S_IFMT != S_IFREG || opened.st_nlink == 1)
     }
 
-    static func publish(_ data: Data, to file: URL, replacing old: Data?) throws {
+    static func publish(_ data: Data, to file: URL, replacing old: Data?,
+                        commit: (Int32, () throws -> Void) throws -> Void) throws {
         let parent = try openParent(file)
         guard parent >= 0 else { throw Problem("本机摘录目录不可用。") }
         defer { close(parent) }
@@ -230,7 +268,11 @@ private enum ClippingFile {
               owns(parent, parent: AT_FDCWD, name: file.deletingLastPathComponent().path),
               owns(fd, parent: parent, name: staging) else { throw changed }
         let flags = old == nil ? UInt32(RENAME_EXCL) : 0
-        guard renameatx_np(parent, staging, parent, name, flags) == 0 else { throw changed }
-        committed = true
+        try commit(parent) {
+            guard owns(parent, parent: AT_FDCWD, name: file.deletingLastPathComponent().path),
+                  owns(fd, parent: parent, name: staging),
+                  renameatx_np(parent, staging, parent, name, flags) == 0 else { throw changed }
+            committed = true
+        }
     }
 }

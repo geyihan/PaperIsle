@@ -39,6 +39,7 @@ enum ClippingAnchor {
         guard !items.isEmpty, items.count <= ClippingPolicy.maxItems,
               let content = Content(entry, page) else { return [] }
         var results = [NSRange]()
+        let legacyPDF = entry.doc.sources.first { $0.id == page.sourceID }?.attachmentKind == .pdf
         let pdf = items.contains(where: { $0.pdfAnchor != nil }) ? try? PDFReadingMap(entry: entry, page: page) : nil
         // Byte keys preserve the exact representation of composed/decomposed characters.
         var searched = [Data: NSRange]()
@@ -56,7 +57,9 @@ enum ClippingAnchor {
                 continue
             }
             let old = NSRange(location: item.offset, length: item.quote.utf16.count)
-            if item.modified == page.entryModified, content.permits(old),
+            // A legacy PDF offset includes generated page labels. Equal timestamps
+            // cannot prove which copy of a repeated phrase was selected.
+            if !legacyPDF, item.modified == page.entryModified, content.permits(old),
                content.text.compare(item.quote, options: .literal, range: old) == .orderedSame,
                content.indices(old) != nil {
                 results.append(old)
@@ -114,6 +117,18 @@ enum ClippingAnchor {
 
         func permits(_ range: NSRange) -> Bool {
             spans.contains { $0.location <= range.location && NSMaxRange(range) <= NSMaxRange($0) }
+        }
+
+        // Page metadata, dates, action labels and adjacent PDF pages must
+        // never become context for a historical quote.
+        func surroundings(_ selection: NSRange) -> (before: String, after: String)? {
+            guard let range = indices(selection),
+                  let span = spans.first(where: {
+                      $0.location <= selection.location && NSMaxRange(selection) <= NSMaxRange($0)
+                  }), let bounds = indices(span) else { return nil }
+            let before = page.text[bounds.lowerBound..<range.lowerBound].suffix(LocationPolicy.context)
+            let after = page.text[range.upperBound..<bounds.upperBound].prefix(LocationPolicy.context)
+            return (String(before), String(after))
         }
 
         func indices(_ range: NSRange) -> Range<String.Index>? {

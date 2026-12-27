@@ -5,7 +5,7 @@ import os
 import Testing
 @testable import PaperIsle
 
-@Suite("SOP 独立确认与逐条回读")
+@Suite("SOP 独立确认与逐条回读", .serialized)
 @MainActor
 struct SOPDispatchTests {
     struct Host: Sendable {

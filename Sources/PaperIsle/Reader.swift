@@ -117,7 +117,12 @@ struct Reader: View {
     }
 
     private var article: some View {
-        VStack(spacing: 0) {
+        let page = session.page
+        let items = clippings.items.compactMap { saved -> Clipping? in
+            let item = clippings.target(saved)
+            return item.key == entry.id && item.sourceID == page.sourceID ? item : nil
+        }
+        return VStack(spacing: 0) {
             if let source = session.source { sourceBar(source); Divider() }
             if session.finding { FindBar(session: session); Divider() }
             if let source = session.source, source.attachmentKind == .image, !session.finding {
@@ -131,9 +136,7 @@ struct Reader: View {
                 }.frame(height: 2).accessibilityLabel("阅读进度 \(percent)%")
             }
         }
-        .task(id: MarkRequest(page: session.page.id, items: clippings.items)) {
-            let page = session.page
-            let items = clippings.items.filter { $0.key == entry.id && $0.sourceID == page.sourceID }
+        .task(id: MarkRequest(page: page.id, items: items)) {
             let worker = Task.detached(priority: .userInitiated) {
                 ClippingAnchor.locateAll(items, entry: entry, page: page)
             }
@@ -250,7 +253,11 @@ struct Reader: View {
         do {
             let item = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
             let duplicate = clippings.matching(item)
-            model.panel = .capture(duplicate ?? item, existing: duplicate != nil)
+            // Bind the context to the exact page the user selected. Do not
+            // rebuild it from a possibly newer mount when the note is saved.
+            let context = duplicate == nil
+                ? try? ClippingLocation(item, in: entry, page: session.page, method: .captured) : nil
+            model.panel = .capture(duplicate ?? item, existing: duplicate != nil, context: context)
         } catch { model.notify(error.localizedDescription) }
     }
 

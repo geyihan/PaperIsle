@@ -2,13 +2,15 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.81.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.81.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.82.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.82.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
 
+**[知识库维护与引文核对](Documentation/Topic.md#核对已保存的引文)**　按来源检查受影响的笔记，逐条预览普通摘录与专题引文的变化。历史摘录可以重新核对上下文，为带文字层的 PDF [补充原页位置](Documentation/Recognition.md#从摘录核对-pdf-原页)。
+
 **[会议纪要与行动项](Documentation/Planner.md#会议纪要与行动项)**　在日时间轴按需读取会议，核对保存位置后创建纪要。从行动项逐条创建任务，用[任务看板](Documentation/Planner.md#任务看板)跟踪进度，在[甘特图](Documentation/Planner.md#甘特图)核对依赖与空档。
 
-**[本机检索和库内问答](Documentation/Search.md)**　在选定范围内找相似文章、查原句并回到出处。可[核对专题引文](Documentation/Topic.md#核对已保存的引文)，或从新的 PDF 文字摘录[查看原页和批注](Documentation/Recognition.md#从摘录核对-pdf-原页)。
+**[本机检索和库内问答](Documentation/Search.md)**　在选定范围内找相似文章、查原句并回到出处。
 
 **[项目回顾与今日聚焦](Documentation/Planner.md#今日聚焦)**　在今日任务和晨间规划查看推荐理由，从周复盘或客户工作台检查项目进展。绑定等待标签后，可在任务详情里选择「完成并等待」，中断时回到计划中心核对。
 

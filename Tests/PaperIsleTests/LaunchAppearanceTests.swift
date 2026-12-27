@@ -3,7 +3,7 @@ import Testing
 @testable import PaperIsle
 
 @MainActor
-@Suite("启动外观")
+@Suite("启动外观", .serialized)
 struct LaunchAppearanceTests {
     private enum Sample {
         static let timeout = Duration.seconds(10)

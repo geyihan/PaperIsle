@@ -5,7 +5,7 @@ import IsleStorage
 import Testing
 @testable import PaperIsle
 
-@Suite("SOP 确认与中断恢复")
+@Suite("SOP 确认与中断恢复", .serialized)
 @MainActor
 struct SOPSessionTests {
     private typealias Host = SOPDispatchTests.Host

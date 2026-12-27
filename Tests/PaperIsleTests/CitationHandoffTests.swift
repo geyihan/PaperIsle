@@ -5,7 +5,7 @@ import IsleStorage
 @testable import PaperIsle
 
 @MainActor
-@Suite("核对结果交给编辑器")
+@Suite("核对结果交给编辑器", .serialized)
 struct CitationHandoffTests {
     private func prepare(_ model: Workspace, _ note: Entry) async throws -> CitationPanelSession {
         model.checked = [note.id]

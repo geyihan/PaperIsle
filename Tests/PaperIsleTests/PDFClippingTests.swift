@@ -27,6 +27,18 @@ struct PDFClippingTests {
         return try ClippingAnchor.capture(entry: item, page: page, selection: range)
     }
 
+    @Test func legacyReviewRequiresAllPagesEvenAtOriginalTimestamp() throws {
+        let doc = entry()
+        var clip = try capture(doc)
+        clip.pdfAnchor = nil
+        let result = try LocationReview.inspect(clip, entry: doc)
+        #expect(result.state == .ambiguous)
+        #expect(result.candidates.count == 2)
+        let page = ReadingPage(entry: doc, sourceID: sourceID)
+        #expect(ClippingAnchor.locate(clip, entry: doc, page: page) == nil)
+        #expect(ClippingAnchor.locateAll([clip], entry: doc, page: page).isEmpty)
+    }
+
     @Test func legacyArchiveReopensWithoutMigrationAndNewNotesSurviveRestart() throws {
         let home = try CompleteAwaitTests.home()
         defer { try? FileManager.default.removeItem(at: home) }

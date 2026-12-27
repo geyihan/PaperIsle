@@ -484,8 +484,9 @@ struct RootView: View {
         case .usage(let library): LibraryUsageSheet(library: library)
         case let .taskLinks(entry, anchor):
             if model.omniEnabled { TaskLinkSheet(model: model, entry: entry, anchor: anchor) }
-        case .capture(let item, let existing): ClippingEditor(item: item, store: model.clippings, existing: existing)
-        case .clippings(let key): ClippingNotebook(store: model.clippings, current: model.current, filter: key)
+        case .capture(let item, let existing, let context):
+            ClippingEditor(item: item, store: model.clippings, existing: existing, context: context)
+        case .clippings(let key, let focus): ClippingNotebook(store: model.clippings, current: model.current, filter: key, focus: focus)
         case .create: FolderSheet(library: nil)
         case let .selection(library, ids, label): FolderSheet(library: library, selectedIDs: ids, selectionName: label)
         case let .branch(library, folder):

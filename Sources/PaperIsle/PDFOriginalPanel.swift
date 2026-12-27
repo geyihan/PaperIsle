@@ -30,8 +30,9 @@ struct PDFOriginalStamp: Equatable {
 
     @MainActor static func capture(_ model: Workspace, id: UUID) -> (PDFOriginalStamp, PDFOriginalRequest)? {
         guard case .clippings = model.panel, !model.inProgress, model.clippings.issue == nil,
-              let clip = model.clippings.items.first(where: { $0.id == id }),
-              let source = clip.sourceID, let anchor = clip.pdfAnchor,
+              let saved = model.clippings.items.first(where: { $0.id == id }) else { return nil }
+        let clip = model.clippings.target(saved)
+        guard let source = clip.sourceID, let anchor = clip.pdfAnchor,
               model.markdownNotices[clip.key.library] == nil,
               let entry = model.materialEntry(clip.key), CitationDocument(entry: entry).stable,
               entry.doc.sources.contains(where: { $0.id == source && $0.digest == anchor.digest }) else { return nil }
@@ -120,11 +121,12 @@ struct PDFOriginalSheet: View {
     var body: some View {
         let current = PDFOriginalStamp.capture(model, id: id)?.0
         let clip = store.items.first { $0.id == id }
+        let target = clip.map(store.target)
         let image = current == session.stamp ? session.image : nil
         VStack(alignment: .leading, spacing: UI.gap) {
             HStack {
                 Text(UI.title).font(.title2.bold())
-                if let number = clip?.pdfAnchor?.number {
+                if let number = target?.pdfAnchor?.number {
                     Text(PDFPageLabel.format(number)).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -133,7 +135,7 @@ struct PDFOriginalSheet: View {
                 }
             }
             if let clip {
-                Text(verbatim: clip.attribution).foregroundStyle(.secondary)
+                Text(verbatim: target?.attribution ?? clip.attribution).foregroundStyle(.secondary)
                     .lineLimit(UI.sourceLines).help(clip.attribution)
             }
             preview(image).frame(maxWidth: .infinity, minHeight: UI.imageHeight, maxHeight: .infinity)
@@ -142,7 +144,7 @@ struct PDFOriginalSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: UI.small) {
                         Text(UI.quotation).font(.headline)
-                        Text(verbatim: clip.quote)
+                        Text(verbatim: target?.quote ?? clip.quote)
                         if !clip.note.isEmpty {
                             Text(UI.annotation).font(.headline)
                             Text(verbatim: clip.note)

@@ -2,10 +2,11 @@ import SwiftUI
 import IsleCore
 
 enum CitationUI {
-    static let panelID = "citationReview", title = "核对引文", command = title + "…"
+    static let inputHeight: CGFloat = 68
+    static let panelID = "citationReview", title = "知识库维护", command = title + "与引文核对…"
     static let icon = "quote.bubble", preview = "预览更新", close = "关闭", back = "返回核对"
     static let check = "开始核对", again = "重新核对", stop = "停止", busy = "正在本机核对…"
-    static let before = "已保存的引文", current = "原位置现有文字", after = "更新后"
+    static let before = "已保存的引文", current = "核实后的原文", after = "更新后"
     static let include = "选中此处", locked = "笔记只读或身份未确认", previewTitle = "引文更新预览"
     static let snapshot = "仅在本机检查当前范围内的摘录和专题引用。不会打开外部链接。"
     static let caution = "原位置的文字可能已变动。请核实来源，每次只选同一篇笔记。"
@@ -72,6 +73,9 @@ enum CitationUI {
         case let .clipping(library, labels):
             if parts.isEmpty { parts.append(library) }
             parts.append(contentsOf: labels)
+            if let updated = item.passage?.locator, !updated.isEmpty, labels.last != updated {
+                parts.append("现位于" + updated)
+            }
         case let .topic(_, _, title, source, locator):
             if parts.isEmpty { parts.append(title) }
             parts.append(source)
@@ -87,6 +91,11 @@ struct CitationReviewSheet: View {
     private typealias UI = CitationUI
     @ObservedObject var model: Workspace
     @UIState private var session: CitationPanelSession
+    @UIState private var category = MaintenanceSection.pending
+    @UIState private var impact: EntryKey?
+    @UIState private var selecting: CitationLink.ID?
+    @UIState private var proposed = ""
+    @UIState private var confirmedBody = false
     @Environment(\.dismiss) private var dismiss
 
     init(model: Workspace, session: CitationPanelSession? = nil) {
@@ -111,6 +120,25 @@ struct CitationReviewSheet: View {
                 Text(verbatim: summary).lineLimit(UI.lines).help(summary)
                 Text(verbatim: UI.scope(scope.checked.count)).font(.callout).foregroundStyle(.secondary)
             }
+            if current, let report = session.report, session.preview == nil, !session.busy {
+                HStack {
+                    Picker("分类", selection: $category) {
+                        ForEach(MaintenanceSection.allCases) { kind in Text(kind.rawValue).tag(kind) }
+                    }.fixedSize().onChange(of: category) { _, new in
+                        selecting = nil
+                        proposed = ""
+                        if new != .all { impact = nil }
+                        session.unmarkAll()
+                    }
+                    Spacer()
+                    if impact != nil {
+                        Button("清除来源筛选") { impact = nil }
+                    } else {
+                        Text("重扫 \(report.analysis.scanned) 篇 · 复用 \(report.analysis.cache.reused) 个来源")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
             Divider()
             if let issue = session.issue { Text(verbatim: issue).foregroundStyle(.red) }
             content(scope, current: current)
@@ -120,7 +148,7 @@ struct CitationReviewSheet: View {
         }
         .padding(UI.inset)
         .frame(minWidth: UI.minimumWidth, idealWidth: UI.width, minHeight: UI.minimumHeight, idealHeight: UI.height)
-        .onChange(of: scope) { _, new in session.invalidateIfNeeded(new) }
+        .onChange(of: scope) { _, new in selecting = nil; proposed = ""; impact = nil; session.invalidateIfNeeded(new) }
         .onDisappear { session.clear() }
     }
 
@@ -135,6 +163,10 @@ struct CitationReviewSheet: View {
                     Text(UI.noWrite).foregroundStyle(.secondary)
                     ForEach(preview.changes) { change in
                         heading(change.finding)
+                        if change.header != change.finding.link.citation.attribution {
+                            quote("原出处", change.finding.link.citation.attribution)
+                            quote("新出处", change.header, highlight: true)
+                        }
                         quote(UI.before, change.before)
                         quote(UI.after, change.after, highlight: true)
                         Divider()
@@ -142,15 +174,49 @@ struct CitationReviewSheet: View {
                 }
             }
         } else if current, let report = session.report {
-            if report.findings.isEmpty {
-                Text(report.inspected == 0 ? UI.empty : UI.none).foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: UI.gap) {
-                        Text(UI.caution).foregroundStyle(.secondary)
-                        ForEach(report.findings) { item in
-                            row(item)
-                            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: UI.gap) {
+                    if let problem = report.journal.issue { Text(problem).foregroundStyle(.red) }
+                    if !model.markdownNotices.isEmpty {
+                        Text("部分资料尚未同步完成，相关结果暂不可用。").foregroundStyle(.secondary)
+                    }
+                    switch category {
+                    case .impacts:
+                        MaintenanceSources(model: model, store: model.plans, report: report) { key in
+                            impact = key
+                            category = .all
+                        }
+                    case .excerpts:
+                        MaintenanceClippings(model: model, store: model.clippings, report: report) { clip in
+                            guard session.stamp == CitationPanelStamp(model) else { return }
+                            session.clear()
+                            model.panel = .clippings(clip.key, focus: clip.id)
+                        }
+                    case .links:
+                        Text("健康检查将检查所选的整座知识库，包括筛选范围之外的文档。")
+                        ForEach(model.shelves.filter { shelf in
+                            report.analysis.visible.contains(where: { $0.library == shelf.id })
+                        }) { shelf in
+                            Button("检查「\(shelf.displayName)」中的失效链接…") {
+                                guard session.stamp == CitationPanelStamp(model) else { return }
+                                session.clear()
+                                model.panel = .health(shelf)
+                            }
+                        }
+                    default:
+                        let items = report.findings.filter {
+                            (impact == nil || impact == $0.link.citation.source) &&
+                                category.includes($0, kept: report.receipt($0) != nil)
+                        }
+                        if items.isEmpty {
+                            Text(report.inspected == 0 ? UI.empty : (report.findings.isEmpty ? UI.none : "此分类没有记录。"))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(UI.caution).foregroundStyle(.secondary)
+                            ForEach(items) { item in
+                                row(item)
+                                Divider()
+                            }
                         }
                     }
                 }
@@ -179,6 +245,20 @@ struct CitationReviewSheet: View {
         }
     }
 
+    private func matchingSelection(_ item: CitationFinding) -> String? {
+        let citation = item.link.citation
+        let matches = model.clippings.items.filter {
+            $0.key == citation.source && $0.quote.utf8.elementsEqual(citation.quote.utf8)
+                && ClippingMarkdown.attribution($0).utf8.elementsEqual(citation.attribution.utf8)
+        }
+        guard matches.count == 1, let old = matches.first, let latest = model.clippings.relocated[old.id],
+              latest.key == old.key, latest.sourceID == old.sourceID,
+              !item.requiresBodyConfirmation || old.sourceID == nil,
+              case .available(let document) = item.link.resolution,
+              latest.modified == document.entry.doc.modified else { return nil }
+        return latest.quote
+    }
+
     private func row(_ item: CitationFinding) -> some View {
         VStack(alignment: .leading, spacing: UI.gap) {
             heading(item)
@@ -196,6 +276,46 @@ struct CitationReviewSheet: View {
                 }
             }
             quote(UI.before, item.link.citation.quote)
+            if case .available(let source) = item.link.resolution, let report = session.report {
+                let kept = report.receipt(item)
+                if let kept { Text("已保留原引文 · " + kept.formatted()).font(.caption) }
+                HStack {
+                    Button("查看原文") { reveal(source, history: false) }
+                    if source.entry.mode != .example { Button("版本历史…") { reveal(source, history: true) } }
+                    if item.state != .matched && report.journal.issue == nil &&
+                        MaintenanceJournal.key(item, cache: report.analysis.cache) != nil {
+                        Button(kept == nil ? "保留原引文" : "重新纳入核对") {
+                            session.keep(item.id, in: model)
+                        }
+                    }
+                }.controlSize(.small)
+            }
+            if item.canSelectPassage && session.report?.receipt(item) == nil {
+                if selecting == item.id {
+                    Text("粘贴当前原文中的完整选区。只接受同一来源中唯一匹配的文字。").font(.caption)
+                    if item.requiresBodyConfirmation {
+                        Toggle("已核对原出处，确认引自笔记正文。若原为附件，请取消。", isOn: $confirmedBody)
+                    }
+                    TextEditor(text: $proposed).frame(height: UI.inputHeight)
+                        .onChange(of: proposed) { _, value in
+                            if value.count > ClippingPolicy.maxQuote { proposed = String(value.prefix(ClippingPolicy.maxQuote)) }
+                        }
+                    HStack {
+                        Button("取消选取") { selecting = nil; proposed = "" }
+                        Button("核实原句与位置") {
+                            session.propose(item.id, text: proposed.clean, confirmedBody: confirmedBody, in: model)
+                            selecting = nil
+                            proposed = ""
+                        }.disabled(proposed.clean.isEmpty || (item.requiresBodyConfirmation && !confirmedBody))
+                    }
+                } else {
+                    Button("重新选取原文…") {
+                        confirmedBody = false
+                        selecting = item.id
+                        proposed = matchingSelection(item) ?? item.link.citation.quote
+                    }
+                }
+            }
             if item.state == .possibleChange, let passage = item.passage {
                 quote(UI.current, passage.text, highlight: true)
             }
@@ -216,7 +336,7 @@ struct CitationReviewSheet: View {
                 Button(UI.close) { close() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if current && session.report != nil {
-                    Button(UI.again) { session.start(model) }.disabled(!scope.ready)
+                    Button(UI.again) { impact = nil; selecting = nil; proposed = ""; session.start(model) }.disabled(!scope.ready)
                     Button(UI.previewLabel(session.chosen.count)) { session.prepare(model) }
                         .keyboardShortcut(.defaultAction).disabled(session.chosen.isEmpty)
                 } else {
@@ -224,6 +344,14 @@ struct CitationReviewSheet: View {
                 }
             }
         }
+    }
+
+    private func reveal(_ source: CitationDocument, history: Bool) {
+        guard session.stamp == CitationPanelStamp(model), let current = model.materialEntry(source.id),
+              source.matches(current), model.markdownNotices[source.id.library] == nil else { return }
+        session.clear()
+        if history { model.panel = .history(current) }
+        else { model.panel = nil; model.navigate(source.id) }
     }
 
     private func close() {

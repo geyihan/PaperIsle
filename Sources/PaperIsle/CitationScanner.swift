@@ -14,6 +14,7 @@ struct NoteCitation: Equatable, Sendable {
     let source: EntryKey
     let kind: Kind
     let attribution: String
+    let headerRange: NSRange
     let quote: String
     let markdown: String
     let range: NSRange
@@ -53,6 +54,7 @@ enum CitationScanner {
         var fences = LiveMarkdown.Fences()
         var offset = Int.zero, start = Int.zero, stop = Int.zero
         var protected = false
+        var headerRange = NSRange()
         var pending: Header?
         var firstBreak = ""
 
@@ -71,8 +73,9 @@ enum CitationScanner {
             if let prior, let quote = try decodeQuote(block, header: prior) {
                 guard result.count < ClippingPolicy.maxItems else { throw Limits.tooMany }
                 result.append(NoteCitation(source: prior.source, kind: prior.kind, attribution: prior.attribution,
-                                           quote: quote, markdown: block, range: range, newline: prior.newline))
+                                           headerRange: headerRange, quote: quote, markdown: block, range: range, newline: prior.newline))
             } else {
+                headerRange = range
                 pending = header(block, newline: firstBreak)
             }
         }
@@ -127,7 +130,9 @@ enum CitationScanner {
     }
 
     private static func label(_ field: String) -> String? {
-        guard let decoded = ClippingMarkdown.decodedLiteral(field),
+        let restored = field.replacingOccurrences(of: ClippingMarkdown.encodedDot, with: ClippingMarkdown.middleDot)
+        guard let decoded = ClippingMarkdown.decodedLiteral(restored),
+              ClippingMarkdown.field(decoded).utf8.elementsEqual(field.utf8),
               !decoded.isEmpty, decoded.clean == decoded, decoded.count <= Limits.maxLabel,
               decoded.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         return decoded
