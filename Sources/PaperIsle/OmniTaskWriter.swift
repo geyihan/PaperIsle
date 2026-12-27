@@ -102,6 +102,8 @@ struct OmniTaskChange: Codable, Sendable {
     var rescheduleMode: OmniRescheduleMode? = nil
     var expectedModified: Int64? = nil
     var sop: SOPWriteGuard? = nil
+    var execution: ExecutionRoute? = nil
+    var reviewCreation: ReviewCreation? = nil
     private static func days(from start: Date, to end: Date) -> Int? {
         let calendar = PlanPolicy.calendar
         return calendar.dateComponents([.day], from: calendar.startOfDay(for: start),
@@ -113,8 +115,21 @@ struct OmniTaskChange: Codable, Sendable {
     func validate() throws {
         try after.validate()
         try sop?.validate(self)
+        if let reviewCreation {
+            guard id == nil, before == nil, execution != nil else { throw PlanPolicy.invalid }
+            try reviewCreation.validate(after)
+        }
+        if let execution {
+            guard execution.source?.id == before?.projectID, execution.destination?.id == after.projectID,
+                  !changesRecurrence, after.recurrence == nil, completion == nil, sop == nil,
+                  reschedule == nil, note == nil, id == nil || expectedModified != nil else { throw PlanPolicy.invalid }
+            if var prior = before, prior.completed {
+                prior.completed = false
+                guard prior == after else { throw PlanPolicy.invalid }
+            }
+        }
         if let expectedModified {
-            guard id != nil, completion == nil, reschedule == nil, before?.completed == false,
+            guard id != nil, completion == nil, reschedule == nil, before?.completed == false || execution != nil,
                   before?.recurrence == nil else { throw PlanPolicy.invalid }
             try OmniCatalog.CompletionState(repeating: false, past: false, modified: expectedModified).validate()
         }

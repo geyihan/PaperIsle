@@ -486,3 +486,54 @@ struct OmniTaskWriterTests {
         await #expect(throws: Problem.self) { try await partial.write(change) }
     }
 }
+
+extension OmniTaskWriterTests {
+    @Test func executionRouteAndInheritedCompletion() async throws {
+        var before = Fixture.before
+        before.completed = true
+        let reopen = OmniTaskChange(id: "child", before: before, after: Fixture.before, note: nil,
+                                    expectedModified: OmniActionFixture.revision,
+                                    execution: .init(source: nil, destination: nil))
+        let setup = "item.modified=new Date(\(OmniActionFixture.revision));item.completed=true;"
+        await #expect(throws: TaskNotCreated.self) { try await writer(setup: setup).write(reopen) }
+        #expect(try await writer(setup: setup + "item.completionDate=new Date()").write(reopen).id == "child")
+        var move = edit { $0.projectID = "p1"; $0.parentID = nil }
+        move.expectedModified = OmniActionFixture.revision
+        move.execution = .init(source: nil, destination: .init(id: "p1", name: "同名项目", folders: []))
+        let initial = "item.modified=new Date(\(OmniActionFixture.revision));Object.assign(flattenedProjects[0],{status:'active',repetitionRule:null,parentFolder:null});"
+        #expect(try await writer(setup: initial).write(move).id == "child")
+        let conflict = writer(setup: initial + "flattenedProjects[0].parentFolder={id:obj('other')}",
+                              inspect: "if(item.parent!==parent)throw Error()")
+        await #expect(throws: TaskNotCreated.self) { try await conflict.write(move) }
+    }
+}
+
+extension OmniTaskWriterTests {
+    @Test(arguments: [true, false])
+    func guardedReviewCreation(waiting: Bool) async throws {
+        let target = OmniTarget(id: "child", modified: OmniActionFixture.revision, project: nil, parent: "parent", group: false)
+        let guardSource = ReviewCreation(target: target, waitingTag: waiting ? "a" : nil)
+        let values = OmniTaskValues(title: "新行动", projectID: nil, parentID: waiting ? "parent" : "child",
+                                    tagIDs: [], planned: nil, due: nil, completed: false)
+        let change = OmniTaskChange(id: nil, before: nil, after: values, note: nil,
+                                    execution: .init(source: nil, destination: nil), reviewCreation: guardSource)
+        var moved = values
+        moved.parentID = nil
+        #expect(throws: Problem.self) { try guardSource.validate(moved) }
+        let setup = """
+        item.modified=new Date(\(target.modified))
+        Tag.Status.OnHold='hold'
+        flattenedTags[0].status='hold'
+        const originalCount=flattenedTasks.length
+        """
+        #expect(try await writer(setup: setup).write(change).id == "created")
+        let failures = ["item.modified=new Date(1)", "item.completed=true", "item.parent=null",
+                        "item.hasChildren=true","parent.repetitionRule={}"] +
+            (waiting ? ["item.tags=[]", "flattenedTags[0].status='active'"] : [])
+        for instruction in failures {
+            let mock = writer(setup: setup + "\n" + instruction,
+                              inspect: "if(flattenedTasks.length!==originalCount) throw Error()")
+            await #expect(throws: TaskNotCreated.self) { try await mock.write(change) }
+        }
+    }
+}

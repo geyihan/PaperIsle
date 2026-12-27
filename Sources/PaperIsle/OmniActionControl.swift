@@ -7,7 +7,7 @@ extension OmniAction {
 
     @MainActor static func run(_ kind: Kind, date: Date?, item: PlanItem, version: UUID, store: PlanStore,
                               sync: OmniRefreshController, preferences: () -> ExtensionPreferences,
-                              reader: OmniPlanReader = .init(), transport: @escaping OmniTaskWriter.Transport = {
+                              execution: ExecutionRoute? = nil, reader: OmniPlanReader = .init(), transport: @escaping OmniTaskWriter.Transport = {
         try OmniFocusScript.run($0, source: OmniTaskWriteScript.program(expression), outputLimit: Limits.responseBytes)
     }, links: () throws -> [TaskLink]) async throws -> Result {
         let access = preferences()
@@ -15,7 +15,7 @@ extension OmniAction {
         guard OmniPlanSync.Trigger.manual.permitted(access) else { throw ExtensionPreferences.unavailable }
         try store.checkRevision(version)
         try Task.checkCancellation()
-        let intent = try Self(item: item, store: store, kind: kind, date: date)
+        let intent = try Self(item: item, store: store, kind: kind, date: date, execution: execution)
         if kind == .view {
             let result = try await permit.scoped { try await intent.send(transport: transport) }
             guard permit.current, let body = result else { throw Self.unsupported }

@@ -883,7 +883,11 @@ final class PlanStore: ObservableObject {
         syncActivity.clear()
         // The plan transaction has already committed. Report a separate
         // history failure so clients can still drop their stale selection.
-        do { try journal.clearHistory(); return true }
+        do {
+            try journal.clearHistory()
+            try FollowUpLedger.clear(home: home)
+            return true
+        }
         catch {
             Config.log.error("Remote cache cleared, waiting history cleanup failed")
             return false

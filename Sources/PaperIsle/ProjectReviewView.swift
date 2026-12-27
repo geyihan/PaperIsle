@@ -32,7 +32,12 @@ struct ProjectReviewSheet: View {
     @UIState private var proposal: Proposal?
     @UIState private var busy = false
     @UIState private var draft: OmniEditDraft?
-    @UIState private var material: EntryKey?
+    @UIState private var reminder: (FollowUpQueue.Row, Page)?
+    @UIState private var filter: FollowUpQueue.Status?
+    @UIState private var notice: String?
+    @UIState private var material: (entry: Entry, input: Input)?
+    @UIState private var editorPermit: OmniAutomation.Permit?
+    @UIState private var incubation: PlanItem?
     @UIState private var clock = Date()
     enum Tab: String, CaseIterable { case review = "回顾", health = "项目检查", backlog = "积压任务", waiting = "等待回复" }
     @UIState private var tab = Tab.review
@@ -56,7 +61,8 @@ struct ProjectReviewSheet: View {
         let historyUnavailable: Bool
         let originals: [String:PlanItem]
         let checks: [ProjectActivity]
-        let waiting: [ActionSnapshot.Action]
+        let waiting: FollowUpQueue
+        let ledger: FollowUpLedger?
         let backlog: [ActionSnapshot.Action]
         let labels: [String:String]
     }
@@ -78,7 +84,21 @@ struct ProjectReviewSheet: View {
             if let error = failure ?? sync.failure ?? model.planner.actions.problem { Text(error).foregroundStyle(.red) }
             if let page, page.input == input, input.enabled, store.issue == nil {
                 let count = page.rows.prefix { ($0.project.nextReviewDate ?? .distantFuture) <= page.snapshot.now }.count
-                Text("到期 \(count) 项 · 含暂停项目 · 依据最近一次同步").foregroundStyle(.secondary)
+                if tab == .waiting {
+                    HStack {
+                        Picker("跟进状态", selection: $filter) {
+                            Text("全部 · \(page.waiting.rows.count)").tag(FollowUpQueue.Status?.none)
+                            ForEach(FollowUpQueue.Status.allCases, id: \.self) { status in
+                                Text("\(status.label) · \(page.waiting.counts[status] ?? .zero)").tag(Optional(status))
+                            }
+                        }.fixedSize()
+                        Spacer()
+                        Button("刷新跟进") { clock = Date() }.disabled(busy)
+                    }
+                    if let notice { Text(notice).foregroundStyle(.secondary) }
+                } else if tab == .review {
+                    Text("到期 \(count) 项 · 含暂停项目 · 依据最近一次同步").foregroundStyle(.secondary)
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
                         switch tab {
@@ -90,7 +110,10 @@ struct ProjectReviewSheet: View {
                         case .waiting:
                             ActionSettings(model: model, waiting: true)
                             if page.historyUnavailable { Text(AwaitJournal.Policy.unavailable.message).foregroundStyle(.red) }
-                            taskRows(page.waiting, page: page)
+                            if page.ledger == nil { Text(FollowUpLedger.Policy.unavailable.message).foregroundStyle(.red) }
+                            let visible = page.waiting.visible(filter)
+                            if visible.isEmpty { Text("当前范围暂无符合条件的等待任务") }
+                            ForEach(visible) { row in taskRow(row.action, page: page, waiting: row) }
                         }
                     }
                 }
@@ -103,20 +126,57 @@ struct ProjectReviewSheet: View {
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(ActionRules.Limits.tick)) } catch { return }
-                if !busy && proposal == nil && draft == nil && material == nil { clock = Date() }
+                if !busy && proposal == nil && draft == nil && material == nil && incubation == nil { clock = Date() }
             }
+        }
+        .confirmationDialog("在本机笔记中新建草稿？", isPresented: Binding(
+            get: { incubation != nil }, set: { if !$0 { incubation = nil } }
+        ), presenting: incubation) { item in
+            Button("打开草稿") { incubate(item) }
+        } message: { item in
+            Text("将带入「\(item.title)」和 OmniFocus 链接。草稿仅在本机暂存，保存后可随知识库分享。")
         }
         .alert(item: $proposal) { captured in
             let change = captured.change
+            if let exit = change.exit {
+                return Alert(title: Text(change.title),
+                    message: Text("将修改 OmniFocus 中的「\(captured.label)」。已核对 \(exit.dropped.count) 项已结束任务。操作后项目将移出回顾列表。"),
+                    primaryButton: .destructive(Text(change.title)) { save(captured) }, secondaryButton: .cancel())
+            }
             return Alert(title: Text(change.title), message: Text("将修改 OmniFocus 中的「\(captured.label)」\(change.interval.map { " · " + $0.label } ?? "")。"),
                   primaryButton: .default(Text("确认写入")) { save(captured) }, secondaryButton: .cancel())
         }
         .sheet(isPresented: Binding(get: { draft != nil }, set: { if !$0 { draft = nil } })) {
-            if let draft { OmniTaskEditor(model: model, draft: draft) { _ in self.draft = nil } }
+            if let draft {
+                OmniTaskEditor(model: model, draft: draft, sequential: draft.reviewCreation != nil,
+                               mode: draft.reviewCreation == nil ? nil : .create, creationCheck: { values in
+                    guard editorPermit?.current == true, model.companionEnabled, store.generation == draft.version,
+                          !sync.requiresRefresh, !model.inProgress else { throw OmniSafety.stale }
+                    try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
+                    if let creation = draft.reviewCreation {
+                        try model.planner.actions.checkRevision()
+                        try creation.validate(values)
+                        guard (creation.waitingTag != nil) == (reminder != nil) else { throw OmniSafety.stale }
+                    }
+                    if let (row, source) = reminder {
+                        guard let ledger = source.ledger, !ledger.progress(row.key).replied,
+                              (ledger.log(row.key)?.events.count ?? .zero) < FollowUpLedger.Policy.maxEvents,
+                              values.projectID == row.action.item.project?.id,
+                              values.parentID == store.catalog?.parents[row.key.remote], !values.completed,
+                              !values.tagIDs.contains(row.key.tag) else { throw OmniSafety.stale }
+                        try ledger.checkRevision(home: model.files.home)
+                        try validate(row, source: source, created: false)
+                    }
+                }) { result in
+                    if let (row, source) = reminder, case .saved = result { record(.created, row, source) }
+                    self.reminder = nil
+                    self.draft = nil
+                }
+            }
         }
         .sheet(isPresented: Binding(get: { material != nil }, set: { if !$0 { material = nil } })) {
-            if let key = material, let entry = model.materialEntry(key), page?.input == input {
-                MaterialPreview(entry: entry, quote: nil, canOpen: false, model: model)
+            if let material, material.input == input, page?.input == input {
+                ReviewMaterialPreview(entry: material.entry, model: model)
             } else { Text(MaterialPolicy.unavailable).padding() }
         }
     }
@@ -128,6 +188,7 @@ struct ProjectReviewSheet: View {
             return
         }
         let journal = model.awaitOperation.journal
+        let home = model.files.home
         let documents = store.projectDocuments
         let items = store.items, prefs = store.preferences, dependencies = store.dependencies
         let task = Task.detached(priority: .userInitiated) {
@@ -168,15 +229,14 @@ struct ProjectReviewSheet: View {
             for item in items where !item.missing {
                 if let id = item.remoteID, sources.contains(id) { originals[id] = item }
             }
-            let waiting = snapshot.followUps(allowed: allowed).sorted {
-                let left = $0.item.remoteID.flatMap { origins[$0]?.started } ?? .distantFuture
-                let right = $1.item.remoteID.flatMap { origins[$0]?.started } ?? .distantFuture
-                return left < right
+            let ledger = try? FollowUpLedger(home: home)
+            let waiting = try FollowUpQueue(snapshot: snapshot, catalog: catalog, allowed: allowed, origins: origins) {
+                ledger?.progress($0) ?? .init()
             }
             return Page(input: value, snapshot: snapshot, rows: rows, origins: origins,
                         historyUnavailable: history == nil, originals: originals,
                         checks: rows.filter { !snapshot.health($0).isEmpty },
-                        waiting: waiting, backlog: backlog, labels: labels)
+                        waiting: waiting, ledger: ledger, backlog: backlog, labels: labels)
         }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
@@ -200,6 +260,11 @@ struct ProjectReviewSheet: View {
                         Text(date <= page.snapshot.now ? "待回顾" : "下次回顾").font(.caption)
                         Text(date, style: .date).foregroundStyle(date <= page.snapshot.now ? Color.orange : Color.secondary)
                     } else { Text("回顾日期未知") }
+                    Menu("结束项目") {
+                        Button("完成项目…") { propose(p, .complete) }
+                        Button("放弃项目…", role: .destructive) { propose(p, .drop) }
+                    }.fixedSize().disabled(p.status != .active || p.repeating != false || p.revisionDate == nil || sync.requiresRefresh)
+                        .help(ProjectExit.blocked.message)
                     Button("在 OmniFocus 打开") { open(p) }
                 }
                 Text("完成 \(row.finished)/\(row.total) · 逾期 \(row.overdue) · 上次 \(p.lastReviewDate?.formatted(date: .abbreviated, time: .omitted) ?? "未知") · \(p.reviewInterval?.label ?? "周期未知")")
@@ -215,7 +280,7 @@ struct ProjectReviewSheet: View {
                 }
                 ForEach(row.materials.prefix(Layout.visible), id: \.self) { key in
                     if let entry = model.materialEntry(key) {
-                        Button(entry.doc.title, systemImage: "doc") { material = key }.buttonStyle(.link)
+                        Button(entry.doc.title, systemImage: "doc") { material = (entry, page.input) }.buttonStyle(.link)
                     }
                 }
                 HStack {
@@ -236,49 +301,140 @@ struct ProjectReviewSheet: View {
 
     @ViewBuilder private func taskRows(_ rows: [ActionSnapshot.Action], page: Page) -> some View {
         if rows.isEmpty { Text("当前范围暂无符合条件的任务") }
-        ForEach(rows) { action in
-            let item = action.item
-            VStack(alignment: .leading, spacing: MistLayout.gap) {
-                HStack {
-                    Text(verbatim: item.title).font(.headline)
-                    Spacer()
-                    Button("查看与完成") { edit(.edit(item)) }
-                    OmniActionControl(model: model, item: item) { _ in }
-                    if action.state == .waiting {
-                        Button("创建催办…") { edit(.sibling(item), reminder: item.title) }
-                    } else {
-                        Button("拆分子任务…") { edit(.child(item)) }
-                    }
-                }
-                Text(item.project.flatMap { page.labels[$0.id] } ?? "收件箱").font(.caption)
-                if action.state == .waiting {
-                    Text("跟进日期 \(action.deferDate?.formatted(date: .abbreviated, time: .omitted) ?? "未设定")")
-                    if let origin = item.remoteID.flatMap({ page.origins[$0] }) {
-                        Text("等待开始 \(origin.started.formatted(date: .abbreviated, time: .shortened))")
-                        if let original = page.originals[origin.source], original.project?.id == item.project?.id {
-                            Button("原任务 · \(original.title)") { edit(.edit(original)) }
-                        }
-                    } else { Text("等待开始时间未知") }
+        ForEach(rows) { action in taskRow(action, page: page, waiting: nil) }
+    }
+
+    @ViewBuilder private func taskRow(_ action: ActionSnapshot.Action, page: Page, waiting: FollowUpQueue.Row?) -> some View {
+        let item = action.item
+        VStack(alignment: .leading, spacing: MistLayout.gap) {
+            HStack {
+                Text(verbatim: item.title).font(.headline)
+                Spacer()
+                Button("查看与完成") { edit(.edit(item)) }
+                OmniActionControl(model: model, item: item) { _ in }
+                if let waiting {
+                    Button("创建催办…") {
+                        edit(.sibling(item), reminder: item.title)
+                        if draft != nil { reminder = (waiting, page) }
+                    }.disabled(waiting.status == .replied || page.ledger == nil)
                 } else {
-                    Text(page.snapshot.backlog(action).map(\.rawValue).joined(separator: PlanPolicy.separator))
+                    Button("孵化笔记…") { incubation = item }
+                    Button("拆分子任务…") { edit(.child(item)) }
                 }
-                ForEach(item.documentKeys, id: \.self) { key in
-                    if let entry = model.materialEntry(key) { Button(entry.doc.title) { material = key }.buttonStyle(.link) }
+            }
+            Text(item.project.flatMap { page.labels[$0.id] } ?? "收件箱").font(.caption)
+            if let waiting {
+                if let ledger = page.ledger {
+                    FollowUpControls(row: waiting, ledger: ledger, defaults: page.input.rules.followDays) {
+                        record($0, waiting, page)
+                    }.id(waiting.key.occurrence)
                 }
-            }.disabled(busy || sync.requiresRefresh)
-            Divider()
+                if let start = waiting.start, let origin = page.origins[waiting.key.remote] {
+                    Text("等待开始 \(start.formatted(date: .abbreviated, time: .shortened))")
+                    if let original = page.originals[origin.source], original.project?.id == item.project?.id {
+                        Button("原任务 · \(original.title)") { edit(.edit(original)) }
+                    }
+                } else { Text("等待开始时间未知") }
+            } else {
+                Text(page.snapshot.backlog(action).map(\.rawValue).joined(separator: PlanPolicy.separator))
+            }
+            ForEach(item.documentKeys, id: \.self) { key in
+                if let entry = model.materialEntry(key) { Button(entry.doc.title) { material = (entry, page.input) }.buttonStyle(.link) }
+            }
+        }.disabled(busy || sync.requiresRefresh)
+        Divider()
+    }
+
+    private func incubate(_ item: PlanItem) {
+        do {
+            let stamp = MaterialReviewStamp(model, customer: nil)
+            guard let page, page.input == input, stamp.ready, stamp.enabled, !busy,
+                  case .planner = model.panel, model.canSwitchEditor,
+                  let personal = model.writable.first(where: { $0.mode == .local }),
+                  !stamp.blocked.contains(personal.id),
+                  page.backlog.contains(where: { $0.item == item }),
+                  let catalog = store.catalog, let remote = item.remoteID,
+                  ExistingTaskLink.isCurrent(remote, catalog: catalog),
+                  try store.preferences.workScope.resolve(catalog: catalog).includes(item)
+            else { throw OmniSafety.stale }
+            try stamp.checkAccess(model.files)
+            try store.checkRevision(page.input.version)
+            try model.planner.actions.checkRevision()
+            let doc = try IncubationDraft.make(item)
+            model.openEditor(personal.library, doc, [])
+            guard model.editor(for: EntryKey(library: personal.id, document: doc.id)) != nil else { throw WritingPolicy.stale }
+        } catch { failure = error.localizedDescription }
+    }
+
+    private func validate(_ row: FollowUpQueue.Row, source: Page, created: Bool) throws {
+        guard model.companionEnabled, !sync.requiresRefresh, !model.inProgress, sync.reading == nil,
+              source.input.rules == model.planner.actions.values.rules,
+              created || source.input == input,
+              let catalog = store.catalog, let item = store.items.first(where: { $0.id == row.key.task }),
+              item.project?.id == row.action.item.project?.id,
+              try FollowUpKey(item, rules: source.input.rules) == row.key,
+              catalog.tagMeta?[row.key.tag]?.status == .onHold,
+              ExistingTaskLink.isCurrent(row.key.remote, catalog: catalog) else { throw OmniSafety.stale }
+        try store.checkRevision(store.generation)
+        try model.planner.actions.checkRevision()
+        try MaterialReviewStamp(model, customer: nil).checkAccess(model.files)
+        let work = try store.preferences.workScope.resolve(catalog: catalog)
+        guard work.includes(item) else { throw PlanWorkScope.unavailable }
+        if let folder {
+            let ids = try OmniFolderIndex(catalog: catalog, work: work).projectIDs(in: folder)
+            guard let project = item.project, ids?.contains(project.id) == true else { throw OmniFolderIndex.unavailable }
+        }
+    }
+
+    private func record(_ change: FollowUpLedger.Change, _ row: FollowUpQueue.Row, _ source: Page) {
+        guard !busy else { return }
+        let revision = store.generation, permit = sync.permit, now = Date()
+        busy = true
+        Task { @MainActor in
+            defer { busy = false; clock = Date() }
+            do {
+                guard let ledger = source.ledger else { throw FollowUpLedger.Policy.unavailable }
+                let pending = try await MaterialReviewPage.background {
+                    try ledger.prepare(change, for: row.key, at: now)
+                }
+                try pending.publish(home: model.files.home) {
+                    guard permit.current, revision == store.generation else { throw OmniSafety.stale }
+                    try validate(row, source: source, created: change == .created)
+                }
+                notice = change == .created ? "已核实催办任务，跟进记录已更新。" : "已更新本机跟进记录。"
+            } catch {
+                notice = change == .created ? "催办任务已创建，历史未保存。请勿重复创建。" : error.localizedDescription
+            }
         }
     }
 
     func edit(_ target: OmniEditTarget, reminder: String? = nil) {
         do {
             guard page?.input == input, input.enabled, !busy, !sync.requiresRefresh else { throw OmniSafety.stale }
+            let creation: ReviewCreation?
+            let scope: ExecutionScope?
+            switch target {
+            case .child(let source), .sibling(let source):
+                let index = try OmniTarget.Index(store)
+                let original = try index.target(source)
+                let tag = reminder == nil ? nil : input.rules.waitingTag
+                guard !original.group, reminder == nil || tag != nil else { throw OmniSafety.stale }
+                creation = ReviewCreation(target: original, waitingTag: tag)
+                scope = try ExecutionScope(index: index, customer: folder.map { OmniCustomerScope(folderID: $0) })
+                guard scope?.allows(original.project) == true else { throw OmniAction.restricted }
+            default:
+                creation = nil
+                scope = nil
+            }
             var form = try OmniEditDraft(target: target, catalog: store.catalog, items: store.items, version: store.generation,
-                                      work: store.preferences.workScope.resolve(catalog: store.catalog))
+                                      work: store.preferences.workScope.resolve(catalog: store.catalog), execution: scope)
+            form.reviewCreation = creation
+            editorPermit = sync.permit
             if let reminder {
                 form.values.planned = nil
                 form.values.title = String(("跟进 " + reminder).prefix(PlanPolicy.maxTitle))
             }
+            self.reminder = nil
             draft = form
         } catch { failure = error.localizedDescription }
     }
@@ -288,7 +444,8 @@ struct ProjectReviewSheet: View {
             guard let page, page.input == input, input.enabled, let catalog = store.catalog,
                   let label = page.labels[p.id] else { throw OmniSafety.stale }
             let path = try OmniSafety.ancestry(p.id, in: catalog, scope: store.preferences.workScope)
-            let change = try ProjectChange(p, kind: kind, interval: period, folders: path)
+            let exit = kind.closing ? try ProjectExit(project: p, items: store.items, catalog: catalog) : nil
+            let change = try ProjectChange(p, kind: kind, interval: period, folders: path, exit: exit)
             proposal = Proposal(change: change, input: input, label: label, permit: sync.permit)
         }
         catch { failure = error.localizedDescription }
@@ -347,5 +504,103 @@ private struct ReviewIntervalMenu: View {
                     Button("继续…") { open = false; apply(.init(steps: steps, unit: unit)) }
                 }.padding()
             }
+    }
+}
+
+private struct FollowUpControls: View {
+    let row: FollowUpQueue.Row
+    let ledger: FollowUpLedger
+    let defaults: Int
+    let save: (FollowUpLedger.Change) -> Void
+    @UIState private var confirm = false
+    var body: some View {
+        let progress = ledger.progress(row.key)
+        let events = ledger.log(row.key)?.events ?? []
+        HStack {
+            Text(row.status.label).bold().foregroundStyle(row.status == .overdue ? Color.orange : Color.secondary)
+            if let next = row.next, !progress.replied { Text(next, style: .date) }
+            Spacer()
+            if progress.replied {
+                Button("恢复跟进") { save(.resumed) }
+            } else {
+                Menu("\(progress.workdays ?? defaults) 个工作日") {
+                    Button("跟随默认周期") { save(.interval(nil)) }
+                    ForEach(ActionRules.Limits.follow, id: \.self) { days in
+                        Button("\(days) 个工作日") { save(.interval(days)) }
+                    }
+                }.fixedSize()
+                Button("记为已催办") { save(.contacted) }.help("只记录跟进时间，不会发送消息")
+                Button("收到回复") { save(.replied) }.help("只更新本机记录，完成任务请选查看与完成")
+            }
+        }
+        if !events.isEmpty {
+            DisclosureGroup("本机跟进历史 · \(events.count)") {
+                ForEach(events.indices.reversed(), id: \.self) { index in
+                    let event = events[index]
+                    HStack {
+                        Text(event.date.formatted())
+                        Text(event.kind.label)
+                        if event.kind == .interval { Text(event.days.map { "\($0) 个工作日" } ?? "跟随默认") }
+                        Spacer()
+                    }.font(.caption)
+                }
+                Button("清除此项历史…", role: .destructive) { confirm = true }
+                    .confirmationDialog("清除本次跟进记录并恢复默认周期？", isPresented: $confirm) {
+                        Button("清除本机历史", role: .destructive) { save(.clear) }
+                    }
+            }
+        }
+    }
+}
+
+enum IncubationDraft {
+    private static let prefix = "孵化 · "
+    private static let outline = "\n\n## 预期结果\n\n\n## 待核实的问题\n\n\n## 下一步\n\n- [ ] "
+    static func make(_ item: PlanItem) throws -> Document {
+        guard item.origin == .omniFocus, !item.missing, item.status == .todo || item.status == .doing,
+              let id = item.remoteID, !TaskLinkPolicy.isOccurrenceID(id) else { throw OmniSafety.stale }
+        try PlanPolicy.check(item.title, "任务标题", limit: PlanPolicy.maxTitle)
+        let url = try TaskLinkPolicy.remoteURL(id)
+        let title = String((prefix + item.title).prefix(Policy.maxName)).clean
+        return Document(title: title, body: "[在 OmniFocus 查看任务](\(url.absoluteString))" + outline)
+    }
+}
+
+private struct ReviewMaterialPreview: View {
+    let entry: Entry
+    @ObservedObject var model: Workspace
+    @UIState private var verified: MaterialReviewStamp?
+    @UIState private var failed = false
+
+    var body: some View {
+        let stamp = MaterialReviewStamp(model, customer: nil)
+        Group {
+            if verified == stamp, !failed {
+                MaterialPreview(entry: entry, quote: nil, canOpen: false, model: model)
+            } else if failed { Text(MaterialPolicy.unavailable).padding() }
+            else { ProgressView().padding() }
+        }
+        .task(id: stamp) {
+            verified = nil
+            failed = false
+            do {
+                guard stamp.ready, stamp.enabled, entry.mode != .example, !stamp.blocked.contains(entry.id.library),
+                      let current = model.materialEntry(entry.id), CitationDocument(entry: entry).matches(current)
+                else { throw OmniSafety.stale }
+                let files = model.files
+                let check = model.plans.reviewRevisionCheck()
+                try await MaterialReviewPage.background {
+                    try stamp.checkAccess(files)
+                    try check()
+                    try MaterialReviewSession.verifyDisk(entry)
+                }
+                try Task.checkCancellation()
+                try stamp.checkAccess(files)
+                verified = stamp
+                try await stamp.monitorAccess(files)
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
     }
 }

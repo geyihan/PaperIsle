@@ -39,6 +39,8 @@ struct OmniTaskEditor: View {
     private let reader: OmniPlanReader
     private let creationHeader: ((OmniEditDraft) -> AnyView)?
     private let creationSource: AnyView?
+    private let sequential: Bool
+    private let mode: ExecutionBatch.Mode?
     private let creationCheck: ((OmniTaskValues) throws -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.planInsertion) private var insertion
@@ -52,7 +54,8 @@ struct OmniTaskEditor: View {
 
     init(model: Workspace, draft: OmniEditDraft, writer: OmniTaskWriter = OmniTaskWriter(),
          reader: OmniPlanReader = OmniPlanReader(), creationHeader: ((OmniEditDraft) -> AnyView)? = nil,
-         creationSource: AnyView? = nil, creationCheck: ((OmniTaskValues) throws -> Void)? = nil,
+         creationSource: AnyView? = nil, sequential: Bool = false, mode: ExecutionBatch.Mode? = nil,
+         creationCheck: ((OmniTaskValues) throws -> Void)? = nil,
          finish: @escaping (OmniWriteback.Outcome) -> Void) {
         self.model = model
         self.sync = model.omniRefresh
@@ -60,10 +63,14 @@ struct OmniTaskEditor: View {
         self.writer = writer
         self.reader = reader
         self.creationHeader = creationHeader
+        self.sequential = sequential
+        self.mode = mode
         self.creationSource = creationSource
         self.creationCheck = creationCheck
         _form = State(initialValue: draft)
     }
+
+    private var statusOnly: Bool { mode == .complete || mode == .reopen }
 
     private var title: String {
         if form.id != nil { return UI.edit }
@@ -95,6 +102,10 @@ struct OmniTaskEditor: View {
             lines.append(UI.project + UI.separator + destination)
             if let parent = form.parentTitle { lines.append(UI.parent + UI.separator + parent) }
             lines.append(UI.planned + UI.separator + planned)
+        }
+        if let mode {
+            lines.append(mode.rawValue + UI.separator + OmniFacetList.projectLabel(form.values.projectID, in: form.projects,
+                        required: form.requiresProject, labels: form.projectLabels))
         }
         if form.before?.estimatedMinutes != form.values.estimatedMinutes {
             lines.append("预计时长" + UI.separator + (form.values.estimatedMinutes.map { PlanTimeModel.formatMinutes($0) } ?? "清除"))
@@ -135,6 +146,9 @@ struct OmniTaskEditor: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: creationHeader == nil ? Layout.gap : MistLayout.interval) {
+                    if let creation = form.reviewCreation {
+                        Text(creation.waitingTag == nil ? "新建子任务，保留原项目和父任务。" : "新建同级催办，保留原项目和所在层级。").font(.callout)
+                    } else if let mode { Text(mode.guidance).font(.callout) }
                     if let creationSource {
                         field(UI.task) {
                             TextField(UI.task, text: $form.values.title).textFieldStyle(.roundedBorder)
@@ -143,76 +157,80 @@ struct OmniTaskEditor: View {
                     } else {
                         TextField(UI.task, text: $form.values.title)
                             .textFieldStyle(.plain).font(.title3.weight(.medium))
-                            .frame(height: UI.titleHeight)
+                            .frame(height: UI.titleHeight).disabled(mode == .move)
                     }
                     PlanScheduleSuggestion(title: form.values.title) { match in
                         do { try form.applySchedule(match); problem = nil }
                         catch { problem = error.localizedDescription }
                     }
+                    .disabled(mode == .move)
                     Divider()
                     field(UI.project) {
                         OmniFacetPicker(options: form.projects, selected: project, kind: .project,
                                         limit: TaskFacetSelection.projectLimit, requireProject: form.requiresProject,
                                         projectLabels: form.projectLabels)
-                    }.disabled(form.hasChildren)
-                    field(UI.parent) { parentPicker }.disabled(form.hasChildren || form.needsProjectSelection)
-                    field(UI.tags) {
-                        OmniFacetPicker(options: form.tags, selected: Binding(
-                            get: { form.values.tagIDs },
-                            set: { form.values.tagIDs = form.selectingTag($0, replacing: form.values.tagIDs) }
-                        ), kind: .tag, limit: PlanPolicy.maxTags)
-                    }
-                    Divider()
-                    date(.planned, $form.values.planned, original: form.before?.planned,
-                         fallback: Layout.calendar.dateInterval(of: .minute, for: .now)?.start ?? .now)
-                    date(.due, $form.values.due, original: form.before?.due, fallback: TaskPanelLayout.defaultDue)
-                    field("预计时长") {
-                        Toggle("设置预计时长", isOn: Binding(
-                            get: { form.values.estimatedMinutes != nil },
-                            set: { form.values.estimatedMinutes = $0
-                                ? (form.before?.estimatedMinutes ?? PlanCapacitySettings.defaultBlock) : nil }
-                        )).labelsHidden().toggleStyle(.switch)
-                        if let minutes = form.values.estimatedMinutes {
-                            Stepper(value: Binding(get: { minutes }, set: { form.values.estimatedMinutes = $0 }),
-                                    in: PlanCapacitySettings.estimatedRange) {
-                                Text(PlanTimeModel.formatMinutes(minutes)).monospacedDigit()
-                            }
-                            Menu("常用时长") {
-                                ForEach(PlanCapacitySettings.blockChoices, id: \.self) { value in
-                                    Button(PlanTimeModel.formatMinutes(value)) { form.values.estimatedMinutes = value }
+                    }.disabled(form.hasChildren || mode == .edit || form.reviewCreation != nil)
+                    field(UI.parent) { parentPicker }.disabled(form.hasChildren || form.needsProjectSelection || mode == .edit || mode == .create)
+                    if mode != .move {
+                        field(UI.tags) {
+                            OmniFacetPicker(options: form.tags, selected: Binding(
+                                get: { form.values.tagIDs },
+                                set: { form.values.tagIDs = form.selectingTag($0, replacing: form.values.tagIDs) }
+                            ), kind: .tag, limit: PlanPolicy.maxTags)
+                        }
+                        Divider()
+                        date(.planned, $form.values.planned, original: form.before?.planned,
+                             fallback: Layout.calendar.dateInterval(of: .minute, for: .now)?.start ?? .now)
+                        date(.due, $form.values.due, original: form.before?.due, fallback: TaskPanelLayout.defaultDue)
+                        field("预计时长") {
+                            Toggle("设置预计时长", isOn: Binding(
+                                get: { form.values.estimatedMinutes != nil },
+                                set: { form.values.estimatedMinutes = $0
+                                    ? (form.before?.estimatedMinutes ?? PlanCapacitySettings.defaultBlock) : nil }
+                            )).labelsHidden().toggleStyle(.switch)
+                            if let minutes = form.values.estimatedMinutes {
+                                Stepper(value: Binding(get: { minutes }, set: { form.values.estimatedMinutes = $0 }),
+                                        in: PlanCapacitySettings.estimatedRange) {
+                                    Text(PlanTimeModel.formatMinutes(minutes)).monospacedDigit()
                                 }
-                            }.fixedSize()
-                        } else { Text("未估时").foregroundStyle(Ink.secondary) }
-                    }
-                    if let id = form.id, !form.isHistorical,
-                       let current = model.plans.items.first(where: { $0.remoteID == id && !$0.missing }) {
-                        AwaitButton(model: model, item: current) { finish(.saved($0)) }
-                            .disabled(form.changed || form.version != model.plans.generation)
-                        OmniActionControl(model: model, item: current) { finish(.saved($0)) }
-                            .disabled(form.changed || form.version != model.plans.generation)
-                    }
-                    field("标星") {
-                        Toggle("标记此任务", isOn: Binding(
-                            get: { form.values.flagged ?? false }, set: { form.values.flagged = $0 }
-                        ))
-                    }
-                    field(UI.recurrence) {
-                        OmniRepeatPicker(values: $form.values, editable: form.canEditRecurrence,
-                                         repeating: form.isRepeating, historical: form.isHistorical,
-                                         inherited: form.inheritsRecurrence, repeatingChild: form.hasRepeatingDescendant,
-                                         changed: form.recurrenceChanged)
-                    }
-                    field(UI.status) {
-                        // A user can check Done before picking the parent. Keep
-                        // the control available to clear that conflicting value.
-                        let canClear = form.id == nil && form.inheritsRecurrence && form.values.completed
-                        Toggle(UI.done, isOn: $form.values.completed).disabled(statusNotice != nil && !canClear)
-                        if let statusNotice { notice(statusNotice) }
+                                Menu("常用时长") {
+                                    ForEach(PlanCapacitySettings.blockChoices, id: \.self) { value in
+                                        Button(PlanTimeModel.formatMinutes(value)) { form.values.estimatedMinutes = value }
+                                    }
+                                }.fixedSize()
+                            } else { Text("未估时").foregroundStyle(Ink.secondary) }
+                        }
+                        if !sequential, let id = form.id, !form.isHistorical,
+                           let current = model.plans.items.first(where: { $0.remoteID == id && !$0.missing }) {
+                            AwaitButton(model: model, item: current) { finish(.saved($0)) }
+                                .disabled(form.changed || form.version != model.plans.generation)
+                            OmniActionControl(model: model, item: current) { finish(.saved($0)) }
+                                .disabled(form.changed || form.version != model.plans.generation)
+                        }
+                        field("标星") {
+                            Toggle("标记此任务", isOn: Binding(
+                                get: { form.values.flagged ?? false }, set: { form.values.flagged = $0 }
+                            ))
+                        }
+                        field(UI.recurrence) {
+                            OmniRepeatPicker(values: $form.values, editable: form.canEditRecurrence,
+                                             repeating: form.isRepeating, historical: form.isHistorical,
+                                             inherited: form.inheritsRecurrence, repeatingChild: form.hasRepeatingDescendant,
+                                             changed: form.recurrenceChanged)
+                        }
+                        .disabled(sequential)
+                        field(UI.status) {
+                            // A user can check Done before picking the parent. Keep
+                            // the control available to clear that conflicting value.
+                            let canClear = form.id == nil && form.inheritsRecurrence && form.values.completed
+                            Toggle(UI.done, isOn: $form.values.completed).disabled(statusNotice != nil && !canClear)
+                            if let statusNotice { notice(statusNotice) }
+                        }.disabled(mode != nil)
                     }
                     if form.localDayDiffers { notice(UI.local) }
                 }.padding(Layout.margin)
             }
-            .disabled(form.isHistorical || saving || unconfirmed != nil)
+            .disabled(statusOnly || form.isHistorical || saving || unconfirmed != nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.paper)
             Divider()
             footer
@@ -241,7 +259,7 @@ struct OmniTaskEditor: View {
                 Button(UI.close) { finish(.needsRefresh(unconfirmed)) }.keyboardShortcut(.cancelAction)
             } else {
                 Button(Layout.cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                if form.id == nil, insertion != nil {
+                if !sequential, form.id == nil, insertion != nil {
                     Menu(PlanOutlineUI.sync) {
                         Button(PlanInsertion.child.saveTitle) { prepare(then: .child) }
                             .disabled(form.values.completed)

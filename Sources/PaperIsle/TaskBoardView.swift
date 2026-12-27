@@ -204,7 +204,11 @@ struct TaskBoardView: View {
                     try check(page)
                     defer { model.updateOmniRefresh() }
                     try await plan.submit(store: store, settings: model.planner.actions, sync: model.omniRefresh,
-                        preferences: { model.extensions }, reader: reader, links: {
+                        preferences: { model.extensions }, reader: reader, checkAccess: {
+                            let stamp = MaterialReviewStamp(model, customer: nil)
+                            guard stamp.enabled else { throw OmniSafety.stale }
+                            try stamp.checkAccess(model.files)
+                        }, links: {
                             model.taskLinks.reload()
                             if let issue = model.taskLinks.issue { throw Problem(issue) }
                             return model.taskLinks.items

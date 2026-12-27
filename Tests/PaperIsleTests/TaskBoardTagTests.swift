@@ -19,6 +19,11 @@ struct TaskBoardTagTests {
         var source = try #require(JSONSerialization.jsonObject(with: CompleteAwaitTests.snapshot(0)) as? Row)
         let directory = [old,selected,kept,wait,group,child]
         func tag(_ facet: PlanFacet) -> Row { ["id":facet.id,"path":facet.path] }
+        if drift == "projectSeries" {
+            var projects = try #require(source["projects"] as? [Row])
+            projects[0]["repeating"] = true
+            source["projects"] = projects
+        }
         source["tags"] = directory.map(tag)
         source["tagCount"] = directory.count
         source["mutuallyExclusiveTagIDs"] = [group.id]
@@ -62,14 +67,14 @@ struct TaskBoardTagTests {
         #expect(TaskBoardTags(catalog:catalog).ordered.isEmpty)
     }
 
-    @Test(arguments:["ok","foreign","exclusive","renamed","dropped","moved","otherTag","partial","newChild"])
+    @Test(arguments:["ok","foreign","exclusive","renamed","dropped","moved","otherTag","partial","newChild","series"])
     func boundedHostScript(scenario: String) async throws {
         let target = OmniTarget(id:"item",modified:Host.revision,project:"project",parent:nil,group:false)
         let command = TaskBoardTagCommand(target:target,folders:[],before:["old","kept"],
             chosen:.init(tag:Self.selected,ancestors:[]),removed:[.init(tag:Self.old,ancestors:[])])
         let setup = #"""
         const Project = {Status:{Active:"active"}}, Tag = {Status:{Active:"active"}}
-        const project = {id:{primaryKey:"project"},status:"active",parentFolder:null}
+        const project = {id:{primaryKey:"project"},status:"active",parentFolder:null,repetitionRule:null}
         const task = lookup('item')
         task.containingProject = project
         const makeTag = (id,name) => ({id:{primaryKey:id},name,status:"active",parent:null,childrenAreMutuallyExclusive:false})
@@ -81,6 +86,7 @@ struct TaskBoardTagTests {
         """#
         let mutation: String
         switch scenario {
+        case "series": mutation = "project.repetitionRule = {}"
         case "foreign": mutation = "task.modified = new Date(0)"
         case "exclusive": mutation = "b.childrenAreMutuallyExclusive = true"
         case "renamed": mutation = "a.name = 'other'"
@@ -101,7 +107,7 @@ struct TaskBoardTagTests {
         }
     }
 
-    @MainActor @Test(arguments:["ok","revoked","newBoard","badReceipt","mismatch","rejected","timeout","disabled",
+    @MainActor @Test(arguments:["ok","revoked","newBoard","diskRevoked","projectSeries","badReceipt","mismatch","rejected","timeout","disabled",
                                 "planned","due","flagged","estimatedMinutes"])
     func verifiedOnly(scenario: String) async throws {
         let home = try CompleteAwaitTests.home()
@@ -143,6 +149,7 @@ struct TaskBoardTagTests {
             try await plan.submit(store:store,settings:settings,sync:sync,
                 preferences:{ scenario == "disabled" ? ExtensionPreferences() : Host.enabled },
                 reader:OmniPlanReader { try Self.data(after:true,missing:scenario == "mismatch",drift:scenario) },
+                checkAccess:{ if scenario == "diskRevoked" { throw OmniSafety.stale } },
                 transport:{ data in
                     calls.withLock { $0 += 1 }
                     let text = String(decoding:data,as:UTF8.self)
@@ -160,11 +167,11 @@ struct TaskBoardTagTests {
             #expect(!sync.requiresRefresh)
         } else {
             await #expect(throws: Problem.self) { try await apply() }
-            let uncertain = ["mismatch","timeout","badReceipt","planned","due","flagged","estimatedMinutes"].contains(scenario)
+            let uncertain = ["projectSeries","mismatch","timeout","badReceipt","planned","due","flagged","estimatedMinutes"].contains(scenario)
             #expect(sync.requiresRefresh == uncertain)
             if uncertain { await #expect(throws: Problem.self) { try await apply() } }
             #expect(store.generation == version && store.items.first == item)
         }
-        #expect(calls.withLock { $0 } == (["revoked","newBoard","disabled"].contains(scenario) ? 0 : 1))
+        #expect(calls.withLock { $0 } == (["revoked","diskRevoked","newBoard","disabled"].contains(scenario) ? 0 : 1))
     }
 }

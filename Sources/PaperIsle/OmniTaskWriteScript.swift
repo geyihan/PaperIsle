@@ -216,9 +216,28 @@ enum OmniTaskWriteScript {
                 const origin = checkParent(task.parent, request.id, !direct && (statusChange || moving || reschedule))
                 if (origin) return fail(origin)
             }
+            \#(ExecutionRoute.script)
             const project = after.projectID == null ? null : findProject(after.projectID)
             if (after.projectID != null && (!project || project.completed || project.dropDate !== null ||
                                       project.effectiveDropDate != null)) return fail('project')
+            if (request.execution != null) {
+                if (!executionProject(task ? task.containingProject : null, request.execution.source) ||
+                    !executionProject(project, request.execution.destination) ||
+                    (task && (task.hasChildren !== false || task.repetitionRule !== null ||
+                        (before.completed && task.completionDate == null) ||
+                        (!before.completed && task.effectiveCompletionDate != null)))) return fail('stale')
+            }
+            if (request.reviewCreation != null) {
+                function stillOpen(source) {
+                    \#(OmniTarget.checks)
+                    const current = lookup(source.target.id)
+                    if (!resolve(current, source.target, true) || current.repetitionRule !== null) return false
+                    if (source.waitingTag == null) return true
+                    return Tag.Status.OnHold != null &&
+                        current.tags.some(tag => key(tag) === source.waitingTag && tag.status === Tag.Status.OnHold)
+                }
+                if (!creating || !stillOpen(request.reviewCreation)) return fail('stale')
+            }
             if (request.sop != null) {
                 const scope = request.sop
                 if (!creating || !project || typeof Project === 'undefined' || !Project.Status ||
@@ -249,7 +268,7 @@ enum OmniTaskWriteScript {
             if (after.parentID != null) {
                 target = findAction(after.parentID)
                 if (!target || id(target.containingProject) !== key(after.projectID)) return fail('parent')
-                const invalid = checkParent(target, request.id, !direct && (statusChange || moving || enablingRule))
+                const invalid = checkParent(target, request.id, !direct && (statusChange || moving || enablingRule || request.execution != null))
                 if (invalid) return fail(invalid)
             }
             if (planChange) {

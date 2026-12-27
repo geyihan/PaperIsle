@@ -3,7 +3,7 @@ import IsleCore
 import OSLog
 
 /// The external snapshot, never the user's local day, note or work log.
-struct OmniTarget: Encodable, Equatable, Sendable {
+struct OmniTarget: Codable, Equatable, Sendable {
     let id: String
     let modified: Int64
     let project, parent: String?
@@ -118,11 +118,19 @@ struct OmniAction: Encodable, Sendable {
     private(set) var newDate: Date?
     private(set) var originalFlag: Bool?
     private(set) var address: String?
+    private(set) var execution: ExecutionRoute?
 
-    @MainActor init(item: PlanItem, store: PlanStore, kind: Kind, date: Date? = nil) throws {
+    @MainActor init(item: PlanItem, store: PlanStore, kind: Kind, date: Date? = nil, execution: ExecutionRoute? = nil) throws {
         let index = try OmniTarget.Index(store)
         self.target = try index.target(item, writing: kind != .view)
         self.kind = kind
+        if let execution {
+            guard kind == .drop, execution.source?.id == target.project, execution.destination == execution.source else {
+                throw Self.restricted
+            }
+            try execution.verify(index.catalog)
+            self.execution = execution
+        }
         guard let capabilities = index.catalog.capabilities, date == nil || kind == .deferred else { throw Self.unsupported }
         let meta = index.catalog.taskMeta?[target.id]
         switch kind {
@@ -159,11 +167,14 @@ struct OmniAction: Encodable, Sendable {
     function action(request) {
         const fail = failure => JSON.stringify({failure})
         \#(OmniTarget.checks)
+        \#(ExecutionRoute.script)
         const row = request.target, op = request.kind
         let started = false
         try {
             const t = lookup(row.id)
             if (!resolve(t, row, op !== 'view')) return fail('stale')
+            if (request.execution != null && (op !== 'drop' ||
+                !executionProject(t.containingProject, request.execution.source))) return fail('stale')
             const result = () => JSON.stringify({id:row.id,kind:op})
             if (op === 'view' || op === 'append') {
                 const value = t.note
@@ -246,6 +257,7 @@ struct OmniAction: Encodable, Sendable {
 
     func validateReadback(_ snapshot: OmniSnapshot) throws {
         let catalog = snapshot.catalog
+        try execution?.verify(catalog)
         guard let row = snapshot.items.first(where: { $0.id == target.id }),
               row.project?.id == target.project, catalog.parents[target.id] == target.parent,
               row.status == (kind == .drop ? .dropped : .open),

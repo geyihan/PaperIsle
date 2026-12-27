@@ -319,6 +319,7 @@ struct PlanCenter: View {
                 projectSources = .omni
                 if filter.customer != nil { setCustomer(nil) }
                 if case .customer = dialog { dialog = nil }
+                if case .execution = dialog { dialog = nil }
                 if case .inbox = dialog { dialog = nil }
                 if case .quadrantMove = dialog { dialog = nil }
                 if case .quadrantSettings = dialog { dialog = nil }

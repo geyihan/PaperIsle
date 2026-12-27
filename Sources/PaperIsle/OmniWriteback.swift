@@ -90,6 +90,8 @@ struct OmniEditDraft {
     var values: OmniTaskValues
     var ganttMove: GanttMove?
     var routineRevision: Int64?
+    private let execution: ExecutionScope?
+    var reviewCreation: ReviewCreation?
     var ganttRescheduleMode: OmniRescheduleMode = .planOnly
     let projects: [PlanFacet]
     let requiresProject: Bool
@@ -106,7 +108,8 @@ struct OmniEditDraft {
     private let schedules: OmniPlanSchedules
 
     init(target: OmniEditTarget, catalog: OmniCatalog?, items: [PlanItem], version: UUID,
-         work: PlanWorkScope.Resolution? = nil) throws {
+         work: PlanWorkScope.Resolution? = nil, execution: ExecutionScope? = nil) throws {
+        self.execution = execution
         guard let catalog, catalog.supportsWriting, let tags = catalog.tags else { throw Rule.refresh }
         try catalog.validate(items: items)
         self.schedules = try OmniPlanSchedules(validated: catalog, items: items, remoteOnly: true)
@@ -118,6 +121,11 @@ struct OmniEditDraft {
             guard !work.unavailable else { throw PlanWorkScope.unavailable }
             choices.projects.removeAll { !work.allowsProject($0.id) }
             choices.required = choices.required || !work.allowsProject(nil)
+            guard !choices.required || !choices.projects.isEmpty else { throw Rule.emptyScope }
+        }
+        if let execution {
+            choices.projects.removeAll { !execution.allows($0.id) }
+            choices.required = choices.required || !execution.inbox
             guard !choices.required || !choices.projects.isEmpty else { throw Rule.emptyScope }
         }
         self.projects = choices.projects
@@ -333,6 +341,12 @@ struct OmniEditDraft {
             }
         }
         var change = OmniTaskChange(id: id, before: before, after: values, note: nil)
+        change.reviewCreation = reviewCreation
+        if let execution {
+            guard !direct, !hasChildren, !isRepeating, !inheritsRecurrence,
+                  id == nil || routineRevision != nil else { throw OmniAction.restricted }
+            change.execution = try execution.route(from: before, to: values)
+        }
         if let routineRevision {
             guard !direct, !hasChildren, !isRepeating, !inheritsRecurrence, let id,
                   catalog.completionStates?[id]?.modified == routineRevision else { throw PlanArchivePolicy.stale }
@@ -487,6 +501,15 @@ final class OmniWriteback: ObservableObject {
                                            verifyingWrite: true, permit: permit, validateReadback: { snapshot in
                 guard snapshot.catalog.taskIDs.contains(receipt.id) else { throw Rule.unavailable }
                 try sop?.validateReadback(snapshot)
+                if let execution = change.execution {
+                    try execution.verify(snapshot.catalog)
+                    try change.reviewCreation?.verify(snapshot, created: receipt.id)
+                    try change.verifyExecution(snapshot, receipt: receipt.id)
+                    guard let state = snapshot.catalog.completionStates?[receipt.id], !state.repeating, !state.past,
+                          !snapshot.catalog.parents.values.contains(receipt.id),
+                          !OmniCompletionAccess(enabled: true, catalog: snapshot.catalog).belongsToSeries(receipt.id)
+                    else { throw OmniSafety.unknown }
+                }
             }, links: links)
             guard let item = store.items.first(where: { $0.remoteID == receipt.id && !$0.missing }) else {
                 throw Rule.unavailable

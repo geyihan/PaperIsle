@@ -191,6 +191,11 @@ struct OmniPlanReaderTests {
             const earlier = child('earlier')
             earlier.completed = true
             earlier.completionDate = planned.plannedDate
+            earlier.effectiveDropDate = planned.completionDate
+            const explicit = child('explicitDrop')
+            explicit.completed = true
+            explicit.completionDate = planned.plannedDate
+            explicit.dropDate = planned.completionDate
             child('discarded').dropDate = planned.plannedDate
             child('ancestorDropped').effectiveDropDate = planned.plannedDate
         """#).readSnapshot()
@@ -198,7 +203,7 @@ struct OmniPlanReaderTests {
         #expect(actions["inherited"]?.status == .completed)
         #expect(actions["inherited"]?.completed == Fixture.completed)
         #expect(actions["earlier"]?.completed == Fixture.planned)
-        for id in ["discarded", "ancestorDropped"] {
+        for id in ["discarded", "ancestorDropped", "explicitDrop"] {
             #expect(actions[id]?.status == .dropped)
             #expect(actions[id]?.completed == nil)
         }

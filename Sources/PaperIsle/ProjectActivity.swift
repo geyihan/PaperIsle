@@ -132,6 +132,7 @@ struct ActionSnapshot: Sendable {
                 guard let catalog, revision?.past != true, !TaskLinkPolicy.isOccurrenceID(remote),
                       project?.status != .done, project?.status != .dropped else { continue }
                 var current: String? = remote
+                var closedInPath = false
                 var uncertain = (key != nil && project?.status == nil) || revision == nil
                 while let id = current {
                     guard let node = byRemote[id], let info = catalog.taskMeta?[id] else {
@@ -149,14 +150,15 @@ struct ActionSnapshot: Sendable {
                             uncertain = true
                         }
                     }
-                    if sequentialBlocks.contains(id) || blocked.contains(node.id) ||
-                        node.status == .done || node.status == .cancelled ||
-                        info.availability == .blocked || info.availability == .completed ||
-                        info.availability == .dropped { state = .blocked }
+                    if node.status == .done || node.status == .cancelled || info.availability == .completed ||
+                        info.availability == .dropped || catalog.completionStates?[id]?.past == true ||
+                        TaskLinkPolicy.isOccurrenceID(id) { closedInPath = true }
+                    if sequentialBlocks.contains(id) || blocked.contains(node.id) || closedInPath ||
+                        info.availability == .blocked { state = .blocked }
                     current = catalog.parents[id]
                 }
                 if let deferred, deferred > now { state = .deferred }
-                if let tag = rules.waitingTag, item.tags.contains(where: { $0.id == tag }),
+                if !closedInPath, let tag = rules.waitingTag, item.tags.contains(where: { $0.id == tag }),
                    catalog.tagMeta?[tag]?.status == .onHold { state = .waiting }
                 if project?.status == .onHold { state = .paused }
                 if uncertain { state = .unknown }

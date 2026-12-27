@@ -120,10 +120,15 @@ struct MaterialPreview: View {
                     if let quote { Text(verbatim: quote).foregroundStyle(Ink.accent) }
                     Text(verbatim: entry.doc.body)
                     ForEach(entry.doc.sources) { source in
-                        Label(source.name, systemImage: "paperclip")
-                        ForEach(source.segments.indices, id: \.self) { index in
-                            Text(verbatim: source.segments[index].text)
-                        }
+                        DisclosureGroup {
+                            LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
+                                ForEach(source.segments.indices, id: \.self) { index in
+                                    let segment = source.segments[index]
+                                    Text(verbatim: segment.locator).font(.caption).foregroundStyle(Ink.secondary)
+                                    Text(verbatim: segment.text)
+                                }
+                            }
+                        } label: { Label(source.name, systemImage: "paperclip") }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }

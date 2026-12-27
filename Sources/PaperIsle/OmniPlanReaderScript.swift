@@ -251,7 +251,11 @@ enum OmniPlanReaderScript {
                 // dates and never count dropped children as completed.
                 const effectiveCompletion = task.effectiveCompletionDate
                 const completedAt = ownCompletion ?? (effectiveCompletion == null ? null : date(effectiveCompletion))
-                const dropped = date(task.dropDate) !== null || task.effectiveDropDate != null
+                // A later project drop must not erase an action's own earlier
+                // completion. Explicit drops still win over inherited completion.
+                const inheritedDrop = task.effectiveDropDate == null ? null : date(task.effectiveDropDate)
+                const dropped = date(task.dropDate) !== null ||
+                    (inheritedDrop !== null && (ownCompletion === null || ownCompletion > inheritedDrop))
                 const revision = task.modified
                 const rule = task.repetitionRule
                 const past = task.isPastOccurrence

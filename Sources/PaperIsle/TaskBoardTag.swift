@@ -89,6 +89,7 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
         const r = request.target, item = lookup(r.id)
         if (!r.project || r.group || !resolve(item,r,true) ||
             !samePath(item.containingProject,request.folders) ||
+            item.containingProject.repetitionRule !== null ||
             item.containingProject.status !== Project.Status.Active) return reject()
         const sameTags = ids => {
             const live = item.tags.map(key), unique = new Set(live)
@@ -170,7 +171,7 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
         else { throw TaskBoardPolicy.stale }
         let target = try OmniTarget.Index(store).target(item)
         guard !target.group, let project = target.project,
-              catalog.projects.first(where: { $0.id == project })?.status == .active,
+              catalog.projects.contains(where: { $0.id == project && $0.status == .active && $0.repeating == false }),
               catalog.displayOnly?.contains(target.id) == false else { throw OmniAction.restricted }
         let rules = settings.values.rules
         let directory = TaskBoardTags(catalog: catalog, preferences: store.preferences, rules: rules)
@@ -207,10 +208,12 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
               original?.deferDate == current?.deferDate, original?.sequential == current?.sequential,
               catalog.parents[target.id] == target.parent, !catalog.parents.values.contains(target.id),
               catalog.displayOnly?.contains(target.id) == false,
-              catalog.projects.first(where: { $0.id == project })?.status == .active,
+              catalog.projects.contains(where: { $0.id == project && $0.status == .active && $0.repeating == false }),
               try OmniSafety.ancestry(project, in: catalog, scope: preferences.workScope) == command.folders,
               let revision = catalog.completionStates?[target.id], !revision.past, !revision.repeating,
-              let modified = revision.modified, modified >= target.modified, Set(row.tags.map(\.id)) == command.after,
+              let modified = revision.modified, modified >= target.modified,
+              !OmniCompletionAccess(enabled: true, catalog: catalog).belongsToSeries(target.id),
+              ExistingTaskLink.isCurrent(target.id, catalog: catalog), Set(row.tags.map(\.id)) == command.after,
               Set(row.tags) == Set(item.tags.filter { command.after.contains($0.id) }).union([command.chosen.tag]),
               ([command.chosen] + command.removed).allSatisfy({ directory.available[$0.id] == $0 })
         else { throw OmniSafety.unknown }
@@ -218,6 +221,7 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
 
     func submit(store: PlanStore, settings: ActionPreferences, sync: OmniRefreshController,
                 preferences: () -> ExtensionPreferences, reader: OmniPlanReader,
+                checkAccess: () throws -> Void = {},
                 transport: @escaping OmniTaskWriter.Transport = TaskBoardTagCommand.transport,
                 links: () throws -> [TaskLink]) async throws {
         let initial = preferences()
@@ -226,6 +230,7 @@ struct TaskBoardTagCommand: Encodable, Equatable, Sendable {
             try Task.checkCancellation()
             guard permit.current, OmniPlanSync.Trigger.manual.permitted(initial),
                   initial.sameOmniSettings(as: preferences()), settings.values.rules == rules else { throw OmniSafety.stale }
+            try checkAccess()
             try settings.checkRevision()
             try store.checkRevision(version)
             try archive.check(snapshot)
