@@ -682,6 +682,19 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func createMeetingNote(_ note: MeetingNote, book: MeetingBook,
+                           verify: @escaping @Sendable () throws -> Void) async throws {
+        guard !changingDrafts, let shelf = writable.first(where: { $0.id == note.key.library }),
+              files.home == book.home, markdownNotices[shelf.id] == nil else { throw MeetingNotePolicy.unavailable }
+        let document = try note.document(in: shelf)
+        try await commitDocument(document.id, in: shelf.library, destination: .stay,
+                                 imageChange: .save(document, removing: [])) { policy in
+            try verify()
+            try book.check()
+            return try DocumentHistory.save(document, in: shelf.library, imagePolicy: policy, at: book.home)
+        }
+    }
+
     /// Keep the delivery sheet open. Only a separate, later action can link
     /// this new local note to a project.
     func saveCloseout(_ document: Document, source: CloseoutSource) async throws -> UUID {

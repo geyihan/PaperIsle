@@ -119,6 +119,28 @@ extension PlanCenter {
 
     func handleTimeBlockProposal(_ proposal: DayTimelineTimeProposal) {
         guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        if includeCalendar, let clock = proposal.targetClock {
+            let minutes = proposal.targetEstimatedMinutes ??
+                PlanTimeModel.effectiveEstimatedMinutes(for: proposal.item, catalog: store.catalog) ??
+                store.preferences.effectiveCapacity.defaultBlockMinutes
+            guard let interval = try? MeetingSchedule.interval(day: proposal.targetDay, clock: clock, minutes: minutes)
+            else { problem = PlanPolicy.invalid.message; return }
+            let notice: String?
+            if rendered == request, CalendarBusyFeed.readable, let feed = calendarPage?.calendar,
+               interval.start >= filter.interval.start, interval.end <= filter.interval.end {
+                notice = MeetingSchedule.notice(for: interval, feed: feed)
+            } else { notice = MeetingSchedule.unknown }
+            if let notice {
+                meetingConfirmation = .init(proposal: proposal, notice: notice, request: request)
+                return
+            }
+        }
+        applyTimeProposal(proposal)
+    }
+
+    func applyTimeProposal(_ proposal: DayTimelineTimeProposal) {
+        guard dialog == nil, !importing, !writes.busy, store.issue == nil,
+              proposal.version == store.generation else { problem = PlanArchivePolicy.stale.message; return }
         if proposal.item.origin == .omniFocus {
             dialog = .dayOmniTime(proposal)
         } else {

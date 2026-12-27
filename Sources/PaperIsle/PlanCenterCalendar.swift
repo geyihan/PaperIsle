@@ -90,7 +90,7 @@ extension PlanCenter {
                     focus: { startFocus($0) },
                     createAt: { day, clock in createTimedTask(day: day, clock: clock) },
                     commitBlock: { handleTimeBlockProposal($0) },
-                    showBacklog: dayBacklogOpen && size.width >= 940
+                    showBacklog: dayBacklogOpen && size.width >= 940, meetingWorkspace: model
                 )
             } else if filter.scope == .week && weekMode == PlanRequest.weekGrid {
                 WeekTimeGridView(

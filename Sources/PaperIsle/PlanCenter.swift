@@ -40,6 +40,7 @@ struct PlanCenter: View {
     @UIState var confirmSync = false
     @UIState var confirmClear = false
     @UIState var pendingRegroup: GanttRegroup?
+    @UIState var meetingConfirmation: MeetingSchedule.Confirmation?
     @ObservedObject var sync: OmniRefreshController
     @ObservedObject var writes: OmniWriteback
     let completionWriter: OmniTaskWriter
@@ -341,6 +342,17 @@ struct PlanCenter: View {
         }
         .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
             sheet(active).paperTint()
+        }
+        .alert(MeetingSchedule.confirm, isPresented: Binding(
+            get: { meetingConfirmation != nil }, set: { if !$0 { meetingConfirmation = nil } }
+        ), presenting: meetingConfirmation) { confirmation in
+            Button(Layout.cancel, role: .cancel) {}
+            Button(MeetingSchedule.proceed) {
+                guard request == confirmation.request else { problem = MeetingSchedule.unknown; return }
+                applyTimeProposal(confirmation.proposal)
+            }
+        } message: { confirmation in
+            Text(verbatim: confirmation.notice + PlanReport.Format.paragraph + MeetingSchedule.detail)
         }
         .alert(PlanCreationUI.partial, isPresented: $associationFailed) {
             Button(PlanCreationUI.close, role: .cancel) {}

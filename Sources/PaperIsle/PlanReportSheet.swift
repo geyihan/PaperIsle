@@ -90,6 +90,7 @@ struct PlanReportSheet: View {
         var restored: UUID?
         var layout: ReportLayout?
         var reasons = false
+        var meeting: MeetingSummary?
         var week = WeekReportOptions()
         var daily = WorkDayDraft(date: .distantPast)
         var work = WorkWeekDraft(start: .distantPast)
@@ -194,6 +195,8 @@ struct PlanReportSheet: View {
     @Environment(\.appleWritingEnabled) private var appleWritingEnabled
     @UIState private var showSource: Bool
     @UIState private var options = Options()
+    @UIState private var loadingMeeting: UUID?
+    @UIState private var meetingIssue = false
     @UIState private var preview: Preview?
     @UIState private var issue: String?
     @UIState private var notice: String?
@@ -298,7 +301,7 @@ struct PlanReportSheet: View {
     }
     private var unsavedComposition: Bool { composition != nil && composition?.id != savedComposition }
     private var edited: Bool { sourceEdited || unsavedComposition }
-    private var canCompose: Bool { appleWritingEnabled && source.writingScope != nil && options.layout == nil }
+    private var canCompose: Bool { appleWritingEnabled && source.writingScope != nil && options.layout == nil && options.meeting == nil }
     private var active: Preview? { composition ?? preview }
     private var approved: Bool { consent.allows(customerSources, preview: active?.id) }
     private var available: PlanReport? { stale || saving || !approved ? nil : active?.report }
@@ -363,8 +366,17 @@ struct PlanReportSheet: View {
                             ReportLayoutPicker(home: store.reportHome, audience: .team, layout: layoutBinding)
                                 .id(options.editorID)
                             Spacer()
+                            if CalendarBusyFeed.enabled || options.meeting != nil {
+                                Button(options.meeting == nil ? MeetingSchedule.add : MeetingSchedule.remove) {
+                                    if options.meeting != nil { resetMeeting() }
+                                    else { loadingMeeting = UUID() }
+                                }.help(MeetingSchedule.privacy).disabled(loadingMeeting != nil || saving)
+                            }
                         }.padding(.horizontal, Layout.margin)
                         Divider()
+                    }
+                    if meetingIssue {
+                        Text(MeetingSchedule.unavailable.message).font(.caption).foregroundStyle(.orange)
                     }
                     if let weekPage, !stale, composition == nil, !showSource {
                         WorkWeekMetrics(page: weekPage)
@@ -434,6 +446,14 @@ struct PlanReportSheet: View {
             if source.writingScope != nil { invalidateSources() }
         }
         .task(id: options) { await generate(options) }
+        .task(id: loadingMeeting) { if let id = loadingMeeting { await loadMeeting(id) } }
+        .onReceive(CalendarBusyFeed.changes) { notification in
+            guard options.meeting != nil || loadingMeeting != nil else { return }
+            if notification.name == NSApplication.didBecomeActiveNotification,
+               let summary = options.meeting, (try? summary.request.check()) != nil { return }
+            resetMeeting()
+            meetingIssue = true
+        }
         .task {
             guard !stale else { return }
             do { try await store.monitorRevision(version) }
@@ -601,6 +621,8 @@ struct PlanReportSheet: View {
         let restored = try session.restore(entry.id)
         next.editorID = UUID()
         next.layout = restored.layout
+        next.meeting = nil
+        loadingMeeting = nil
         composition = nil
         resumeText = restored.composition
         preview = nil
@@ -645,6 +667,7 @@ struct PlanReportSheet: View {
             resetOutput()
             verifiedLinks = false
             options.editorID = UUID()
+            resetMeeting()
             options.daily = options.daily.moving(to: date)
         case .changeWeek(let start, let filter, let folders):
             guard !stale, !saving, composition == nil else { return }
@@ -654,6 +677,7 @@ struct PlanReportSheet: View {
             preview = nil
             savedWeekEdits = nil
             resetOutput()
+            resetMeeting()
             options = Options(layout: options.layout, work: WorkWeekDraft(start: start, reportFolders: folders),
                               workFilter: filter)
         }
@@ -805,6 +829,38 @@ struct PlanReportSheet: View {
         })
     }
 
+    private func resetMeeting() {
+        loadingMeeting = nil
+        meetingIssue = false
+        guard options.meeting != nil else { return }
+        preview = nil
+        consent.set(false, for: nil)
+        options.meeting = nil
+    }
+
+    private func loadMeeting(_ id: UUID) async {
+        let weekly = workWeek != nil
+        let date = weekly ? options.work.start : options.daily.date
+        guard hasNavigation, !stale, composition == nil else { loadingMeeting = nil; return }
+        defer { if loadingMeeting == id { loadingMeeting = nil } }
+        do {
+            let request = try MeetingRequest(on: date)
+            let worker = Task.detached(priority: .userInitiated) { try MeetingSummary.read(request, weekly: weekly) }
+            let value = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                              onCancel: { worker.cancel() })
+            try request.check()
+            guard loadingMeeting == id, !stale, composition == nil, !saving, preparing == nil,
+                  writing == nil, reportWriting == nil, resumeText == nil,
+                  (weekly ? options.work.start : options.daily.date) == date else { return }
+            meetingIssue = false
+            preview = nil
+            consent.set(false, for: nil)
+            options.meeting = value
+        } catch {
+            if loadingMeeting == id { meetingIssue = true }
+        }
+    }
+
     private func generate(_ input: Options) async {
         guard !stale else { return }
         do {
@@ -837,6 +893,10 @@ struct PlanReportSheet: View {
             let work = Task.detached(priority: .userInitiated) { [source, page, weekPage] in
                 let report = try source.make(input, day: page, work: weekPage)
                 try Task.checkCancellation()
+                if let summary = input.meeting {
+                    try summary.request.check()
+                    return Preview(try summary.appending(to: report))
+                }
                 return Preview(report)
             }
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
@@ -883,6 +943,7 @@ struct PlanReportSheet: View {
     }
 
     private func verifySource() throws {
+        try options.meeting?.request.check()
         if let daily {
             guard let page else { throw PlanReport.Format.stale }
             try daily.verifyOutput(store: store, page: page, draft: options.daily, current: model.shelves)

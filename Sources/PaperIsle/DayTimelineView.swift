@@ -30,6 +30,8 @@ struct DayTimelineView: View {
     let commitBlock: (DayTimelineTimeProposal) -> Void
     var showBacklog: Bool
     var fixedNow: Date?
+    var meetingWorkspace: Workspace? = nil
+    @UIState private var meetingWindow: MeetingWindow?
     private enum Marker { static let gutter: CGFloat = 49 }
 
     @AppStorage("PaperIsle.day.timelineZoom") private var zoomRaw: Double = 60
@@ -128,6 +130,10 @@ struct DayTimelineView: View {
         .background(Ink.sheet)
         .clipShape(frame)
         .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+        .sheet(item: $meetingWindow) { window in
+            if let meetingWorkspace { MeetingPanel(model: meetingWorkspace, window: window).paperTint() }
+        }
+        .onChange(of: date) { _, _ in meetingWindow = nil }
         .onChange(of: storeGeneration) { _, _ in
             cancelGestures()
             dragSession = UUID()
@@ -157,7 +163,11 @@ struct DayTimelineView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Ink.secondary)
             Spacer(minLength: .zero)
-            Text("双击空白时段新建").font(.caption2).foregroundStyle(Ink.secondary)
+            if meetingWorkspace != nil && (!data.meetingBlocks.isEmpty || !data.allDayMeetings.isEmpty) {
+                Button(MeetingUI.button) { meetingWindow = MeetingWindow(date: date, minute: nil) }
+            } else {
+                Text("双击空白时段新建").font(.caption2).foregroundStyle(Ink.secondary)
+            }
             Picker("缩放", selection: $zoomRaw) {
                 ForEach(DayTimelineZoom.allCases) { mode in
                     Text(mode.label).tag(Double(mode.rawValue))
@@ -400,8 +410,12 @@ struct DayTimelineView: View {
                 .padding(.trailing, 6)
                 .frame(width: width, height: h, alignment: .topLeading)
                 .background(block.color?.color.opacity(GanttDragUI.tint) ?? GanttPalette.weekend.opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+                .onTapGesture { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { meetingWindow = MeetingWindow(date: date, minute: block.startMinute) }
                 .offset(x: gutter, y: y)
-                .allowsHitTesting(false)
+                .allowsHitTesting(meetingWorkspace != nil)
             }
         }
     }

@@ -301,6 +301,11 @@ struct PlanEditor: View {
                             else { Text("不设置").foregroundStyle(Ink.secondary) }
                         }
                     }
+                    if let day = item.planned, let clock = item.plannedClock,
+                       let range = try? MeetingSchedule.interval(day: day, clock: clock,
+                           minutes: item.estimatedMinutes ?? model.plans.preferences.effectiveCapacity.defaultBlockMinutes) {
+                        MeetingWarningLabel(interval: range)
+                    }
                     field("预计时长") {
                         if remote {
                             if let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: model.omniEnabled ? model.plans.catalog : nil) {
