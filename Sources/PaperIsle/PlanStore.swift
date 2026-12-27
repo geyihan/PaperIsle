@@ -647,6 +647,13 @@ final class PlanStore: ObservableObject {
                                workScope: preferences.workScope, catalog: omniEnabled ? catalog : nil)
     }
 
+    // Capture immutable bytes for the footer scan without blocking the main actor on disk I/O.
+    func reviewRevisionCheck() -> @Sendable () throws -> Void {
+        { [home, baseline] in
+            guard try File(home: home).read() == baseline else { throw Config.stale }
+        }
+    }
+
     func checkRevision(_ version: UUID) throws {
         guard issue == nil else { throw Config.unavailable }
         guard version == generation, try File(home: home).read() == baseline else {

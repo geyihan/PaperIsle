@@ -52,7 +52,8 @@ struct SemanticResults: Sendable {
         }
     }
 
-    static func evaluate(_ corpus: SemanticCorpus, encoder: SemanticEncoder) throws -> Self {
+    static func evaluate(_ corpus: SemanticCorpus, encoder: SemanticEncoder,
+                         allowTaskOverlap: Bool = false) throws -> Self {
         try Task.checkCancellation()
         let seeds: [Representation]
         let recommending: Bool
@@ -89,7 +90,8 @@ struct SemanticResults: Sendable {
                             score = cosine
                         } else {
                             fallback = true
-                            guard recommending, let shared = overlap(seed.text, passage.text) else { continue }
+                            guard recommending || allowTaskOverlap,
+                                  let shared = overlap(seed.text, passage.text) else { continue }
                             method = .overlap
                             score = shared
                         }

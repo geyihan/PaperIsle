@@ -52,6 +52,7 @@ enum PlanDialog: Identifiable {
     case syncDetails
     case perspectives
     case sop(OmniCustomerScope?)
+    case materialReview(OmniCustomerScope?)
 
     var id: String {
         switch self {
@@ -83,6 +84,7 @@ enum PlanDialog: Identifiable {
         case .syncDetails: "omni-sync-details"
         case .perspectives: OmniPerspectiveUI.title
         case .sop: SOPPreviewSheet.UI.title
+        case .materialReview: MaterialReviewUI.title
         }
     }
 }
@@ -214,6 +216,8 @@ extension PlanCenter {
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
         case .sop(let customer):
             SOPPreviewSheet(model: model, customer: customer, writer: completionWriter, reader: completionReader)
+        case .materialReview(let customer):
+            MaterialReviewSheet(model: model, customer: customer)
         case .perspectives:
             OmniPerspectiveSheet(model: model, finishPlan: finishForCompanion)
         case .syncDetails:

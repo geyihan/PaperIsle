@@ -144,6 +144,13 @@ final class TaskLinkStore: ObservableObject {
         }
     }
 
+    func reviewRevisionCheck() -> @Sendable () throws -> Void {
+        { [home, baseline, issue] in
+            guard issue == nil else { throw Settings.unavailable }
+            guard try File(home: home).read() == baseline else { throw Settings.stale }
+        }
+    }
+
     func checkRevision() throws {
         guard issue == nil else { throw Settings.unavailable }
         guard try File(home: home).read() == baseline else { throw Settings.stale }

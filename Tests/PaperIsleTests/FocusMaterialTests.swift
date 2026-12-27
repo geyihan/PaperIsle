@@ -32,7 +32,7 @@ struct FocusMaterialTests {
         }
     }
 
-    private func isolated(primary: Bool = true, remote: Bool = false,
+    private func isolated(primary: Bool = true, remote: Bool = false, remoteTitle: String? = nil,
                           _ body: (Fixture) async throws -> Void) async throws {
         _ = NSApplication.shared
         let home = try CompleteAwaitTests.home()
@@ -57,7 +57,7 @@ struct FocusMaterialTests {
         let store = PlanStore(home: home)
         if remote {
             let sample = ActionFixture.item("focusTarget")
-            let row = OmniPlanRecord(id: "focusTarget", title: sample.title, project: sample.project, tags: [],
+            let row = OmniPlanRecord(id: "focusTarget", title: remoteTitle ?? sample.title, project: sample.project, tags: [],
                                      planned: nil, due: nil, completed: nil, status: .open)
             try store.mergeSnapshot(.init(items: [row], catalog: ActionFixture.catalog([sample])), links: [])
         } else {
@@ -444,6 +444,171 @@ extension FocusMaterialTests {
             try await f.settled()
             #expect(model.selected?.id == f.shared && model.plans.generation == before)
             #expect(!request.current(in: model, permit: session))
+        }
+    }
+}
+
+extension FocusMaterialTests {
+    @Test func materialReviewRecommendationRequiresConfirmationAndStaysLocal() async throws {
+        try await isolated(remote: true, remoteTitle: "本机知识整理") { f in
+            let task = try #require(f.model.plans.items.first)
+            let stamp = MaterialReviewStamp(f.model, customer: nil)
+            let session = try #require(try await MaterialReviewSession.load(f.model, stamp: stamp))
+            let encoder: @Sendable () -> SemanticEncoder = {
+                SemanticEncoder(detect: { _ in .simplifiedChinese }, load: { _ in
+                    .init(revision: 1, dimension: 2) { _ in [1.0, 0.1] }
+                })
+            }
+            let results = try await session.suggestions(for: MaterialReviewIndex.owner(task),
+                library: f.shared.library, in: f.model, makeEncoder: encoder)
+            #expect(results.results.hits.map(\.id) == [f.shared])
+            #expect(f.model.plans.items == [task])
+            #expect(throws: Problem.self) { try results.entry(f.local) }
+            try await session.attach(f.shared, from: results, in: f.model)
+            #expect(f.model.plans.items.first?.materials?.map(\.key) == [f.shared])
+            #expect(f.model.plans.items.first?.remoteID == task.remoteID)
+            #expect(f.model.taskLinks.items.isEmpty)
+            #expect(throws: Problem.self) { try session.check(f.model) }
+        }
+    }
+}
+
+extension FocusMaterialTests {
+    @Test func materialReviewRoundTripAndDuplicateGuard() async throws {
+        try await isolated { f in
+            let model = f.model
+            model.endFocusSession(reopenPlanner: false)
+            let original = try #require(model.plans.items.first)
+            let entry = try #require(model.materialEntry(f.primary))
+            let link = MaterialReviewIndex.Link(owner: MaterialReviewIndex.owner(original), role: .primary, key: f.primary)
+            var old = entry.doc
+            old.body = "已替换"
+            let prior = Entry(library: entry.library, mode: .local, doc: old)
+            let journal = try MaterialReviewJournal(home: f.home)
+            try journal.publish(journal.prepare(.confirm(link, prior, keepText: true)), home: f.home)
+            @MainActor func load() async throws -> MaterialReviewSession {
+                let stamp = MaterialReviewStamp(model, customer: nil)
+                return try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            }
+            let first = try await load()
+            let query = MaterialReviewUI.Query(session: first.id, tab: .updates, text: original.title, limit: 10)
+            let options = try first.options(query)
+            #expect(options.count == 1)
+            let option = try #require(options.first)
+            for scheme in [ColorScheme.light, .dark] {
+                let sheet = MaterialReviewSheet(model: model, customer: nil)
+                let view = NSHostingView(rootView: sheet.environment(\.colorScheme, scheme))
+                view.setFrameSize(CGSize(width: MaterialReviewUI.narrow, height: MaterialReviewUI.short))
+                view.layoutSubtreeIfNeeded()
+                let detail = MaterialReviewDetail(model: model, session: first, option: option, perform: { _, _ in })
+                let panel = NSHostingView(rootView: detail.environment(\.colorScheme, scheme))
+                panel.layoutSubtreeIfNeeded()
+                #expect(panel.fittingSize.width.isFinite && view.fittingSize.height.isFinite)
+            }
+            let preview = try first.page.reviewTask(for: link)
+            #expect(preview.origin == .local && preview.planned == nil && preview.key == f.primary)
+            try await first.createTask(for: link, in: model)
+            let second = try await load()
+            #expect(second.page.changed.count == 1)
+            await #expect(throws: Problem.self) { try await second.createTask(for: link, in: model) }
+            #expect(model.plans.items == [preview, original])
+            try await second.save(.confirm(link, keepText: false), in: model)
+            #expect(throws: Problem.self) { try second.check(model) }
+            let final = try await load()
+            #expect(final.page.changed.isEmpty)
+            #expect(final.page.rows.allSatisfy { $0.baseline?.text == nil })
+            try await final.save(.stop(link), in: model)
+            #expect(try MaterialReviewJournal(home: f.home).count == 0)
+            #expect(PlanStore(home: f.home).items.map(\.id) == [preview.id, original.id])
+        }
+    }
+
+    @Test func materialReviewRejectsReplacementOnDisk() async throws {
+        try await isolated { f in
+            let entry = try #require(f.model.materialEntry(f.primary))
+            let stamp = MaterialReviewStamp(f.model, customer: nil)
+            let session = try #require(try await MaterialReviewSession.load(f.model, stamp: stamp))
+            let link = try #require(session.page.rows.first?.id)
+            var edited = entry.doc
+            edited.body = "窗口外二次修改"
+            _ = try LibraryStore.save(edited, in: entry.library)
+            await #expect(throws: Problem.self) { try await session.save(.confirm(link, keepText: true), in: f.model) }
+            #expect(try MaterialReviewJournal(home: f.home).count == 0)
+        }
+    }
+}
+
+extension FocusMaterialTests {
+    @Test func materialReviewPermissionChangesAndLocalOnlyClear() async throws {
+        try await isolated { f in
+            let model = f.model
+            let stamp = MaterialReviewStamp(model, customer: nil)
+            let initial = try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            let record = try #require(initial.page.rows.first)
+            try await initial.save(.confirm(record.id, keepText: true), in: model)
+            let current = try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            let mount = try #require(model.local.mounts.first(where: { $0.id == f.shared.library }))
+            try model.toggleWrite(mount)
+            await #expect(throws: Problem.self) { try await current.save(.clear, in: model) }
+            #expect(try MaterialReviewJournal(home: f.home).count == 1)
+            let next = MaterialReviewStamp(model, customer: nil)
+            let refreshed = try #require(try await MaterialReviewSession.load(model, stamp: next))
+            let invalid = MaterialReviewUI.Query(session: refreshed.id, tab: .all,
+                text: String(repeating: "字", count: Policy.maxQuery + 1), limit: MaterialReviewUI.maxRows)
+            #expect(throws: Problem.self) { try refreshed.options(invalid) }
+            try await refreshed.save(.clear, in: model)
+            #expect(try MaterialReviewJournal(home: f.home).count == 0)
+            #expect(model.plans.items.first?.key == f.primary)
+        }
+    }
+
+    @Test func materialReviewPermitRevocationStopsLocalReceipt() async throws {
+        try await isolated(remote: true) { f in
+            let stamp = MaterialReviewStamp(f.model, customer: nil)
+            let session = try #require(try await MaterialReviewSession.load(f.model, stamp: stamp))
+            #expect(stamp.enabled)
+            session.permit.invalidate()
+            #expect(throws: Problem.self) { try session.check(f.model) }
+        }
+    }
+}
+
+extension FocusMaterialTests {
+    @Test func materialReviewAnotherProcessRevokesAccess() async throws {
+        try await isolated { f in
+            let model = f.model
+            let stamp = MaterialReviewStamp(model, customer: nil)
+            let review = try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            let link = try #require(review.page.rows.first?.id)
+            var settings = try LocalState.read(from: model.files.settings)
+            settings.appearance = .firstRun
+            try settings.save(to: model.files.settings)
+            try review.check(model)
+            settings.mounts.removeAll()
+            settings.baselines = nil
+            try settings.save(to: model.files.settings)
+            #expect(throws: Problem.self) { try review.check(model) }
+            await #expect(throws: Problem.self) { try await review.save(.confirm(link, keepText: true), in: model) }
+            #expect(try MaterialReviewJournal(home: f.home).count == 0)
+        }
+    }
+
+    @Test func materialReviewRejectsResultsFromAnotherWindowAndExternalDisable() async throws {
+        try await isolated(remote: true, remoteTitle: "同名资料") { f in
+            let model = f.model
+            let stamp = MaterialReviewStamp(model, customer: nil)
+            let review = try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            let item = try #require(review.page.index.tasks.first)
+            let result = try await review.suggestions(for: MaterialReviewIndex.owner(item), library: f.shared.library,
+                in: model, makeEncoder: { .init(detect: { _ in .simplifiedChinese }, load: { _ in nil }) })
+            _ = try result.entry(f.shared)
+            let other = try #require(try await MaterialReviewSession.load(model, stamp: stamp))
+            await #expect(throws: Problem.self) { try await other.attach(f.shared, from: result, in: model) }
+            var settings = try LocalState.read(from: model.files.settings)
+            settings.extensions?.set(.omniFocus, enabled: false)
+            try settings.save(to: model.files.settings)
+            await #expect(throws: Problem.self) { try await review.attach(f.shared, from: result, in: model) }
+            #expect(model.plans.items == [item])
         }
     }
 }

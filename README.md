@@ -2,9 +2,11 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.83.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.83.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.84.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.84.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[任务与资料](Documentation/Planner.md#任务与资料)**　在「计划中心 → 计划数据管理」跟踪任务和项目关联的资料，核对变更并创建本机复核任务。也可以按任务标题在一个知识库内查找补充资料，确认后再关联。
 
 **[OmniFocus 伴侣 2.0](Documentation/Planner.md#可选伴侣插件)**　在 OmniFocus 中选取最多 12 个任务或一个项目，回到纸屿查看最近同步的任务和关联资料。可从纸屿搜索、收藏并打开[自定义透视](Documentation/Planner.md#自定义透视)。多选和项目入口需要手动安装新版伴侣。
 

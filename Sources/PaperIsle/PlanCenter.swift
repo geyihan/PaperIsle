@@ -17,6 +17,7 @@ struct PlanCenter: View {
     var result: PlanProjection? { calendarPage?.projection }
     @UIState var rendered: PlanRequest?
     @UIState var dialog: PlanDialog?
+    @UIState var materialHint: (stamp: MaterialReviewStamp, count: Int)?
     @UIState var inlineEntry: InlineTaskEntry?
     @UIState var inlinePreparation: UUID?
     var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
@@ -326,6 +327,7 @@ struct PlanCenter: View {
                 if case .syncDetails = dialog { dialog = nil }
                 if case .perspectives = dialog { dialog = nil }
                 if case .sop = dialog { dialog = nil }
+                if case .materialReview = dialog { dialog = nil }
                 if filter.source == .omniFocus { filter.source = nil }
             }
         }

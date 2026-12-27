@@ -4,6 +4,22 @@ import IsleCore
 import OSLog
 
 extension PlanCenter {
+    var materialCustomer: OmniCustomerScope? {
+        guard viewingProjects else { return activeCustomer }
+        return projectEntry.map { OmniCustomerScope(folderID: $0, sources: projectSources) }
+    }
+
+    private var hintStamp: MaterialReviewStamp? {
+        guard dialog == nil, !importing, !entering else { return nil }
+        let stamp = MaterialReviewStamp(model, customer: materialCustomer)
+        return stamp.ready ? stamp : nil
+    }
+
+    private var updateCount: Int {
+        guard let materialHint, materialHint.stamp == hintStamp else { return .zero }
+        return materialHint.count
+    }
+
     private var reportPage: PlanProjection? {
         guard !importing, store.issue == nil, rendered == request, let result,
               result.stats.hasReportRows else { return nil }
@@ -198,6 +214,8 @@ extension PlanCenter {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                Button(MaterialReviewUI.menu(updateCount)) { dialog = .materialReview(materialCustomer) }
+                    .disabled(store.issue != nil || writes.busy || (model.omniEnabled && sync.requiresRefresh))
                 if viewingCalendar || (viewingProjects && projectEntry != nil) {
                     Button(WorkloadUI.entry, action: showWorkload)
                         .disabled(importing || writes.busy || store.issue != nil)
@@ -241,9 +259,18 @@ extension PlanCenter {
                     Button("清除 OmniFocus 计划副本…", role: .destructive) { confirmClear = true }
                         .disabled(store.lastSync == nil || store.issue != nil)
                 }
-            } label: { Image(systemName: "ellipsis.circle") }
+            } label: {
+                Image(systemName: updateCount > .zero ? "ellipsis.circle.fill" : "ellipsis.circle")
+            }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("计划数据管理").disabled(importing)
+            .help(updateCount > .zero ? "资料更新 · \(updateCount) 条关联" : "计划数据管理")
+            .task(id: hintStamp) { [stamp = hintStamp] in
+                materialHint = nil
+                guard let stamp, let review = try? await MaterialReviewSession.load(model, stamp: stamp, hintOnly: true),
+                      !Task.isCancelled, stamp == hintStamp else { return }
+                materialHint = (stamp, review.page.changed.count)
+            }
         }.font(.callout).foregroundStyle(Ink.secondary).lineLimit(1)
             .padding(.horizontal, Layout.margin).frame(height: Layout.footer).background(plain ? Ink.sheet : Ink.paper)
     }
