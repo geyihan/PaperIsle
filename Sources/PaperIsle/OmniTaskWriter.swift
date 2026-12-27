@@ -249,7 +249,7 @@ struct OmniTaskWriter: Sendable {
         let log = OmniFocusScript.log
         log.info("Task write started \(trace, privacy: .public), create \(change.id == nil, privacy: .public), recurrence changed \(change.changesRecurrence, privacy: .public)")
         do {
-            let output = try await OmniAutomation.perform { try transport(data) }
+            let output = try await OmniAutomation.perform(.taskWrite) { try transport(data) }
             guard output.count <= OmniFocusScript.outputLimit,
                   let reply = try? JSONDecoder().decode(Reply.self, from: output) else { throw Self.uncertain }
             if let failure = reply.failure {

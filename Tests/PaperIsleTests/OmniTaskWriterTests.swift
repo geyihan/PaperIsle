@@ -168,6 +168,51 @@ struct OmniTaskWriterTests {
         }
     }
 
+    @Test func sopRejectsRenamedOrMovedTagBeforeInsertingAnyTask() async throws {
+        let setup = #"""
+        const destination = flattenedProjects[0], countBefore = flattenedTasks.length
+        destination.status = 'active'
+        destination.parentFolder = null
+        Tag.Status.Active = 'active'
+        const group = flattenedTags[0], label = flattenedTags[1]
+        group.name = '实施'
+        label.name = '复核'
+        label.parent = group
+        """#
+        let group = PlanFacet(id: "a", path: ["实施"])
+        let label = PlanFacet(id: "b", path: ["实施", "复核"])
+        var catalog = ActionFixture.catalog([])
+        catalog.tags = [group, label]
+        catalog.tagMeta = Dictionary(uniqueKeysWithValues: [group, label].map {
+            ($0.id, .init(status: .active, allowsNextAction: true))
+        })
+        catalog.mutuallyExclusiveTagIDs = []
+        catalog.droppedTagIDs = []
+        let source = try SOPOutline("- 新步骤 @tags(实施 › 复核)")
+        let node = try #require(source.nodes.first)
+        let properties = try SOPTaskAttributes(node, catalog: catalog, zone: .gmt)
+        var values = OmniTaskValues(title: node.title, projectID: "p1", parentID: nil,
+                                    tagIDs: [], planned: nil, due: nil, completed: false)
+        properties.apply(to: &values)
+        var change = OmniTaskChange(id: nil, before: nil, after: values, note: nil)
+        change.sop = .init(project: "p1", name: "同名项目", folders: [], ancestors: [], attributes: properties)
+        #expect(properties.selectedTags == [label])
+        var moved = catalog
+        moved.tags = [PlanFacet(id: "a", path: ["其他"]), PlanFacet(id: "b", path: ["其他", "复核"])]
+        let short = try #require(SOPOutline("- 新步骤 @tags(复核)").nodes.first)
+        let changed = try SOPTaskAttributes(short, catalog: moved, zone: .gmt)
+        #expect(properties.tagIDs == changed.tagIDs)
+        #expect(try SOPLineage.hash(properties) != SOPLineage.hash(changed))
+        let good = writer(setup: setup, inspect: "if (flattenedTasks[countBefore].tags[0] !== label) throw Error()")
+        #expect(try await good.write(change).id == "created")
+        for edit in ["group.name = '归档'", "label.name = '其他'", "label.parent = null",
+                     "group.status = 'onHold'", "label.status = 'dropped'"] {
+            let stopped = writer(setup: setup + "\n" + edit,
+                                 inspect: "if (flattenedTasks.length !== countBefore) throw Error()")
+            await #expect(throws: TaskNotCreated.self) { try await stopped.write(change) }
+        }
+    }
+
     @Test func sopRechecksProjectAndCompleteAncestryBeforeInsertion() async throws {
         let setup = #"""
         const destination = flattenedProjects[0], countBefore = flattenedTasks.length
@@ -178,13 +223,33 @@ struct OmniTaskWriterTests {
         let fields = OmniTaskValues(title: "新步骤", projectID: "p1", parentID: "parent",
                                     tagIDs: [], planned: nil, due: nil, completed: false)
         var change = OmniTaskChange(id: nil, before: nil, after: fields, note: nil)
+        let parent = try #require(SOPOutline("- 父项").nodes.first)
+        let reviewed = try SOPTaskAttributes(parent, catalog: ActionFixture.catalog([]), zone: .gmt)
         change.sop = .init(project: "p1", name: "同名项目", folders: ["folder"],
-                           ancestors: [.init(id: "parent", title: "父项")])
+                           ancestors: [.init(id: "parent", title: "父项", fields: reviewed)])
+        let source = try SOPOutline("- 新步骤 @estimate(30m) @flagged @due(2028-05-01)")
+        let attributes = try SOPTaskAttributes(source.nodes[0], catalog: ActionFixture.catalog([]), zone: .gmt)
+        var expanded = fields
+        attributes.apply(to: &expanded)
+        var aware = OmniTaskChange(id: nil, before: nil, after: expanded, note: nil, sop: change.sop)
+        #expect(throws: (any Error).self) { try aware.validate() }
+        aware.sop?.attributes = attributes
+        let writeFields = writer(setup: setup, inspect: """
+            const created = flattenedTasks[countBefore]
+            if (created.parent !== parent || created.name !== "新步骤" || created.estimatedMinutes !== 30 ||
+                created.flagged !== true || !(created.dueDate instanceof Date)) throw Error()
+            """)
+        #expect(try await writeFields.write(aware).id == "created")
+        var mismatched = change
+        mismatched.sop?.attributes = attributes
+        #expect(throws: (any Error).self) { try mismatched.validate() }
         let success = writer(setup: setup, inspect: "if(flattenedTasks[countBefore].parent !== parent) throw Error()")
         #expect(try await success.write(change).id == "created")
         for invalid in ["destination.status = 'onHold'", "destination.name = '改名'",
                         "destination.parentFolder = null", "destination.repetitionRule = {}",
                         "parent.name = '其他'", "parent.repetitionRule = {}", "parent.completed = true",
+                        "parent.deferDate = new Date()", "parent.estimatedMinutes = 45", "parent.flagged = true",
+                        "parent.tags = [flattenedTags[0]]", "parent.plannedDate = new Date()",
                         "moveTasks([parent], flattenedProjects[1])", "parent.parent = item"] {
             let blocked = writer(setup: setup + "\n" + invalid,
                                  inspect: "if(flattenedTasks.length !== countBefore) throw Error()")

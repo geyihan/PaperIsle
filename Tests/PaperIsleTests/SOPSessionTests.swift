@@ -33,6 +33,23 @@ struct SOPSessionTests {
         return try #require(session.review)
     }
 
+    @Test func unrelatedCustomerCannotDiscardAnotherRun() async throws {
+        try await SOPFixture.run { model, entry in
+            let host = Host(model.files.home)
+            let original = session(model, host: host)
+            let pending = try await select(entry, session: original)
+            let run = try #require(pending.run)
+            let other = SOPSession(model: model, customer: .init(folderID: "other"),
+                                   writer: host.writer("{}"), reader: host.reader())
+            other.open()
+            defer { original.cancel(); other.cancel() }
+            #expect(!other.mayFinish)
+            try await perform(.finish(run.id), on: other)
+            #expect(try host.journal.read().run == run)
+            #expect(other.problem != nil && host.history.isEmpty)
+        }
+    }
+
     private func render(_ session: SOPSession) {
         for (scheme, width) in [(ColorScheme.light, SOPPreviewSheet.UI.compactWidth),
                                 (ColorScheme.dark, SOPPreviewSheet.UI.width)] {

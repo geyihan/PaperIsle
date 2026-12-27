@@ -61,6 +61,7 @@ struct SOPSource: Sendable {
 struct SOPProjects: Sendable {
     let options: [PlanFacet]
     let labels: [String: String]
+    let writable: Bool
     let capacity: Int
     private let projectParents: [String: String]
     private let folderParents: [String: String]
@@ -78,7 +79,7 @@ struct SOPProjects: Sendable {
 
     init(items: [PlanItem], catalog: OmniCatalog?, work: PlanWorkScope,
          customer: OmniCustomerScope?, inspecting: Bool = false) throws {
-        guard let catalog, catalog.supportsWriting else { throw OmniWritePolicy.refresh }
+        guard let catalog, inspecting || catalog.supportsWriting else { throw OmniWritePolicy.refresh }
         try catalog.validate(items: items)
         projectParents = Dictionary(uniqueKeysWithValues: catalog.projects.compactMap { project in
             project.folderID.map { (project.id, $0) }
@@ -106,7 +107,8 @@ struct SOPProjects: Sendable {
         labels = Dictionary(uniqueKeysWithValues: names.entries.compactMap {
             active.contains($0.id) ? ($0.id, $0.label) : nil
         })
-        capacity = min(PlanPolicy.maxRemote - catalog.taskIDs.count, PlanPolicy.maxItems - items.count)
+        writable = catalog.supportsWriting
+        capacity = writable ? min(PlanPolicy.maxRemote - catalog.taskIDs.count, PlanPolicy.maxItems - items.count) : .zero
         guard inspecting || capacity > .zero else { throw PlanArchivePolicy.full }
     }
 }
@@ -131,6 +133,7 @@ struct SOPPreview: Sendable {
 
     @MainActor func check(_ model: Workspace) throws {
         try Self.checkAccess(model, permit: permit)
+        try SOPAccess(model, customer: customer).check()
         try source.check(model)
         try model.plans.checkRevision(version)
     }
@@ -146,17 +149,19 @@ struct SOPPreview: Sendable {
     }
 
     @MainActor static func prepare(_ entry: Entry, in model: Workspace, customer: OmniCustomerScope?,
-                                   inspecting: Bool = false) async throws -> Self {
+                                   inspecting: Bool = true) async throws -> Self {
         let permit = model.omniRefresh.permit
         try checkAccess(model, permit: permit)
+        let access = SOPAccess(model, customer: customer)
         let source = try SOPSource(entry)
         try source.check(model)
         let store = model.plans
         let version = store.generation, home = model.files.home
         let items = store.items, work = store.preferences.workScope, catalog = store.catalog
         let job = Task.detached(priority: .userInitiated) {
+            try access.check()
             try source.verifyDisk(home: home)
-            let outline = try SOPOutline(source.body)
+            let outline = try SOPOutline(source.body, inspecting: inspecting)
             let projects = try SOPProjects(items: items, catalog: catalog, work: work,
                                            customer: customer, inspecting: inspecting)
             return Self(source: source, outline: outline, projects: projects, customer: customer,
@@ -172,11 +177,12 @@ struct SOPPreview: Sendable {
 
     /// No implicit expansion: every line, including a required ancestor, has
     /// to be part of the explicit selection. Return in original tree order.
-    func selected(projectIDs: [String], nodes: Set<Int>) throws -> [SOPOutline.Node] {
+    func selected(projectIDs: [String], nodes: Set<Int>, reused: Set<Int> = []) throws -> [SOPOutline.Node] {
         guard projectIDs.count == TaskFacetSelection.projectLimit, let project = projectIDs.first,
               TaskLinkPolicy.validID(project), projects.labels[project] != nil,
               !nodes.isEmpty, nodes.count <= outline.nodes.count else { throw Self.selection }
-        guard nodes.count <= projects.capacity else { throw PlanArchivePolicy.full }
+        guard projects.writable else { throw OmniWritePolicy.refresh }
+        guard nodes.subtracting(reused).count <= projects.capacity else { throw PlanArchivePolicy.full }
         let chosen = outline.nodes.filter { nodes.contains($0.id) }
         guard chosen.count == nodes.count else { throw Self.selection }
         let parents = Set(chosen.compactMap(\.parentID))

@@ -360,7 +360,9 @@ struct PlanCenter: View {
                 confirmClear = false
                 if case .syncDetails = dialog { dialog = nil }
                 if case .perspectives = dialog { dialog = nil }
+                if case .projectTemplate = dialog { dialog = nil }
                 if case .sop = dialog { dialog = nil }
+                if case .sopRecovery = dialog { dialog = nil }
                 if case .materialReview = dialog { dialog = nil }
                 if filter.source == .omniFocus { filter.source = nil }
             }

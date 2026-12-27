@@ -482,7 +482,14 @@ final class OmniWriteback: ObservableObject {
                                 links: () throws -> [TaskLink], sop: SOPDispatch?) async throws -> Outcome {
         let receipt: TaskReceipt
         do {
-            receipt = try await permit.scoped { try await writer.write(change) }
+            receipt = try await permit.scoped {
+                guard let sop else { return try await writer.write(change) }
+                // Check the durable reservation at the front of the lane.
+                // A subsequent read uses a different, receipt-bearing snapshot.
+                return try await OmniAutomation.checkingBeforeDispatch(sop.reservationCheck()) {
+                    try await writer.write(change)
+                }
+            }
         } catch let failure as TaskNotCreated {
             try sop?.reject(failure)
             throw failure

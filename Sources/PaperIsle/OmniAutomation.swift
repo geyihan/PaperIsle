@@ -44,22 +44,53 @@ enum OmniAutomation {
     }
 
     @TaskLocal private static var scope: Permit?
+    @TaskLocal private static var dispatchChecks: [@Sendable () throws -> Void] = []
 
-    static func perform(_ operation: @escaping @Sendable () throws -> Data) async throws -> Data {
+    enum Request: Sendable {
+        case standard, taskWrite
+
+        var cancellation: any Error {
+            switch self {
+            case .standard: CancellationError()
+            case .taskWrite: TaskNotCreated("任务请求已取消，未发送到 OmniFocus。")
+            }
+        }
+    }
+
+    /// Run all enclosing checks on the serial lane, including on a subsequent
+    /// read-back. Never forward a disk error containing paths to the caller.
+    @MainActor static func checkingBeforeDispatch<T: Sendable>(
+        _ check: @escaping @Sendable () throws -> Void, operation: @MainActor () async throws -> T
+    ) async rethrows -> T {
+        try await $dispatchChecks.withValue(dispatchChecks + [check], operation: operation)
+    }
+
+    static func perform(_ request: Request = .standard,
+                        _ operation: @escaping @Sendable () throws -> Data) async throws -> Data {
         let queued = ContinuousClock.now
         let permit = scope
+        let checks = dispatchChecks
         let cancelled = OSAllocatedUnfairLock(initialState: false)
+        @Sendable func verify() throws {
+            guard !cancelled.withLock({ $0 }) else { throw request.cancellation }
+            guard permit?.current != false else { throw TaskNotCreated("授权已变更，未发送请求。") }
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lane.async {
-                    if cancelled.withLock({ $0 }) {
-                        continuation.resume(throwing: CancellationError())
+                    do {
+                        try verify()
+                        if !checks.isEmpty {
+                            do { for check in checks { try check() } }
+                            catch { throw TaskNotCreated("来源或授权核对失败，未发送请求。") }
+                            try verify()
+                        }
+                    } catch {
+                        OmniFocusScript.log.debug("Automation request withdrawn before dispatch")
+                        continuation.resume(throwing: error)
                         return
                     }
-                    guard permit?.current != false else {
-                        continuation.resume(throwing: TaskNotCreated("授权已变更，未发送请求。"))
-                        return
-                    }
+                    // A cancellation from the transport itself cannot prove non-delivery.
                     let start = ContinuousClock.now
                     let result = Result { try operation() }
                     let wait = queued.duration(to: start)

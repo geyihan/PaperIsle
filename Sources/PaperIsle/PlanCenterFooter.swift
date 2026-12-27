@@ -214,6 +214,7 @@ extension PlanCenter {
                 }.fixedSize().disabled(!sync.canStartManual || store.issue != nil)
             }
             Menu {
+                Button(TaskPaperSheet.UI.title) { dialog = .taskPaper }
                 Button(MaterialReviewUI.menu(updateCount)) { dialog = .materialReview(materialCustomer) }
                     .disabled(store.issue != nil || writes.busy || (model.omniEnabled && sync.requiresRefresh))
                 if viewingCalendar || (viewingProjects && projectEntry != nil) {
@@ -242,10 +243,14 @@ extension PlanCenter {
                     Button(OmniPerspectiveUI.action) { dialog = .perspectives }
                         .disabled(store.issue != nil || writes.busy || sync.reading != nil || sync.requiresRefresh)
                         .help(OmniPerspectiveUI.help)
-                    Button(SOPPreviewSheet.UI.title) { dialog = .sop(activeCustomer) }
+                    Button(ProjectTemplateSheet.UI.title) { dialog = .projectTemplate(materialCustomer) }
                         .disabled(store.issue != nil || writes.busy || sync.reading != nil ||
-                                  sync.requiresRefresh || activeCustomer?.tagID != nil)
+                                  sync.requiresRefresh || materialCustomer?.tagID != nil)
+                    Button(SOPPreviewSheet.UI.title) { dialog = .sop(materialCustomer) }
+                        .disabled(store.issue != nil || writes.busy || sync.reading != nil ||
+                                  sync.requiresRefresh || materialCustomer?.tagID != nil)
                         .help(SOPPreviewSheet.UI.hint)
+                    Button(SOPRecoverySheet.UI.title) { dialog = .sopRecovery(materialCustomer) }
                     if viewingToday || viewingCalendar {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)

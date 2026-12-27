@@ -10,6 +10,33 @@ enum SOPFixture {
     static let body = "# 交付\n- 复核\n  - 确认\n- 复核\n- [x] 完成"
     static let project = ActionFixture.facet.id
 
+    // Opening a workspace also starts a filesystem monitor, an index and
+    // recognition. Bound only that startup burst across independent suites.
+    // Each operation, including its own write/cancellation races, remains free.
+    private static let startupLimit = 3
+    private static var starting = 0
+    private static var waiting = [CheckedContinuation<Void, Never>]()
+
+    private static func load(_ model: Workspace) async throws {
+        if starting < startupLimit {
+            starting += 1
+        } else {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        defer {
+            if waiting.isEmpty { starting -= 1 }
+            else { waiting.removeFirst().resume() }
+        }
+        try Task.checkCancellation()
+        model.refresh()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(model.errorMessage == nil && model.omniEnabled)
+    }
+
     static func run(_ operation: (Workspace, Entry) async throws -> Void) async throws {
         _ = NSApplication.shared
         let home = try CompleteAwaitTests.home()
@@ -28,13 +55,7 @@ enum SOPFixture {
         try store.mergeSnapshot(OmniSnapshot(items: [], catalog: ActionFixture.catalog([])), links: [])
         let model = Workspace(files: files)
         defer { model.omniRefresh.stop(); model.markdownMonitor.synchronize([]) }
-        model.refresh()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        try #require(model.errorMessage == nil && model.omniEnabled)
+        try await load(model)
         let entry = try #require(model.materialEntry(key))
         try await operation(model, entry)
     }
@@ -92,6 +113,15 @@ struct SOPPreviewTests {
         }
         let scope = PlanWorkScope(excludedProjects: ["b"])
         let customer = OmniCustomerScope(folderID: "f")
+        let full = try SOPProjects(items: Array(repeating: PlanItem(title: "容量"), count: PlanPolicy.maxItems),
+                                   catalog: directory, work: scope, customer: customer, inspecting: true)
+        #expect(full.options.map(\.id) == ["a"] && full.capacity == .zero)
+        let legacy = OmniCatalog(folders: folders, projects: projects, taskIDs: [], parents: [:])
+        let readOnly = try SOPProjects(items: [], catalog: legacy, work: scope, customer: customer, inspecting: true)
+        #expect(!readOnly.writable && readOnly.capacity == .zero)
+        #expect(throws: (any Error).self) {
+            try SOPProjects(items: [], catalog: legacy, work: scope, customer: customer)
+        }
         let allowed = try choices(scope, customer)
         #expect(allowed.options.map(\.id) == ["a"])
         #expect(allowed.labels.count == 1 && allowed.labels["a"]?.hasSuffix("a") == true)

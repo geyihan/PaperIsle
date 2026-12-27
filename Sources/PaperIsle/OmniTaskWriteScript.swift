@@ -78,13 +78,26 @@ enum OmniTaskWriteScript {
                 sameTime(task.plannedDate, record.planned) && sameTime(task.dueDate, record.due) &&
                 sameTags(task.tags, record.tagIDs) && sameEst && sameFlag
         }
-        function usable(tag) {
+        function usable(tag, fields) {
             let current = tag, depth = 0
+            const expected = fields == null ? null : fields.selectedTags.find(row => row.id === id(tag))
+            if (request.sop != null && (!expected || !Array.isArray(expected.path))) return false
             while (current !== null) {
                 if (++depth > maxDepth || current.status === Tag.Status.Dropped) return false
+                if (expected && (Tag.Status.Active == null || current.status !== Tag.Status.Active ||
+                    current.name.trim() !== expected.path[expected.path.length - depth])) return false
                 current = current.parent
             }
-            return true
+            return !expected || expected.path.length === depth
+        }
+        function sameAncestor(task, fields) {
+            if (fields == null) return true
+            const estimate = task.estimatedMinutes == null || task.estimatedMinutes === 0 ?
+                null : Math.round(task.estimatedMinutes)
+            return task.deferDate == null && sameTime(task.plannedDate, fields.planned) &&
+                sameTime(task.dueDate, fields.due) && estimate === key(fields.estimatedMinutes) &&
+                (task.flagged === true) === (fields.flagged === true) &&
+                sameTags(task.tags, fields.tagIDs) && task.tags.every(tag => usable(tag, fields))
         }
         function checkParent(current, excluded, changesStatus) {
             let depth = 1
@@ -240,6 +253,16 @@ enum OmniTaskWriteScript {
             }
             if (request.sop != null) {
                 const scope = request.sop
+                const accepted = scope.attributes
+                if (after.completed || newRule != null || request.note != null) return fail('invalid')
+                if (accepted == null) {
+                    if (planChange || dueChange || estChange || flagChange || after.tagIDs.length) return fail('invalid')
+                } else if (after.title !== accepted.title || key(after.planned) !== key(accepted.planned) ||
+                           key(after.due) !== key(accepted.due) || key(after.estimatedMinutes) !== key(accepted.estimatedMinutes) ||
+                           (after.flagged === true) !== (accepted.flagged === true) || !Array.isArray(accepted.tagIDs) ||
+                           accepted.tagIDs.length !== after.tagIDs.length ||
+                           new Set(accepted.tagIDs).size !== accepted.tagIDs.length ||
+                           !accepted.tagIDs.every(value => after.tagIDs.includes(value))) return fail('invalid')
                 if (!creating || !project || typeof Project === 'undefined' || !Project.Status ||
                     Project.Status.Active == null || project.status !== Project.Status.Active ||
                     id(project) !== scope.project || project.name.trim() !== scope.name ||
@@ -255,7 +278,8 @@ enum OmniTaskWriteScript {
                     if (!parent || parent.project !== null || id(parent) !== expected.id ||
                         id(parent.containingProject) !== scope.project || parent.name !== expected.title ||
                         parent.completed !== false || parent.dropDate !== null || parent.effectiveDropDate != null ||
-                        past(parent) || parent.repetitionRule != null) return fail('parent')
+                        past(parent) || parent.repetitionRule != null ||
+                        !sameAncestor(parent, expected.fields)) return fail('parent')
                     parent = parent.parent
                 }
                 if (parent !== null && id(parent.project) !== scope.project) return fail('parent')
@@ -282,7 +306,7 @@ enum OmniTaskWriteScript {
                 const exclusive = new Set()
                 for (const tag of flattenedTags) {
                     if (!desired.has(id(tag))) continue
-                    if (!usable(tag)) return fail('tag')
+                    if (!usable(tag, request.sop == null ? null : request.sop.attributes)) return fail('tag')
                     const container = tag.parent
                     if (container && container.childrenAreMutuallyExclusive) {
                         const group = id(container)

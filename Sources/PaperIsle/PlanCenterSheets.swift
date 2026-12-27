@@ -52,7 +52,10 @@ enum PlanDialog: Identifiable {
     case syncDetails
     case perspectives
     case execution(OmniCustomerScope?)
+    case projectTemplate(OmniCustomerScope?)
+    case taskPaper
     case sop(OmniCustomerScope?)
+    case sopRecovery(OmniCustomerScope?)
     case materialReview(OmniCustomerScope?)
 
     var id: String {
@@ -85,7 +88,10 @@ enum PlanDialog: Identifiable {
         case .syncDetails: "omni-sync-details"
         case .execution: ExecutionPicker.title
         case .perspectives: OmniPerspectiveUI.title
+        case .projectTemplate: ProjectTemplateSheet.UI.title
+        case .taskPaper: TaskPaperSheet.UI.title
         case .sop: SOPPreviewSheet.UI.title
+        case .sopRecovery: SOPRecoverySheet.UI.title
         case .materialReview: MaterialReviewUI.title
         }
     }
@@ -216,6 +222,10 @@ extension PlanCenter {
             WorkloadSheet(store: store, input: input, size: size, edit: edit)
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
+        case .sopRecovery(let customer):
+            SOPRecoverySheet(model: model, customer: customer, writer: completionWriter, reader: completionReader)
+        case .projectTemplate(let customer): ProjectTemplateSheet(model: model, customer: customer)
+        case .taskPaper: TaskPaperSheet()
         case .sop(let customer):
             SOPPreviewSheet(model: model, customer: customer, writer: completionWriter, reader: completionReader)
         case .materialReview(let customer):
@@ -223,9 +233,7 @@ extension PlanCenter {
         case .execution(let customer):
             ExecutionPicker(model: model, store: store, customer: customer)
         case .perspectives:
-            OmniPerspectiveSheet(model: model, customer: viewingProjects
-                ? projectEntry.map { OmniCustomerScope(folderID: $0, sources: projectSources) }
-                : activeCustomer, finishPlan: finishForCompanion)
+            OmniPerspectiveSheet(model: model, customer: materialCustomer, finishPlan: finishForCompanion)
         case .syncDetails:
             OmniSyncDetailView(model: model) { id in
                 dialog = nil
