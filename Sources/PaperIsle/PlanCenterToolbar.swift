@@ -5,10 +5,23 @@ import OSLog
 
 extension PlanCenter {
     private var sectionTitle: String {
+        if viewingTaskBoard { return TaskBoardUI.title }
         if viewingQuadrants { return PlanQuadrantUI.title }
         if viewingGantt { return GanttUI.title }
         if viewingToday { return todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
         return projectEntry == nil ? Layout.projectTitle : CustomerUI.workspace
+    }
+
+    private var taskBoardButton: some View {
+        Button {
+            guard !entering, !importing, !writes.busy, store.issue == nil, dialog == nil else { return }
+            clearFeedback()
+            section = .taskBoard
+        } label: {
+            Label(TaskBoardUI.title, systemImage: TaskBoardUI.icon)
+        }
+        .keyboardShortcut(TaskBoardUI.key, modifiers: [.command, .option])
+        .help(TaskBoardUI.shortcut)
     }
 
     var projectHeader: some View {
@@ -22,8 +35,8 @@ extension PlanCenter {
             Spacer()
             if viewingProjects, projectEntry != nil { workloadButton }
             workButton
-            if viewingToday || viewingGantt || viewingQuadrants { folderButton }
-            if (viewingGantt || viewingQuadrants) && filter.customer == nil { sourceMenu }
+            if viewingToday || viewingGantt || viewingQuadrants || viewingTaskBoard { folderButton }
+            if (viewingGantt || viewingQuadrants || viewingTaskBoard) && filter.customer == nil { sourceMenu }
             if viewingToday, store.catalog?.supportsWriting == true, !sync.requiresRefresh {
                 Button(action: createOmniTask) {
                     Label(OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
@@ -143,12 +156,14 @@ extension PlanCenter {
             Group {
                 if compactHeader {
                     Menu {
+                        taskBoardButton
                         Button(PlanQuadrantUI.title, action: openQuadrants)
                             .keyboardShortcut(PlanQuadrantUI.key, modifiers: [.command, .option])
                         Button(GanttUI.title) { clearFeedback(); section = .gantt }
                     } label: { Image(systemName: PlanQuadrantUI.icon) }
-                    .fixedSize().help(PlanQuadrantUI.views).accessibilityLabel(PlanQuadrantUI.views)
+                    .fixedSize().help(TaskBoardUI.views).accessibilityLabel(TaskBoardUI.views)
                 } else {
+                    taskBoardButton.labelStyle(.iconOnly).fixedSize()
                     Button(action: openQuadrants) {
                         Label(PlanQuadrantUI.title, systemImage: PlanQuadrantUI.icon)
                     }.help(PlanQuadrantUI.shortcut).fixedSize()

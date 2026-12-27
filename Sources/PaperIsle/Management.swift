@@ -196,7 +196,7 @@ struct Preferences: View {
         .environmentObject(workspace)
         .disabled(!workspace.canShowPreferences)
         .onChange(of: page) { old, _ in
-            if old == .omniFocus { workspace.preferencesWindow.timer.cancelPending() }
+            if old == .omniFocus { workspace.preferencesWindow.cancelPluginRequests() }
             error = ""
         }
         .confirmationDialog("移除挂载并撤回该库的 MCP 授权？原文件仍保留在磁盘。", isPresented: isPresent($removal),

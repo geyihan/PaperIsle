@@ -5,8 +5,19 @@ import SwiftUI
 @MainActor
 final class PreferencesWindow: NSObject, NSWindowDelegate {
     let navigation = PreferencesNavigation(defaults: .standard)
-    let timer = OmniTimerInstaller()
+    let timer: OmniActionInstaller
+    let companion: OmniActionInstaller
     private(set) var window: NSWindow?
+
+    override convenience init() {
+        self.init(timer: OmniActionInstaller(kind: .timer), companion: OmniActionInstaller(kind: .companion))
+    }
+
+    init(timer: OmniActionInstaller, companion: OmniActionInstaller) {
+        self.timer = timer
+        self.companion = companion
+        super.init()
+    }
 
     func present(_ workspace: Workspace, page: PreferencesPage?) {
         guard workspace.canShowPreferences else { return }
@@ -44,9 +55,14 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
         if window?.attachedSheet == nil { close() }
     }
 
+    func cancelPluginRequests() {
+        timer.cancelPending()
+        companion.cancelPending()
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
-        timer.cancelPending()
+        cancelPluginRequests()
         navigation.search("")
         window = nil
     }

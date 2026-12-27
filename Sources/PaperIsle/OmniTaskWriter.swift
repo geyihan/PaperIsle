@@ -101,6 +101,7 @@ struct OmniTaskChange: Codable, Sendable {
     var reschedule: OmniCatalog.CompletionState? = nil
     var rescheduleMode: OmniRescheduleMode? = nil
     var expectedModified: Int64? = nil
+    var sop: SOPWriteGuard? = nil
     private static func days(from start: Date, to end: Date) -> Int? {
         let calendar = PlanPolicy.calendar
         return calendar.dateComponents([.day], from: calendar.startOfDay(for: start),
@@ -111,6 +112,7 @@ struct OmniTaskChange: Codable, Sendable {
 
     func validate() throws {
         try after.validate()
+        try sop?.validate(self)
         if let expectedModified {
             guard id != nil, completion == nil, reschedule == nil, before?.completed == false,
                   before?.recurrence == nil else { throw PlanPolicy.invalid }

@@ -20,6 +20,17 @@ package enum LibraryFormat {
     package static let changed = Problem("知识库或文件有外部改动，请保留当前内容，重新加载或核对原件。")
     static let empty = Problem("正文不能为空，请输入内容或添加资料。")
 
+    /// The immutable bytes and their validation travel together between storage and renderers.
+    package struct VerifiedOriginal {
+        package let bytes: Data
+
+        package init(_ bytes: Data, matching digest: String) throws {
+            guard bytes.count <= Policy.maxBytes, LibraryFormat.validDigest(digest),
+                  LibraryFormat.sha(bytes) == digest else { throw LibraryFormat.changed }
+            self.bytes = bytes
+        }
+    }
+
     package static func sha(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -103,7 +114,7 @@ package enum LibraryFormat {
             for index in 0..<pdf.pageCount {
                 try autoreleasepool {
                     let page = try pdfPage(pdf, at: index)
-                    if let text = page.string { try add(text, at: "第 \(index + 1) 页") }
+                    if let text = page.string { try add(text, at: PDFPageLabel.format(index + PDFPageLabel.first)) }
                 }
             }
             // An intact PDF may consist entirely of page images. OCR is an

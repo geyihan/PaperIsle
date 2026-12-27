@@ -12,7 +12,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle import (ADHOC, APPLE_EVENTS, DEVELOPER, DIST, ENTITLEMENTS, INSTALL_DIR,
-                    LIMIT, ROOT, TEAM, Product, check_app, inventory, read, require,
+                    LIMIT, ROOT, TEAM, Product, check_app, check_plugins, inventory, read, require,
                     sha256, tool, verify_image)
 
 BUILD = ROOT / ".build"
@@ -84,6 +84,8 @@ def destinations(product):
 
 
 def preflight(product, target):
+    # The install step makes a new inode and cannot expose hard links in the source.
+    check_plugins(ROOT / "Resources", product.info)
     if target == "release":
         destinations(product)
         if product.team is not None:

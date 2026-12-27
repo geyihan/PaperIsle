@@ -12,6 +12,23 @@ struct DayTimelineLayoutTests {
         today = try WeekPolicy.decode("2026-12-28")
     }
 
+    @Test("夏令时切换日的日程和任务使用同一当地时刻坐标")
+    func daylightSavingGrid() throws {
+        var local = Calendar(identifier: .gregorian)
+        local.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        for (month, day) in [(3, 8), (11, 1)] {
+            let start = try #require(local.date(from: DateComponents(year: 2026, month: month, day: day, hour: 9)))
+            let meeting = CalendarBusySpan(start: start, end: start.addingTimeInterval(3600), isAllDay: false)
+            let task = PlanItem(title: "计划", planned: local.startOfDay(for: start),
+                                plannedClock: .init(hour: 9, minute: 0), estimatedMinutes: 30)
+            let snapshot = DayTimelineLayout.build(date: start, items: [task], catalog: nil, busy: [meeting], calendar: local)
+            let block = try #require(snapshot.meetingBlocks.first)
+            #expect(block.startMinute == 540 && block.endMinute == 600)
+            #expect(snapshot.timedBlocks.first?.startMinute == block.startMinute)
+            #expect(snapshot.timedBlocks.first?.overlappingMeetings.count == 1)
+        }
+    }
+
     private func instant(_ hour: Int, _ minute: Int = 0) throws -> Date {
         try #require(calendar.date(bySettingHour: hour, minute: minute, second: 0, of: today))
     }

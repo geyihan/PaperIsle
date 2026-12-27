@@ -19,15 +19,17 @@ package enum MCPAudit {
         fileprivate var valid: Bool {
             guard date.timeIntervalSince1970 > 0, date < .distantFuture,
                   clientID != nil || outcome != .allowed else { return false }
-            return MCPContract.tools.contains(tool) || (tool == Rule.unknown && outcome == .denied)
+            return MCPContract.tools.contains(tool) || MCPContract.planTools.contains(tool) ||
+                (tool == Rule.unknown && outcome == .denied)
         }
     }
 
     enum Rule {
         static let directory = "MCPAudit", file = "events.json", staging = ".pending-"
+        static let planFile = "plan-events.json"
         static let maxEvents = 200, maxBytes = 64 * 1024
         static let unknown = "unknown"
-        static let toolBytes = MCPContract.tools.map(\.utf8.count).max() ?? .zero
+        static let toolBytes = MCPContract.tools.union(MCPContract.planTools).map(\.utf8.count).max() ?? .zero
         static let openDirectory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
         static let read = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
         static let create = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
@@ -52,17 +54,36 @@ package enum MCPAudit {
 
     struct Store: Sendable {
         let home: URL
+        private let plan: Bool
+        private var filename: String { plan ? Rule.planFile : Rule.file }
+
+        init(home: URL, plan: Bool = false) {
+            self.home = home
+            self.plan = plan
+        }
+
         private typealias Identity = LibraryFiles.Identity
 
         func record(clientID: UUID?, tool: String, outcome: Outcome) throws {
-            let known = tool.utf8.count <= Rule.toolBytes && MCPContract.tools.contains(tool)
+            let bounded = tool.utf8.count <= Rule.toolBytes
+            let isPlan = bounded && MCPContract.planTools.contains(tool)
+            let known = isPlan || (bounded && MCPContract.tools.contains(tool))
             let event = Event(id: UUID(), date: Date(), clientID: clientID,
                               tool: known ? tool : Rule.unknown, outcome: outcome)
             guard event.valid else { throw Rule.unavailable }
-            _ = try transaction(adding: event)
+            // Older helpers reject unknown tool names. Keep the document
+            // history readable even after a plan tool has been used.
+            _ = try Store(home: home, plan: isPlan).transaction(adding: event)
         }
 
-        func recent() throws -> [Event] { try transaction(adding: nil) }
+        func recent() throws -> [Event] {
+            let documents = try Store(home: home).transaction(adding: nil)
+            let plans = try Store(home: home, plan: true).transaction(adding: nil)
+            guard !plans.isEmpty else { return documents }
+            let combined = documents + plans
+            guard Set(combined.map(\.id)).count == combined.count else { throw Rule.unavailable }
+            return Array(combined.sorted { $0.date > $1.date }.prefix(Rule.maxEvents))
+        }
 
         // This separate directory lock serializes replacements across helpers
         // without blocking changes to the grant registry. Never create the app home.
@@ -139,7 +160,7 @@ package enum MCPAudit {
 
         private func stamp(_ dir: Int32) throws -> Stamp? {
             var info = stat()
-            if fstatat(dir, Rule.file, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if fstatat(dir, filename, &info, AT_SYMLINK_NOFOLLOW) != 0 {
                 guard errno == ENOENT else { throw Rule.unavailable }
                 return nil
             }
@@ -153,7 +174,7 @@ package enum MCPAudit {
         }
 
         private func read(_ dir: Int32, expected: Stamp) throws -> [Event] {
-            let fd = openat(dir, Rule.file, Rule.read)
+            let fd = openat(dir, filename, Rule.read)
             guard fd >= 0 else { throw Rule.unavailable }
             defer { close(fd) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
@@ -165,6 +186,7 @@ package enum MCPAudit {
             let events = try JSONDecoder().decode([Event].self, from: data)
             // Reject unknown/duplicate fields instead of silently retaining private data.
             guard events.count <= Rule.maxEvents, events.allSatisfy(\.valid),
+                  events.allSatisfy({ MCPContract.planTools.contains($0.tool) == plan }),
                   Set(events.map(\.id)).count == events.count, try encode(events) == data else {
                 throw Rule.unavailable
             }
@@ -189,7 +211,7 @@ package enum MCPAudit {
             let flags = previous == nil ? UInt32(RENAME_EXCL) : 0
             guard fstat(fd, &info) == 0, try Stamp(info).size == data.count,
                   id.matches(dir, name: temporary), try stamp(dir) == previous,
-                  renameatx_np(dir, temporary, dir, Rule.file, flags) == 0 else { throw Rule.unavailable }
+                  renameatx_np(dir, temporary, dir, filename, flags) == 0 else { throw Rule.unavailable }
             committed = true
         }
     }

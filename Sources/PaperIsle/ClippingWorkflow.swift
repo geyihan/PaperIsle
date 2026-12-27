@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import OSLog
+import IsleStorage
 import IsleCore
 
 extension Clipping {
@@ -19,6 +20,18 @@ struct ClippingTarget: Equatable {
     let revision: ReadingRevision
     let sourceID: UUID?
     let range: NSRange
+
+    init(semantic entry: Entry, range: NSRange) {
+        revision = ReadingRevision(entry)
+        sourceID = nil
+        self.range = range
+    }
+
+    init(question quote: EvidencePassage, in entry: Entry) {
+        revision = ReadingRevision(entry)
+        sourceID = quote.origin.sourceID
+        range = quote.range
+    }
 
     init(checklist row: ChecklistRow) {
         revision = ReadingRevision(row.entry)
@@ -42,6 +55,44 @@ struct ClippingTarget: Equatable {
         self.range = range
         revision = ReadingRevision(entry)
         sourceID = clip.sourceID
+    }
+}
+
+enum ClippingDestination {
+    static let unavailable = Problem("原文或编辑状态已变化，无法核对。请刷新后重试，摘录和批注已保留。")
+
+    @MainActor static func current(_ item: Clipping, in model: Workspace) throws -> Entry {
+        guard case .clippings = model.panel, !model.inProgress, model.canSwitchEditor,
+              model.markdownNotices[item.key.library] == nil, model.clippings.issue == nil,
+              model.clippings.items.contains(item), let entry = model.materialEntry(item.key),
+              CitationDocument(entry: entry).stable else { throw unavailable }
+        if let tab = model.editor(for: item.key),
+           tab.needsDecision || tab.pendingInput || tab.sourceChanged || tab.closing { throw unavailable }
+        return entry
+    }
+
+    static func verified(_ item: Clipping, entry: Entry) throws -> ClippingTarget {
+        try Task.checkCancellation()
+        try item.validate()
+        let origin = CitationDocument(entry: entry)
+        guard origin.id == item.key, origin.stable, entry.library.root.isFileURL else { throw unavailable }
+        let disk = try LibraryStore.loadSelection(at: entry.library.root, ids: [item.key.document])
+        try Task.checkCancellation()
+        guard let doc = disk.documents.first(where: { $0.id == item.key.document }),
+              origin.matches(Entry(library: disk, mode: entry.mode, doc: doc)) else { throw unavailable }
+        return try ClippingTarget(item, in: [Shelf(library: disk, mode: entry.mode)])
+    }
+
+    @MainActor static func reveal(_ item: Clipping, in model: Workspace) async throws {
+        let entry = try current(item, in: model)
+        let worker = Task.detached(priority: .userInitiated) { try verified(item, entry: entry) }
+        let target = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                            onCancel: { worker.cancel() })
+        try Task.checkCancellation()
+        guard try CitationDocument(entry: entry).matches(current(item, in: model)) else { throw unavailable }
+        model.panel = nil
+        model.navigate(item.key)
+        model.clippingTarget = target
     }
 }
 

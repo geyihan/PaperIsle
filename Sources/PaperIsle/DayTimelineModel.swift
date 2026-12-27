@@ -102,6 +102,14 @@ enum DayTimelineLayout {
 
     /// Resolve a task's clock time on `day`: explicit `plannedClock` first,
     /// then OmniFocus synced exact timestamp (only if it belongs to `day`).
+    private enum Seconds { static let perMinute = 60 }
+    private static func civilMinute(_ date: Date, end: Date, roundUp: Bool, calendar: Calendar) -> Int {
+        if date >= end { return PlanClock.minutesPerDay }
+        let time = calendar.dateComponents([.hour, .minute, .second, .nanosecond], from: date)
+        let extra = roundUp && (time.second != .zero || time.nanosecond != .zero)
+        return (time.hour ?? .zero) * PlanClock.minutesPerHour + (time.minute ?? .zero) + (extra ? 1 : 0)
+    }
+
     static func resolvedClock(
         for item: PlanItem,
         on day: Date,
@@ -140,8 +148,12 @@ enum DayTimelineLayout {
             let start = max(span.start, dayStart)
             let end = min(span.end, dayEnd)
             guard end > start else { continue }
-            let startMin = Int((start.timeIntervalSince(dayStart) / 60.0).rounded(.down))
-            let endMin = Int((end.timeIntervalSince(dayStart) / 60.0).rounded(.up))
+            // Grid positions are civil minutes. Conflict detection below still uses instants.
+            let startMin = civilMinute(start, end: dayEnd, roundUp: false, calendar: calendar)
+            let projectedEnd = civilMinute(end, end: dayEnd, roundUp: true, calendar: calendar)
+            // A fall-back interval may end at an earlier wall-clock label.
+            let elapsed = Int((end.timeIntervalSince(start) / TimeInterval(Seconds.perMinute)).rounded(.up))
+            let endMin = projectedEnd > startMin ? projectedEnd : startMin + max(1, elapsed)
             let label = span.title?.clean ?? ""
             let title = label.isEmpty ? "日历日程" : label
             meetingBlocks.append(DayTimelineMeetingBlock(

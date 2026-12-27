@@ -13,12 +13,20 @@ package enum Policy {
     package static let logger = Logger(subsystem: subsystem, category: "library")
     package static let maxAttributes = 24, maxAttributeName = 32, maxAttributeValue = 180
     package static let maxFolderSummary = 480, maxReferences = 250
+    package static let maxClippingCharacters = 2_000
     package static let maxFolderName = 80
     package static let maxTags = 24, maxTagName = 30, maxBatchFiles = 200
     package static let originals = "Sources"
     package static let maxFiles = 12, maxBytes = 24 * 1024 * 1024, maxPages = 300
     package static let maxText = 450_000, maxSegments = 8_000, maxRecord = 2 * 1024 * 1024
     package static let mebibyte = 1024 * 1024
+    package enum PlanSource {
+        package static let file = "plans.json"
+        package static let maxBytes = 32 * mebibyte
+        package static let maxRemote = 10_000
+        package static let maxTitle = 512
+    }
+
     package static let maxManifest = 16 * mebibyte
     package static let maxLibrary = 512 * mebibyte, maxTopics = 5_000
     package static let maxIndexedText = 96 * mebibyte

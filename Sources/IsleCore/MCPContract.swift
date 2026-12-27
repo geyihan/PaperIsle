@@ -12,6 +12,15 @@ package enum MCPContract {
     package static let serverKey = "io.modelcontextprotocol/serverInfo"
     package static let catalogTTLMilliseconds = 0
     package static let catalogScope = "private"
+    package enum PlanTool: String, CaseIterable, Sendable {
+        case projects = "list_plan_projects"
+        case tasks = "list_plan_tasks"
+        case review = "get_plan_review"
+        case propose = "submit_plan_proposal"
+    }
+
+    // Public discovery and uncredentialed capability probes stay document-only.
+    package static let planTools = Set(PlanTool.allCases.map(\.rawValue))
     package static let tools: Set<String> = [
         "list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source", "get_image"
     ]

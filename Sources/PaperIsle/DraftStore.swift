@@ -51,6 +51,14 @@ struct DraftStore: Sendable {
         }
     }
 
+    /// Before staging new input, check the exact archive observed at
+    /// admission, including an absent archive. Do not decode unrelated drafts.
+    func verifyArchiveSnapshot(in expectedHome: URL) throws {
+        guard home == expectedHome, try File(home: home).read() == baseline else {
+            throw DraftPolicy.stale
+        }
+    }
+
     /// A resumed or unchanged tab can skip its last write. Before releasing
     /// that editor verify its draft still exists, even after an external edit.
     func verify(_ expected: [DraftRecord]) throws {

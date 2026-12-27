@@ -1,0 +1,51 @@
+/*{
+  "type": "action",
+  "targets": ["omnifocus"],
+  "author": "PaperIsle",
+  "identifier": "local.paperisle.companion",
+  "version": "1.0.0",
+  "description": "在纸屿中预览选中任务的本机同步记录。",
+  "label": "在纸屿中查看",
+  "shortLabel": "纸屿",
+  "paletteLabel": "在纸屿中查看",
+  "image": "doc.text.magnifyingglass"
+}*/
+(() => {
+    "use strict"
+    const policy = Object.freeze({
+        prefix: "paperisle://omnifocus/task/",
+        maxID: 128,
+        invalid: /[^A-Za-z0-9_-]/,
+        title: "纸屿伴侣",
+        selection: "请选择一个普通任务。",
+        unavailable: "无法打开纸屿，请检查本机应用。"
+    })
+
+    function selectedID(selection) {
+        try {
+            if (!selection || !selection.tasks || selection.tasks.length !== 1 ||
+                (selection.projects && selection.projects.length !== 0)) return null
+            const id = selection.tasks[0].id.primaryKey
+            if (typeof id !== "string" || !id.length || id.length > policy.maxID || policy.invalid.test(id)) {
+                return null
+            }
+            return id
+        } catch {
+            return null
+        }
+    }
+
+    const action = new PlugIn.Action(async selection => {
+        const id = selectedID(selection)
+        if (!id) return new Alert(policy.title, policy.selection).show()
+        try {
+            const target = URL.fromString(policy.prefix + id)
+            if (target && await target.open() !== false) return
+        } catch {
+            // Host errors may include task details. Only present the fixed message.
+        }
+        return new Alert(policy.title, policy.unavailable).show()
+    })
+    action.validate = selection => selectedID(selection) !== null
+    return action
+})();

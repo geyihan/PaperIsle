@@ -97,6 +97,8 @@ private struct OmniActionPanel: View {
     @UIState private var pending: Kind?
     @UIState private var busy = false
     @UIState private var problem: String?
+    @UIState private var copied = false
+    @UIState private var copying: Task<Void, Never>?
     @UIState private var cleared = false
     @UIState private var active = true
     private var meta: OmniCatalog.TaskMeta? { item.remoteID.flatMap { plans.catalog?.taskMeta?[$0] } }
@@ -147,6 +149,10 @@ private struct OmniActionPanel: View {
                     if !current { Text("任务或授权已变化，请关闭并重新打开。") }
                     else {
                         if !linkOnly {
+                            Button(OmniShortcut.action) { copyShortcut() }.disabled(!canCopy)
+                            Text(copied ? OmniShortcut.copied : OmniShortcut.hint)
+                                .font(.callout).foregroundStyle(Ink.secondary)
+                            Divider()
                             Button(label(.view)) { run(.view) }.disabled(!caps.supports(.notes))
                             if let note {
                                 Text(verbatim: note.isEmpty ? "没有备注" : note)
@@ -161,18 +167,18 @@ private struct OmniActionPanel: View {
                         if sync.requiresRefresh { Text(OmniWritePolicy.pending.message) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }.disabled(busy || sync.requiresRefresh)
+            }.disabled(busy || copying != nil || sync.requiresRefresh)
             if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
-                if busy { ProgressView().controlSize(.small) }
+                if busy || copying != nil { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
             }
         }
         .padding(PlannerLayout.margin).frame(width: Desktop.sheetWidth, height: PlannerLayout.editorHeight)
         .interactiveDismissDisabled(busy)
-        .onDisappear { active = false; note = nil }
-        .onChange(of: current) { _, ok in if !ok { note = nil; pending = nil } }
+        .onDisappear { active = false; note = nil; copying?.cancel() }
+        .onChange(of: current) { _, ok in if !ok { note = nil; pending = nil; copying?.cancel() } }
         .confirmationDialog("确认写入 OmniFocus？", isPresented: Binding(get: { pending != nil },
             set: { if !$0 { pending = nil } }), titleVisibility: .visible, presenting: pending) { kind in
                 Button(label(kind), role: kind == .drop ? .destructive : nil) { run(kind) }
@@ -204,8 +210,32 @@ private struct OmniActionPanel: View {
         }
     }
 
+    private var canCopy: Bool {
+        current && !linkOnly && !busy && model.companionEnabled && sync.reading == nil &&
+            !sync.requiresRefresh && !model.omniWrites.busy && pending == nil
+    }
+
+    private func copyShortcut() {
+        guard canCopy, copying == nil else { return }
+        copied = false
+        problem = nil
+        copying = Task { @MainActor in
+            defer { copying = nil }
+            do {
+                try await OmniShortcut.copy(item: item, version: version, store: plans,
+                                            authorized: { canCopy }, write: OmniShortcut.writeToClipboard)
+                copied = true
+            } catch {
+                guard current, !Task.isCancelled else { return }
+                problem = (error as? Problem)?.message == OmniShortcut.failed ?
+                    OmniShortcut.failed : OmniShortcut.unavailable
+                PlanArchivePolicy.log.warning("Companion shortcut copy failed")
+            }
+        }
+    }
+
     private func run(_ kind: Kind) {
-        guard current, !busy else { return }
+        guard current, !busy, copying == nil else { return }
         busy = true
         problem = nil
         let date = kind == .deferred && !cleared ? proposed : nil

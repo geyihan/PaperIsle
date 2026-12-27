@@ -158,6 +158,8 @@ struct EntryActions: View {
             if fromHome { model.openRecent(entry.id) }
             else { model.choose(entry.id) }
         }
+        Button(SemanticUI.similar) { model.beginSimilarity(entry, preview: preview) }
+            .disabled(model.panel != nil || model.activeEditorID != nil || !SemanticScopeStamp.ready(model))
         Button(ReferencePolicy.open) {
             if let preview, model.folderArticle(entry, preview: preview) == nil {
                 model.notify(ReferencePolicy.unavailable)

@@ -1,0 +1,175 @@
+import Foundation
+import IsleCore
+import Testing
+@testable import PaperIsle
+
+struct TaskBoardProjectionTests {
+    typealias F = ActionFixture
+    @Test func hiddenWorkStillOccupiesCapacity() throws {
+        let local = PlanItem(title:"显示")
+        let source = PlanItem(title:"显示二", status:.doing)
+        let hidden = F.item("hidden")
+        var state = TaskBoardState()
+        state.columns[1].limit = 2
+        state.columns[1].positions = [hidden.id]
+        let scope = try TaskBoardScope(items:[local,hidden,source], catalog:F.catalog([hidden]),
+            version:UUID(), enabled:true, filter:.init(source:.local), now:F.now)
+        let board = try TaskBoardProjection(scope:scope, state:state, query:"显示")
+        #expect(board.lanes[1].full)
+        #expect(board.lanes[1].shown == [source.id])
+        #expect(board.lanes[1].all == [hidden.id,source.id])
+        #expect(throws: Problem.self) { try board.destination(for:local.id,lane:.doing) }
+        #expect(throws: Problem.self) { try board.destination(for:hidden.id,lane:.queue) }
+        #expect(try board.destination(for:source.id,lane:.doing).full)
+        #expect(try board.destination(for:source.id,lane:.queue).id == .queue)
+        let filtered = try TaskBoardProjection(scope:scope, state:state, query:"显示二")
+        #expect(filtered.displayed == [source.id])
+        #expect(filtered.lanes[1].all == board.lanes[1].all)
+        var prefs = PlanPreferences()
+        prefs.workScope.excludedProjects = [F.facet.id]
+        let limited = try TaskBoardScope(items:[local,hidden,source], catalog:F.catalog([hidden]),
+            version:UUID(), enabled:true, preferences:prefs, now:F.now)
+        let subset = try TaskBoardProjection(scope:limited,state:state)
+        #expect(!subset.lanes[1].full)
+        #expect(subset.location[hidden.id] == nil)
+    }
+
+    @Test func completionAndRepetition() throws {
+        let finished = PlanItem(title:"已完成", status:.done, completed:F.now)
+        var row = F.item("again")
+        row.reviewID = UUID()
+        var state = TaskBoardState()
+        state.columns[1].limit = 1
+        state.columns[1].positions = [row.id,finished.id]
+        let scope = try TaskBoardScope(items:[row,finished],catalog:F.catalog([row]),version:UUID(),enabled:true,now:F.now)
+        let board = try TaskBoardProjection(scope:scope,state:state)
+        #expect(board.done == [finished.id])
+        #expect(board.location[row.reviewIdentity] == .queue)
+        #expect(board.lanes[1].all.isEmpty)
+        #expect(throws: Problem.self) { try board.destination(for:finished.id,lane:.doing) }
+        #expect(throws: Problem.self) { try TaskBoardProjection(scope:scope,state:state,query:"越界\n") }
+    }
+
+    @Test func priorityAndGrouping() throws {
+        let root = PlanItem(title:"Alpha")
+        var leaf = PlanItem(title:"child")
+        leaf.localParentID = root.id
+        var waiting = F.item("external")
+        waiting.tags = [F.wait]
+        var rules = ActionRules()
+        rules.waitingTag = F.wait.id
+        let scope = try TaskBoardScope(items:[waiting,root,leaf],catalog:F.catalog([waiting]),
+            version:UUID(),enabled:true,rules:rules,now:F.now)
+        let original = try TaskBoardProjection(scope:scope,state:.init(),query:"alpha")
+        #expect(original.displayed == [leaf.id])
+        #expect(original.location[waiting.id] == .waiting)
+        var state = TaskBoardState()
+        state.columns[0].positions = [leaf.id,waiting.id]
+        let changed = try TaskBoardProjection(scope:scope,state:state)
+        #expect(changed.lanes[0].shown == [leaf.id,waiting.id])
+        #expect(changed.location[waiting.id] == .queue)
+    }
+}
+
+extension TaskBoardProjectionTests {
+    @Test func moveGuardsAndAutomaticNeighbours() throws {
+        var first = PlanItem(title:"可见一")
+        let second = PlanItem(title:"未显示")
+        let third = PlanItem(title:"可见三")
+        let extra = PlanItem(title:"可见四", status:.doing)
+        var state = TaskBoardState()
+        state.columns[0].limit = 3
+        let scope = try TaskBoardScope(items:[first,second,third,extra], catalog:nil,
+                                       version:UUID(), enabled:false, now:F.now)
+        let view = try TaskBoardProjection(scope:scope,state:state,query:"可见")
+        #expect(throws: Problem.self) { try view.moving(extra.id,to:.queue,before:nil) }
+        #expect(throws: Problem.self) { try view.moving(first.id,to:.queue,before:second.id) }
+        #expect(throws: Problem.self) { try view.moving(second.id,to:.doing,before:nil) }
+        #expect(throws: Problem.self) { try view.moving(first.id,to:.doing,before:third.id) }
+        #expect(throws: Problem.self) { try view.moving(first.id,to:.queue,before:first.id) }
+        #expect(try view.moving(third.id,to:.queue,before:nil) == state)
+        let sorted = try view.moving(third.id,to:.queue,before:first.id)
+        let all = try TaskBoardProjection(scope:scope,state:sorted)
+        #expect(all.lanes[0].all == [third.id,first.id,second.id])
+        let moved = try all.moving(second.id,to:.review,before:nil)
+        first.status = .doing
+        let later = try TaskBoardScope(items:[first,second,third,extra], catalog:nil,
+                                       version:UUID(), enabled:false, now:F.now)
+        let projected = try TaskBoardProjection(scope:later,state:moved)
+        #expect(projected.lanes[0].all == [third.id])
+        #expect(projected.lanes[1].all == [first.id,extra.id])
+        #expect(projected.location[second.id] == .review)
+        let regrouped = try projected.moving(first.id,to:.doing,before:nil)
+        let final = try TaskBoardProjection(scope:later,state:regrouped)
+        #expect(final.lanes[1].all == [extra.id,first.id])
+        #expect(!regrouped.columns[0].positions.contains(first.id))
+        var malformed = regrouped
+        malformed.columns[0].followsStatus = [second.id]
+        #expect(throws: Problem.self) { try malformed.validate() }
+        malformed.columns[1].followsStatus = [first.id,first.id]
+        #expect(throws: Problem.self) { try malformed.validate() }
+    }
+
+    @Test func onlyOneCurrentDragIsAccepted() throws {
+        let session = UUID(), id = UUID()
+        let token = TaskBoardTransfer(boardSession:session,instance:id)
+        #expect(try TaskBoardTransfer.resolve([token],on:session) == id)
+        #expect(throws: Problem.self) { try TaskBoardTransfer.resolve([],on:session) }
+        #expect(throws: Problem.self) { try TaskBoardTransfer.resolve([token,token],on:session) }
+        #expect(throws: Problem.self) { try TaskBoardTransfer.resolve([token],on:UUID()) }
+        let bytes = try JSONEncoder().encode(token)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(PlanDragPayload.self,from:bytes) }
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(PlanQuadrantTransfer.self,from:bytes) }
+    }
+
+    @MainActor @Test func undoIsBoundToSavedBoardAndPlan() throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at:home) }
+        let store = PlanStore(home:home), task = PlanItem(title:"本机")
+        try store.save(task,replacing:nil)
+        let version = store.generation
+        let scope = try TaskBoardScope(items:store.items,catalog:nil,version:version,enabled:false,now:F.now)
+        let archive = TaskBoardArchive(home:home), before = try archive.read()
+        let p = try TaskBoardProjection(scope:scope,state:before.state)
+        let moved = try p.moving(task.id,to:.review,before:nil)
+        let after = try archive.save(moved,replacing:before,store:store,version:version)
+        let undo = TaskBoardUndo(instance:task.id,version:version,enabled:false,before:before.state,after:after.state)
+        let q = try TaskBoardProjection(scope:scope,state:after.state)
+        #expect(q.location[task.id] == .review)
+        let other = try TaskBoardScope(items:store.items,catalog:nil,version:UUID(),enabled:false,now:F.now)
+        #expect(throws: Problem.self) { try undo.restoring(after.state,scope:other,projection:q) }
+        let excluded = try TaskBoardProjection(scope:scope,state:after.state,query:"无匹配")
+        #expect(throws: Problem.self) { try undo.restoring(after.state,scope:scope,projection:excluded) }
+        let previous = try undo.restoring(after.state,scope:scope,projection:q)
+        let saved = try archive.save(previous,replacing:after,store:store,version:version)
+        #expect(saved.state.columns == before.state.columns)
+        #expect(saved.state.revision != after.state.revision)
+        #expect(throws: Problem.self) { try undo.restoring(saved.state,scope:scope,projection:q) }
+        #expect(throws: Problem.self) { try archive.save(previous,replacing:after,store:store,version:version) }
+        #expect(store.generation == version)
+        #expect(PlanStore(home:home).items == [task])
+    }
+}
+
+extension TaskBoardProjectionTests {
+    @Test func maximumBoardRoundTrip() throws {
+        let rows = (0..<PlanPolicy.maxRemote).map { F.item("id\($0)") }
+        let local = (rows.count..<PlanPolicy.maxItems).map { PlanItem(title:"local\($0)") }
+        let scope = try TaskBoardScope(items:rows+local,catalog:F.catalog(rows),
+                                      version:UUID(),enabled:true,now:F.now)
+        var state = TaskBoardState()
+        state.columns[0].limit = PlanPolicy.maxItems
+        let board = try TaskBoardProjection(scope:scope,state:state,query:"local")
+        #expect(board.lanes[0].full && board.lanes[0].shown.count == local.count)
+        let first = try #require(local.first?.id), last = try #require(local.last?.id)
+        let sorted = try board.moving(last,to:.queue,before:first)
+        let data = try JSONEncoder().encode(sorted)
+        #expect(data.count < TaskBoardPolicy.maxBytes)
+        let persisted = try JSONDecoder().decode(TaskBoardState.self,from:data)
+        let restored = try TaskBoardProjection(scope:scope,state:persisted)
+        #expect(restored.lanes[0].all.count == PlanPolicy.maxItems)
+        #expect(restored.ordinal[last] == rows.count)
+        #expect(restored.ordinal[first] == rows.count + 1)
+        #expect(restored.lanes[0].all.prefix(rows.count).elementsEqual(rows.map(\.id)))
+    }
+}

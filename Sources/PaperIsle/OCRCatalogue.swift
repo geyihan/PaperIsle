@@ -117,7 +117,7 @@ enum OCRRules {
     static let emptyImage = "未识别到文字"
     static let emptyPDF = "没有新增文字，已有文字层的页面会跳过"
     static let label = "识别文字"
-    static func page(_ number: Int) -> String { "第 \(number) 页" }
+    static func page(_ number: Int) -> String { PDFPageLabel.format(number) }
 }
 
 struct OCRIndex: Sendable {

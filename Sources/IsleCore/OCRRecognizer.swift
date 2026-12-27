@@ -14,6 +14,7 @@ package enum OCRRecognizer {
         static let minEdge = 16
         static let pixelsPerPoint: CGFloat = 3
         static let bitsPerComponent = 8
+        static let highlight = CGColor(red: 1, green: 0.78, blue: 0.12, alpha: 0.48)
         static let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
         static let quarterTurn = 90
         static let halfTurn = quarterTurn * 2
@@ -155,19 +156,33 @@ package enum OCRRecognizer {
         }
     }
 
-    private static func rasterize(_ page: CGPDFPage) throws -> CGImage {
+    /// Both the original and its optional native-text highlights use the
+    /// same PDF-to-device transform, including crop origin and page rotation.
+    static func rasterize(_ page: CGPDFPage, highlights: [CGRect] = []) throws -> CGImage {
+        try Task.checkCancellation()
         let crop = page.getBoxRect(.cropBox)
-        guard crop.width.isFinite, crop.height.isFinite, crop.width > .zero, crop.height > .zero,
+        guard crop.origin.x.isFinite, crop.origin.y.isFinite, crop.width.isFinite, crop.height.isFinite,
+              crop.width > .zero, crop.height > .zero,
+              highlights.count <= Policy.maxClippingCharacters,
+              highlights.allSatisfy({ !$0.isNull && !$0.isEmpty && crop.contains($0) }),
               page.rotationAngle.isMultiple(of: Int32(Limits.quarterTurn)) else { throw Limits.invalidPage }
         let swapped = !page.rotationAngle.isMultiple(of: Int32(Limits.halfTurn))
         let scale = min(CGFloat(Limits.maxEdge) / max(crop.width, crop.height), Limits.pixelsPerPoint)
         let width = min(CGFloat(Limits.maxEdge), ceil((swapped ? crop.height : crop.width) * scale))
         let height = min(CGFloat(Limits.maxEdge), ceil((swapped ? crop.width : crop.height) * scale))
         guard width.isFinite, height.isFinite else { throw Limits.invalidPage }
-        return try bitmap(width: Int(width), height: Int(height)) { context, bounds in
+        let image = try bitmap(width: Int(width), height: Int(height)) { context, bounds in
             context.concatenate(page.getDrawingTransform(.cropBox, rect: bounds, rotate: .zero, preserveAspectRatio: true))
+            context.saveGState()
             context.drawPDFPage(page)
+            context.restoreGState()
+            guard !highlights.isEmpty, !Task.isCancelled else { return }
+            context.setBlendMode(.multiply)
+            context.setFillColor(Limits.highlight)
+            context.fill(highlights)
         }
+        try Task.checkCancellation()
+        return image
     }
 
     private static func bitmap(width: Int, height: Int, draw: (CGContext, CGRect) -> Void) throws -> CGImage {

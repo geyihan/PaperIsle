@@ -15,6 +15,12 @@
 <key>version</key><string>1.0.1</string>
 <key>sha256</key><string>d1f92fb0d3ad3737d05c61934adffc6949ca50f5fba4925c1df8d527a78aa967</string>
 </dict>
+<key>PaperIsleOmniCompanion</key><dict>
+<key>file</key><string>纸屿伴侣.omnifocusjs</string>
+<key>identifier</key><string>local.paperisle.companion</string>
+<key>version</key><string>1.0.0</string>
+<key>sha256</key><string>2e58398543273652a710a9117ed33743c7ee4c9a6383547c64f28b4d5adab4d3</string>
+</dict>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>local.paperisle.mac.library-documents</string>
 <key>UTTypeConformsTo</key><array><string>public.data</string></array>

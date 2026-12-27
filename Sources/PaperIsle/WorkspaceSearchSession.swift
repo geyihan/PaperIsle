@@ -20,6 +20,7 @@ final class WorkspaceSearchSession {
     @ObservationIgnored private var request: Request?
     @ObservationIgnored private var task: Task<Void, Never>?
     private(set) var busy = false
+    private(set) var generation = UUID()
     var pendingIntent: Intent? { request?.intent }
 
     deinit { task?.cancel() }
@@ -29,6 +30,7 @@ final class WorkspaceSearchSession {
         let next = Request(intent: intent, submit: preservingSubmit && request?.submit == true)
         task?.cancel()
         request = next
+        generation = next.id
         if !busy { busy = true }
         task = Task { [weak self, id = next.id] in
             guard !Task.isCancelled, self?.isCurrent(id) == true else { return }

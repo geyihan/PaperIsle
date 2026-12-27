@@ -202,8 +202,10 @@ struct GanttView: View {
         let baseline: GanttBaselineMode
         let captureID: UUID?
         let sequential: Bool
+        let critical: Bool
         let calendarEnabled: Bool
         let calendarReadable: Bool
+        let calendarSelection: [String: String]
     }
     private struct Snapshot: Sendable {
         let period: GanttPeriod
@@ -242,6 +244,7 @@ struct GanttView: View {
     var moveFourWay: ((PlanItem, GanttFourWayTarget, UUID, String) -> Void)? = nil
     var regroup: ((PlanItem, String, UUID) -> Void)? = nil
     var revealDocument: ((PlanItem) -> Void)? = nil
+    var sheetChanged: (Bool) -> Void = { _ in }
     @AppStorage(GanttUI.projectColorsKey) private var colorByProject = false
     @AppStorage(GanttVisibility.storageKey) private var visibility = ""
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
@@ -254,6 +257,8 @@ struct GanttView: View {
     @UIState private var workloadMode: PlanCapacitySettings.Mode = .hours
     @UIState private var workloadSelectedDay: Date?
     @UIState private var dependencyTarget: PlanItem?
+    @UIState private var slotPage: Display?
+    @UIState private var showPaths = false
     @UIState private var exportSnapshot: GanttExportDocument?
     @UIState private var highlight: Highlight?
     @UIState private var picking = false
@@ -264,11 +269,16 @@ struct GanttView: View {
     @UIState private var display: Display?
     @UIState private var issue: String?
 
+    private var editingSchedule: Bool {
+        slotPage != nil || dependencyTarget != nil || managing != nil
+    }
+
     private var request: Request {
         Request(version: store.generation, filter: filter, omni: omniEnabled, selection: selection,
                 visibility: visibility, zoom: zoom, clock: clock, zone: .current,
-                baseline: baselineMode, captureID: currentBaseline?.id, sequential: showSequential,
-                calendarEnabled: includeCalendar, calendarReadable: includeCalendar && CalendarBusyFeed.readable)
+                baseline: baselineMode, captureID: currentBaseline?.id, sequential: showSequential, critical: showPaths,
+                calendarEnabled: includeCalendar, calendarReadable: includeCalendar && CalendarBusyFeed.readable,
+                calendarSelection: includeCalendar ? CalendarBusyFeed.selection : [:])
     }
 
     var body: some View {
@@ -300,6 +310,17 @@ struct GanttView: View {
                         dayLoads.first(where: { PlanPolicy.calendar.isDate($0.date, inSameDayAs: day) })?.coveringTaskIDs
                     } ?? []
                     VStack(spacing: .zero) {
+                        if showPaths && page != nil {
+                            if let paths = display.metrics.paths {
+                                HStack {
+                                    Text("关键任务 \(paths.criticalCount) 项 · 资料不足 \(paths.incompleteCount) 项")
+                                    Spacer()
+                                    Text("悬停或使用旁白查看最早和最晚排期").lineLimit(1)
+                                }.font(.caption).foregroundStyle(Ink.secondary).padding(.horizontal, MistLayout.interval)
+                            } else {
+                                Text(GanttLagPolicy.unavailable.message).font(.caption).foregroundStyle(.red)
+                            }
+                        }
                         GanttHeader(period: listing.period)
                         Divider()
                         GanttTable(listing: listing, colorByProject: colorByProject,
@@ -307,6 +328,7 @@ struct GanttView: View {
                                    highlightedRow: highlight?.listing == listing.id ? highlight?.row : nil,
                                    workloadHighlightedIDs: highlightedByWorkload,
                                    baselines: baselines,
+                                   pathMarks: showPaths && page != nil ? display.metrics.paths?.marks ?? [:] : [:],
                                    dependencyGraph: depGraph,
                                    showDependencies: showDependencies,
                                    showSequential: showSequential,
@@ -334,7 +356,11 @@ struct GanttView: View {
                                              request == display.request, store.generation == input.version else { return }
                                        regroup?(item, key, input.version)
                                    },
-                                   manageDependencies: { dependencyTarget = $0 },
+                                   manageDependencies: { task in
+                                       guard self.display?.listing.id == listing.id, request == display.request,
+                                             listing.visibleTaskIDs.contains(task.id) else { return }
+                                       dependencyTarget = task
+                                   },
                                    hideProject: { hide($0, in: listing) },
                                    workAction: { action, id in
                                        guard self.display?.listing.id == listing.id, request == display.request else {
@@ -379,8 +405,23 @@ struct GanttView: View {
         }
         .onReceive(CalendarBusyFeed.changes) { _ in if CalendarBusyFeed.enabled { clock = .now } }
         .onAppear { workloadMode = store.preferences.effectiveCapacity.mode }
+        .sheet(item: $slotPage) { opened in
+            if opened.request == request, opened.id == display?.id {
+                let source = opened.request
+                GanttSlotSheet(store: store, input: .init(version: source.version, filter: source.filter,
+                    enabled: source.omni, visibility: source.visibility), projects: source.selection.projects,
+                    range: opened.snapshot.period.interval, feed: opened.snapshot.calendar,
+                    enabled: source.calendarEnabled, readable: source.calendarReadable, zone: source.zone,
+                    isCurrent: { request == source && display?.id == opened.id })
+                    .paperTint()
+            } else {
+                Button(GanttSlotSheet.stale) { slotPage = nil }.keyboardShortcut(.cancelAction)
+                    .padding(PlannerLayout.margin)
+            }
+        }
         .sheet(item: $dependencyTarget) { target in
-            GanttDependencySheet(store: store, task: target).paperTint()
+            GanttDependencySheet(store: store, task: target, filter: filter,
+                                 omniEnabled: omniEnabled, visibility: visibility).paperTint()
         }
         .sheet(isPresented: Binding(
             get: { exportSnapshot != nil },
@@ -400,6 +441,21 @@ struct GanttView: View {
             }
         }
         .task(id: input) { await load(input) }
+        .task(id: page?.id) {
+            guard let page, let snapshot = display?.metrics.lagSnapshot, input.critical else { return }
+            let archive = GanttLagArchive(home: store.reportHome)
+            do {
+                try await LocalArchiveFile<GanttLagPolicy>.monitor(home: store.reportHome,
+                    allowMissing: !snapshot.hasFile) { try archive.check(snapshot) }
+            } catch {
+                guard !Task.isCancelled, page.id == display?.id, request == input else { return }
+                do {
+                    try archive.check(snapshot)
+                    showPaths = false
+                    issue = GanttLagPolicy.unavailable.message
+                } catch { clock = .now }
+            }
+        }
         .task(id: Reveal(task: createdID, listing: page?.id)) {
             // The task identity already includes the listing. The same item
             // can be saved twice before the first highlight has faded.
@@ -444,7 +500,12 @@ struct GanttView: View {
                 try saveVisibility($0, for: opened.request)
             }.paperTint()
         }
-        .onDisappear { lastChange = nil; anchor?.clear() }
+        .onChange(of: editingSchedule) { _, editing in sheetChanged(editing) }
+        .onDisappear {
+            sheetChanged(false)
+            lastChange = nil
+            anchor?.clear()
+        }
         .sheet(isPresented: $picking) {
             if let display, Self.sameScope(display.request, request) {
                 PlanGroupChooser(group: .project, buckets: display.listing.buckets, selected: $selection.projects)
@@ -458,7 +519,8 @@ struct GanttView: View {
     private static func sameSource(_ lhs: Request, _ rhs: Request) -> Bool {
         lhs.version == rhs.version && lhs.filter == rhs.filter && lhs.omni == rhs.omni &&
         lhs.zoom == rhs.zoom && lhs.zone == rhs.zone &&
-        lhs.calendarEnabled == rhs.calendarEnabled && lhs.calendarReadable == rhs.calendarReadable
+        lhs.calendarEnabled == rhs.calendarEnabled && lhs.calendarReadable == rhs.calendarReadable &&
+        lhs.calendarSelection == rhs.calendarSelection
     }
 
     private static func sameScope(_ lhs: Request, _ rhs: Request) -> Bool {
@@ -524,6 +586,12 @@ struct GanttView: View {
             }
             GanttVisibilityButton(listing: listing) { managing = display }
             Menu {
+                Button("查找任务空档…") {
+                    guard let display, display.request == request else { return }
+                    slotPage = display
+                }.disabled(listing == nil)
+                Toggle("标记关键路径与时差", isOn: $showPaths)
+                Divider()
                 Button("关") { baselineMode = .off }
                 Button("初始计划") { baselineMode = .originalPlan }
                 Divider()
@@ -553,7 +621,7 @@ struct GanttView: View {
                 Label(baselineMode.label, systemImage: "clock.arrow.2.circlepath")
             }
             .fixedSize()
-            .help("对比初始计划、本次可见排期或已保存的周快照")
+            .help("查找任务空档，标记关键路径与时差，对比初始计划、本次可见排期或已保存的周快照")
             Button {
                 prepareExport()
             } label: {
@@ -685,13 +753,18 @@ struct GanttView: View {
                 ? previous.snapshot : nil
         }
         let capture = currentBaseline, weeks = store.weeks, dependencies = store.dependencies
+        let archive = GanttLagArchive(home: store.reportHome)
         let worker = Task.detached(priority: .userInitiated) {
             let options = try GanttVisibility.decode(input.visibility)
             func prepare(_ snapshot: Snapshot, _ listing: GanttListing) throws -> Display {
+                // A damaged optional analysis must not hide the entire Gantt table.
+                let lags = input.critical ? try? archive.read(version: input.version, items: items,
+                                                              dependencies: dependencies) : nil
+                try Task.checkCancellation()
                 let metrics = try GanttMetrics(listing: listing, projection: snapshot.projection,
                     items: items, catalog: catalog, dependencies: dependencies, sequential: input.sequential,
                     mode: input.baseline, weeks: weeks, capture: capture, settings: preferences.effectiveCapacity,
-                    busy: snapshot.calendar.spans)
+                    busy: snapshot.calendar.spans, lags: lags)
                 return Display(request: input, snapshot: snapshot, listing: listing, metrics: metrics)
             }
             if let cached, cached.refresh > .now {

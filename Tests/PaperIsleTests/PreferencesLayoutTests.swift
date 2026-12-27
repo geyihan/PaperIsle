@@ -63,6 +63,7 @@ struct PreferencesLayoutTests {
                 }
             }
             #expect(!model.omniEnabled && model.preferencesWindow.timer.state == .ready)
+            #expect(model.preferencesWindow.companion.state == .ready)
             #expect(try Data(contentsOf: files.settings) == before)
         }
     }

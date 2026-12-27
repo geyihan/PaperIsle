@@ -24,9 +24,9 @@ struct TopicReport: Sendable {
         static let titleField = "专题标题", textField = "专题要点"
     }
 
-    private enum Format {
+    enum Format {
         static let points = "专题要点", sources = "原文引用", note = "笔记正文"
-        static let separator = " · ", paragraph = "\n\n", space = " "
+        static let separator = ClippingMarkdown.Format.separator, paragraph = ClippingMarkdown.Format.paragraph, space = " "
         static let open = "[在\(Policy.displayName)中打开]"
         static func marker(_ number: Int) -> String { TopicPolicy.markerStart + String(number) + TopicPolicy.markerEnd }
         static func document(_ number: Int) -> String { "文档 \(number)" }

@@ -49,7 +49,7 @@ extension LibraryTool {
         let failed = result["isError"] as? Bool != false
         let outcome: MCPAudit.Outcome = Task.isCancelled ? .cancelled : (failed ? .failed : .allowed)
         do {
-            try MCPAudit.record(clientID: access.clientID, tool: rawValue, outcome: outcome)
+            try access.audit(tool: rawValue, outcome: outcome)
         } catch {
             ProtocolConfig.logger.error("MCP audit unavailable")
             return ToolPayload.error(.audit)

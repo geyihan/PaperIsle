@@ -19,10 +19,11 @@ struct MCPPanel: View {
         static let folder = "folder", granted = "checkmark.circle.fill", missingSymbol = "externaldrive.badge.exclamationmark"
         static let header = "MCP 访问"
         static let disclosure = "下方是无凭据模板，只能发现工具。读取资料需生成专属配置，粘贴到个人设置后重启客户端。"
-        static let accessDisclosure = "只设置当前客户端的范围。客户端可能将读取结果发给模型。"
+        static let accessDisclosure = "仅设置当前客户端。更改知识库范围会使该客户端的计划快照失效。客户端可能将内容发给模型。"
         static let unavailableInstall = "标准位置未找到可用服务。请将完整的「\(MCPConnection.applicationName)」放入系统「应用程序」文件夹后重新检测。"
         static let detect = "检测标准路径"
-        static let noGrants = "尚未授权知识库。连接后只能查看工具列表。"
+        static let noGrants = "尚未授权知识库。计划授权单独管理。"
+        static let plans = "计划授权…", accessTitle = "授权管理"
         static let grantedNote = "每份专属配置代表一个客户端，请勿共用。"
         static let configure = "设置范围…", edit = "修改范围…", revoke = "撤回授权…"
         static let invalid = "文件夹已失效 · 暂停读取", inactive = "未授权"
@@ -43,6 +44,7 @@ struct MCPPanel: View {
         static let old = "旧共享授权已停用"
         static let migrate = "转入旧授权…"
         static let failed = "暂时无法读取授权。可刷新重试，或撤回全部授权。"
+        static let drafts = "提案草稿…"
         static let unavailable = "无法检测服务，已保留当前授权。"
     }
 
@@ -61,6 +63,8 @@ struct MCPPanel: View {
     private var grants: [MCPAccess.Grant]? { current?.grants }
     @UIState private var pending: MCPPermission?
     @UIState private var editor: MCPRangeDraft?
+    @UIState private var showingDrafts = false
+    @UIState private var planClient: MCPAccess.Client?
     @UIState private var page: Page
     @UIState private var selection: MCPClientSelection
     @UIState private var issue: String?
@@ -85,15 +89,18 @@ struct MCPPanel: View {
         return grants?.isEmpty == true ? Layout.noGrants : Layout.grantedNote
     }
 
-    private var accessTitle: String {
-        guard let grants else { return "知识库授权" }
-        return "知识库授权 · \(grants.count)"
-    }
-
     var body: some View {
         VStack(spacing: .zero) {
             if let review, case .transfer(_, let shelf, let grant) = review {
                 transferReview(review, shelf, grant)
+            } else if showingDrafts {
+                MCPProposalPane(home: model.files.home, access: nil) { showingDrafts = false }
+            } else if let planClient {
+                MCPPlanEditor(model: model, client: planClient) { result in
+                    self.planClient = nil
+                    message = result
+                    issue = nil
+                }
             } else if let editor {
                 MCPRangeEditor(editor, cancel: { self.editor = nil }, confirm: { pending = $0 })
             } else {
@@ -138,7 +145,7 @@ struct MCPPanel: View {
                 Text(Layout.header).font(.title2.weight(.semibold))
                 Picker("管理", selection: $page) {
                     Text("连接客户端").tag(Page.connect)
-                    Text(accessTitle).tag(Page.access)
+                    Text(Layout.accessTitle).tag(Page.access)
                     Text("访问记录").tag(Page.activity)
                 }.navigationSegments().fixedSize()
                     .onChange(of: page) { _, value in
@@ -175,6 +182,7 @@ struct MCPPanel: View {
                 HStack {
                     Text(Layout.noPrivate).font(.callout).foregroundStyle(.secondary)
                     Spacer()
+                    Button(Layout.drafts) { showingDrafts = true }
                     Button("撤回全部…", role: .destructive) { pending = .revokeAll }
                         .disabled(!broken && clients.isEmpty && catalog?.pending.isEmpty != false)
                 }
@@ -233,6 +241,7 @@ struct MCPPanel: View {
                     clientChoices()
                 }.frame(maxWidth: .infinity)
                 if let current {
+                    Button(Layout.plans) { planClient = current }
                     Button("移除客户端…", role: .destructive) { decision = .remove(current) }
                 }
             } else {

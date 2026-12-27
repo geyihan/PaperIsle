@@ -22,14 +22,14 @@ enum MCPClientDecision {
     var detail: String {
         switch self {
         case .issue(_, let selection, let old):
-            let effect = old == nil ? "新客户端暂时无权读取资料。" : "旧凭据立即失效，原有范围保留。"
+            let effect = old == nil ? "新客户端暂时无权读取资料。" : "旧凭据立即失效，保留知识库范围，计划快照需重新授权。"
             return effect + "将按 \(selection.client.rawValue) 的 \(selection.privateRecipe.label) 格式复制一次。仅粘贴到个人配置文件，勿发给他人或提交到仓库。"
         case .remove: return "该客户端的旧配置将失效。其他客户端的权限不变，已发送的内容无法收回。"
         case .discard: return "已转入的授权、知识库和原始资料保持不变。"
         case .transfer(_, _, let grant):
             let scope = grant.folderIDs.map { "所选 \($0.count) 个文件夹及其下级" } ?? "整个知识库"
             let mode = grant.imagePreviews ? "包含图片预览" : "仅文字"
-            return "\(scope) · \(mode)。移入和新建的内容也可读取，客户端可能将结果发给模型。"
+            return "\(scope) · \(mode)。移入和新建的内容也可读取，客户端可能将结果发给模型。此客户端的计划快照需重新授权。"
         }
     }
 

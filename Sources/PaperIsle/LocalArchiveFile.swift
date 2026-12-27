@@ -82,6 +82,15 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         directory = fd
     }
 
+    // A multi-file transaction may already hold the home lock. The URL
+    // alone cannot establish that reopening it reached the locked directory.
+    convenience init(home: URL, matchingLockedDirectory locked: Int32) throws {
+        try self.init(home: home)
+        var held = stat(), opened = stat()
+        guard fstat(locked, &held) == .zero, fstat(directory, &opened) == .zero,
+              held.st_dev == opened.st_dev, held.st_ino == opened.st_ino else { throw Settings.stale }
+    }
+
     // The report fork must share the directory protected by the source lock.
     // Reopening the path here could target a replacement directory.
     private init(pinnedDirectory: Int32, path: String, record: UUID) throws {

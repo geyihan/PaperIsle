@@ -432,27 +432,30 @@ final class OmniWriteback: ObservableObject {
     func apply(_ draft: OmniEditDraft, store: PlanStore, sync: OmniRefreshController,
                preferences: () -> ExtensionPreferences,
                writer: OmniTaskWriter, reader: OmniPlanReader, links: () throws -> [TaskLink],
-               direct: Bool = false) async throws -> Outcome {
+               direct: Bool = false, sop: SOPDispatch? = nil) async throws -> Outcome {
         guard !busy else { throw Rule.busy }
         let access = preferences()
         guard OmniPlanSync.Trigger.manual.permitted(access) else { throw ExtensionPreferences.unavailable }
         try Task.checkCancellation()
         try store.checkRevision(draft.version)
-        let change = try draft.change(direct: direct)
+        var change = try draft.change(direct: direct)
+        change.sop = sop?.target
+        try change.sop?.validate(change)
         if change.id == nil || change.completion?.state.repeating == true {
             let additional = Rule.one + (change.completion?.descendants.count ?? .zero)
             guard let catalog = store.catalog, catalog.taskIDs.count + additional <= PlanPolicy.maxRemote,
                   store.items.count + additional <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         }
         try sync.beginWrite(direct ? .completion : .editor)
-        busy = true
         defer {
             busy = false
             sync.endWrite()
         }
+        try sop?.reserve()
+        busy = true
         let outcome = try await writeAndVerify(change, version: draft.version, store: store,
                                                access: access, permit: sync.permit, preferences: preferences, writer: writer,
-                                               reader: reader, links: links)
+                                               reader: reader, links: links, sop: sop)
         // Record uncertainty immediately, even if the editor has not closed.
         sync.wroteTask(outcome)
         return outcome
@@ -462,25 +465,28 @@ final class OmniWriteback: ObservableObject {
                                 access: ExtensionPreferences, permit: OmniAutomation.Permit,
                                 preferences: () -> ExtensionPreferences,
                                 writer: OmniTaskWriter, reader: OmniPlanReader,
-                                links: () throws -> [TaskLink]) async throws -> Outcome {
+                                links: () throws -> [TaskLink], sop: SOPDispatch?) async throws -> Outcome {
         let receipt: TaskReceipt
         do {
             receipt = try await permit.scoped { try await writer.write(change) }
         } catch let failure as TaskNotCreated {
+            try sop?.reject(failure)
             throw failure
         } catch {
             Rule.log.error("Unconfirmed remote mutation. Manual verification required")
             return .needsRefresh(Rule.verify)
         }
         do {
-            guard permit.current, preferences() == access else { throw ExtensionPreferences.unavailable }
             guard change.id == receipt.id || !store.items.contains(where: { $0.remoteID == receipt.id }) else {
                 throw PlanArchivePolicy.invalidSync
             }
+            try sop?.record(receipt.id)
+            guard permit.current, preferences() == access else { throw ExtensionPreferences.unavailable }
             try store.checkRevision(version)
             _ = try await OmniPlanSync.run(.manual, store: store, preferences: preferences, reader: reader,
                                            verifyingWrite: true, permit: permit, validateReadback: { snapshot in
                 guard snapshot.catalog.taskIDs.contains(receipt.id) else { throw Rule.unavailable }
+                try sop?.validateReadback(snapshot)
             }, links: links)
             guard let item = store.items.first(where: { $0.remoteID == receipt.id && !$0.missing }) else {
                 throw Rule.unavailable
@@ -511,6 +517,7 @@ final class OmniWriteback: ObservableObject {
             if let intent = change.completion, let original = change.id {
                 try intent.verify(source: original, result: receipt.id, completed: change.after.completed, store: store)
             }
+            try sop?.confirm(item)
             Rule.log.info("Confirmed write and read-back")
             return .saved(item)
         } catch {

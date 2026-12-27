@@ -44,9 +44,11 @@ if [[ "$mode" == release ]]; then
   xcrun strip -S "$bundle/Contents/MacOS/$exe" "$bundle/Contents/Helpers/$helper"
 fi
 install -m 644 "$settings" "$bundle/Contents/Info.plist"
-timer="$(plutil -extract PaperIsleOmniTimer.file raw "$settings")"
-[[ "$timer" != */* && "$timer" == *.omnifocusjs && ! -L "Resources/$timer" && -f "Resources/$timer" ]] || exit 1
-install -m 644 "Resources/$timer" "$bundle/Contents/Resources/"
+for action in PaperIsleOmniTimer PaperIsleOmniCompanion; do
+  plugin="$(plutil -extract "$action.file" raw "$settings")"
+  [[ "$plugin" != */* && "$plugin" == *.omnifocusjs && ! -L "Resources/$plugin" && -f "Resources/$plugin" ]] || exit 1
+  install -m 644 "Resources/$plugin" "$bundle/Contents/Resources/"
+done
 "$bin/ExampleBuilder" "Examples/DemoLibrary.json" "$bundle/Contents/Resources/ExampleLibrary"
 swift Scripts/Icon.swift "$stage/App.iconset"
 iconutil --convert icns "$stage/App.iconset" --output "$bundle/Contents/Resources/$exe.icns"

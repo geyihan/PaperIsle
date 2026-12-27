@@ -130,8 +130,12 @@ struct Sidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: plain ? PlainSidebarLayout.gap : SidebarLayout.gap) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(searching ? Ink.accent : Ink.secondary).frame(width: SidebarLayout.iconWidth)
+                Button { model.panel = .semanticSearch(nil) } label: {
+                    Image(systemName: SemanticUI.symbol)
+                        .foregroundStyle(searching ? Ink.accent : Ink.secondary).frame(width: SidebarLayout.iconWidth)
+                }
+                .buttonStyle(.plain).help(SemanticUI.command).accessibilityLabel(SemanticUI.title)
+                .disabled(model.panel != nil || model.inProgress || model.activeEditorID != nil)
                 TextField(model.scope == .all ? "搜索全部知识库" : "搜索当前范围", text: Binding(
                     get: { model.query }, set: { text in
                         guard text != model.query else { return }
@@ -246,6 +250,10 @@ struct Sidebar: View {
         return Menu {
             draftButton
             otherButtons
+            Button(QuestionUI.command) { model.showLibraryQuestion() }
+                .disabled(!model.canAskLibrary)
+            Button(CitationUI.command) { model.showCitationReview() }
+                .disabled(!model.canReviewCitations)
             Button(SidebarAction.recovery) { model.panel = .recovery }
                 .disabled(model.inProgress || model.panel != nil)
             Divider()

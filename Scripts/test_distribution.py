@@ -37,6 +37,40 @@ class Signing(OfflineCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bundle.check_identity(dict(product.info, **{field: value}), product.policy)
 
+    def test_companion_has_its_own_verified_payload(self):
+        info = bundle.Product().info
+        resources = bundle.ROOT / "Resources"
+        bundle.check_plugins(resources, info)
+        action = info[bundle.COMPANION_KEY]
+        with self.assertRaises(ValueError):
+            bundle.check_plugins(resources, {**info, bundle.TIMER_KEY: action,
+                                             bundle.COMPANION_KEY: info[bundle.TIMER_KEY]})
+        for replacement in (None, info[bundle.TIMER_KEY], dict(action, sha256="0" * 64),
+                            dict(action, file="../" + action["file"]), dict(action, identifier="wrong.action")):
+            with self.assertRaises(ValueError):
+                bundle.check_plugins(resources, {**info, bundle.COMPANION_KEY: replacement})
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / action["file"]).symlink_to(resources / action["file"])
+            with self.assertRaises(ValueError):
+                bundle.check_action(root, info, bundle.COMPANION_KEY)
+
+    def test_preflight_rejects_hard_linked_source_before_copy(self):
+        product = bundle.Product()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            resources = root / "Resources"
+            resources.mkdir()
+            for key in bundle.ACTION_IDENTIFIERS:
+                name = product.info[key]["file"]
+                (resources / name).write_bytes((bundle.ROOT / "Resources" / name).read_bytes())
+            with patch.object(dist, "ROOT", root):
+                self.assertEqual(dist.preflight(product, "debug"), "debug")
+                alias = root / "linked"
+                alias.hardlink_to(resources / product.info[bundle.COMPANION_KEY]["file"])
+                with self.assertRaises(ValueError):
+                    dist.preflight(product, "debug")
+
     def test_timer_resource_and_declared_action_must_match(self):
         info = bundle.Product().info
         timer = info["PaperIsleOmniTimer"]

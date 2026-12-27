@@ -39,6 +39,7 @@ final class WorkspacePlanner {
 
     func blocked(panel: Panel?, inProgress: Bool) -> Bool {
         if case .taskLinks = panel { return true }
+        if case .companion = panel { return true }
         if case .planner(let seed, _) = panel, seed != nil, !visible { return true }
         return inProgress || editing || omniWrites.busy
     }

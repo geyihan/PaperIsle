@@ -30,6 +30,12 @@ extension Clipping {
         try body(quote, "摘录", limit: ClippingPolicy.maxQuote)
         guard !quote.clean.isEmpty else { throw Problem("摘录内容不能为空。") }
         try body(note, "批注", limit: ClippingPolicy.maxNote)
+        if let pdfAnchor {
+            guard let sourceName, (sourceName as NSString).pathExtension.lowercased() == Policy.pdfExtension,
+                  (try? LibraryFormat.validateOriginal(name: sourceName, digest: pdfAnchor.digest)) != nil
+            else { throw PDFTextAnchor.invalid }
+            try pdfAnchor.validate(quote: quote, locator: locator)
+        }
     }
 }
 
@@ -45,11 +51,15 @@ final class ClippingStore: ObservableObject {
         let key: EntryKey
         let source: UUID?
         let offset: Int
+        let digest: String?
+        let page: Int?
         let quote: String
         init(_ item: Clipping) {
             key = item.key
             source = item.sourceID
-            offset = item.offset
+            offset = item.pdfAnchor?.offset ?? item.offset
+            digest = item.pdfAnchor?.digest
+            page = item.pdfAnchor?.number
             quote = item.quote
         }
     }
@@ -89,6 +99,24 @@ final class ClippingStore: ObservableObject {
         a.created == b.created ? a.id.uuidString < b.id.uuidString : a.created > b.created
     }
 
+    func matching(_ item: Clipping) -> Clipping? {
+        let anchor = Anchor(item)
+        return items.first { Anchor($0) == anchor }
+    }
+
+    /// The editor holds the original value, not just an ID. Never recreate
+    /// a deleted clipping or overwrite a newer edit from another window.
+    func updateNote(_ note: String, replacing original: Clipping) throws {
+        guard let current = items.first(where: { $0.id == original.id }),
+              current == original, current.note.utf8.elementsEqual(original.note.utf8),
+              current.quote.utf8.elementsEqual(original.quote.utf8) else {
+            throw Problem("这条摘录已改变或移除，未保存批注。请保留输入并重新核对。")
+        }
+        var updated = current
+        updated.note = note
+        try save(updated)
+    }
+
     func save(_ item: Clipping) throws {
         if let issue { throw Problem(issue) }
         try item.validate()
@@ -97,8 +125,7 @@ final class ClippingStore: ObservableObject {
             next[index].note = item.note
             guard next[index] == item else { throw Problem("仅可修改批注，不能替换原摘录。") }
         } else {
-            let anchor = Anchor(item)
-            guard !next.contains(where: { Anchor($0) == anchor }) else { throw Self.duplicate }
+            guard matching(item) == nil else { throw Self.duplicate }
             guard next.count < ClippingPolicy.maxItems else {
                 throw Problem("本机最多保存 \(ClippingPolicy.maxItems) 条摘录。")
             }

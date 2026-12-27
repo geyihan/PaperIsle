@@ -1,4 +1,5 @@
 import SwiftUI
+import OSLog
 import IsleCore
 
 private enum NotebookLayout {
@@ -17,17 +18,18 @@ struct ClippingEditor: View {
     @ObservedObject var store: ClippingStore
     let item: Clipping
     @UIState private var note: String
+    private let existing: Bool
     @UIState private var problem = ""
     @UIState private var discard = false
     @FocusState private var writing: Bool
 
-    init(item: Clipping, store: ClippingStore) {
+    init(item: Clipping, store: ClippingStore, existing: Bool = true) {
         self.item = item
         self.store = store
         _note = UIState(initialValue: item.note)
+        self.existing = existing
     }
 
-    private var existing: Bool { store.items.contains { $0.id == item.id } }
     private var dirty: Bool { note != item.note }
     private var tooLong: Bool { note.count > ClippingPolicy.maxNote }
 
@@ -74,12 +76,15 @@ struct ClippingEditor: View {
 
     private func save() {
         do {
-            let editing = existing
-            var value = item
-            value.note = note.clean
-            try store.save(value)
+            if existing {
+                try store.updateNote(note.clean, replacing: item)
+            } else {
+                var value = item
+                value.note = note.clean
+                try store.save(value)
+            }
             dismiss()
-            workspace.notify(editing ? "批注已更新" : "已加入我的摘录")
+            workspace.notify(existing ? "批注已更新" : "已加入我的摘录")
         } catch { problem = error.localizedDescription }
     }
 }
@@ -93,6 +98,7 @@ struct ClippingNotebook: View {
     @UIState private var query = ""
     @UIState private var selected: UUID?
     @UIState private var editing: Clipping?
+    @UIState private var original: Clipping?
     @UIState private var deleting: Clipping?
     @UIState private var exporting = false
     @UIState private var chosen = Set<UUID>()
@@ -135,12 +141,16 @@ struct ClippingNotebook: View {
         .frame(width: NotebookLayout.width, height: NotebookLayout.height)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onChange(of: selected) { _, _ in clearFeedback() }
+        .onChange(of: active?.id) { _, next in
+            if let original, original.id != next { self.original = nil }
+        }
         .onChange(of: query) { _, value in
             if value.count > Policy.maxQuery { query = String(value.prefix(Policy.maxQuery)) }
             clearFeedback()
         }
         .onChange(of: localOnly) { _, _ in clearFeedback() }
         .sheet(item: $editing) { item in ClippingEditor(item: item, store: store).paperTint() }
+        .sheet(item: $original) { item in PDFOriginalSheet(model: workspace, id: item.id).paperTint() }
         .confirmationDialog("从本机移除这条摘录及批注？", isPresented: Binding(get: { deleting != nil },
                             set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { item in
             Button("移除摘录", role: .destructive) {
@@ -227,6 +237,9 @@ struct ClippingNotebook: View {
             if !exporting {
                 HStack {
                     Button("回到原文") { reveal(item) }.themedPrimary()
+                    if item.pdfAnchor != nil {
+                        Button(PDFOriginalUI.open) { original = item }
+                    }
                     Button(item.note.isEmpty ? "添加批注" : "编辑批注") { editing = item }
                     Spacer()
                     Button("移除…", role: .destructive) { deleting = item }
@@ -267,12 +280,16 @@ struct ClippingNotebook: View {
 
     private func reveal(_ item: Clipping) {
         clearFeedback()
-        do {
-            let target = try ClippingTarget(item, in: workspace.shelves)
-            workspace.panel = nil
-            workspace.navigate(item.key)
-            workspace.clippingTarget = target
-        } catch { problem = error.localizedDescription }
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await ClippingDestination.reveal(item, in: workspace) }
+            catch {
+                ClippingOutput.log.warning("Clipping navigation stopped during source verification")
+                problem = ClippingDestination.unavailable.message
+            }
+        }
     }
 
     private enum Output { case clipboard, draft, disk }

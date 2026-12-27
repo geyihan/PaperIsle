@@ -11,7 +11,7 @@ package enum MCPAccess {
     package static let defaultImagePreviews = false
     static let maxBytes = 256 * 1024
 
-    private enum Mode {
+    enum Mode {
         static let directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
         static let read = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
         static let create = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
@@ -195,6 +195,24 @@ package enum MCPAccess {
         private let lock = NSLock()
         private var snapshots = [Grant: UUID]()
         private var mixedRevisions = false
+        private var plan: PlanSlot?
+
+        func record(_ slot: PlanSlot) {
+            lock.withLock {
+                if let plan, plan != slot { mixedRevisions = true }
+                self.plan = slot
+            }
+        }
+
+        func validatePlan(in registry: Registry, client: Client) throws {
+            let captured = try lock.withLock {
+                guard !mixedRevisions else { throw LibraryFormat.changed }
+                return plan
+            }
+            if let captured, try registry.planSlot(for: client) != captured {
+                throw ClientPolicy.stale
+            }
+        }
 
         func record(_ grant: Grant, revision: UUID) {
             lock.withLock {
@@ -288,6 +306,34 @@ package enum MCPAccess {
         fileprivate let delivery = Delivery()
         package var clientID: UUID { client.id }
 
+        package func audit(tool: String, outcome: MCPAudit.Outcome) throws {
+            try MCPAudit.Store(home: registry.home).record(clientID: clientID, tool: tool, outcome: outcome)
+        }
+
+        /// Pin the queue admission generation without decoding task data on
+        /// the control thread. Regranting cannot upgrade an enqueued request.
+        package func pinPlan() throws {
+            delivery.record(try registry.admittedPlan(for: client))
+        }
+
+        package func submitProposal(_ proposal: PlanProposal) throws {
+            try Task.checkCancellation()
+            guard let (snapshot, slot) = try registry.readPlan(for: client) else { throw ClientPolicy.denied }
+            delivery.record(slot)
+            try validateForDelivery()
+            try registry.enqueue(proposal, client: client, slot: slot, grant: snapshot.grant) {
+                // The audit uses a distinct subdirectory lock. A failure must
+                // occur before publishing any new proposal or returning success.
+                try audit(tool: MCPContract.PlanTool.propose.rawValue, outcome: .allowed)
+            }
+        }
+
+        package func plan() throws -> PlanSnapshot? {
+            guard let (snapshot, slot) = try registry.readPlan(for: client) else { return nil }
+            delivery.record(slot)
+            return snapshot
+        }
+
         package func readers() throws -> [Reader] {
             try registry.readers(for: client, delivery: delivery)
         }
@@ -301,6 +347,7 @@ package enum MCPAccess {
         package func validateForDelivery() throws {
             try validate()
             try delivery.validate()
+            try delivery.validatePlan(in: registry, client: client)
             try validate()
         }
     }
@@ -345,6 +392,10 @@ package enum MCPAccess {
         }
 
         package func catalog() throws -> Catalog { try perform(.read)?.catalog ?? Catalog() }
+
+        package func auditDenial(tool: String) throws {
+            try MCPAudit.Store(home: home).record(clientID: nil, tool: tool, outcome: .denied)
+        }
 
         package func authorize(_ key: Key?) throws -> Request {
             guard let key, let client = try catalog().clients.first(where: { $0.digest == key.digest })
@@ -462,9 +513,28 @@ package enum MCPAccess {
 
         func revokeAll() throws { try perform(.clear) }
 
+        /// The snapshot and the registry share one directory lock. Never nest
+        /// catalog() here. Recheck the pinned catalog immediately before rename.
+        func withPlanDirectory<Value>(client: Client, writing: Bool,
+                                      _ work: (Int32, () throws -> Void) throws -> Value) throws -> Value {
+            guard let fd = try directory() else { throw ClientPolicy.denied }
+            defer { close(fd) }
+            guard flock(fd, (writing ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else { throw Mode.busy }
+            defer { _ = flock(fd, LOCK_UN) }
+            guard let current = try stamp(in: fd) else { throw ClientPolicy.denied }
+            let snapshot = try read(current, in: fd)
+            _ = try snapshot.catalog.index(of: client)
+            func check() throws {
+                try verify(fd)
+                guard try stamp(in: fd) == current else { throw ClientPolicy.stale }
+            }
+            try check()
+            return try withExtendedLifetime(snapshot.file) { try work(fd, check) }
+        }
+
         /// Missing means no access. The server never initializes the desktop
         /// data directory, modifies permissions or creates a lock file.
-        private func directory() throws -> Int32? {
+        func directory() throws -> Int32? {
             let fd = open(try direct(home), Mode.directory)
             if fd < 0, errno == ENOENT { return nil }
             guard fd >= 0 else { throw Mode.blocked }
@@ -500,6 +570,9 @@ package enum MCPAccess {
                 let previous = try stamp(in: fd, clearing: clear)
                 let snapshot = clear ? nil : try previous.map { try read($0, in: fd) }
                 let records = snapshot?.catalog ?? Catalog()
+                // Clearing a corrupt registry must remain possible. Only a
+                // valid prior catalog can identify snapshots eligible for cleanup.
+                let retired = clear ? previous.flatMap { try? read($0, in: fd).catalog.clients } : nil
                 var next = records
                 try update?(&next)
                 try verify(fd)
@@ -511,6 +584,7 @@ package enum MCPAccess {
                 } else if next != records {
                     try publish(next, previous: previous, in: fd)
                 }
+                PlanFile.discardInvalidated(retired ?? records.clients, retaining: next.clients, in: fd)
                 Mode.log.info("MCP grants \(label, privacy: .public) \(trace, privacy: .public) clients=\(next.clients.count)")
                 return nil
             } catch {

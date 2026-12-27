@@ -152,28 +152,49 @@ def verify_developer(path, details, identifier, team, *, runtime):
     tool("codesign", "--verify", "--strict", DEVELOPER_REQUIREMENT.format(team=team), path)
 
 
+TIMER_KEY = "PaperIsleOmniTimer"
+COMPANION_KEY = "PaperIsleOmniCompanion"
+ACTION_IDENTIFIERS = {
+    TIMER_KEY: "local.of.workhours",
+    COMPANION_KEY: "local.paperisle.companion",
+}
+MAX_PLUGIN_BYTES = LIMIT
+
+
 def check_timer(resources, info):
-    timer = info.get("PaperIsleOmniTimer")
-    require(isinstance(timer, dict) and all(isinstance(timer.get(field), str)
-                                          for field in ("file", "identifier", "version", "sha256"))
-            and all(isinstance(value, str) and 0 < len(value.encode()) <= 255 for value in timer.values()),
-            "缺少计时插件清单字段")
-    require(re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", timer["identifier"])
-            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", timer["version"])
-            and re.fullmatch(r"[0-9a-f]{64}", timer["sha256"]), "计时插件清单格式无效")
-    name = timer["file"]
+    check_action(resources, info, TIMER_KEY)
+
+
+def check_plugins(resources, info):
+    for key in ACTION_IDENTIFIERS:
+        check_action(resources, info, key)
+    for field in ("file", "identifier"):
+        require(info[TIMER_KEY][field] != info[COMPANION_KEY][field], "内置插件身份重复")
+
+
+def check_action(resources, info, key):
+    manifest = info.get(key)
+    require(isinstance(manifest, dict) and set(manifest) == {"file", "identifier", "version", "sha256"}
+            and all(isinstance(value, str) and 0 < len(value.encode()) <= 255 for value in manifest.values()),
+            "插件清单字段无效")
+    require(ACTION_IDENTIFIERS.get(key) == manifest["identifier"], "插件动作与清单不匹配")
+    require(re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", manifest["identifier"])
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", manifest["version"])
+            and re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"]), "插件清单格式无效")
+    name = manifest["file"]
     require(re.fullmatch(r"[\w-]+\.omnifocusjs", name), "插件资源名无效")
-    require(not resources.is_symlink() and (resources / name).is_file()
-            and (resources / name).stat().st_nlink == 1, "插件资源路径无效")
+    require(not resources.is_symlink() and not (resources / name).is_symlink()
+            and (resources / name).is_file() and (resources / name).stat().st_nlink == 1, "插件资源路径无效")
+    require((resources / name).stat().st_size <= MAX_PLUGIN_BYTES, "插件超过大小上限")
     data = read(resources / name)
-    require(hashlib.sha256(data).hexdigest() == timer["sha256"], "计时插件校验失败")
+    require(hashlib.sha256(data).hexdigest() == manifest["sha256"], "插件校验失败")
     header, end, _ = data.partition(b"*/")
-    require(header.startswith(b"/*") and end, "缺少计时插件清单")
+    require(header.startswith(b"/*") and end, "缺少插件清单")
     metadata = json.loads(header[2:])
     require(isinstance(metadata, dict) and metadata.get("type") == "action"
-            and metadata.get("targets") == ["omnifocus"] and metadata.get("identifier") == timer["identifier"]
-            and metadata.get("version") == timer["version"],
-            "计时插件身份或版本不匹配")
+            and metadata.get("targets") == ["omnifocus"] and metadata.get("identifier") == manifest["identifier"]
+            and metadata.get("version") == manifest["version"],
+            "插件身份或版本不匹配")
 
 
 def check_app(app, product, *, current=True):
@@ -184,7 +205,7 @@ def check_app(app, product, *, current=True):
     if current:
         require(info == read(CONFIG / "Info.plist"), "构建信息不一致")
         check_example(contents / "Resources")
-        check_timer(contents / "Resources", product.info)
+        check_plugins(contents / "Resources", product.info)
     helper = contents / "Helpers" / product.helper
     for executable in (contents / "MacOS" / product.executable, helper):
         require(executable.is_file() and os.access(executable, os.X_OK)

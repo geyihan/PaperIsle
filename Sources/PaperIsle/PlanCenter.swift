@@ -4,7 +4,7 @@ import IsleCore
 import OSLog
 
 struct PlanCenter: View {
-    enum Section { case calendar, gantt, projects, today, quadrants }
+    enum Section { case calendar, gantt, projects, today, quadrants, taskBoard }
     typealias Layout = PlannerLayout
     @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
@@ -85,12 +85,15 @@ struct PlanCenter: View {
     @UIState var quadrantUndo: PlanQuadrantMove.Undo?
     @UIState var quadrantInsertion: PlanQuadrant?
     @UIState var quadrantSettingsRevision = UUID()
+    @UIState private var boardSheetPresented = false
+    @UIState private var ganttSheetPresented = false
+    var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
     var viewingGantt: Bool { section == .gantt }
     var ganttContext: PlanWorkScope.GanttContext? {
         viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
     }
-    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants }
+    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants && !viewingTaskBoard }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
          startToday: Bool = false,
@@ -144,6 +147,8 @@ struct PlanCenter: View {
     // The sync sheet is a live, read-only view. Opening it during an import
     // must not cancel the import or prevent an explicitly requested retry.
     private var blocksSync: Bool {
+        if viewingTaskBoard && boardSheetPresented { return true }
+        if viewingGantt && ganttSheetPresented { return true }
         if entering || confirmClear || pendingRegroup != nil || pendingFolder != nil || (seed != nil && !openedSeed) { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
@@ -155,6 +160,11 @@ struct PlanCenter: View {
                 BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
                 Button("重新载入") { store.reload() }
             }
+        } else if viewingTaskBoard {
+            TaskBoardView(model: model, store: store, filter: filter,
+                          clearSelection: { filter.selected.removeAll() }, edit: edit, reader: completionReader,
+                          sheetChanged: { boardSheetPresented = $0 })
+                .disabled(importing || writes.busy || entering)
         } else if viewingQuadrants {
             quadrantBoard.disabled(importing)
         } else if viewingGantt {
@@ -165,8 +175,8 @@ struct PlanCenter: View {
                       }, createdID: createdID, creationVisibility: creationVisibility,
                       anchor: ganttAnchor, move: previewMove,
                       moveFourWay: previewFourWayMove, regroup: previewRegroup,
-                      revealDocument: reveal)
-                .disabled(importing)
+                      revealDocument: reveal, sheetChanged: { ganttSheetPresented = $0 })
+                .disabled(importing || writes.busy || entering)
         } else if viewingToday {
             OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
                           completion: completion,
@@ -264,6 +274,8 @@ struct PlanCenter: View {
         .onChange(of: section) { _, current in
             createdID = nil
             if current != .today { createdToday = nil }
+            if current != .taskBoard { boardSheetPresented = false }
+            if current != .gantt { ganttSheetPresented = false }
             if current != .quadrants { quadrantUndo = nil; quadrantInsertion = nil }
             dragSession = UUID()
             if current != .gantt {
@@ -276,7 +288,7 @@ struct PlanCenter: View {
             if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
-                if !viewingGantt && !viewingQuadrants { section = .calendar }
+                if !viewingGantt && !viewingQuadrants && !viewingTaskBoard { section = .calendar }
                 todayFilter = .init()
                 todayScope = .all
                 revealTask = nil
@@ -290,6 +302,7 @@ struct PlanCenter: View {
                 confirmSync = false
                 confirmClear = false
                 if case .syncDetails = dialog { dialog = nil }
+                if case .sop = dialog { dialog = nil }
                 if filter.source == .omniFocus { filter.source = nil }
             }
         }

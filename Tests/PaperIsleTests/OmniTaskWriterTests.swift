@@ -82,8 +82,8 @@ struct OmniTaskWriterTests {
                     item.plannedDate = new Date(1800000000543)
                     parent.hasChildren = true
                     __setup__
-                    const run = Function('flattenedTasks','flattenedProjects','flattenedTags','moveTasks','Task','inbox','Tag','return ' + expression)
-                    const reply = run(flattenedTasks, flattenedProjects, flattenedTags, moveTasks, Task, inbox, Tag)
+                    const run = Function('flattenedTasks','flattenedProjects','flattenedTags','moveTasks','Task','inbox','Tag','Project','return ' + expression)
+                    const reply = run(flattenedTasks, flattenedProjects, flattenedTags, moveTasks, Task, inbox, Tag, {Status:{Active:'active'}})
                     __inspect__
                     return reply
                 }
@@ -166,6 +166,35 @@ struct OmniTaskWriterTests {
             let excluded = writer(setup: setup + "\n" + invalid, inspect: inspect)
             await #expect(throws: TaskNotCreated.self) { try await excluded.write(child) }
         }
+    }
+
+    @Test func sopRechecksProjectAndCompleteAncestryBeforeInsertion() async throws {
+        let setup = #"""
+        const destination = flattenedProjects[0], countBefore = flattenedTasks.length
+        destination.status = 'active'
+        destination.parentFolder = {id:obj('folder'),parent:null}
+        moveTasks([parent], destination)
+        """#
+        let fields = OmniTaskValues(title: "新步骤", projectID: "p1", parentID: "parent",
+                                    tagIDs: [], planned: nil, due: nil, completed: false)
+        var change = OmniTaskChange(id: nil, before: nil, after: fields, note: nil)
+        change.sop = .init(project: "p1", name: "同名项目", folders: ["folder"],
+                           ancestors: [.init(id: "parent", title: "父项")])
+        let success = writer(setup: setup, inspect: "if(flattenedTasks[countBefore].parent !== parent) throw Error()")
+        #expect(try await success.write(change).id == "created")
+        for invalid in ["destination.status = 'onHold'", "destination.name = '改名'",
+                        "destination.parentFolder = null", "destination.repetitionRule = {}",
+                        "parent.name = '其他'", "parent.repetitionRule = {}", "parent.completed = true",
+                        "moveTasks([parent], flattenedProjects[1])", "parent.parent = item"] {
+            let blocked = writer(setup: setup + "\n" + invalid,
+                                 inspect: "if(flattenedTasks.length !== countBefore) throw Error()")
+            await #expect(throws: TaskNotCreated.self) { try await blocked.write(change) }
+        }
+        var invalid = change
+        invalid.sop = .init(project: "p1", name: "同名项目", folders: [], ancestors: [])
+        #expect(throws: (any Error).self) { try invalid.validate() }
+        let withNote = OmniTaskChange(id: nil, before: nil, after: fields, note: "勿发送", sop: change.sop)
+        #expect(throws: (any Error).self) { try withNote.validate() }
     }
 
     @Test func createsNativeRuleAndRefusesUnsupportedConstructorBeforeTaskCreation() async throws {

@@ -9,11 +9,18 @@ struct FocusSplitRail: View {
     @Bindable var session: FocusSessionState
     @UIState private var confirmExit = false
     @UIState private var saveFailure: String?
-    @UIState private var pickingDocument = false
+    @ObservedObject private var plans: PlanStore
+
+    init(model: Workspace, session: FocusSessionState) {
+        self.model = model
+        self.session = session
+        plans = model.plans
+    }
     @UIState private var notice: String?
+    @UIState private var output: FocusOutputDraft?
 
     private var item: PlanItem? {
-        model.plans.items.first { $0.id == session.taskID && !$0.missing && $0.reviewIdentity == session.reviewIdentity }
+        plans.items.first { $0.id == session.taskID && !$0.missing && $0.reviewIdentity == session.reviewIdentity }
     }
 
     private var subtasks: [PlanItem] {
@@ -33,6 +40,7 @@ struct FocusSplitRail: View {
             if session.collapsed { collapsedStrip }
             else { expandedRail }
         }
+        .sheet(item: $output) { draft in FocusOutputSheet(model: model, draft: draft) }
         .alert("专注记录尚未保存", isPresented: Binding(get: { saveFailure != nil },
                                                      set: { if !$0 { saveFailure = nil } })) {
             Button("保留并继续编辑", role: .cancel) {}
@@ -223,47 +231,10 @@ struct FocusSplitRail: View {
     }
 
     private func documentSection(_ item: PlanItem) -> some View {
-        VStack(alignment: .leading, spacing: MistLayout.compact) {
-            Text("关联文档").font(.caption.weight(.semibold)).foregroundStyle(Ink.secondary)
-            ForEach(item.documentKeys, id: \.self) { key in
-                Button {
-                    do {
-                        if key == item.key { try model.revealPlan(item) }
-                        else if let link = item.materials?.first(where: { $0.key == key }) {
-                            try model.revealPlan(PlanItem(title: item.title, key: key, anchor: link.anchor))
-                        }
-                    }
-                    catch { notice = error.localizedDescription }
-                } label: {
-                    HStack {
-                        Image(systemName: "doc.text.fill").foregroundStyle(Ink.accent)
-                        Text(documentTitle(for: key)).lineLimit(1)
-                        Spacer()
-                        Image(systemName: "arrow.up.right.square").font(.caption).foregroundStyle(Ink.secondary)
-                    }
-                    .padding(MistLayout.gap)
-                    .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-                }
-                .buttonStyle(.plain)
-            }
-            if item.documentKeys.isEmpty {
-                VStack(alignment: .leading, spacing: MistLayout.compact) {
-                    Text("尚未关联知识库文档").font(.caption).foregroundStyle(Ink.secondary)
-                    HStack(spacing: MistLayout.gap) {
-                        Button("新建笔记并关联") { createAndLinkNote(for: item) }
-                            .controlSize(.small)
-                            .disabled(item.origin == .omniFocus || model.writable.first(where: { $0.mode == .local }) == nil)
-                        if let selected = model.selected, item.origin != .omniFocus {
-                            Button("关联当前文档") { linkCurrentDocument(selected, to: item) }
-                                .controlSize(.small)
-                        }
-                    }
-                }
-                .padding(MistLayout.gap)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-            }
+        FocusMaterialsView(model: model, target: .init(model: model, session: session, item: item)) {
+            output = try FocusOutputDraft(model: model, target: $0)
         }
+        .id(session.id)
     }
 
     private var subtasksSection: some View {
@@ -313,15 +284,6 @@ struct FocusSplitRail: View {
         }
     }
 
-    private func documentTitle(for key: EntryKey) -> String {
-        for shelf in model.shelves where shelf.id == key.library {
-            if let doc = shelf.library.documents.first(where: { $0.id == key.document }) {
-                return doc.title
-            }
-        }
-        return item?.libraryName ?? "已关联文档"
-    }
-
     private func toggleLocalStatus(_ target: PlanItem) {
         do {
             let next = try PlanWorkflow.updating(target, status: target.status == .done ? .todo : .done)
@@ -338,25 +300,6 @@ struct FocusSplitRail: View {
         } catch {
             notice = error.localizedDescription
         }
-    }
-
-    private func linkCurrentDocument(_ entry: Entry, to target: PlanItem) {
-        do {
-            var next = target
-            next.key = entry.id
-            next.libraryName = entry.library.name
-            try model.plans.save(next, replacing: target)
-            notice = "已关联「\(entry.doc.title)」。"
-        } catch {
-            notice = error.localizedDescription
-        }
-    }
-
-    private func createAndLinkNote(for target: PlanItem) {
-        guard let personal = model.writable.first(where: { $0.mode == .local }) else { return }
-        let draft = Document(title: target.title, body: "# \(target.title)\n\n")
-        model.openEditor(personal.library, draft, [])
-        notice = "已在我的笔记打开草稿，保存后可在专注栏点击关联。"
     }
 
     private func requestExit() {

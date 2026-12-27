@@ -93,9 +93,11 @@ final class TaskTransfer: ObservableObject {
 enum ReadingDestination: Equatable {
     case document(EntryKey)
     case task(TaskBacklink)
+    case companion(OmniCompanionRoute)
 
     init?(_ url: URL) {
-        if let link = TaskBacklink.parse(url) { self = .task(link) }
+        if let route = OmniCompanionRoute(url) { self = .companion(route) }
+        else if let link = TaskBacklink.parse(url) { self = .task(link) }
         else if let key = Desktop.destination(url) { self = .document(key) }
         else { return nil }
     }
@@ -121,11 +123,14 @@ extension Workspace {
 
     /// Opening a backlink never invokes the external destination or edits the library.
     func follow(_ target: ReadingDestination) {
-        clippingTarget = nil
         switch target {
+        case let .companion(route):
+            inspectCompanion(route)
         case let .document(key):
+            clippingTarget = nil
             navigate(key)
         case let .task(link):
+            clippingTarget = nil
             navigate(link.key)
             guard omniEnabled, containsDocument(link.key) else { return }
             taskLinks.reload()

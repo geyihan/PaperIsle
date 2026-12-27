@@ -46,6 +46,7 @@ struct GanttTable: NSViewRepresentable {
     var highlightedRow: Int? = nil
     var workloadHighlightedIDs: Set<UUID> = []
     var baselines: [UUID: GanttBaselineMark] = [:]
+    var pathMarks: [UUID:GanttCriticalPath.Mark] = [:]
     var dependencyGraph: GanttDependencyGraph? = nil
     var showDependencies = true
     var showSequential = true
@@ -116,7 +117,7 @@ struct GanttTable: NSViewRepresentable {
             ganttScroll.dependencyOverlay.needsDisplay = true
         }
         if old.listing.id != listing.id || old.colorByProject != colorByProject || old.showOrigins != showOrigins ||
-            old.baselines != baselines || old.workloadHighlightedIDs != workloadHighlightedIDs ||
+            old.baselines != baselines || old.pathMarks != pathMarks || old.workloadHighlightedIDs != workloadHighlightedIDs ||
             old.dependencyGraph != dependencyGraph || old.showDependencies != showDependencies ||
             (old.createProject == nil) != (createProject == nil) || (old.move == nil) != (move == nil) ||
             (old.moveFourWay == nil) != (moveFourWay == nil) ||
@@ -182,11 +183,13 @@ struct GanttTable: NSViewRepresentable {
             let tone = GanttPalette.block(for: line, colorByProject: parent.colorByProject)
             let visibleIDs = parent.listing.visibleTaskIDs
             var dependencySummary = ""
+            var pathMark: GanttCriticalPath.Mark?
             let baseline: GanttBaselineMark?
             let hiddenPreds: Int
             let workloadMatch: Bool
             if case .task(let itemRow, _) = line {
                 baseline = parent.baselines[itemRow.id]
+                pathMark = parent.pathMarks[itemRow.id]
                 if parent.showDependencies, let graph = parent.dependencyGraph {
                     let before = graph.incoming[itemRow.id]?.count ?? .zero
                     let after = graph.outgoing[itemRow.id]?.count ?? .zero
@@ -211,7 +214,7 @@ struct GanttTable: NSViewRepresentable {
                                          hiddenPredecessors: hiddenPreds,
                                          createProject: parent.createProject,
                                          move: parent.move, moveFourWay: parent.moveFourWay,
-                                         dependencySummary: dependencySummary,
+                                         dependencySummary: dependencySummary, pathMark: pathMark,
                                          revealDocument: parent.revealDocument,
                                          manageDependencies: parent.manageDependencies,
                                          hideProject: parent.hideProject,
@@ -247,6 +250,7 @@ private struct GanttHostedRow: View {
     let move: ((PlanItem, Date) -> Void)?
     let moveFourWay: ((PlanItem, GanttFourWayTarget) -> Void)?
     let dependencySummary: String
+    let pathMark: GanttCriticalPath.Mark?
     let revealDocument: ((PlanItem) -> Void)?
     let manageDependencies: ((PlanItem) -> Void)?
     let hideProject: (String) -> Void
@@ -322,7 +326,7 @@ private struct GanttHostedRow: View {
             case .task(let row, let folded):
                 let indent = UI.innerInset + CGFloat(min(row.depth, UI.maxIndents)) * UI.labelIndent
                 let mark = PlanCalendarMark(item: row.item, today: period.focus)
-                let hint = detail(row)
+                let hint = detail(row) + (pathMark.map { " · " + $0.detail } ?? "")
                 HStack(spacing: .zero) {
                     if row.hasChildren {
                         Button { toggleParent(row.id) } label: { arrow(folded) }
@@ -339,6 +343,10 @@ private struct GanttHostedRow: View {
                                     HStack(spacing: MistLayout.compact) {
                                         Text(verbatim: row.item.title)
                                             .font(.body.weight(row.hasChildren ? .semibold : .regular)).lineLimit(1)
+                                        if let pathMark {
+                                            Text(verbatim: pathMark.label).font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Ink.accent).fixedSize()
+                                        }
                                         if showOrigins {
                                             Text(row.item.origin.label)
                                                 .font(.caption2).foregroundStyle(Ink.secondary)

@@ -4,36 +4,44 @@ import IsleCore
 /// Builds the same plain Markdown for the pasteboard and the save panel.
 /// Only the generated link may navigate to another document.
 enum ClippingMarkdown {
-    private enum Format {
+    enum Format {
         static let collection = "# 阅读摘录"
         static let title = "# "
         static let section = "## "
         static let numberSuffix = ". "
         static let separator = " · "
         static let documentLink = "[在纸屿中打开]"
-        static let quote = "> "
+        static let quote = MarkdownFormat.quote.rawValue
         static let note = "**批注**　"
         static let newline = "\n"
         static let paragraph = "\n\n"
-        static let lineBreak = "  \n"
+        static let hardBreak = "  "
+        static let lineBreak = hardBreak + newline
+        static let backslash: Unicode.Scalar = "\\"
+        static let websiteDot = "&#46;"
         static let escapes = CharacterSet(charactersIn: "\\\u{60}*_[]()~|#:@$")
         static let entities: [Unicode.Scalar: String] = ["&": "&amp;", "<": "&lt;", ">": "&gt;"]
         static let bareWebsite = #"(?i)\b(www)\."#
-        static let websiteReplacement = "$1&#46;"
+        static let websiteReplacement = "$1" + websiteDot
         static let blockMarkers = CharacterSet(charactersIn: "-+=.)")
         static let blockPrefix = CharacterSet.decimalDigits.union(.whitespaces)
     }
 
     /// Only canonical local note addresses are actionable. The reader never opens arbitrary destinations.
     static func reference(in paragraph: String) -> (title: String, key: EntryKey)? {
+        guard let item = sourceReference(in: paragraph) else { return nil }
+        return (item.label.clean + "　›", item.key)
+    }
+
+    static func sourceReference(in paragraph: String) -> (label: String, key: EntryKey)? {
         let marker = Format.separator + Format.documentLink + "("
         guard !paragraph.contains(Format.newline), paragraph.hasSuffix(")"),
               let split = paragraph.range(of: marker, options: .backwards) else { return nil }
         let raw = String(paragraph[split.upperBound...].dropLast())
         guard let url = URL(string: raw), let key = Desktop.destination(url), key.link == raw else { return nil }
-        let label = String(paragraph[..<split.lowerBound]).clean
-        guard !label.isEmpty else { return nil }
-        return (label + "　›", key)
+        let label = String(paragraph[..<split.lowerBound])
+        guard !label.clean.isEmpty else { return nil }
+        return (label, key)
     }
 
     /// The native note already has its own title.
@@ -78,7 +86,35 @@ enum ClippingMarkdown {
         return labels.joined(separator: Format.separator)
     }
 
-    private static func lines(_ value: String, prefix: String) -> String {
+    /// Decode just the writer's literal grammar. Re-encoding must reproduce
+    /// every byte, including entity escapes and the leading Markdown marker.
+    static func decodedLiteral(_ value: String) -> String? {
+        var plain = ""
+        var escaping = false
+        for scalar in value.unicodeScalars {
+            if scalar == Format.backslash && !escaping {
+                escaping = true
+            } else {
+                plain.unicodeScalars.append(scalar)
+                escaping = false
+            }
+        }
+        guard !escaping else { return nil }
+        if plain.contains("&") {
+            plain = plain.replacingOccurrences(of: Format.websiteDot, with: ".")
+            // Decode ampersands last. A literal "&lt;" is written "&amp;lt;".
+            for (character, entity) in Format.entities where character != "&" {
+                plain = plain.replacingOccurrences(of: entity, with: String(character))
+            }
+            if let ampersand = Format.entities["&"] {
+                plain = plain.replacingOccurrences(of: ampersand, with: "&")
+            }
+        }
+        guard literal(plain).utf8.elementsEqual(value.utf8) else { return nil }
+        return plain
+    }
+
+    static func lines(_ value: String, prefix: String) -> String {
         value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .map { prefix + literal(String($0)) }
             .joined(separator: Format.lineBreak)

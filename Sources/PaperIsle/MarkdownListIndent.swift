@@ -7,6 +7,15 @@ enum MarkdownListIndent {
     private static let tabOutdentWidth = 1
     private static let indentUnit = String(repeating: indentSpace, count: indentWidth)
 
+    /// Match the editor's indentation unit. Mixed indentation is ambiguous
+    /// when constructing an external hierarchy and must not be rounded.
+    static func level(_ prefix: String) -> Int? {
+        if prefix.allSatisfy({ $0 == indentTab }) { return prefix.count }
+        guard prefix.allSatisfy({ $0 == indentSpace }), prefix.count.isMultiple(of: indentWidth)
+        else { return nil }
+        return prefix.count / indentWidth
+    }
+
     private struct LineEdit {
         let location: Int
         let removed: Int

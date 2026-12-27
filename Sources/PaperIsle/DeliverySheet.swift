@@ -18,6 +18,9 @@ struct DeliverySheet: View {
     @UIState private var invalid = false
     @UIState private var busy = false
     @UIState private var message: String?
+    @UIState private var closeout: CloseoutSession?
+    @UIState private var preparing: Task<Void, Never>?
+    @UIState private var noteSaved = false
 
     init(model: Workspace, input: DeliveryInput, book: ReportJournal?, onNote: @escaping (ReportTransfer) -> Void) {
         self.model = model
@@ -80,6 +83,7 @@ struct DeliverySheet: View {
                     Button(preview ? UI.back : UI.preview) { preview.toggle(); approved = false }
                     Spacer()
                     Group {
+                        Button(CloseoutUI.menu) { prepareCloseout() }
                         Button(UI.note) { transfer() }
                         Button(UI.export) { export() }
                         Button(UI.copy) { copy() }.themedPrimary()
@@ -89,7 +93,12 @@ struct DeliverySheet: View {
         }
         .padding().frame(width: UI.size.width, height: UI.size.height)
         .interactiveDismissDisabled().disabled(busy)
-        .onDisappear { session.flush() }
+        .sheet(item: $closeout, onDismiss: {
+            if noteSaved { dismiss() }
+        }) { note in
+            CloseoutSheet(model: model, session: note) { noteSaved = true }
+        }
+        .onDisappear { preparing?.cancel(); session.flush() }
         .task { await load() }
         .task(id: draft) { if let page { await render(page, draft) } }
         .task {
@@ -201,6 +210,31 @@ struct DeliverySheet: View {
         let board = NSPasteboard.general
         board.clearContents()
         message = board.setString(report.markdown, forType: .string) ? UI.copied : UI.failure
+    }
+
+    private func prepareCloseout() {
+        guard let approved = checked(), session.canExportText, preparing == nil else { return }
+        pin()
+        guard session.pending == nil, let book = session.book else { return }
+        let permit = sync.permit
+        let selection = draft
+        message = nil
+        busy = true
+        preparing = Task { @MainActor in
+            defer { busy = false; preparing = nil }
+            do {
+                let note = try await CloseoutSession.prepare(input: input, draft: selection, approved: approved,
+                                                              book: book, permit: permit, model: model)
+                try Task.checkCancellation()
+                try check()
+                guard self.approved, preview, selection == draft, session.book?.revision == book.revision
+                else { throw CloseoutUI.unavailable }
+                closeout = note
+            } catch {
+                message = (error as? Problem)?.message == CloseoutUI.exists.message
+                    ? CloseoutUI.exists.message : CloseoutUI.unavailable.message
+            }
+        }
     }
 
     private func transfer() {

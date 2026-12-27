@@ -219,6 +219,28 @@ enum OmniTaskWriteScript {
             const project = after.projectID == null ? null : findProject(after.projectID)
             if (after.projectID != null && (!project || project.completed || project.dropDate !== null ||
                                       project.effectiveDropDate != null)) return fail('project')
+            if (request.sop != null) {
+                const scope = request.sop
+                if (!creating || !project || typeof Project === 'undefined' || !Project.Status ||
+                    Project.Status.Active == null || project.status !== Project.Status.Active ||
+                    id(project) !== scope.project || project.name.trim() !== scope.name ||
+                    project.repetitionRule != null) return fail('project')
+                let folder = project.parentFolder
+                for (const expected of scope.folders) {
+                    if (!folder || id(folder) !== expected) return fail('project')
+                    folder = folder.parent
+                }
+                if (folder !== null) return fail('project')
+                let parent = after.parentID == null ? null : findAction(after.parentID)
+                for (const expected of scope.ancestors) {
+                    if (!parent || parent.project !== null || id(parent) !== expected.id ||
+                        id(parent.containingProject) !== scope.project || parent.name !== expected.title ||
+                        parent.completed !== false || parent.dropDate !== null || parent.effectiveDropDate != null ||
+                        past(parent) || parent.repetitionRule != null) return fail('parent')
+                    parent = parent.parent
+                }
+                if (parent !== null && id(parent.project) !== scope.project) return fail('parent')
+            }
             const enablingRule = ruleChange && newRule != null
             if (enablingRule && task && !checkDescendants(task, child =>
                 past(child) || child.repetitionRule == null)) return fail('repeating')

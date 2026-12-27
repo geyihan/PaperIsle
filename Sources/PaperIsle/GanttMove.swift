@@ -50,6 +50,7 @@ struct GanttMove: Identifiable {
     let version: UUID
     let zone: TimeZone
     let remoteTime: Date?
+    let bounds: GanttDateBounds
 
     @MainActor
     init(item: PlanItem, target: Date, version: UUID, store: PlanStore,
@@ -67,6 +68,12 @@ struct GanttMove: Identifiable {
         } else {
             guard access.canMove(item) else { throw Rule.unavailable }
         }
+        var byID = [UUID:PlanItem]()
+        for record in store.items {
+            guard byID.updateValue(record, forKey: record.id) == nil else { throw PlanPolicy.invalid }
+        }
+        bounds = try GanttDateBounds.Index(items: byID, catalog: item.origin == .omniFocus ? store.catalog : nil)
+            .resolve(item)
         self.item = item
         self.kind = kind
         self.targetDurationDays = targetDurationDays
@@ -94,7 +101,10 @@ struct GanttMove: Identifiable {
 
     func validate(day: Date, remote: Bool) throws {
         if remote { _ = try remoteDate(day: day) }
-        else { _ = try checkedDay(day) }
+        else {
+            let target = try checkedDay(day)
+            try bounds.validate(day: target, clock: item.plannedClock, due: item.due, zone: zone)
+        }
     }
 
     /// Retain the original local clock, including fractions of a second.
@@ -124,13 +134,16 @@ struct GanttMove: Identifiable {
         guard target != item.remotePlan else { throw Rule.remoteUnchanged }
         let instant = try Self.preservingTime(remoteTime, on: target, in: zone)
         if let due = item.due, instant > due { throw Rule.lateTime }
+        try bounds.validate(day: target, clock: nil, due: item.due, zone: zone, exact: instant)
         return instant
     }
 
     @MainActor
     func saveLocal(day: Date, reason: String, store: PlanStore) throws {
         var updated = item
-        updated.planned = try checkedDay(day)
+        let target = try checkedDay(day)
+        try bounds.validate(day: target, clock: item.plannedClock, due: item.due, zone: zone)
+        updated.planned = target
         try WeekSchedule.checkReason(reason)
         guard !reason.clean.isEmpty else { throw PlanArchivePolicy.reason }
         try store.checkRevision(version)
@@ -158,6 +171,7 @@ struct GanttMove: Identifiable {
         guard !PlanPolicy.calendar.isDate(originalDue, inSameDayAs: targetDay) else { throw Rule.unchanged }
         let instant = try Self.preservingTime(originalDue, on: targetDay, in: zone)
         if let planned = remoteTime ?? item.planned, planned > instant { throw Rule.lateTime }
+        if let deferred = bounds.deferred, instant < deferred { throw GanttDateBounds.tooEarly }
         return instant
     }
 
@@ -176,6 +190,7 @@ struct GanttMove: Identifiable {
         let newPlan = try Self.preservingTime(remoteTime, on: targetDay, in: zone)
         let newDue = try Self.preservingTime(originalDue, on: targetDueDay, in: zone)
         guard newPlan <= newDue else { throw Rule.lateTime }
+        try bounds.validate(day: targetDay, clock: nil, due: newDue, zone: zone, exact: newPlan)
         return (newPlan, newDue)
     }
 
@@ -204,37 +219,29 @@ struct GanttMove: Identifiable {
 
     // Never commit an unchecked, stale or partial suggestion from an open sheet.
     @MainActor
-    private func verifyCascade(_ changes: [(PlanItem, Date)], source: PlanItem, store: PlanStore) throws {
+    private func verifyCascade(_ changes: [(PlanItem, Date)], source: PlanItem, store: PlanStore,
+                               plan: GanttCascadePlan?) throws {
         guard !changes.isEmpty else { return }
-        try store.checkRevision(version)
-        let settings = store.preferences.effectiveCapacity
-        guard let span = GanttScheduleSpan.resolve(for: source, planned: source.planned,
-                                                   catalog: store.catalog, settings: settings) else { throw Rule.unavailable }
-        let graph = GanttDependencyGraph(items: store.items, catalog: store.catalog, explicit: store.dependencies)
-        let plan = graph.cascadePreview(from: item.id, newEstimatedEnd: span.estimatedEnd, items: store.items,
-                                        catalog: store.catalog, settings: settings)
-        guard !plan.blocked else { throw PlanDependencyValidator.cycle }
-        let targets = Dictionary(uniqueKeysWithValues: plan.impacts.filter {
-            !$0.isRemote && !$0.dueConflict && $0.item.moves.count < PlanPolicy.maxMoves
-        }.map { ($0.id, $0.suggestedStart) })
-        guard changes.allSatisfy({ targets[$0.0.id] == $0.1 }) else { throw PlanArchivePolicy.stale }
+        guard let plan else { throw PlanArchivePolicy.stale }
+        try plan.verify(changes, original: item, updated: source, version: version, store: store)
     }
 
     @MainActor
-    func saveLocalDuration(days: Int, store: PlanStore, cascade: [(PlanItem, Date)] = []) throws {
+    func saveLocalDuration(days: Int, store: PlanStore, cascade: [(PlanItem, Date)] = [],
+                           review: GanttCascadePlan? = nil) throws {
         guard PlanCapacitySettings.durationDaysRange.contains(days) else { throw PlanPolicy.invalid }
         try store.checkRevision(version)
         var updated = item
         updated.durationDays = days
         if updated.milestone == true { updated.milestone = nil }
         var batch: [(before: PlanItem, after: PlanItem, reason: String)] = [(item, updated, "")]
-        try verifyCascade(cascade, source: updated, store: store)
+        try verifyCascade(cascade, source: updated, store: store, plan: review)
         for (succ, nextDay) in cascade {
             var nextSucc = succ
             nextSucc.planned = PlanPolicy.calendar.startOfDay(for: nextDay)
-            batch.append((succ, nextSucc, "前置任务《\(item.title)》排期顺延"))
+            batch.append((succ, nextSucc, GanttLagPolicy.reason))
         }
-        try store.commitBatch(batch, version: version)
+        try store.commitBatch(batch, version: version, checking: cascade.isEmpty ? nil : review?.lags)
     }
 
     @MainActor
@@ -250,7 +257,8 @@ struct GanttMove: Identifiable {
 
     @MainActor
     func saveLocalShift(day: Date, syncDue: Bool, durationDays: Int?, reason: String,
-                        store: PlanStore, cascade: [(PlanItem, Date)] = []) throws {
+                        store: PlanStore, cascade: [(PlanItem, Date)] = [],
+                           review: GanttCascadePlan? = nil) throws {
         try PlanPolicy.validateDate(day)
         guard zone == .current else { throw Rule.zoneChanged }
         try WeekSchedule.checkReason(reason)
@@ -273,15 +281,15 @@ struct GanttMove: Identifiable {
             }
             updated.due = try Self.preservingTime(origDue, on: targetDueDay, in: zone)
         }
-        if PlanDeadline.conflicts(day: targetDay, due: updated.due) { throw PlanDeadline.exceeded }
+        try bounds.validate(day: targetDay, clock: updated.plannedClock, due: updated.due, zone: zone)
 
         var batch: [(before: PlanItem, after: PlanItem, reason: String)] = [(item, updated, reason)]
-        try verifyCascade(cascade, source: updated, store: store)
+        try verifyCascade(cascade, source: updated, store: store, plan: review)
         for (succ, nextDay) in cascade {
             var nextSucc = succ
             nextSucc.planned = calendar.startOfDay(for: nextDay)
-            batch.append((succ, nextSucc, "前置任务《\(item.title)》排期顺延"))
+            batch.append((succ, nextSucc, GanttLagPolicy.reason))
         }
-        try store.commitBatch(batch, version: version)
+        try store.commitBatch(batch, version: version, checking: cascade.isEmpty ? nil : review?.lags)
     }
 }

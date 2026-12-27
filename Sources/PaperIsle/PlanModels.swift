@@ -3,8 +3,8 @@ import CryptoKit
 import IsleCore
 
 enum PlanPolicy {
-    static let maxDepth = 32, maxTags = 64, maxTitle = 512
-    static let maxRemote = 10_000, maxItems = 20_000, maxMoves = 100, maxReason = 256
+    static let maxDepth = 32, maxTags = 64, maxTitle = Policy.PlanSource.maxTitle
+    static let maxRemote = Policy.PlanSource.maxRemote, maxItems = 20_000, maxMoves = 100, maxReason = 256
     static let maxDependencies = PlanDependencyValidator.maxDependencies
     // Manual history stays bounded. Imported moves after that point each carry
     // the sync reason, so even this upper bound cannot fit in the archive.

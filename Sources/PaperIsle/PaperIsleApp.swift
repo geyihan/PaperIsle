@@ -122,6 +122,8 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil || model.inProgress)
                 Button(TopicUI.entry) { model.showTopic() }
                     .disabled(!model.canOpenTopic)
+                Button(CitationUI.command) { model.showCitationReview() }
+                    .disabled(!model.canReviewCitations)
                 Button("文档看板…") {
                     if let shelf = model.commandShelf { model.panel = .board(shelf, model.commandFolderID) }
                 }.keyboardShortcut(Workbench.boardKey, modifiers: Workbench.modifiers)
@@ -214,6 +216,15 @@ struct PaperIsleApp: App {
                     .keyboardShortcut("k", modifiers: [.shift, .command]).disabled(model.panel != nil)
                 Button("高级搜索…") { model.panel = .advancedSearch }
                     .keyboardShortcut("f", modifiers: [.option, .command]).disabled(model.panel != nil)
+                Button(SemanticUI.command) { model.panel = .semanticSearch(nil) }
+                    .disabled(model.panel != nil || model.inProgress || model.activeEditorID != nil)
+                Button(QuestionUI.command) { model.showLibraryQuestion() }
+                    .disabled(!model.canAskLibrary)
+                Button(SemanticUI.similar) {
+                    if let entry = model.selected { model.beginSimilarity(entry) }
+                }
+                .disabled(model.panel != nil || model.browsing || model.selected == nil ||
+                          model.activeEditorID != nil || !SemanticScopeStamp.ready(model))
                 Button("保存当前搜索…") { model.panel = .saveSearch }
                     .disabled(!model.hasConditions || model.busySearching || model.queryIssue != nil || model.panel != nil)
                 Button("最近访问") { model.showRecent() }.keyboardShortcut("3").disabled(model.panel != nil)
@@ -435,6 +446,8 @@ struct RootView: View {
         case .drafts(let preferred): DraftCenter(model: model, preferred: preferred)
         case .tags(let shelf): TagCenter(model: model, shelf: shelf)
         case .quickOpen: QuickOpenSheet(model: model)
+        case .companion(let request):
+            OmniCompanionSheet(model: model, request: request)
         case .planner(let seed, let today):
             let restored = model.planner.returnFilter
             PlanCenter(model: model, seed: seed, filter: restored ?? PlanFilter(), startToday: today)
@@ -447,6 +460,9 @@ struct RootView: View {
         case let .auditFolder(root, id): AuditSheet(root: root, expectedID: id, revision: nil)
         case .mcp: MCPPanel(model: model)
         case .advancedSearch: SearchSheet(model: model)
+        case .semanticSearch(let seed): SemanticSearchSheet(model: model, seed: seed)
+        case .citationReview: CitationReviewSheet(model: model)
+        case .libraryQuestion: LibraryQuestionSheet(model: model)
         case .saveSearch: SaveSearchSheet(model: model)
         case .recovery: RecoverySheet()
         case .backup(let shelf): BackupSheet(model: model, shelf: shelf)
@@ -468,7 +484,7 @@ struct RootView: View {
         case .usage(let library): LibraryUsageSheet(library: library)
         case let .taskLinks(entry, anchor):
             if model.omniEnabled { TaskLinkSheet(model: model, entry: entry, anchor: anchor) }
-        case .capture(let item): ClippingEditor(item: item, store: model.clippings)
+        case .capture(let item, let existing): ClippingEditor(item: item, store: model.clippings, existing: existing)
         case .clippings(let key): ClippingNotebook(store: model.clippings, current: model.current, filter: key)
         case .create: FolderSheet(library: nil)
         case let .selection(library, ids, label): FolderSheet(library: library, selectedIDs: ids, selectionName: label)

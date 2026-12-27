@@ -86,13 +86,15 @@ struct ToolArguments {
 
 enum ToolFailure: String, Error {
     case credentials = "客户端未授权或凭据已失效。请在纸屿「MCP 访问」中生成专属配置并重新连接。"
-    case audit = "无法确认本机访问记录，已停止返回知识库内容。"
+    case audit = "无法确认本机访问记录，已停止返回内容。"
+    case planParams = "计划参数无效。请核对工具参数、项目标识和快照版本。"
+    case planChanged = "未授权或计划快照已变更。请在纸屿中核对计划授权。"
     case params = "参数缺失、超出范围或格式无效。folder_id 和 revision 需要同时指定 library_id。请对照 tools/list 重试。"
     case unavailable = "未获授权、知识库不可用或找不到记录。请通过纸屿检查授权并重新查询。"
     case range = "位置超出材料范围，请重新读取文档或目录信息。"
     case changed = "授权已改变，请重新发起查询。"
     case revision = "知识库版本已变化，请重新检索后使用新的 revision。"
-    case imageDisabled = "此库未授权图片预览。可在纸屿「MCP 访问 → 知识库授权 → 修改范围」开启「允许读取图片预览」。"
+    case imageDisabled = "此库未授权图片预览。可在纸屿「MCP 访问 → 授权管理 → 修改范围」开启「允许读取图片预览」。"
     case oversized = "输出过长，请缩小范围后重试。"
     case cancelled = "已取消查询。"
     case timeout = "查询超时。跨库查询可通过 library_id 限定知识库后重试。"

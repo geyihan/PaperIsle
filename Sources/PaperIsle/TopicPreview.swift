@@ -91,7 +91,7 @@ struct TopicExcerpt: Identifiable, Sendable {
     fileprivate let originalText: String
     fileprivate let originalBody: String?
 
-    fileprivate static func excerpt(_ raw: String) throws -> String {
+    static func excerpt(_ raw: String) throws -> String {
         guard raw.utf8.count <= Policy.maxRecord, raw.count <= Policy.maxText,
               raw.rangeOfCharacter(from: MarkdownPolicy.invalid) == nil else { throw TopicPolicy.invalidSource }
         let value = raw.clean

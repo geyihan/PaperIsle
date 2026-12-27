@@ -10,14 +10,18 @@ enum Panel: Identifiable {
     case tags(Shelf)
     case quickOpen
     case planner(PlanItem?, startToday: Bool = false)
+    case companion(OmniCompanionRequest)
     case board(Shelf, UUID?)
     case advancedSearch, saveSearch
+    case semanticSearch(EntryKey?)
+    case citationReview
+    case libraryQuestion
     case mcp
     case recovery
     case backup(Shelf?)
     case migration(Library)
     case recognition(OCRScope)
-    case capture(Clipping)
+    case capture(Clipping, existing: Bool)
     case clippings(EntryKey?)
     case taskLinks(Entry, Clipping?)
     case source(Entry, Source, String)
@@ -54,8 +58,12 @@ enum Panel: Identifiable {
         case .tags: return "tags"
         case .quickOpen: return "quickOpen"
         case .planner: return "planner"
+        case .companion: return "companion"
         case .board: return "board"
         case .advancedSearch: return "advancedSearch"
+        case .semanticSearch: return "semanticSearch"
+        case .citationReview: return CitationUI.panelID
+        case .libraryQuestion: return QuestionUI.panelID
         case .saveSearch: return "saveSearch"
         case .mcp: return "mcp"
         case .recovery: return "recovery"
@@ -325,7 +333,12 @@ final class Workspace: ObservableObject {
         guard canSwitchEditor, writingReader?.writing == nil, editors.draftWrites.reserve() else { return }
         inProgress = true
         Task {
-            defer { inProgress = false; editors.draftWrites.release() }
+            var previewAfterLaunch: OmniCompanionRoute?
+            defer {
+                inProgress = false
+                editors.draftWrites.release()
+                if let route = previewAfterLaunch { inspectCompanion(route) }
+            }
             do {
                 let mounted = shelves
                 let (boot, hints) = try await Task.detached(priority: .userInitiated) { [files] in
@@ -405,10 +418,16 @@ final class Workspace: ObservableObject {
                 }
                 if let target = pending {
                     pending = nil
-                    follow(target)
+                    if case .companion(let route) = target {
+                        search(prefer: current ?? local.last)
+                        previewAfterLaunch = route
+                    } else { follow(target) }
                 } else { search(prefer: current ?? local.last) }
                 Desktop.log.info("Loaded \(boot.shelves.count, privacy: .public) libraries")
-            } catch { report(error) }
+            } catch {
+                if case .companion = pending { pending = nil }
+                report(error)
+            }
         }
     }
 
@@ -590,10 +609,18 @@ final class Workspace: ObservableObject {
         if showingHome && self.scope == scope { search() }
     }
 
+    var companionEnabled: Bool { settingsPhase == .ready && omniEnabled }
+
     func openURL(_ url: URL) {
         guard let target = ReadingDestination(url) else { errorMessage = "纸屿链接格式无效。"; return }
         guard panel == nil else { errorMessage = "请先结束当前操作，再打开回链。"; return }
-        if !started || (inProgress && shelves.isEmpty) { pending = target; launch(); return }
+        if !started || (inProgress && shelves.isEmpty) {
+            if case .companion = pending { notify(OmniCompanionRequest.busy); return }
+            if case .companion = target, pending != nil { notify(OmniCompanionRequest.busy); return }
+            pending = target
+            launch()
+            return
+        }
         guard !inProgress else { errorMessage = "知识库正忙，请稍后再打开链接。"; return }
         follow(target)
     }
@@ -653,6 +680,26 @@ final class Workspace: ObservableObject {
             try DocumentHistory.save(document, in: library, importing: files, removing: removedIDs,
                                      images: images, imagePolicy: policy, at: home)
         }
+    }
+
+    /// Keep the delivery sheet open. Only a separate, later action can link
+    /// this new local note to a project.
+    func saveCloseout(_ document: Document, source: CloseoutSource) async throws -> UUID {
+        try Task.checkCancellation()
+        let shelf = try source.check(self, saved: nil)
+        guard document.id == source.key.document, !changingDrafts, document.sources.isEmpty,
+              document.folderID == nil, document.tags.isEmpty, document.attributes.isEmpty,
+              document.references.isEmpty, document.position == nil else { throw CloseoutUI.unavailable }
+        let library = shelf.library
+        try await commitDocument(document.id, in: library, destination: .stay,
+                                 imageChange: .save(document, removing: [])) { policy in
+            try source.verifyArchives()
+            return try DocumentHistory.save(document, in: library, imagePolicy: policy, at: source.home)
+        }
+        guard let value = materialEntry(source.key), value.mode == .local,
+              value.library.root == library.root, value.doc.title.utf8.elementsEqual(document.title.utf8),
+              value.doc.body.utf8.elementsEqual(document.body.utf8) else { throw CloseoutUI.unavailable }
+        return value.library.revision
     }
 
     func restoreHistory(_ record: DocumentHistory.Record, for entry: Entry) async throws {

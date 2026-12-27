@@ -641,6 +641,10 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
     }
 
     static func verifiedBytes(_ source: Source, in library: Library, document: UUID?) throws -> Data {
+        try verifiedOriginal(source, in: library, document: document).bytes
+    }
+
+    static func verifiedOriginal(_ source: Source, in library: Library, document: UUID?) throws -> LibraryFormat.VerifiedOriginal {
         try logged(.sourceURL) {
             guard library.documents.contains(where: { $0.sources.contains(source) }) else { throw Format.invalid }
             let folder = try LibraryFiles(library.root)
@@ -652,8 +656,7 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
             } }) else { throw Format.invalid }
             let path = Format.Original(source).path
             let data = try folder.read(path, limit: Policy.maxBytes)
-            guard Format.sha(data) == source.digest else { throw Format.changed }
-            return data
+            return try Format.VerifiedOriginal(data, matching: source.digest)
         }
     }
 

@@ -249,10 +249,8 @@ struct Reader: View {
         guard model.panel == nil, isCurrentReader else { return }
         do {
             let item = try ClippingAnchor.capture(entry: entry, page: session.page, selection: selection)
-            let duplicate = clippings.items.first {
-                $0.key == item.key && $0.sourceID == item.sourceID && $0.quote == item.quote && $0.offset == item.offset
-            }
-            model.panel = .capture(duplicate ?? item)
+            let duplicate = clippings.matching(item)
+            model.panel = .capture(duplicate ?? item, existing: duplicate != nil)
         } catch { model.notify(error.localizedDescription) }
     }
 

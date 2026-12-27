@@ -117,6 +117,8 @@ extension PlanCenter {
                 Text(Layout.refreshPaused)
             } else if viewingProjects {
                 Text(Layout.projectHint)
+            } else if viewingTaskBoard {
+                Text(TaskBoardUI.hint).lineLimit(1).help(TaskBoardUI.hint)
             } else if viewingQuadrants {
                 Text(PlanQuadrantUI.hint).lineLimit(1).help(PlanQuadrantUI.hint)
             } else if viewingGantt {
@@ -217,7 +219,11 @@ extension PlanCenter {
                 }
                 if model.omniEnabled {
                     Button(OmniSyncUI.title) { dialog = .syncDetails }
-                    if !viewingProjects && !viewingGantt && !viewingQuadrants {
+                    Button(SOPPreviewSheet.UI.title) { dialog = .sop(activeCustomer) }
+                        .disabled(store.issue != nil || writes.busy || sync.reading != nil ||
+                                  sync.requiresRefresh || activeCustomer?.tagID != nil)
+                        .help(SOPPreviewSheet.UI.hint)
+                    if viewingToday || viewingCalendar {
                         Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
                             .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)

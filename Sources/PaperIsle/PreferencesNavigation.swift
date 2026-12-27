@@ -62,7 +62,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .backup: (.workspace, "备份与恢复", "clock.arrow.circlepath", "恢复 还原 知识库")
         case .mcp: (.privacy, "MCP 访问", "lock.shield", "授权 客户端 助手 权限")
         case .omniFocus: (.extensions, BuiltInExtension.omniFocus.title, BuiltInExtension.omniFocus.symbol,
-                          "后台 同步 计划 刷新 工时 计时 客户工时 插件 安装")
+                          "后台 同步 计划 刷新 工时 计时 客户工时 插件 安装 纸屿伴侣 在纸屿中查看 快捷指令")
         case .appleIntelligence: (.extensions, BuiltInExtension.appleIntelligence.title,
                                   BuiltInExtension.appleIntelligence.symbol, "写作 系统 润色 复盘")
         }

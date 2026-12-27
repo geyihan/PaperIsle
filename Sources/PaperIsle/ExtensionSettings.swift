@@ -68,7 +68,7 @@ struct ExtensionSettings: View {
                     }
                 }
                 if item == .omniFocus {
-                    OmniTimerPanel(installer: model.preferencesWindow.timer)
+                    OmniPluginSettings(timer: model.preferencesWindow.timer, companion: model.preferencesWindow.companion)
                     VStack(alignment: .leading, spacing: MistLayout.interval) {
                         Text(UI.privacy).font(.headline)
                         detail(UI.read, UI.readHint)

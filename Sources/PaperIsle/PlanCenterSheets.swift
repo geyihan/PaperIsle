@@ -50,6 +50,7 @@ enum PlanDialog: Identifiable {
     case workWeek(WorkWeekInput)
     case week(Date)
     case syncDetails
+    case sop(OmniCustomerScope?)
 
     var id: String {
         switch self {
@@ -79,6 +80,7 @@ enum PlanDialog: Identifiable {
         case .workWeek: WorkWeekUI.dialog
         case .week: "week-center"
         case .syncDetails: "omni-sync-details"
+        case .sop: SOPPreviewSheet.UI.title
         }
     }
 }
@@ -88,6 +90,7 @@ extension PlanCenter {
         switch active {
         case .move(let change, let project):
             GanttMoveSheet(model: model, change: change, project: project, anchor: ganttAnchor,
+                           filter: filter, projects: ganttContext?.selection.projects ?? [], visibility: ganttHidden,
                            writer: completionWriter, reader: completionReader) { outcome in
                 dialog = nil
                 switch outcome {
@@ -207,6 +210,8 @@ extension PlanCenter {
             WorkloadSheet(store: store, input: input, size: size, edit: edit)
         case .week(let date):
             WeekCenter(model: model, focus: date, onNote: acceptReportDraft)
+        case .sop(let customer):
+            SOPPreviewSheet(model: model, customer: customer, writer: completionWriter, reader: completionReader)
         case .syncDetails:
             OmniSyncDetailView(model: model) { id in
                 dialog = nil

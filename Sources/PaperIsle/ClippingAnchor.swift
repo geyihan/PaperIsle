@@ -18,11 +18,15 @@ enum ClippingAnchor {
         let source = entry.doc.sources.first { $0.id == page.sourceID }
         let heading = page.outline.last { $0.id <= span.location }?.label
         let locator = page.location(at: span.location) ?? heading
-        let item = Clipping(id: UUID(), key: entry.id, sourceID: page.sourceID,
+        var item = Clipping(id: UUID(), key: entry.id, sourceID: page.sourceID,
                             documentTitle: entry.doc.title, libraryName: entry.libraryName,
                             sourceName: source?.name, locator: locator.flatMap(label),
                             quote: String(page.text[trimmed]), note: "", offset: span.location,
                             created: Date(), modified: entry.doc.modified)
+        if source?.attachmentKind == .pdf {
+            let map = try PDFReadingMap(entry: entry, page: page)
+            item.pdfAnchor = try map.capture(span, quote: item.quote, locator: item.locator)
+        }
         try item.validate()
         return item
     }
@@ -35,6 +39,7 @@ enum ClippingAnchor {
         guard !items.isEmpty, items.count <= ClippingPolicy.maxItems,
               let content = Content(entry, page) else { return [] }
         var results = [NSRange]()
+        let pdf = items.contains(where: { $0.pdfAnchor != nil }) ? try? PDFReadingMap(entry: entry, page: page) : nil
         // Byte keys preserve the exact representation of composed/decomposed characters.
         var searched = [Data: NSRange]()
         let missing = NSRange(location: NSNotFound, length: 0)
@@ -42,6 +47,14 @@ enum ClippingAnchor {
             if Task.isCancelled { return [] }
             guard item.key == page.entryKey, item.sourceID == page.sourceID,
                   (try? item.validate()) != nil, item.quote == item.quote.clean else { continue }
+            if let anchor = item.pdfAnchor {
+                // Never move an anchored quotation to a different page or
+                // to another occurrence after the original has changed.
+                if let pdf, let match = try? pdf.locate(anchor, quote: item.quote, locator: item.locator) {
+                    results.append(match)
+                }
+                continue
+            }
             let old = NSRange(location: item.offset, length: item.quote.utf16.count)
             if item.modified == page.entryModified, content.permits(old),
                content.text.compare(item.quote, options: .literal, range: old) == .orderedSame,
@@ -57,7 +70,7 @@ enum ClippingAnchor {
         return results
     }
 
-    private static func label(_ value: String) -> String? {
+    static func label(_ value: String) -> String? {
         let limit = ClippingPolicy.maxLocator
         let plain = value.components(separatedBy: .controlCharacters).joined(separator: " ").clean
         var result = ""
@@ -69,7 +82,11 @@ enum ClippingAnchor {
     }
 
     /// Contiguous spans allow cross-paragraph selection but never include generated controls or PDF page labels.
-    private struct Content {
+    enum Match: Equatable {
+        case absent, unique(NSRange), ambiguous
+    }
+
+    struct Content {
         let page: ReadingPage
         let text: NSString
         private var spans = [NSRange]()
@@ -111,24 +128,30 @@ enum ClippingAnchor {
         }
 
         func uniqueMatch(_ quote: String) -> NSRange? {
+            guard case .unique(let range) = matches(quote) else { return nil }
+            return range
+        }
+
+        func matches(_ quote: String) -> Match {
+            guard !quote.isEmpty else { return .absent }
             var match: NSRange?
             for span in spans {
                 var start = span.location
                 let end = NSMaxRange(span)
                 while start < end {
-                    if Task.isCancelled { return nil }
+                    if Task.isCancelled { return .absent }
                     let scope = NSRange(location: start, length: end - start)
                     let found = text.range(of: quote, options: .literal, range: scope)
                     if found.location == NSNotFound { break }
                     if indices(found) != nil {
-                        guard match == nil else { return nil }
+                        guard match == nil else { return .ambiguous }
                         match = found
                     }
                     // Advance by one unit so overlapping repeats such as "aa" in "aaa" are ambiguous.
                     start = found.location + 1
                 }
             }
-            return match
+            return match.map(Match.unique) ?? .absent
         }
     }
 }

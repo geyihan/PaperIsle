@@ -2,7 +2,7 @@ import Foundation
 import IsleCore
 
 enum ClippingPolicy {
-    static let maxQuote = 2_000
+    static let maxQuote = Policy.maxClippingCharacters
     static let maxNote = 1_000
     static let maxItems = 2_000
     static let maxOffset = ReadingPolicy.maxPosition
@@ -26,4 +26,6 @@ struct Clipping: Identifiable, Codable, Equatable, Sendable {
     let offset: Int
     let created: Date
     let modified: Date
+    // Absent in older local archives and for selections outside native PDF text.
+    var pdfAnchor: PDFTextAnchor?
 }

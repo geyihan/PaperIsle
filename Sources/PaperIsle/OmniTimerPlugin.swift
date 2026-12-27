@@ -6,10 +6,41 @@ import OSLog
 import Security
 import SwiftUI
 
+enum OmniActionKind: String, CaseIterable, Sendable {
+    case timer = "PaperIsleOmniTimer"
+    case companion = "PaperIsleOmniCompanion"
+
+    // Bind each control to its own action, even when the manifests are interchanged.
+    var identifier: String {
+        switch self {
+        case .timer: "local.of.workhours"
+        case .companion: "local.paperisle.companion"
+        }
+    }
+    var name: String {
+        switch self {
+        case .timer: "客户工时"
+        case .companion: "纸屿伴侣"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .timer: "stopwatch"
+        case .companion: "doc.text.magnifyingglass"
+        }
+    }
+    var hint: String {
+        switch self {
+        case .timer: "在 OmniFocus 中计时、暂停、补录和汇总。工时保留在插件内，无需开启任务同步。"
+        case .companion: "在 OmniFocus 中选中一个任务，执行「在纸屿中查看」。仅传递任务标识。预览需要已开启扩展并同步过该任务。"
+        }
+    }
+}
+
 /// Only the resource sealed into this build may be handed to the host.
 /// Never accept an external file, custom URL, or an installation directory.
-struct OmniTimerPlugin: Decodable, Sendable {
-    static let key = "PaperIsleOmniTimer"
+struct OmniActionPlugin: Decodable, Sendable {
+    static let key = OmniActionKind.timer.rawValue
     static let maximumBytes = 1024 * 1024
     static let maximumFieldBytes = 255
     private static let headerStart = Data("/*".utf8)
@@ -20,7 +51,7 @@ struct OmniTimerPlugin: Decodable, Sendable {
         let type, identifier, version: String
         let targets: [String]
     }
-    static let invalid = Problem("内置计时插件缺失或校验失败，请检查纸屿安装包。")
+    static let invalid = Problem("内置插件缺失或校验失败，请检查纸屿安装包。")
     static let unavailable = Problem("未找到可用的 OmniFocus 4。请检查 Mac 版 OmniFocus 4 Pro 是否已安装。")
     static let failed = Problem("无法打开插件，请检查 OmniFocus 的安装和可用状态。")
     enum Host {
@@ -38,8 +69,10 @@ struct OmniTimerPlugin: Decodable, Sendable {
     let version: String
     let sha256: String
 
-    static func manifest(_ info: [String: Any]?) throws -> Self {
-        guard let data = info?[key] as? [String: String],
+    static func manifest(_ info: [String: Any]?, for kind: OmniActionKind = .timer) throws -> Self {
+        guard let data = info?[kind.rawValue] as? [String: String],
+              Set(data.keys) == ["identifier", "file", "version", "sha256"],
+              data["identifier"] == kind.identifier,
               data.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= maximumFieldBytes }),
               let bytes = try? JSONEncoder().encode(data),
               let plugin = try? JSONDecoder().decode(Self.self, from: bytes),
@@ -72,6 +105,11 @@ struct OmniTimerPlugin: Decodable, Sendable {
               action.type == Action.kind, action.targets == Action.expectedTargets,
               action.identifier == identifier, action.version == version
         else { throw Self.invalid }
+        var current = stat()
+        guard fstatat(folder, file, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              current.st_nlink == 1, current.st_size == info.st_size,
+              current.st_mode & S_IFMT == S_IFREG else { throw Self.invalid }
         return url
     }
 
@@ -99,34 +137,36 @@ struct OmniTimerPlugin: Decodable, Sendable {
 }
 
 @MainActor
-final class OmniTimerInstaller: ObservableObject {
+final class OmniActionInstaller: ObservableObject {
     enum State: Equatable {
         case ready, opening, forwarded, cancelled, failed(String)
     }
     typealias Handoff = @MainActor (URL, URL) async throws -> Void
     @Published private(set) var state: State = .ready
-    let plugin: OmniTimerPlugin?
+    let kind: OmniActionKind
+    let plugin: OmniActionPlugin?
     private let resources: URL?
     private let host: @MainActor () async throws -> URL
     private let handoff: Handoff
     private var request: Task<Void, Never>?
 
-    convenience init() {
-        self.init(plugin: try? OmniTimerPlugin.manifest(Bundle.main.infoDictionary),
+    convenience init(kind: OmniActionKind = .timer) {
+        self.init(kind: kind, plugin: try? OmniActionPlugin.manifest(Bundle.main.infoDictionary, for: kind),
                   resources: Bundle.main.resourceURL, host: {
             let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier: OmniFocusScript.bundleID)
             return try await Task.detached(priority: .userInitiated) {
-                try OmniTimerPlugin.validateHost(target)
+                try OmniActionPlugin.validateHost(target)
             }.value
         }, handoff: { file, app in
             let running = try await NSWorkspace.shared.open([file], withApplicationAt: app, configuration: .init())
-            guard running.bundleIdentifier == OmniFocusScript.bundleID else { throw OmniTimerPlugin.failed }
+            guard running.bundleIdentifier == OmniFocusScript.bundleID else { throw OmniActionPlugin.failed }
         })
     }
 
-    init(plugin: OmniTimerPlugin?, resources: URL?, host: @escaping @MainActor () async throws -> URL,
-         handoff: @escaping Handoff) {
-        self.plugin = plugin
+    init(kind: OmniActionKind = .timer, plugin: OmniActionPlugin?, resources: URL?,
+         host: @escaping @MainActor () async throws -> URL, handoff: @escaping Handoff) {
+        self.kind = kind
+        self.plugin = plugin?.identifier == kind.identifier ? plugin : nil
         self.resources = resources
         self.host = host
         self.handoff = handoff
@@ -149,7 +189,7 @@ final class OmniTimerInstaller: ObservableObject {
         state = .opening
         do {
             try Task.checkCancellation()
-            guard let plugin else { throw OmniTimerPlugin.invalid }
+            guard let plugin else { throw OmniActionPlugin.invalid }
             let app = try await host()
             try Task.checkCancellation()
             let url = try await Task.detached(priority: .userInitiated) { [resources] in
@@ -159,51 +199,64 @@ final class OmniTimerInstaller: ObservableObject {
             try Task.checkCancellation()
             try await handoff(url, app)
             state = .forwarded
-            Desktop.log.info("Timer plugin handed to OmniFocus, installation unconfirmed")
+            Desktop.log.info("OmniFocus action handed off, installation unconfirmed: \(self.kind.rawValue, privacy: .public)")
         } catch is CancellationError {
             state = .cancelled
         } catch let error as CocoaError where error.code == .userCancelled {
             state = .cancelled
         } catch {
             let reason = (error as? Problem)?.message
-            let publicMessages = [OmniTimerPlugin.invalid.message, OmniTimerPlugin.unavailable.message]
-            state = .failed(publicMessages.first(where: { $0 == reason }) ?? OmniTimerPlugin.failed.message)
-            Desktop.log.error("Timer plugin handoff failed")
+            let publicMessages = [OmniActionPlugin.invalid.message, OmniActionPlugin.unavailable.message]
+            state = .failed(publicMessages.first(where: { $0 == reason }) ?? OmniActionPlugin.failed.message)
+            Desktop.log.error("OmniFocus action handoff failed: \(self.kind.rawValue, privacy: .public)")
         }
     }
 }
 
-struct OmniTimerPanel: View {
+struct OmniPluginSettings: View {
+    @ObservedObject var timer: OmniActionInstaller
+    @ObservedObject var companion: OmniActionInstaller
+
+    var body: some View {
+        PreferencesBlock("可选插件") {
+            OmniActionRow(installer: companion).disabled(timer.state == .opening)
+            Divider()
+            OmniActionRow(installer: timer).disabled(companion.state == .opening)
+        }
+    }
+}
+
+private struct OmniActionRow: View {
     private enum UI {
-        static let title = "可选插件"
-        static let name = "客户工时"
         static let version = "内置版本 "
         static let install = PreferencesLabel.install
         static let opening = "正在打开…"
-        static let hint = "在 OmniFocus 中计时、暂停、补录和汇总。工时保留在插件内，无需开启任务同步。"
         static let guide = "在 OmniFocus 中选择安装位置并确认。已安装时可在「自动化 → 配置」中核对版本和设置快捷键。"
         static let forwarded = "已交给 OmniFocus，安装结果请在「自动化 → 配置」中核对。"
         static let cancelled = "已取消打开。"
     }
-    @ObservedObject var installer: OmniTimerInstaller
+    @ObservedObject var installer: OmniActionInstaller
 
     var body: some View {
-        PreferencesBlock(UI.title) {
+        VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
-                Label(UI.name, systemImage: "stopwatch").fontWeight(.medium)
+                Label(installer.kind.name, systemImage: installer.kind.symbol).fontWeight(.medium)
                 if let plugin = installer.plugin {
                     Text(UI.version + plugin.version).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(installer.state == .opening ? UI.opening : UI.install) {
                     installer.start()
-                }.disabled(installer.state == .opening || installer.plugin == nil).themedPrimary()
+                }
+                .disabled(installer.state == .opening || installer.plugin == nil)
+                .accessibilityLabel(installer.kind.name + UI.install)
+                .themedPrimary()
             }
-            Text(UI.hint).fixedSize(horizontal: false, vertical: true)
+            Text(installer.kind.hint).fixedSize(horizontal: false, vertical: true)
             Group {
                 switch installer.state {
                 case .ready, .opening:
-                    if installer.plugin == nil { Text(OmniTimerPlugin.invalid.message).foregroundStyle(.red) }
+                    if installer.plugin == nil { Text(OmniActionPlugin.invalid.message).foregroundStyle(.red) }
                     else { Text(UI.guide) }
                 case .forwarded: Text(UI.forwarded)
                 case .cancelled: Text(UI.cancelled)

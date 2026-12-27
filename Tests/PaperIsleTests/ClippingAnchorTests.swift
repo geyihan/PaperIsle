@@ -4,7 +4,7 @@ import IsleCore
 @testable import PaperIsle
 
 struct ClippingAnchorTests {
-    private let pdf = Source(name: "材料.pdf", digest: "pdf", segments: [
+    private let pdf = Source(name: "材料.pdf", digest: LibraryFormat.sha(Data("pdf".utf8)), segments: [
         Segment(locator: "第 2 页", text: "起点"),
         Segment(locator: "第 6 页", text: "终点")
     ])
@@ -82,6 +82,7 @@ struct ClippingAnchorTests {
         let item = try ClippingAnchor.capture(entry: entry, page: page, selection: target)
         #expect(item.sourceID == pdf.id && item.sourceName == pdf.name)
         #expect(item.locator == "第 6 页")
+        #expect(item.pdfAnchor?.number == 6 && item.pdfAnchor?.offset == 0)
         #expect(ClippingAnchor.locate(item, entry: entry, page: page) == target)
         let other = ReadingPage(entry: entry, sourceID: text.id)
         #expect(ClippingAnchor.locate(item, entry: entry, page: other) == nil)

@@ -4,13 +4,13 @@ import IsleCore
 import OSLog
 
 enum PlanArchivePolicy: LocalArchivePolicy {
-    static let file = "plans.json"
+    static let file = Policy.PlanSource.file
     static let legacy = 1, weekly = 2, schema = 3, reviewSchema = 4
     static let outlineSchema = 5, syncedOutlineSchema = 6
     static let scheduledSchema = 7, syncedScheduledSchema = 8
     static let materialSchema = 9, syncedMaterialSchema = 10
     static let maxProjectDocuments = PlanPolicy.maxItems
-    static let maxBytes = 32 * Policy.mebibyte
+    static let maxBytes = Policy.PlanSource.maxBytes
     static let log = Logger(subsystem: Policy.subsystem, category: "plans")
     static let unavailable = Problem("本机计划记录无法读取。原文件已保留，请检查后重新载入。")
     static let stale = Problem("计划记录已变化，请重新载入后再操作。")
@@ -368,14 +368,15 @@ final class PlanStore: ObservableObject {
         try publish(snapshot(preferences: preferences), operation: .configure)
     }
 
-    func saveDependencies(_ next: [PlanDependency], version: UUID) throws {
+    func saveDependencies(_ next: [PlanDependency], version: UUID,
+                          checking lags: GanttLagArchive.Snapshot? = nil) throws {
         try checkRevision(version)
         try PlanDependencyValidator.validate(next, items: items)
         if !Set(next).isSubset(of: Set(dependencies)),
            GanttDependencyGraph(items: items, catalog: catalog, explicit: next).hasCycle {
             throw PlanDependencyValidator.cycle
         }
-        try publish(snapshot(dependencies: next), operation: .dependencies)
+        try publish(snapshot(dependencies: next), operation: .dependencies, checking: lags)
     }
 
     func toggleWeeklyFocus(_ id: UUID, weekStart: Date) throws -> Bool {
@@ -492,16 +493,22 @@ final class PlanStore: ObservableObject {
     }
 
     /// Atomically commit a batch of local planning updates (used by Morning Planning & Evening Wrap-up).
-    func commitBatch(_ updates: [(before: PlanItem, after: PlanItem, reason: String)], version: UUID) throws {
+    func commitBatch(_ updates: [(before: PlanItem, after: PlanItem, reason: String)], version: UUID,
+                     checking lags: GanttLagArchive.Snapshot? = nil) throws {
         guard !updates.isEmpty else { return }
         try checkRevision(version)
+        guard updates.count <= items.count else { throw Config.stale }
         let now = Date()
         var next = items
+        var indices = [UUID:Int]()
+        for (index, item) in items.enumerated() {
+            guard indices.updateValue(index, forKey: item.id) == nil else { throw Config.stale }
+        }
         var cancelledIDs = Set<UUID>()
         for entry in updates {
             try WeekSchedule.checkReason(entry.reason)
-            guard let index = next.firstIndex(where: { $0.id == entry.before.id }),
-                  next[index] == entry.before else { throw Config.stale }
+            guard let index = indices.removeValue(forKey: entry.before.id),
+                  entry.after.id == entry.before.id, next[index] == entry.before else { throw Config.stale }
             var updated = entry.after
             if entry.before.origin == .omniFocus {
                 var allowed = entry.before
@@ -526,7 +533,7 @@ final class PlanStore: ObservableObject {
         let nextDeps = cancelledIDs.isEmpty
             ? dependencies
             : PlanDependencyValidator.pruning(removedIDs: cancelledIDs, from: dependencies)
-        try publish(snapshot(items: next, dependencies: nextDeps), operation: .save)
+        try publish(snapshot(items: next, dependencies: nextDeps), operation: .save, checking: lags)
     }
 
     func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "") throws {
@@ -890,17 +897,31 @@ final class PlanStore: ObservableObject {
 
     @discardableResult
     func setMaterial(_ material: TaskMaterial, on task: PlanItem, linked: Bool, version: UUID) throws -> PlanItem {
+        try changeMaterials(linked ? .append([material]) : .remove(material), on: task, version: version)
+    }
+
+    enum MaterialChange {
+        case append([TaskMaterial])
+        case remove(TaskMaterial)
+    }
+
+    /// One validated mutation and one archive publish, including multi-selection.
+    @discardableResult
+    func changeMaterials(_ change: MaterialChange, on task: PlanItem, version: UUID) throws -> PlanItem {
+        if case .append(let links) = change {
+            guard !links.isEmpty, links.count <= MaterialPolicy.perTask else { throw MaterialPolicy.invalid }
+        }
         try checkRevision(version)
         guard let i = items.firstIndex(where: { $0.id == task.id }), items[i] == task else { throw Config.stale }
-        try material.validate()
-        if task.origin == .omniFocus {
-            try taskLinks.checkRevision()
-            guard !linked || ExistingTaskLink.canAttach(task, catalog: catalog) else { throw Config.remoteOnly }
-        }
+        if task.origin == .omniFocus { try taskLinks.checkRevision() }
         var next = items
-        if linked {
-            try next[i].appendMaterials([material])
-        } else {
+        switch change {
+        case .append(let links):
+            guard task.origin != .omniFocus || ExistingTaskLink.canAttach(task, catalog: catalog)
+            else { throw Config.remoteOnly }
+            try next[i].appendMaterials(links)
+        case .remove(let material):
+            try material.validate()
             guard var links = task.materials, let index = links.firstIndex(of: material) else { throw Config.stale }
             links.remove(at: index)
             next[i].materials = links.isEmpty ? nil : links
@@ -1196,13 +1217,18 @@ final class PlanStore: ObservableObject {
         try file.replaceLocked(data, replacing: baseline)
     }
 
-    private func publish(_ snapshot: Archive, operation: Operation) throws {
+    private func publish(_ snapshot: Archive, operation: Operation,
+                         checking lags: GanttLagArchive.Snapshot? = nil) throws {
         let trace = UUID().uuidString
         Config.log.info("Plan \(operation.rawValue, privacy: .public) started \(trace, privacy: .public)")
         do {
             let data = try encoded(snapshot)
             let file = try File(home: home)
             try file.exclusively {
+                if let lags {
+                    guard lags.version == generation else { throw GanttLagPolicy.stale }
+                    try GanttLagArchive(home: home).check(lags)
+                }
                 try commitLocked(data, schema: snapshot.schema, file: file)
             }
             install(snapshot, baseline: data)

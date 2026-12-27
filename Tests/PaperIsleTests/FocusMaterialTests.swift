@@ -1,0 +1,383 @@
+import Foundation
+import SwiftUI
+import IsleCore
+import IsleStorage
+import Testing
+@testable import PaperIsle
+
+@MainActor
+@Suite("专注资料的本机关联", .timeLimit(.minutes(1)))
+struct FocusMaterialTests {
+    private struct Fixture {
+        let model: Workspace
+        let home: URL
+        let primary: EntryKey
+        let local: EntryKey
+        let shared: EntryKey
+        let external: Library
+        let session: FocusSessionState
+
+        @MainActor func target() throws -> FocusMaterialTarget {
+            let item = try #require(model.plans.items.first)
+            return FocusMaterialTarget(model: model, session: session, item: item)
+        }
+
+        @MainActor func settled() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
+                try #require(ContinuousClock.now < deadline)
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(model.errorMessage == nil)
+        }
+    }
+
+    private func isolated(primary: Bool = true, remote: Bool = false,
+                          _ body: (Fixture) async throws -> Void) async throws {
+        _ = NSApplication.shared
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let files = WorkspaceFiles(home: home)
+        let source = Document(title: "主来源", body: "保留这一段摘录")
+        let other = Document(title: "同名资料", body: "仅保存在知识库")
+        let seed = try LibraryStore.create(at: files.myLibrary, name: "本机", hierarchical: true)
+        let library = try LibraryStore.save(other, in: LibraryStore.save(source, in: seed))
+        let root = home.appending(path: "read-only", directoryHint: .isDirectory)
+        let shared = try LibraryStore.save(other, in: LibraryStore.create(at: root, name: "共享", hierarchical: true))
+        var state = LocalState(examples: false)
+        try state.register(.init(library: shared, mode: .readOnly))
+        var prefs = ExtensionPreferences()
+        prefs.set(.omniFocus, enabled: remote)
+        state.extensions = prefs
+        try state.save(to: files.settings)
+        let entry = Entry(library: library, mode: .local, doc: source)
+        let page = ReadingPage(entry: entry, sourceID: nil)
+        let anchor = try ClippingAnchor.capture(entry: entry, page: page,
+                                                selection: (page.text as NSString).range(of: source.body))
+        let store = PlanStore(home: home)
+        if remote {
+            let sample = ActionFixture.item("focusTarget")
+            let row = OmniPlanRecord(id: "focusTarget", title: sample.title, project: sample.project, tags: [],
+                                     planned: nil, due: nil, completed: nil, status: .open)
+            try store.mergeSnapshot(.init(items: [row], catalog: ActionFixture.catalog([sample])), links: [])
+        } else {
+            let task = PlanItem(title: "专注测试", key: primary ? entry.id : nil, anchor: primary ? anchor : nil)
+            try store.save(task, replacing: nil)
+        }
+        let model = Workspace(files: files)
+        defer {
+            model.endFocusSession(reopenPlanner: false)
+            model.omniRefresh.stop()
+            model.markdownMonitor.synchronize([])
+        }
+        model.refresh()
+        let row = try #require(model.plans.items.first)
+        let session = FocusSessionState(item: row, returnFilter: PlanFilter(scope: .day))
+        let fixture = Fixture(model: model, home: home, primary: entry.id,
+                              local: EntryKey(library: library.id, document: other.id),
+                              shared: EntryKey(library: shared.id, document: other.id),
+                              external: shared, session: session)
+        try await fixture.settled()
+        try #require(model.materialEntry(fixture.shared)?.mode == .readOnly)
+        model.installFocus(session)
+        try await body(fixture)
+        try await fixture.settled()
+    }
+
+    @Test func appendRevealRemoveAndSaveDoNotTouchSourceOrDraft() async throws {
+        try await isolated { f in
+            let model = f.model
+            f.session.elapsedSeconds = 120
+            f.session.noteDraft = "本轮尚未保存"
+            let original = try f.target()
+            let choice = try original.selection(in: model)
+            try choice.append([.document(f.shared), .document(f.local)], in: model)
+            let added = try f.target()
+            #expect(added.item.documentKeys == [f.primary, f.shared, f.local])
+            #expect(added.item.anchor == original.item.anchor && added.item.note.isEmpty)
+            #expect(f.session.noteDraft == "本轮尚未保存" && f.session.elapsedSeconds == 120)
+            #expect(PlanStore(home: f.home).items == [added.item])
+            let entry = try #require(model.materialEntry(f.shared))
+            try added.open(entry, in: model)
+            try await f.settled()
+            #expect(model.selected?.id == f.shared)
+            let link = try #require(added.item.materials?.first)
+            try added.remove(link, in: model)
+            #expect(throws: (any Error).self) { try added.remove(link, in: model) }
+            try f.session.save(to: model.plans, recordTime: true)
+            let after = try f.target().item
+            #expect(after.documentKeys == [f.primary, f.local] && after.anchor == original.item.anchor)
+            #expect(after.actualMinutes == 2 && after.note == "本轮尚未保存")
+            #expect(try LibraryStore.load(at: f.external.root).revision == f.external.revision)
+            for scheme in [ColorScheme.light, .dark] {
+                let rail = FocusSplitRail(model: model, session: f.session)
+                let view = NSHostingView(rootView: rail.environment(\.colorScheme, scheme))
+                view.layoutSubtreeIfNeeded()
+                #expect(view.fittingSize.width > 0 && view.fittingSize.width <= Desktop.sheetWidth)
+            }
+        }
+    }
+
+    @Test func invalidBatchAndStaleSelectionNeverPartiallyUpdate() async throws {
+        try await isolated { f in
+            let model = f.model
+            let target = try f.target()
+            let selection = try target.selection(in: model)
+            let local = QuickOpenTarget.document(f.local)
+            let invalid: [[QuickOpenTarget]] = [[], [local, local], [local, .document(f.primary)],
+                [local, .library(f.shared.library)], [local, .document(.init(library: f.local.library, document: UUID()))],
+                Array(repeating: local, count: MaterialPolicy.perTask + 1)]
+            for choices in invalid {
+                #expect(throws: (any Error).self) { try selection.append(choices, in: model) }
+            }
+            let replacement = try LibraryStore.save(Document(title: "新增", body: "模拟库修订"), in: f.external)
+            model.refresh()
+            try await f.settled()
+            #expect(model.materialEntry(f.shared)?.library.revision == replacement.revision)
+            #expect(throws: (any Error).self) { try selection.append([local, .document(f.shared)], in: model) }
+            let fresh = try target.selection(in: model)
+            // Simulate an unmount using only this fixture's local settings.
+            var withoutShared = model.local
+            withoutShared.mounts.removeAll { $0.id == f.shared.library }
+            withoutShared.baselines?.removeAll { $0.libraryID == f.shared.library }
+            try withoutShared.save(to: WorkspaceFiles(home: f.home).settings)
+            model.refresh()
+            try await f.settled()
+            #expect(model.materialEntry(f.shared) == nil)
+            #expect(throws: (any Error).self) { try fresh.append([local, .document(f.shared)], in: model) }
+            #expect(model.plans.generation == target.version && PlanStore(home: f.home).items == [target.item])
+        }
+    }
+
+    @Test func detachedDocumentCanBeUnlinkedWithoutResolvingTheOriginal() async throws {
+        try await isolated { f in
+            let model = f.model
+            try f.target().selection(in: model).append([.document(f.shared)], in: model)
+            let added = try f.target()
+            let link = try #require(added.item.materials?.first)
+            var local = model.local
+            local.mounts.removeAll { $0.id == f.shared.library }
+            local.baselines?.removeAll { $0.libraryID == f.shared.library }
+            try local.save(to: WorkspaceFiles(home: f.home).settings)
+            model.refresh()
+            try await f.settled()
+            #expect(model.materialEntry(f.shared) == nil)
+            try f.target().remove(link, in: model)
+            let after = try f.target()
+            #expect(after.item.key == f.primary && after.item.materials == nil && after.item.anchor == added.item.anchor)
+            #expect(try LibraryStore.load(at: f.external.root).revision == f.external.revision)
+        }
+    }
+
+    @Test func draftIsVolatileUntilSavedAndLinkRequiresANewDecision() async throws {
+        try await isolated { f in
+            let model = f.model
+            let target = try f.target()
+            f.session.noteDraft = "本轮备注，保持不变"
+            let before = try #require(model.materialEntry(f.primary)?.library)
+            let abandoned = try FocusOutputDraft(model: model, target: target)
+            abandoned.body = "未保存的内容"
+            #expect(try LibraryStore.load(at: before.root).revision == before.revision)
+            #expect(abandoned.saved == nil && !abandoned.committed)
+            await #expect(throws: (any Error).self) { try await abandoned.link(in: model) }
+
+            let draft = try FocusOutputDraft(model: model, target: target)
+            #expect(draft.body == f.session.noteDraft)
+            draft.title = String(repeating: "x", count: Policy.maxName + 1)
+            await #expect(throws: (any Error).self) { try await draft.save(in: model) }
+            draft.title = "成果"
+            draft.body = "  "
+            await #expect(throws: (any Error).self) { try await draft.save(in: model) }
+            #expect(try LibraryStore.load(at: before.root).revision == before.revision)
+            draft.body = "已经整理的成果"
+            try await draft.save(in: model)
+            let saved = try #require(draft.saved)
+            #expect(draft.committed && !draft.linked && saved.body == draft.body)
+            #expect(model.plans.generation == target.version && model.plans.items == [target.item])
+            await #expect(throws: (any Error).self) { try await draft.save(in: model) }
+            try await f.settled()
+            let stored = try LibraryStore.load(at: before.root)
+            #expect(stored.documents.count == before.documents.count + 1)
+            #expect(stored.documents.contains(where: { $0.id == saved.id }))
+            model.panel = .planner(nil)
+            await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+            model.panel = nil
+            try model.plans.save(PlanItem(title: "独立计划改动"), replacing: nil)
+            try await draft.link(in: model)
+            #expect(draft.linked)
+            await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+            let item = try #require(model.plans.items.first { $0.id == target.item.id })
+            #expect(item.key == f.primary && item.anchor == target.item.anchor)
+            #expect(item.materials?.first?.key == EntryKey(library: before.id, document: saved.id))
+            #expect(f.session.noteDraft == "本轮备注，保持不变" && item.note.isEmpty)
+        }
+    }
+
+    @Test func focusOutputSheetAndCancelledActionsCannotImplicitlyLink() async throws {
+        try await isolated(remote: true) { f in
+            let model = f.model
+            let target = try f.target()
+            f.session.noteDraft = "待确认的本机笔记"
+            let draft = try FocusOutputDraft(model: model, target: target)
+            let before = try #require(model.materialEntry(f.primary)?.library)
+            let cancelled = Task { @MainActor in try await draft.save(in: model) }
+            cancelled.cancel()
+            await #expect(throws: CancellationError.self) { try await cancelled.value }
+            #expect(!draft.committed && !draft.saving)
+            #expect(try LibraryStore.load(at: before.root).revision == before.revision)
+            for committed in [false, true] {
+                if committed {
+                    try await draft.save(in: model)
+                    try await f.settled()
+                }
+                for scheme in [ColorScheme.light, .dark] {
+                    let sheet = FocusOutputSheet(model: model, draft: draft)
+                    let view = NSHostingView(rootView: sheet.environment(\.colorScheme, scheme))
+                    view.layoutSubtreeIfNeeded()
+                    #expect(view.fittingSize.width == Desktop.sheetWidth)
+                    #expect(view.fittingSize.height == PlannerLayout.editorHeight)
+                    #expect(draft.committed == committed && !draft.linked)
+                }
+            }
+            let cancelledLink = Task { @MainActor in try await draft.link(in: model) }
+            cancelledLink.cancel()
+            await #expect(throws: CancellationError.self) { try await cancelledLink.value }
+            try model.configureExtensions { $0.set(.omniFocus, enabled: false) }
+            try model.configureExtensions { $0.set(.omniFocus, enabled: true) }
+            await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+            #expect(!draft.linked && !draft.linking && draft.saved != nil)
+            #expect(model.plans.items == [target.item] && model.taskLinks.items.isEmpty)
+            #expect(try LibraryStore.load(at: before.root).documents.count == before.documents.count + 1)
+        }
+    }
+
+    @Test func shortcutAndCompanionResolveAfterLocalOutputWithoutTransferringText() async throws {
+        try await isolated(remote: true) { f in
+            let model = f.model
+            let target = try f.target()
+            f.session.noteDraft = "不进入链接或预览的专注产出"
+            let draft = try FocusOutputDraft(model: model, target: target)
+            draft.title = "不进入宿主的笔记标题"
+            try await draft.save(in: model)
+            try await f.settled()
+            try await draft.link(in: model)
+            let current = try f.target()
+            let key = try #require(current.item.materials?.first?.key)
+            #expect(model.materialEntry(key)?.doc.body == f.session.noteDraft)
+            var addresses = [String]()
+            try await OmniShortcut.copy(item: current.item, version: current.version, store: model.plans,
+                                        authorized: { model.companionEnabled }) {
+                addresses.append($0)
+                return true
+            }
+            let remote = try #require(current.item.remoteID)
+            #expect(addresses == [OmniCompanionRoute.prefix + remote])
+            let text = try #require(addresses.first)
+            let link = try #require(URL(string: text))
+            let route = try #require(OmniCompanionRoute(link))
+            model.inspectCompanion(route)
+            #expect(model.panel == nil && model.focusSession === f.session)
+            model.endFocusSession(reopenPlanner: false)
+            model.inspectCompanion(route)
+            guard case .companion(let request) = model.panel else { Issue.record("未定位到当前任务"); return }
+            let result = try await request.localPreview(store: model.plans, enabled: model.companionEnabled)
+            #expect(result.task == target.item.id && result.title == target.item.title)
+            #expect(!String(describing: result).contains(draft.body))
+            #expect(!String(describing: result).contains(draft.title))
+            #expect(model.plans.generation == current.version && model.taskLinks.items.isEmpty)
+            #expect(!model.omniWrites.busy && model.omniRefresh.reading == nil)
+            model.panel = nil
+        }
+    }
+
+    @Test func unsignalledDiskEditRejectsTheOldReceipt() async throws {
+        try await isolated { f in
+            let model = f.model
+            let target = try f.target()
+            f.session.noteDraft = "只关联已确认的这一份"
+            let draft = try FocusOutputDraft(model: model, target: target)
+            try await draft.save(in: model)
+            try await f.settled()
+            var changed = try #require(draft.saved)
+            let library = try #require(model.materialEntry(f.primary)?.library)
+            changed.body = "另一个写入者修改了笔记"
+            let updated = try LibraryStore.save(changed, in: library)
+            await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+            #expect(model.plans.items == [target.item] && !draft.linked && !draft.linking)
+            #expect(try LibraryStore.load(at: library.root).revision == updated.revision)
+        }
+    }
+
+    @Test func switchingSessionsNeverRedirectsSavedOrUncommittedOutputs() async throws {
+        try await isolated { f in
+            let model = f.model
+            f.session.noteDraft = "输出内容"
+            let target = try f.target()
+            let draft = try FocusOutputDraft(model: model, target: target)
+            let notSaved = try FocusOutputDraft(model: model, target: target)
+            try await draft.save(in: model)
+            try await f.settled()
+            let saved = try #require(draft.saved)
+            let library = try #require(model.materialEntry(f.primary)?.library)
+            model.installFocus(FocusSessionState(item: target.item, returnFilter: f.session.returnFilter))
+            await #expect(throws: (any Error).self) { try await draft.link(in: model) }
+            await #expect(throws: (any Error).self) { try await notSaved.save(in: model) }
+            #expect(model.plans.generation == target.version && model.plans.items == [target.item])
+            #expect(try LibraryStore.load(at: library.root).documents.contains { $0.id == saved.id })
+            #expect(!notSaved.committed && !draft.linked)
+        }
+    }
+
+    @Test func oldSessionTaskRevisionAndExternalWriteAreRejected() async throws {
+        try await isolated { f in
+            let model = f.model
+            let original = try f.target()
+            let choice = try original.selection(in: model)
+            let second = FocusSessionState(item: original.item, returnFilter: f.session.returnFilter)
+            model.installFocus(second)
+            #expect(throws: (any Error).self) { try choice.append([.document(f.local)], in: model) }
+            model.installFocus(f.session)
+            var updated = original.item
+            updated.note = "其他更新"
+            try model.plans.save(updated, replacing: original.item)
+            #expect(throws: (any Error).self) { try choice.append([.document(f.local)], in: model) }
+            let fresh = try f.target().selection(in: model)
+            let external = PlanStore(home: f.home)
+            try external.save(PlanItem(title: "并发写入"), replacing: nil)
+            #expect(throws: (any Error).self) { try fresh.append([.document(f.local)], in: model) }
+            #expect(PlanStore(home: f.home).items == external.items && model.plans.items == [updated])
+        }
+    }
+
+    @Test func currentDocumentRetainsPrimaryAndRemoteLinksAreLocalOnly() async throws {
+        try await isolated(primary: false) { f in
+            f.model.navigate(f.primary)
+            try await f.settled()
+            let entry = try #require(f.model.selected)
+            try f.target().attachCurrent(entry, in: f.model)
+            #expect(try f.target().item.key == f.primary)
+            f.model.navigate(f.shared)
+            try await f.settled()
+            let next = try #require(f.model.selected)
+            try f.target().attachCurrent(next, in: f.model)
+            #expect(try f.target().item.documentKeys == [f.primary, f.shared])
+            #expect(throws: (any Error).self) { try f.target().attachCurrent(next, in: f.model) }
+        }
+        try await isolated(remote: true) { f in
+            let model = f.model
+            let target = try f.target()
+            let stale = try target.selection(in: model)
+            try model.configureExtensions { $0.set(.omniFocus, enabled: false) }
+            try model.configureExtensions { $0.set(.omniFocus, enabled: true) }
+            #expect(throws: (any Error).self) { try stale.append([.document(f.shared)], in: model) }
+            try f.target().selection(in: model).append([.document(f.shared)], in: model)
+            let linked = try f.target()
+            #expect(linked.item.key == nil && linked.item.documentKeys == [f.shared])
+            #expect(model.taskLinks.items.isEmpty && model.omniRefresh.reading == nil && !model.omniWrites.busy)
+            var prefs = model.plans.preferences
+            prefs.workScope = .init(excludedProjects: [ActionFixture.facet.id])
+            try model.plans.configure(prefs)
+            #expect(throws: (any Error).self) { try f.target().selection(in: model) }
+        }
+    }
+}

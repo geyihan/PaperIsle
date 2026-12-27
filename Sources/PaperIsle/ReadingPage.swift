@@ -73,7 +73,7 @@ struct ReadingPage {
     private(set) var outline = [Section]()
     private(set) var locations = [Section]()
     private var length = 0
-    private var bodyRange = NSRange()
+    private(set) var bodyRange = NSRange()
     var end: Int { max(0, length - 1) }
     var searchable: NSRange {
         let start = runs.first(where: { $0.style == .title })?.range.location ?? 0
