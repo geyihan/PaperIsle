@@ -277,7 +277,7 @@ struct PlanCenter: View {
         } else if viewingTaskBoard {
             TaskBoardView(model: model, store: store, filter: filter,
                           clearSelection: { filter.selected.removeAll() }, edit: edit, reader: completionReader,
-                          sheetChanged: { boardSheetPresented = $0 })
+                          sheetChanged: { boardSheetPresented = $0 }, inspector: inspector)
                 .disabled(importing || writes.busy || entering)
         } else if viewingQuadrants {
             quadrantBoard.disabled(importing)

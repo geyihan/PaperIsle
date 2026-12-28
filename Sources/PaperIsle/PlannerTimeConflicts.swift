@@ -19,7 +19,10 @@ extension TaskBoardScope {
         for child in items where child.isUnfinished && (child.planned != nil || child.id == source) {
             try Task.checkCancellation()
             if let parent = child.localParentID { localGroups.remove(parent) }
-            if let key = child.remoteID, let parent = directory?.parents[key] { remoteGroups.remove(parent) }
+            // An old recurrence cannot take the place of its live parent.
+            if let key = child.remoteID, !historicalIDs.contains(key), let parent = directory?.parents[key] {
+                remoteGroups.remove(parent)
+            }
         }
         return try items.filter { item in
             try Task.checkCancellation()
@@ -27,7 +30,7 @@ extension TaskBoardScope {
             if cards[item.reviewIdentity] != nil { return true }
             if item.origin == .local { return localGroups.contains(item.id) }
             guard item.origin == .omniFocus, let key = item.remoteID, TaskLinkPolicy.validID(key),
-                  !TaskLinkPolicy.isOccurrenceID(key), directory?.completionStates?[key]?.past != true else {
+                  !TaskLinkPolicy.isOccurrenceID(key), !historicalIDs.contains(key) else {
                 return false
             }
             // With the extension off the grid still shows locally timed copies

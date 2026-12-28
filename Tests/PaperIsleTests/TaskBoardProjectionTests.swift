@@ -12,6 +12,54 @@ struct TaskBoardProjectionTests {
         static let minutes = 90
         static let shortWork: TimeInterval = 35
         static let margin: TimeInterval = 1
+        static let group = "系统学习", lesson = "章节练习", remote = "reading", nested = "correction"
+    }
+
+    @Test("已有用时的任务变为上级时，保留当期投入，父子不重复计卡或计时")
+    func parentWork() throws {
+        let start = try #require(Shift.start.exactDate(on: Shift.day))
+        let middle = start.addingTimeInterval(Shift.shortWork)
+        let end = middle.addingTimeInterval(Shift.shortWork)
+        let seconds = Int(Shift.shortWork)
+        var parent = PlanItem(title: Shift.group)
+        try parent.recordWork(.init(kind: .manual, spans: [.init(start: start, end: middle)]))
+        var child = PlanItem(title: Shift.lesson, localParentID: parent.id)
+        try child.recordWork(.init(kind: .manual, spans: [.init(start: middle, end: end)]))
+        let focus = TaskBoardPeriod(focus: Shift.day)
+        func board(_ rows: [PlanItem], query: String = "", source: PlanOrigin? = nil) throws -> TaskBoardProjection {
+            let scope = try TaskBoardScope(items: rows, catalog: nil, version: UUID(), enabled: false,
+                                           filter: .init(source: source), now: end)
+            return try TaskBoardProjection(scope: scope, state: .init(), query: query, period: focus)
+        }
+        #expect(try board([parent]).summary.actualSeconds == seconds)
+        let result = try board([child, parent])
+        #expect(result.summary.total == 1 && result.displayed == [child.id])
+        #expect(result.location[parent.id] == nil && result.summary.actualSeconds == seconds + seconds)
+        #expect(result.metrics[child.id]?.actualSeconds == seconds)
+        #expect(try board([parent, child], query: Shift.lesson).summary.actualSeconds == seconds)
+        #expect(try board([parent, child], query: Shift.group).summary.actualSeconds == seconds + seconds)
+        #expect(try board([parent, child], source: .markdown).summary.actualSeconds == .zero)
+    }
+
+    @Test("外部父任务不占用列，关闭扩展或排除项目后汇总不泄露其用时")
+    func remoteGroupVisibility() throws {
+        var parent = F.item(Shift.remote)
+        let end = Shift.day.addingTimeInterval(Shift.shortWork)
+        try parent.recordWork(.init(kind: .manual, spans: [.init(start: Shift.day, end: end)]))
+        let rows = [parent, F.item(Shift.nested)]
+        let catalog = F.catalog(rows, parents: [Shift.nested: Shift.remote])
+        func total(_ enabled: Bool, preferences: PlanPreferences = .init()) throws -> Int {
+            let scope = try TaskBoardScope(items: rows, catalog: catalog, version: UUID(), enabled: enabled,
+                                           preferences: preferences, now: end, includeCompletedHistory: true)
+            let board = try TaskBoardProjection(scope: scope, state: .init(), period: .init(focus: end))
+            #expect(board.location[parent.id] == nil && board.displayed.isEmpty)
+            return board.summary.actualSeconds
+        }
+        var prefs = PlanPreferences()
+        prefs.workScope.excludedProjects = [F.facet.id]
+        #expect(try total(true) == Int(Shift.shortWork))
+        #expect(try total(false) == .zero)
+        #expect(try total(true, preferences: prefs) == .zero)
     }
 
     @Test("OmniFocus 计划从精确开始时刻进入进行中，结束后不自动结算")
@@ -35,6 +83,11 @@ struct TaskBoardProjectionTests {
         let active = try scope(start)
         #expect(active.nextChange == end)
         #expect(active.cards[remote.id]?.item == remote)
+        let row = try #require(active.cards[remote.id])
+        let cursor = TaskBoardPeriod(focus: start)
+        let detail = TaskBoardCardDetail(row, metrics: cursor.metrics(for: row, now: start), period: cursor)
+        #expect(detail.schedule?.contains(Shift.start.label) == true)
+        #expect(detail.time?.contains(PlanTimeModel.formatMinutes(Shift.minutes)) == true)
         #expect(try TaskBoardProjection(scope: active, state: .init()).location[remote.id] == .doing)
         let after = try scope(end)
         #expect(try TaskBoardProjection(scope: after, state: .init()).location[remote.id] == .queue)
@@ -246,6 +299,10 @@ extension TaskBoardProjectionTests {
         state.columns[0].limit = PlanPolicy.maxItems
         let board = try TaskBoardProjection(scope:scope,state:state,query:"local")
         #expect(board.lanes[0].full && board.lanes[0].shown.count == local.count)
+        let period = TaskBoardPeriod(focus: F.now, subset: .unscheduled)
+        let backlog = try TaskBoardProjection(scope: scope, state: state, period: period)
+        #expect(backlog.summary.total == .zero && backlog.summary.unscheduled == PlanPolicy.maxItems)
+        #expect(backlog.displayed.count == PlanPolicy.maxItems && backlog.lanes[0].full)
         let first = try #require(local.first?.id), last = try #require(local.last?.id)
         let sorted = try board.moving(last,to:.queue,before:first)
         let data = try JSONEncoder().encode(sorted)

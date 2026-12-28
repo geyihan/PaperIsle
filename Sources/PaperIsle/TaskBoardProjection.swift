@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import OSLog
 
 struct TaskBoardProjection: Sendable {
     struct Lane: Identifiable, Sendable {
@@ -14,6 +15,9 @@ struct TaskBoardProjection: Sendable {
     let done: [UUID]
     let location: [UUID:TaskBoardLane]
     let displayed: Set<UUID>
+    let summary: TaskBoardPeriod.Summary
+    let metrics: [UUID: TaskBoardPeriod.Metrics]
+    var onlyFinished: Bool { !done.isEmpty && done.count == displayed.count }
     let ordinal: [UUID:Int]
     private let retained: Set<UUID>
     private let externalVersion: UUID?
@@ -25,12 +29,19 @@ struct TaskBoardProjection: Sendable {
         return card.execution == .doing ? .doing : .queue
     }
 
-    init(scope: TaskBoardScope, state: TaskBoardState, query: String = "") throws {
+    init(scope: TaskBoardScope, state: TaskBoardState, query: String = "", period: TaskBoardPeriod? = nil) throws {
         try Task.checkCancellation()
         try state.validate()
+        try period?.validate()
         try PlanPolicy.checkInput(query, "看板搜索", limit: PlanPolicy.maxTitle)
         let text = query.clean
+        func matches(_ item: PlanItem, parent: String?) -> Bool {
+            text.isEmpty || [item.title, parent, item.project?.fullName].contains {
+                $0?.localizedCaseInsensitiveContains(text) == true
+            }
+        }
         var shown = Set<UUID>(), completed = [UUID]()
+        var summary = TaskBoardPeriod.Summary(), metrics = [UUID: TaskBoardPeriod.Metrics]()
         var placement = [UUID:TaskBoardLane]()
         var grouped = [TaskBoardLane:[UUID]]()
         // Explicit positions come first, including a manual return to queue.
@@ -53,15 +64,28 @@ struct TaskBoardProjection: Sendable {
                 placement[id] = lane
                 grouped[lane, default: []].append(id)
             }
-            guard scope.visible.contains(id) else { continue }
-            if !text.isEmpty {
-                let matches = [card.item.title, card.parent, card.item.project?.fullName].contains {
-                    $0?.localizedCaseInsensitiveContains(text) == true
-                }
-                guard matches else { continue }
+            guard scope.visible.contains(id), matches(card.item, parent: card.parent) else { continue }
+            // Date and subset restrict only this view. A completion belongs
+            // to one date, while its work can contribute to earlier periods.
+            if let period {
+                let value = period.metrics(for: card, now: scope.now)
+                summary.include(card, metrics: value, lane: placement[id])
+                guard value.matches(period.subset, lane: placement[id]) else { continue }
+                metrics[id] = value
             }
-            shown.insert(id)
+            guard shown.insert(id).inserted else { throw PlanArchivePolicy.invalidSync }
             if card.finished { completed.append(id) }
+        }
+        if let period {
+            for group in scope.loggedParents {
+                try Task.checkCancellation()
+                guard matches(group.item, parent: group.parent) else { continue }
+                summary.includeParent(group.item, seconds: period.actualSeconds(for: group.item, now: scope.now))
+            }
+            completed.sort {
+                (scope.cards[$0]?.item.completed ?? .distantPast) > (scope.cards[$1]?.item.completed ?? .distantPast)
+            }
+            PlanArchivePolicy.log.debug("Board projected, unit=\(period.unit.rawValue), subset=\(period.subset.rawValue), cards=\(shown.count), done=\(completed.count)")
         }
         lanes = state.columns.map { column in
             let all = grouped[column.id] ?? []
@@ -77,6 +101,8 @@ struct TaskBoardProjection: Sendable {
         done = completed
         location = placement
         displayed = shown
+        self.summary = summary
+        self.metrics = metrics
         self.query = query
         self.state = state
     }

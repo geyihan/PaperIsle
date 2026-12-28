@@ -2,6 +2,18 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.94.0 发布复审
+
+以 0.93.0（106）为基线。使用临时归档、模拟 OmniFocus 目录、合成的工作和学习任务，不访问真实 OmniFocus 或 Apple 日历。全量、专项和各时区的用例有重合，数量分别记录。
+
+- **全量**　0.94.0（107）运行 `Scripts/test.sh` 和 `Scripts/test.sh --skip-build --no-parallel`，并行和串行各通过 523 组、3,444 项。开发时[随手记自动保存](../Tests/PaperIsleTests/FocusJotSessionTests.swift)在测试与打包同时运行时出现过一次超时。正式复审时在构建期间连续单独运行该组 3 次，每次 9 项均通过。没有调整超时或放宽断言，触发原因尚未确定。
+- **界面与操作**　运行 `PAPERISLE_WEEK_PREVIEW=1 Scripts/test.sh --filter 'TaskBoard|PlannerInteractionRenderTests|PlannerOccupancy|InactiveCalendarOccupancy|PlannerTimeConflicts'`，通过 14 组、69 项。[看板预览](../Tests/PaperIsleTests/TaskBoardPeriodRenderTests.swift)覆盖日、跨年周、自然月、深色和已完成筛选。最小窗口与默认窗口都能完整显示五列。[交互回归](../Tests/PaperIsleTests/TaskBoardViewTests.swift)检查换期后收起不可见详情、保留未保存的输入、移出「进行中」后撤销。首次保存会规范化计划日并记录原计划日，撤销后从磁盘重读，与首次保存后的快照比对。
+- **日期和用时**　[周期测试](../Tests/PaperIsleTests/TaskBoardPeriodTests.swift)覆盖同日多段、段间空档、连续工期的最后一天、月末和跨日秒数进位。洛杉矶的短日和长日分别为 23、25 小时，豪勋爵岛为 23.5、24.5 小时。跨午夜前后的实际秒数相加应等于原记录。
+- **历史与权限**　[历史测试](../Tests/PaperIsleTests/TaskBoardHistoryTests.swift)检查重复实例、已完成和已放弃的项目、继承排期、无完成日期、关闭扩展和来源筛选。核对历史实例下的普通子任务不会占用当前排期，也不会抵消上级的时段。[投影测试](../Tests/PaperIsleTests/TaskBoardProjectionTests.swift)验证父任务已有用时保留一次、末级任务独立计数、两万项任务的未排期汇总及整列在制上限。
+- **上下游**　看板、排期占用与冲突专项在五个时区各通过 13 组、65 项。加入实际用时、周复盘、分段改期、批量排期、网格操作与 Apple 日历双向同步后，在上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛各通过 31 组、224 项。通过 `TZ=America/Los_Angeles Scripts/test.sh --skip-build --filter 'TaskBoard|PlannerOccupancy|InactiveCalendarOccupancy|PlannerTimeConflicts'` 复测基础范围。时区另取 `Asia/Shanghai`、`Asia/Kathmandu`、`Australia/Lord_Howe`、`Pacific/Kiritimati`。
+- **工程**　严格并发检查保留 23 条已有诊断，新增 0 条。工程与分发脚本通过 31 项，内置插件模拟通过 11 项。保留 SwiftPM 原生构建参数弃用和命令行工具搜索目录警告。
+- **正式镜像**　`Scripts/package.sh release` 生成 Apple Silicon 镜像。只读挂载后核对应用标识、构建号、主程序与 MCP 助手签名、28 个文件及目录条目、6 篇示例和两个内置插件。20 个文件通过本机路径检查。镜像内助手通过 305 帧标准输入输出测试，Python 和 TypeScript 客户端各核验 7 个默认只读工具。使用同一助手副本运行计划工具与动态撤权测试，13 项通过。发布预览核对模拟安装副本、镜像 SHA-256 和启动路径 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。主程序和助手使用本机临时签名，未经 Apple 公证。
+
 ## 0.93.0 发布复审
 
 以 0.92.0（105）为基线，[本轮交付范围](Roadmap.md#0930-交付范围)使用隔离计划归档、模拟日历和合成任务验证。外部系统的真实权限、跨设备回流和实际写入未纳入这组测试。

@@ -29,6 +29,9 @@ struct PlannerInteractionRenderTests {
 
     private enum InspectorSample {
         static let folder = ".build/plan92", board = "task-board.png"
+        static let emptyBoard = "task-board-empty.png", hiddenBoard = "task-board-hidden.png"
+        static let narrowBoard = "task-board-narrow.png"
+        static let completedTitle = "复习学习笔记"
         static let layoutTimeout = Duration.seconds(5), layoutStep = Duration.milliseconds(10)
         static let layouts: [(name: String, size: CGSize)] = [
             ("inspector-minimum.png", PlannerLayout.min),
@@ -223,11 +226,24 @@ struct PlannerInteractionRenderTests {
                                   name: layout.name, output: Sample.folder)
                 #expect(model.plans.generation == version && model.plans.items == [selected])
             }
-            let board = TaskBoardView(model: model, store: model.plans, filter: .init(scope: .week, focus: day),
-                                      clearSelection: {}, edit: { _ in })
-            try await capture(board.background(Ink.sheet), size: PlannerLayout.base, defaults: defaults,
+            @MainActor func board(_ source: PlanOrigin? = nil) -> some View {
+                TaskBoardView(model: model, store: model.plans, filter: .init(scope: .week, focus: day, source: source),
+                              clearSelection: {}, edit: { _ in }, period: .init(focus: day)).background(Ink.sheet)
+            }
+            try await capture(board(.local), size: PlannerLayout.base, defaults: defaults,
+                              name: Sample.emptyBoard, output: Sample.folder)
+            let completed = PlanItem(title: Sample.completedTitle, status: .done, planned: day,
+                                     completed: day, project: try .local(Fixture.project))
+            try model.plans.save(completed, replacing: nil)
+            let before = model.plans.items, boardVersion = model.plans.generation
+            try await capture(board(), size: PlannerLayout.base, defaults: defaults,
                               name: Sample.board, output: Sample.folder)
-            #expect(model.plans.generation == version && model.plans.items == [selected])
+            try await capture(board(.local), size: PlannerLayout.min, defaults: defaults,
+                              name: Sample.narrowBoard, output: Sample.folder)
+            defaults.set(false, forKey: TaskBoardUI.showDoneKey)
+            try await capture(board(.local), size: PlannerLayout.min, defaults: defaults,
+                              name: Sample.hiddenBoard, output: Sample.folder)
+            #expect(model.plans.generation == boardVersion && model.plans.items == before)
         }
     }
 

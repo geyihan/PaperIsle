@@ -2,19 +2,35 @@ import AppKit
 import SwiftUI
 import CoreTransferable
 import IsleCore
+import OSLog
 
 enum TaskBoardUI {
     static let title = "任务看板", icon = "rectangle.split.3x1"
     static let views = "任务看板、四象限与甘特图"
     static let key: KeyEquivalent = "5", shortcut = "任务看板 ⌥⌘5"
     static let hint = "拖到卡片前或列尾排序 · 仅更改本机位置，不改变排期、完成状态和外部标签"
-    static let minWidth: CGFloat = 218, maxWidth: CGFloat = 360, searchWidth: CGFloat = 280
+    static let regularWidth: CGFloat = 192, maxWidth: CGFloat = 360, searchWidth: CGFloat = 280
+    static let minWidth = (PlannerLayout.min.width - MistLayout.interval) /
+        CGFloat(TaskBoardLane.allCases.count + single) - MistLayout.interval
     static let settingsWidth: CGFloat = 530, nameWidth: CGFloat = 122
     static let defaultLimit = 5, titleLines = 3, single = 1
     static let maxMatches = 40
     static let bindingWidth: CGFloat = 396, bindingHeight: CGFloat = 245
     static let delay = Duration.milliseconds(140)
     static let minimumRefresh: TimeInterval = 0.25
+    static let showDoneKey = "PaperIsle.taskBoard.showDone"
+    static let showDoneByDefault = true
+    static let doneToggle = "显示已完成列"
+    static let doneHint = "按实际完成日 · 不占在制名额"
+    static let closedHint = "项目已完成，仅供查看。"
+    static let empty = "当前条件下没有可见任务"
+    static func revealDone(_ count: Int) -> String { "显示已隐藏的 \(count) 项已完成任务" }
+
+    static func columnWidth(viewport: CGFloat, showDone: Bool) -> CGFloat {
+        let count = CGFloat(TaskBoardLane.allCases.count + (showDone ? single : .zero))
+        let available = (viewport + MistLayout.interval) / count - MistLayout.interval
+        return min(maxWidth, max(minWidth, available))
+    }
 }
 
 struct TaskBoardTransfer: Codable, Transferable {
@@ -73,13 +89,14 @@ struct TaskBoardView: View {
         let input: Input
         let query: String
         let reload: UUID
+        var period = TaskBoardPeriod()
 
         // Keep scroll positions through a minute tick or a local move. A
         // different scope, authorization, search or plan must hide old rows.
         func keepsLayout(for next: Self) -> Bool {
             input.version == next.input.version && input.enabled == next.input.enabled &&
                 input.filter == next.input.filter && input.rules == next.input.rules &&
-                input.zone == next.input.zone && query == next.query
+                input.zone == next.input.zone && query == next.query && period == next.period
         }
     }
     struct Page: Identifiable, Sendable {
@@ -88,6 +105,18 @@ struct TaskBoardView: View {
         let scope: TaskBoardScope
         let snapshot: TaskBoardArchive.Snapshot
         let projection: TaskBoardProjection
+
+        @MainActor
+        func hidesSelection(_ inspector: PlanTaskInspectorState?, current: Request, showDone: Bool) -> Bool {
+            // Only a confirmed result can retire an inspector. In particular,
+            // a heartbeat at midnight must never discard local edits.
+            guard request == current, let inspector, !inspector.dirty, inspector.pending == nil,
+                  let selected = inspector.item else { return false }
+            let key = selected.reviewIdentity
+            guard let row = scope.cards[key], row.item.id == selected.id, !row.isHistorical, !row.closedProject,
+                  projection.displayed.contains(key) else { return true }
+            return row.finished && !showDone
+        }
     }
 
     @ObservedObject var model: Workspace
@@ -97,13 +126,16 @@ struct TaskBoardView: View {
     let edit: (PlanItem) -> Void
     var reader = OmniPlanReader()
     var sheetChanged: (Bool) -> Void = { _ in }
+    var inspector: PlanTaskInspectorState? = nil
+    @UIState var period = TaskBoardPeriod()
     @UIState private var query = ""
     @UIState private var reload = UUID()
     @UIState private var clock = Date()
+    @UIState private var clockZone = TimeZone.current
     @UIState private var page: Page?
     @UIState private var configuration: Page?
     @UIState private var problem: String?
-    @UIState private var showDone = false
+    @AppStorage(TaskBoardUI.showDoneKey) private var showDone = TaskBoardUI.showDoneByDefault
     @UIState private var undo: TaskBoardUndo?
     @UIState private var proposal: TaskBoardTagPlan?
     @UIState private var tagPage: UUID?
@@ -114,12 +146,17 @@ struct TaskBoardView: View {
     var request: Request {
         Request(input: Input(version: store.generation, enabled: model.omniEnabled, filter: filter,
                              rules: model.planner.actions.values.rules, zone: .current, clock: clock),
-                query: query, reload: reload)
+                query: query, reload: reload, period: period)
     }
 
     var body: some View {
         let current = request
         VStack(alignment: .leading, spacing: MistLayout.interval) {
+            TaskBoardToolbar(period: $period,
+                             summary: page?.request.keepsLayout(for: current) == true ? page?.projection.summary : nil,
+                             showDone: $showDone,
+                             doingTitle: page?.projection.lanes.first { $0.id == .doing }?.column.title
+                                ?? TaskBoardLane.doing.name)
             HStack {
                 TextField("搜索任务、上级或项目", text: $query)
                     .textFieldStyle(.roundedBorder).frame(maxWidth: UI.searchWidth)
@@ -133,7 +170,7 @@ struct TaskBoardView: View {
                         restore(undo, page: page)
                     }.labelStyle(.iconOnly).help("撤销上次看板移动")
                 }
-                Toggle("显示已完成", isOn: $showDone)
+                Toggle(UI.doneToggle, isOn: $showDone)
                 Button("列设置…", systemImage: "slider.horizontal.3") {
                     choices = TaskBoardTags(catalog: model.omniEnabled ? store.catalog : nil,
                                             preferences: store.preferences, rules: current.input.rules)
@@ -149,8 +186,11 @@ struct TaskBoardView: View {
                 }
             }
             if let page, page.request.keepsLayout(for: current) {
-                if page.projection.displayed.isEmpty || (!showDone && page.projection.lanes.allSatisfy({ $0.shown.isEmpty })) {
-                    Text("当前条件下没有可见任务").foregroundStyle(Ink.secondary)
+                if page.projection.displayed.isEmpty {
+                    Text(UI.empty).foregroundStyle(Ink.secondary)
+                } else if !showDone && page.projection.onlyFinished {
+                    Button(UI.revealDone(page.projection.done.count)) { showDone = true }
+                        .buttonStyle(.link)
                 }
                 columns(page).disabled(page.request != current)
             } else if problem == nil {
@@ -164,7 +204,8 @@ struct TaskBoardView: View {
             // Keep the normal availability heartbeat, but don't wait a full
             // minute when a card starts or ends just after the last tick.
             let heartbeat = current.input.clock.addingTimeInterval(ActionRules.Limits.tick)
-            let next = min(heartbeat, page?.scope.nextChange ?? heartbeat)
+            let midnight = PlanPolicy.calendar.dateInterval(of: .day, for: current.input.clock)?.end
+            let next = min(heartbeat, page?.scope.nextChange ?? heartbeat, midnight ?? heartbeat)
             do { try await Task.sleep(for: .seconds(max(UI.minimumRefresh, next.timeIntervalSinceNow))) }
             catch { return }
             if !Task.isCancelled, request == current { refreshClock() }
@@ -186,6 +227,12 @@ struct TaskBoardView: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in refreshClock() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshClock() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in refreshClock() }
+        // A just-saved completion or work span can be newer than the last
+        // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
+        .onChange(of: store.generation) { _, _ in refreshClock() }
+        .onChange(of: page?.hidesSelection(inspector, current: current, showDone: showDone)) { _, hidden in
+            if hidden == true { inspector?.close() }
+        }
         .onChange(of: configuration != nil || proposal != nil) { _, presented in
             sheetChanged(presented)
             if !presented { refreshClock() }
@@ -242,7 +289,11 @@ struct TaskBoardView: View {
 
     private func refreshClock() {
         guard configuration == nil, proposal == nil else { return }
-        clock = .now
+        let now = Date(), zone = TimeZone.current
+        let updated = period.refreshed(from: clock, zone: clockZone, to: now, zone: zone)
+        if updated != period { period = updated }
+        clockZone = zone
+        clock = now
     }
 
     func check(_ captured: Page) throws {
@@ -256,14 +307,16 @@ struct TaskBoardView: View {
         let items = store.items, prefs = store.preferences, dependencies = store.dependencies
         let catalog = value.input.enabled ? store.catalog : nil
         let cached = page?.request.input == value.input ? page?.scope : nil
+        let debounce = !value.query.isEmpty && page?.request.query != value.query
         let file = archive
         let task = Task.detached(priority: .userInitiated) {
-            if !value.query.isEmpty { try await Task.sleep(for: UI.delay) }
+            if debounce { try await Task.sleep(for: UI.delay) }
             let snapshot = try file.read()
             let scope = try cached ?? TaskBoardScope(items: items, catalog: catalog, version: value.input.version,
                 enabled: value.input.enabled, preferences: prefs, dependencies: dependencies,
-                rules: value.input.rules, filter: value.input.filter, now: value.input.clock)
-            let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query)
+                rules: value.input.rules, filter: value.input.filter, now: value.input.clock, includeCompletedHistory: true)
+            let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
+                                                      period: value.period)
             return Page(request: value, scope: scope, snapshot: snapshot, projection: projection)
         }
         do {
@@ -275,33 +328,44 @@ struct TaskBoardView: View {
             page = result
             problem = nil
         } catch {
-            if !Task.isCancelled && value == request { page = nil; problem = error.localizedDescription }
+            if !Task.isCancelled && value == request {
+                PlanArchivePolicy.log.error("Board projection failed, unit=\(value.period.unit.rawValue)")
+                page = nil
+                problem = error.localizedDescription
+            }
         }
     }
 
     private func columns(_ page: Page) -> some View {
         GeometryReader { geometry in
-            let count = CGFloat(page.projection.lanes.count + (showDone ? UI.single : .zero))
-            let available = (geometry.size.width + MistLayout.interval) / count - MistLayout.interval
-            let width = min(UI.maxWidth, max(UI.minWidth, available))
-            ScrollView(.horizontal) {
-                HStack(alignment: .top, spacing: MistLayout.interval) {
-                    ForEach(page.projection.lanes) { lane in
-                        column(page, lane: lane)
-                            .frame(width: width, height: geometry.size.height)
+            let width = UI.columnWidth(viewport: geometry.size.width, showDone: showDone)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: MistLayout.interval) {
+                        ForEach(page.projection.lanes) { lane in
+                            column(page, lane: lane, width: width)
+                                .frame(width: width, height: geometry.size.height)
+                        }
+                        if showDone {
+                            column(page, lane: nil, width: width)
+                                .frame(width: width, height: geometry.size.height)
+                                .id(TaskBoardPolicy.finished)
+                        }
                     }
-                    if showDone {
-                        column(page, lane: nil)
-                            .frame(width: width, height: geometry.size.height)
+                }
+                .onChange(of: showDone, initial: true) { previous, visible in
+                    if visible && (!previous || page.projection.onlyFinished || page.request.period.subset == .done) {
+                        proxy.scrollTo(TaskBoardPolicy.finished, anchor: .trailing)
                     }
                 }
             }
         }
     }
 
-    private func column(_ page: Page, lane: TaskBoardProjection.Lane?) -> some View {
+    private func column(_ page: Page, lane: TaskBoardProjection.Lane?, width: CGFloat) -> some View {
         let ids = lane?.shown ?? page.projection.done
         let title = lane?.column.title ?? TaskBoardPolicy.finished
+        let inset = width < UI.regularWidth ? MistLayout.gap : MistLayout.interval
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
                 Text(verbatim: title).font(.headline).lineLimit(UI.single).help(title)
@@ -311,7 +375,7 @@ struct TaskBoardView: View {
             if let lane {
                 Text(lane.column.limit.map { "范围内 \(lane.all.count) / \($0) · 在制上限" } ?? "范围内 \(lane.all.count) · 无上限")
                     .font(.caption).foregroundStyle(lane.full ? Color.orange : Ink.secondary)
-            } else { Text("不占用在制名额").font(.caption).foregroundStyle(Ink.secondary) }
+            } else { Text(UI.doneHint).font(.caption).foregroundStyle(Ink.secondary) }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
@@ -322,18 +386,18 @@ struct TaskBoardView: View {
                         if let row = page.scope.cards[id] {
                             if let lane {
                                 let token = TaskBoardTransfer(boardSession: page.id, instance: id)
-                                card(row, page: page, lane: lane)
+                                card(row, page: page, lane: lane, inset: inset)
                                     .draggable(token)
                                     .dropDestination(for: TaskBoardTransfer.self) { values, _ in
                                         move(values, page: page, lane: lane.id, before: id)
                                     }
-                            } else { card(row, page: page, lane: nil) }
+                            } else { card(row, page: page, lane: nil, inset: inset) }
                         }
                     }
                 }
             }
         }
-        .padding(MistLayout.interval)
+        .padding(inset)
         .background(Ink.chrome, in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
         .dropDestination(for: TaskBoardTransfer.self) { values, _ in
             guard let lane else { return false }
@@ -351,6 +415,7 @@ struct TaskBoardView: View {
             let saved = try archive.save(next, replacing: page.snapshot, store: store, version: page.scope.version)
             undo = .init(instance: id, version: page.scope.version, enabled: page.scope.enabled,
                          before: page.snapshot.state, after: saved.state)
+            period.revealMove(to: lane)
             reload = UUID()
             return true
         } catch { problem = error.localizedDescription; return false }
@@ -408,16 +473,23 @@ struct TaskBoardView: View {
         }
     }
 
-    private func card(_ row: TaskBoardScope.Card, page: Page, lane: TaskBoardProjection.Lane?) -> some View {
-        VStack(alignment: .leading, spacing: MistLayout.gap) {
+    private func card(_ row: TaskBoardScope.Card, page: Page, lane: TaskBoardProjection.Lane?, inset: CGFloat) -> some View {
+        let detail = page.projection.metrics[row.id].map {
+            TaskBoardCardDetail(row, metrics: $0, period: page.request.period)
+        }
+        return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(alignment: .top) {
-                Button {
-                    do { try check(page); edit(row.item) }
-                    catch { problem = error.localizedDescription }
-                } label: {
-                    Text(verbatim: row.item.title).lineLimit(UI.titleLines).multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).help(row.item.title)
+                let title = Text(verbatim: row.item.title).lineLimit(UI.titleLines).multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                if row.isHistorical || row.closedProject {
+                    title.help(row.isHistorical ? OmniCompletionAccess.history.message : UI.closedHint)
+                } else {
+                    Button {
+                        do { try check(page); edit(row.item) }
+                        catch { problem = error.localizedDescription }
+                    } label: { title }
+                        .buttonStyle(.plain).help(row.item.title)
+                }
                 if let lane {
                     Menu("移动卡片", systemImage: "ellipsis.circle") {
                         operations(row.id, page: page, lane: lane)
@@ -430,13 +502,21 @@ struct TaskBoardView: View {
             }
             Text(verbatim: row.item.project?.fullName ?? row.item.origin.label)
                 .font(.caption).foregroundStyle(Ink.secondary).lineLimit(UI.single)
-            HStack {
-                Text(row.finished ? TaskBoardPolicy.finished : row.action?.boardLabel ?? PlanPolicy.unknown)
-                Spacer()
-                if let date = row.deadline { Text(date, style: .date) }
+            if let schedule = detail?.schedule {
+                Text(verbatim: schedule).font(.caption).monospacedDigit()
+                    .help(detail?.slots ?? schedule)
+            }
+            if let time = detail?.time {
+                Text(verbatim: time).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
+            }
+            HStack(spacing: MistLayout.compact) {
+                if row.isHistorical { Text(OmniCompletionAccess.Marker.past.rawValue) }
+                else { Text(row.finished ? TaskBoardPolicy.finished : row.action?.boardLabel ?? PlanPolicy.unknown) }
+                Spacer(minLength: .zero)
+                if let date = detail?.date { Text(verbatim: date) }
             }.font(.caption).foregroundStyle(Ink.accent)
         }
-        .padding(MistLayout.interval)
+        .padding(inset)
         .background(Ink.sheet, in: RoundedRectangle(cornerRadius: MistLayout.gap))
         .overlay(RoundedRectangle(cornerRadius: MistLayout.gap).stroke(Ink.edge).allowsHitTesting(false))
     }
@@ -600,5 +680,26 @@ private struct TaskBoardTagConfirmation: View {
             }
         }.padding().frame(width: TaskBoardUI.settingsWidth)
             .disabled(busy).interactiveDismissDisabled(busy)
+    }
+}
+
+extension TaskBoardPeriod {
+    /// A successful move out of the filtered lane would otherwise hide
+    /// both the moved card and the only available undo action.
+    mutating func revealMove(to lane: TaskBoardLane) {
+        if subset == .doing && lane != .doing { subset = .period }
+    }
+
+    /// Follow today through sleep and midnight. For an explicitly browsed
+    /// date, preserve the local date even if the system time zone changes.
+    func refreshed(from previous: Date, zone oldZone: TimeZone, to now: Date, zone newZone: TimeZone) -> Self {
+        var old = PlanPolicy.calendar, current = PlanPolicy.calendar
+        old.timeZone = oldZone
+        current.timeZone = newZone
+        guard oldZone != newZone || !old.isDate(previous, inSameDayAs: now) else { return self }
+        let day = old.isDate(previous, inSameDayAs: focus)
+            ? current.startOfDay(for: now)
+            : current.date(from: old.dateComponents([.year, .month, .day], from: focus)) ?? focus
+        return Self(unit: unit, focus: day, subset: subset)
     }
 }
