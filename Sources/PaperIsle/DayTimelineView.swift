@@ -15,6 +15,10 @@ struct DayTimelineTimeProposal: Identifiable, Equatable, Sendable {
     let targetEstimatedMinutes: Int?
     let version: UUID
     var checkedLags: GanttLagArchive.Snapshot? = nil
+    var partID: UUID? = nil
+    var partMinutes: Int? = nil
+    var shownPartConflicts: PlanPartsEditorConflicts? = nil
+    let partZone = TimeZone.current
 }
 
 struct DayTimelineView: View {
@@ -39,6 +43,8 @@ struct DayTimelineView: View {
     var keyboardFocus: UUID? = nil
     var completion: OmniCompletionAccess = .disabled
     var runningIDs: Set<UUID> = []
+    var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
+    var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
     private enum Marker {
         static let gutter: CGFloat = 49
@@ -120,7 +126,7 @@ struct DayTimelineView: View {
                         .dropDestination(for: PlanDragPayload.self) { payloads, location in
                             dropHoverMinute = nil
                             activeDraggedItem = nil
-                            guard let payload = payloads.first, payload.storeGeneration == storeGeneration,
+                            guard let payload = payloads.first, payload.partID == nil, payload.storeGeneration == storeGeneration,
                                   let item = allItems.first(where: { $0.id == payload.taskID }),
                                   item.scheduleParts == nil, dragAccess.canSchedule(item) else { return false }
                             let minute = DayTimelineLayout.snappedMinute(forY: location.y, hourHeight: hourHeight)
@@ -214,7 +220,7 @@ struct DayTimelineView: View {
                 VStack(alignment: .leading, spacing: MistLayout.interval) {
                     railSection("今日未定时", items: data.untimedItems, empty: "拖回这里可清除时刻")
                         .dropDestination(for: PlanDragPayload.self) { payloads, _ in
-                            guard let payload = payloads.first, payload.storeGeneration == storeGeneration,
+                            guard let payload = payloads.first, payload.partID == nil, payload.storeGeneration == storeGeneration,
                                   let item = allItems.first(where: { $0.id == payload.taskID }),
                                   item.scheduleParts == nil, item.plannedClock != nil,
                                   dragAccess.canSchedule(item) else { return false }
@@ -494,9 +500,13 @@ struct DayTimelineView: View {
         height: CGFloat
     ) -> some View {
         let item = block.item
-        let canEdit = item.scheduleParts == nil && dragAccess.canSchedule(item)
+        let canEdit = dragAccess.canSchedule(item)
         let compact = height < Marker.compactHeight
-        let borderColor: Color = block.exceedsDue ? .red : (block.overlappingMeetings.isEmpty ? Ink.accent : Layout.amber)
+        let previewing = movingID == block.gridID || resizingID == block.gridID
+        let overlap = previewing ? snapshot.overlapMinutes(excluding: block.gridID, start: startMinute,
+            minutes: durationMinutes, calendarVisible: true, settings: settings) : Int.zero
+        let highlight = previewing ? overlap > .zero : block.overlapsVisibleTask || !block.overlappingMeetings.isEmpty
+        let borderColor: Color = block.exceedsDue ? .red : (highlight ? Layout.amber : Ink.accent)
         let startText = PlanClock(hour: startMinute / 60, minute: startMinute % 60).label
         let endMin = min(PlanClock.minutesPerDay, startMinute + durationMinutes)
         let endText = endMin >= PlanClock.minutesPerDay ? "24:00" : String(format: "%02d:%02d", endMin / 60, endMin % 60)
@@ -504,7 +514,8 @@ struct DayTimelineView: View {
         return ZStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 2) {
                 if height >= Marker.minimumLabelHeight || block.part == nil {
-                    blockHeader(block, height: height, range: "\(startText)–\(endText)")
+                    blockHeader(block, height: height,
+                                range: overlap > .zero ? GridPartLabel.warning(overlap) : "\(startText)–\(endText)")
                 }
                 if height >= 42 {
                     HStack(spacing: MistLayout.gap) {
@@ -534,7 +545,7 @@ struct DayTimelineView: View {
                                   style: block.isEstimated ? StrokeStyle(lineWidth: 1) : StrokeStyle(lineWidth: 1, dash: [4, 3]))
             }
             .overlay(alignment: .leading) {
-                if !block.overlappingMeetings.isEmpty {
+                if highlight {
                     Rectangle().fill(Layout.amber).frame(width: 3)
                         .clipShape(RoundedRectangle(cornerRadius: 2))
                 }
@@ -546,6 +557,10 @@ struct DayTimelineView: View {
                 Button("查看详情") { edit(item) }
                 if block.showsCalendarAction { PlanCalendarSyncButton(item: item) }
                 if canEdit {
+                    GridPartMenu(block: block, day: date, version: storeGeneration, togglePin: togglePin,
+                                 suggest: suggestBlock)
+                }
+                if canEdit && block.part == nil {
                     Button("清除时刻（仅留计划日）") {
                         commitBlock(DayTimelineTimeProposal(
                             item: item, targetDay: date, targetClock: nil,
@@ -557,10 +572,10 @@ struct DayTimelineView: View {
             .help(blockTooltip(block))
             .modifier(TimelineBlockControls(
                 block: block, stateLabel: item.displayedStatus(running: runningIDs.contains(item.id)).label,
-                day: date, version: storeGeneration, editable: canEdit, edit: edit, commit: commitBlock
+                day: date, version: storeGeneration, editable: canEdit && block.part == nil, edit: edit, commit: commitBlock
             ))
             .gesture(
-                DragGesture(minimumDistance: 4)
+                DragGesture(minimumDistance: 4, coordinateSpace: .global)
                     .onChanged { value in
                         guard canEdit else { return }
                         movingID = block.gridID
@@ -575,16 +590,25 @@ struct DayTimelineView: View {
                                                                       hourHeight: hourHeight)
                         cancelGestures()
                         guard nextMin != block.startMinute else { return }
-                        commitBlock(DayTimelineTimeProposal(
-                            item: item, targetDay: date,
-                            targetClock: PlanClock(hour: nextMin / 60, minute: nextMin % 60),
-                            targetEstimatedMinutes: nil, version: storeGeneration
-                        ))
+                        let clock = PlanClock(hour: nextMin / PlanClock.minutesPerHour,
+                                              minute: nextMin % PlanClock.minutesPerHour)
+                        commitBlock(block.proposal(day: date, version: storeGeneration, start: clock))
                     }
             )
 
-            // Bottom resize handle for adjusting estimated duration in 15-minute increments.
-            if canEdit {
+            if canEdit, block.part != nil,
+               DayTimelineLayout.blockHeight(for: block, hourHeight: hourHeight) >= GridPartLabel.minimumHeight {
+                GridPartResizeHandle(block: block, width: width, hourHeight: hourHeight, preview: { minutes in
+                    resizingID = block.gridID
+                    resizePreviewMinutes = minutes
+                }, commit: { minutes in
+                    guard resizingID == block.gridID else { cancelGestures(); return }
+                    cancelGestures()
+                    guard minutes != block.durationMinutes else { return }
+                    commitBlock(block.proposal(day: date, version: storeGeneration, duration: minutes))
+                })
+            } else if canEdit, block.part == nil {
+                // Ordinary blocks keep their existing estimate editing behavior.
                 Rectangle()
                     .fill(Color.clear)
                     .frame(width: width, height: 8)
@@ -632,6 +656,9 @@ struct DayTimelineView: View {
     private func blockHeader(_ block: DayTimelineBlock, height: CGFloat, range: String) -> some View {
         let item = block.item
         return HStack(spacing: Layout.secondaryInset) {
+            if block.pinnedOnGrid {
+                Image(systemName: GridPartLabel.lock).font(.caption2).accessibilityLabel(GridPartLabel.pinned)
+            }
             if let part = block.part {
                 // The whole task owns completion. Opening a segment should never
                 // give the impression that only this reservation can be completed.
@@ -654,10 +681,12 @@ struct DayTimelineView: View {
     private func blockTooltip(_ block: DayTimelineBlock) -> String {
         let status = block.item.displayedStatus(running: runningIDs.contains(block.item.id))
         var parts = [block.item.title, status.label, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
+        if block.pinnedOnGrid { parts.append(GridPartLabel.pinned) }
+        if block.overlapsVisibleTask { parts.append(GridPartLabel.overlap) }
         if let part = block.part { parts.append(part.label) }
         if block.exceedsDue { parts.append("超过截止时刻") }
         if !block.overlappingMeetings.isEmpty {
-            parts.append(meetingWorkspace == nil ? Marker.conflict : "与会议「\(block.overlappingMeetings.joined(separator: "、"))」时段重叠")
+            parts.append(Marker.conflict)
         }
         return parts.joined(separator: Layout.separator)
     }

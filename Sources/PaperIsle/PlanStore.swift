@@ -10,6 +10,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let scheduledSchema = 7, syncedScheduledSchema = 8
     static let materialSchema = 9, syncedMaterialSchema = 10
     static let sessionSchema = 11, syncedSessionSchema = 12
+    static let pinSchema = 13, syncedPinSchema = 14
     static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
     static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
     static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
@@ -38,6 +39,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanPinUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-0.93.0.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留固定排期升级前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanSessionUpgradeBackup: LocalArchivePolicy {
@@ -114,7 +122,8 @@ extension GanttDateBounds.Index {
     }
 
     func validateMove(_ item: PlanItem, to day: Date, zone: TimeZone = .current) throws {
-        try resolve(item).validateTimeBlock(for: item, day: day, clock: item.plannedClock, zone: zone)
+        let inherited = item.remoteID.flatMap { catalog?.plannedDates?[$0] }
+        try resolve(item).validateBatchDay(item, on: day, inherited: inherited, zone: zone)
     }
 
     func conflicts(_ item: PlanItem, on day: Date, zone: TimeZone = .current) -> Bool {
@@ -244,7 +253,9 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if preferences.capacitySettings?.availabilityWindows != nil || items.contains(where: \.hasSessionFields) {
+            if items.contains(where: \.hasSchedulePin) {
+                schema = catalog == nil ? Config.pinSchema : Config.syncedPinSchema
+            } else if preferences.capacitySettings?.availabilityWindows != nil || items.contains(where: \.hasSessionFields) {
                 schema = catalog == nil ? Config.sessionSchema : Config.syncedSessionSchema
             } else if !directories.isEmpty || items.contains(where: { $0.materials != nil }) {
                 schema = catalog == nil ? Config.materialSchema : Config.syncedMaterialSchema
@@ -276,7 +287,8 @@ final class PlanStore: ObservableObject {
             let documents: [String: [EntryKey]]
             if schema == Config.schema || schema == Config.reviewSchema ||
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
-                schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema {
+                schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
+                schema == Config.syncedPinSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -291,11 +303,11 @@ final class PlanStore: ObservableObject {
             case Config.weekly, Config.schema, Config.reviewSchema,
                  Config.outlineSchema, Config.syncedOutlineSchema,
                  Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
-                 Config.sessionSchema, Config.syncedSessionSchema:
+                 Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
                       schema == Config.scheduledSchema || schema == Config.materialSchema ||
-                      schema == Config.sessionSchema || !records.isAtEnd,
+                      schema == Config.sessionSchema || schema == Config.pinSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -310,7 +322,8 @@ final class PlanStore: ObservableObject {
             var dependencies = [PlanDependency]()
             var directories = [String: [CustomerDirectory]]()
             if fields.contains(.directories) {
-                guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema else { throw Config.unavailable }
+                guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
+                      schema == Config.syncedPinSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -453,6 +466,7 @@ final class PlanStore: ObservableObject {
     let taskLinks: TaskLinkStore
     let syncActivity = OmniSyncActivity()
     @Published private(set) var generation = UUID()
+    @Published private(set) var smartBatchUndo: SmartBatchUndo?
     @Published private(set) var items = [PlanItem]()
     @Published private(set) var weeks = [WeekSnapshot]()
     @Published private(set) var preferences = PlanPreferences()
@@ -768,6 +782,7 @@ final class PlanStore: ObservableObject {
                 allowed.note = item.note
                 allowed.extra = item.extra
                 allowed.plannedClock = item.plannedClock
+                allowed.schedulePinned = item.schedulePinned
                 allowed.durationDays = item.durationDays
                 allowed.actualMinutes = item.actualMinutes
                 allowed.workLog = item.workLog
@@ -808,6 +823,30 @@ final class PlanStore: ObservableObject {
         if item.localParentID != original?.localParentID {
             Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
         }
+    }
+
+    /// A pin changes only the scheduling policy of the exact reservation.
+    /// Rebuilding its clock here could move it after a time zone change.
+    func toggleSchedulePin(_ item: PlanItem, partID: UUID?, version: UUID) throws {
+        try checkRevision(version)
+        guard item.isUnfinished, item.planned != nil,
+              let index = items.firstIndex(where: { $0.id == item.id }), items[index] == item
+        else { throw Config.stale }
+        let work = try preferences.workScope.resolve(catalog: catalog)
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
+        guard work.includes(item) else { throw PlanWorkScope.outside }
+        var next = items
+        if var parts = item.scheduleParts {
+            guard let partID, let segment = parts.firstIndex(where: { $0.id == partID })
+            else { throw Config.stale }
+            parts[segment].schedulePinned = parts[segment].schedulePinned == true ? nil : true
+            next[index].scheduleParts = parts
+        } else {
+            guard partID == nil else { throw Config.stale }
+            next[index].schedulePinned = item.schedulePinned == true ? nil : true
+        }
+        try publish(snapshot(items: next), operation: .save)
+        Config.log.info("Toggled schedule pin, segmented=\(partID != nil, privacy: .public)")
     }
 
     @discardableResult
@@ -1426,6 +1465,7 @@ final class PlanStore: ObservableObject {
                 next[index].remotePlan = nil
                 next[index].planned = nil
                 next[index].plannedClock = nil
+                next[index].schedulePinned = nil
                 next[index].estimatedMinutes = nil
                 next[index].actualMinutes = nil
                 next[index].workLog = nil
@@ -1436,6 +1476,7 @@ final class PlanStore: ObservableObject {
                 // Keep the last coherent archive until the source is reconciled.
                 try OmniSafety.checkAmbiguousTime(next[index])
                 next[index].reviewID = UUID()
+                next[index].schedulePinned = nil
                 next[index].estimatedMinutes = nil
                 uncertain += 1
             }
@@ -1530,6 +1571,7 @@ final class PlanStore: ObservableObject {
             let previous = item.planned
             item.remotePlan = remote
             item.planned = remote
+            if previous != remote { item.schedulePinned = nil }
             if remote == nil { item.plannedClock = nil }
             try schedule(&item, previous: previous, reason: Config.remoteMove, at: at, source: .sync)
         }
@@ -1541,6 +1583,7 @@ final class PlanStore: ObservableObject {
                           source: ScheduleSource = .manual) throws {
         let calendar = PlanPolicy.calendar
         let to = item.planned.map(calendar.startOfDay)
+        if to == nil { item.schedulePinned = nil }
         if previous.map(calendar.startOfDay) == to {
             if let first = item.scheduleParts?.first, first.day != previous { throw Config.partZone }
             item.planned = previous
@@ -1564,6 +1607,7 @@ final class PlanStore: ObservableObject {
     }
 
     private func install(_ snapshot: Archive, baseline: Data?) {
+        if smartBatchUndo != nil { smartBatchUndo = nil }
         generation = UUID()
         self.baseline = baseline
         installedSchema = snapshot.schema
@@ -1595,6 +1639,23 @@ final class PlanStore: ObservableObject {
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.pinSchema, installedSchema < Config.pinSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanPinUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.pinSchema else { throw PlanPinUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanPinUpgradeBackup.unavailable }
+                    Config.log.info("Preserved plan archive before first schedule pin")
+                }
+            } catch {
+                Config.log.error("Pinned schedule archive upgrade stopped before writing")
+                throw PlanPinUpgradeBackup.unavailable
+            }
+        }
         if schema >= Config.sessionSchema, installedSchema < Config.sessionSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
@@ -1696,5 +1757,116 @@ extension PlanStore {
             try verifyBeforeCommit()
             guard !Task.isCancelled, move.zone == TimeZone.current else { throw Config.stale }
         }
+    }
+}
+
+extension PlanStore {
+    /// One local undo, valid only while both the plan generation and the calendar
+    /// receipt revision still match the batch. Never sends a reverse remote write.
+    struct SmartBatchUndo {
+        fileprivate let originals: [UUID: PlanItem]
+        fileprivate let receipts: CalendarSyncStore.Snapshot
+        fileprivate let lags: GanttLagArchive.Snapshot
+        fileprivate let zone: TimeZone
+        let version: UUID
+        let calendarRevision: UUID
+        var count: Int { originals.count }
+    }
+
+    private enum BatchPolicy {
+        static let reason = "批量智能排期"
+        static let calendarChanged = Problem("日历同步记录已变更，未撤销本机排期。请在同步详情中核对。")
+    }
+
+    /// A fully recomputed preview is required. Only scheduling fields may differ
+    /// from the exact occurrence in the store, even for OmniFocus and Markdown.
+    func commitSmartBatch(_ plan: SmartBatchPlan, refreshed: SmartBatchPlan,
+                          calendarRevision: UUID, now: Date = .now) throws -> Int {
+        let version = plan.request.version
+        try checkRevision(version)
+        let updates = try plan.updates(refreshed: refreshed, now: now)
+        guard !updates.isEmpty, updates.count <= SmartBatchRequest.maximumCount,
+              updates.count <= items.count, plan.lags.version == version else { throw Config.stale }
+        var originals = [UUID: PlanItem](), changed = [UUID: PlanItem]()
+        for row in plan.rows where !row.slots.isEmpty {
+            guard plan.request.selected.contains(row.id),
+                  originals.updateValue(row.item, forKey: row.id) == nil else { throw Config.stale }
+        }
+        guard originals.count == updates.count else { throw Config.stale }
+        for task in updates {
+            guard let original = originals[task.id], original.isUnfinished,
+                  original.scheduleParts == nil, original.schedulePinned != true,
+                  task.planned != nil, task.plannedClock != nil,
+                  changed.updateValue(task, forKey: task.id) == nil else { throw Config.stale }
+            var allowed = original
+            allowed.planned = task.planned
+            allowed.plannedClock = task.plannedClock
+            allowed.scheduleParts = task.scheduleParts
+            guard allowed == task else { throw Config.stale }
+            try task.validate()
+        }
+        var next = items
+        for (index, current) in items.enumerated() {
+            guard var task = changed.removeValue(forKey: current.id) else { continue }
+            guard originals[current.id] == current else { throw Config.stale }
+            try schedule(&task, previous: current.planned, reason: BatchPolicy.reason, at: now)
+            next[index] = task
+        }
+        guard changed.isEmpty else { throw Config.stale }
+        let limits = try GanttDateBounds.Index(timeBlocks: next, catalog: catalog)
+        for id in originals.keys {
+            guard let item = limits.items[id], let target = item.planned else { throw Config.stale }
+            let bounds = try limits.resolve(item)
+            try bounds.validateTimeBlock(for: item, day: target, clock: item.plannedClock)
+            try bounds.validateParts(for: item)
+        }
+        try Task.checkCancellation()
+        let calendar = CalendarSyncStore(home: home)
+        func commit() throws {
+            try publish(snapshot(items: next), operation: .save, checking: plan.lags) {
+                guard plan.request.zone == .current else { throw Config.stale }
+                if let receipts = plan.receipts { try calendar.check(receipts) }
+                else if plan.usedCalendar { throw BatchPolicy.calendarChanged }
+            }
+        }
+        if plan.usedCalendar { try calendar.withExclusiveSync(commit) }
+        else { try commit() }
+        if let receipts = plan.receipts {
+            smartBatchUndo = SmartBatchUndo(originals: originals, receipts: receipts, lags: plan.lags,
+                                           zone: plan.request.zone, version: generation,
+                                           calendarRevision: calendarRevision)
+        } else {
+            Config.log.notice("Local batch saved without undo because calendar receipts are unavailable")
+        }
+        Config.log.info("Saved smart batch, scheduled=\(updates.count, privacy: .public)")
+        return updates.count
+    }
+
+    func dismissSmartBatchUndo(_ undo: SmartBatchUndo) {
+        if smartBatchUndo?.version == undo.version { smartBatchUndo = nil }
+    }
+
+    func undoSmartBatch(_ undo: SmartBatchUndo, calendarRevision: UUID) throws {
+        try checkRevision(undo.version)
+        guard smartBatchUndo?.version == undo.version else { throw Config.stale }
+        guard undo.calendarRevision == calendarRevision else { throw BatchPolicy.calendarChanged }
+        var restored = items, before = undo.originals
+        for (index, current) in items.enumerated() {
+            guard let original = before.removeValue(forKey: current.id) else { continue }
+            guard original.reviewIdentity == current.reviewIdentity else { throw Config.stale }
+            restored[index] = original
+        }
+        guard before.isEmpty else { throw Config.stale }
+        // Use the same lock order as calendar imports. The directory lock in
+        // publish also covers independent edits to the dependency lag file.
+        let calendar = CalendarSyncStore(home: home)
+        try calendar.withExclusiveSync {
+            try publish(snapshot(items: restored), operation: .save) {
+                guard undo.zone == .current else { throw Config.stale }
+                try calendar.check(undo.receipts)
+                try GanttLagArchive(home: home).check(undo.lags)
+            }
+        }
+        Config.log.info("Restored smart batch, count=\(undo.count, privacy: .public)")
     }
 }

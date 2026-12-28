@@ -2,6 +2,7 @@ import SwiftUI
 import IsleCore
 
 enum DayRoutineModel {
+    static let pinned = "排期已固定，可在任务详情中调整。"
     enum CarryoverAction: String, CaseIterable, Identifiable, Sendable {
         case today = "移到今天"
         case tomorrow = "明天"
@@ -48,7 +49,7 @@ enum DayRoutineModel {
 
         var totalEffortSeconds: Int { effortSeconds.values.reduce(.zero, +) }
         var hasTasks: Bool { plan.hasReportRows || !completedToday.isEmpty || !effortOnly.isEmpty }
-        var movable: [PlanItem] { remainingToday.filter { $0.scheduleParts == nil } }
+        var movable: [PlanItem] { remainingToday.filter { $0.scheduleParts == nil && !$0.hasSchedulePin } }
     }
 
     static func nextMonday(after day: Date, calendar: Calendar = PlanPolicy.calendar) -> Date {
@@ -140,6 +141,7 @@ enum DayRoutineModel {
                 // two-step morning sheet must prevent duplicate decisions.
                 if !timeline { continue }
             }
+            if item.hasSchedulePin && !timeline { continue }
             if item.planned == nil, schedules[item] != nil { continue }
             var tags = [MorningSuggestion.Tag]()
             if let deferred = PlanTimeModel.deferDate(for: item, catalog: catalog),
@@ -304,7 +306,8 @@ struct DayMorningSheet: View {
     private func projectedCapacity(_ data: DayRoutineModel.MorningSnapshot) -> DayCapacitySummary {
         let dayStart = PlanPolicy.calendar.startOfDay(for: today)
         var simulated = data.existing
-        for item in data.carryover where item.scheduleParts == nil && carryoverActions[item.id] == .today {
+        for item in data.carryover where item.scheduleParts == nil && !item.hasSchedulePin &&
+            carryoverActions[item.id] == .today {
             var copy = item
             copy.planned = dayStart
             simulated.append(copy)
@@ -426,6 +429,8 @@ struct DayMorningSheet: View {
                     }
                     if item.scheduleParts != nil {
                         Text(DayReportText.editParts).font(.caption).foregroundStyle(Ink.secondary)
+                    } else if item.hasSchedulePin {
+                        Text(DayRoutineModel.pinned).font(.caption).foregroundStyle(Ink.secondary)
                     } else {
                         actionButtons(for: item, action: action)
                     }
@@ -538,7 +543,7 @@ struct DayMorningSheet: View {
         let explanation = reason.clean.isEmpty ? "每日规划" : reason.clean
         var updates = [(before: PlanItem, after: PlanItem, reason: String)]()
         let data = snapshot
-        for item in data.carryover where item.scheduleParts == nil {
+        for item in data.carryover where item.scheduleParts == nil && !item.hasSchedulePin {
             guard let action = carryoverActions[item.id], action != .skip else { continue }
             var next = item
             switch action {

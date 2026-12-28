@@ -16,6 +16,24 @@ struct MoveCapacityPreview: View {
         static let stale = Problem("日历或时区已变化，请重新核对容量。")
         static let rowHeight: CGFloat = 24
         static let visibleRows = 3
+        static let skip = "移出冲突项"
+        static let remove = "移出"
+        static let permitOverlap = "已核对重叠，仍按此安排"
+        static let permitUnknown = "日历未核实，仍按此安排"
+        static let permitBoth = "已核对重叠，日历未核实，仍按此安排"
+        static let dateOnly = "仅日期"
+        static let restricted = "时刻或日期受限"
+        static let clockUnavailable = "时刻无效"
+        static let arrow = " → "
+        static let task = "任务"
+        static let meeting = "日历"
+        static func overlap(_ name: String, _ start: String, _ end: String, _ minutes: Int) -> String {
+            "\(name)首处重叠 \(start)–\(end)（\(minutes) 分钟）"
+        }
+        static func acknowledgement(_ value: MoveCapacity) -> String {
+            if value.unverified.isEmpty { return permitOverlap }
+            return value.overlaps.isEmpty ? permitUnknown : permitBoth
+        }
         static func skipped(_ count: Int) -> String { "跳过 \(count) 项时间冲突" }
         static func overloaded(_ count: Int) -> String { "\(count) 天超载" }
 
@@ -43,7 +61,7 @@ struct MoveCapacityPreview: View {
                 parts.append("剩余 " + (summary.mode == .count ? "\(left) 项" : PlanTimeModel.formatMinutes(left)))
             }
             if summary.unestimatedCount > .zero { parts.append("\(summary.unestimatedCount) 项未估时") }
-            if day.conflicts > .zero { parts.append("\(day.conflicts) 项时间受限") }
+            if day.conflicts > .zero { parts.append("\(day.conflicts) 项冲突") }
             return parts.joined(separator: PlanCalendarLayout.separator)
         }
     }
@@ -82,6 +100,8 @@ struct MoveCapacityPreview: View {
     let skipped: Int
     let applyTitle: String
     var enabled = true
+    var omit: ((Set<UUID>) -> Void)? = nil
+    var checked: ((MoveCapacity?) -> Void)? = nil
     let apply: () -> Void
 
     @UIState private var token = UUID()
@@ -89,6 +109,26 @@ struct MoveCapacityPreview: View {
     @UIState private var confirmation: Request?
     @UIState private var snapshot: Snapshot?
     @UIState private var issue: String?
+    @UIState private var acknowledged: Request?
+
+    static func timing(for item: PlanItem, target: Date, catalog: OmniCatalog?) -> String {
+        guard let day = item.planned else { return UI.clockUnavailable }
+        let old = DayTimelineLayout.resolvedClock(for: item, on: day, catalog: catalog)
+        let original = WeekPolicy.key(day) + " " + (old?.label ?? UI.dateOnly)
+        let next = MoveCapacity.clock(for: item, target: target, catalog: catalog)
+        return original + UI.arrow + WeekPolicy.key(target) + " " + (next?.label ?? UI.dateOnly)
+    }
+
+    static func description(_ overlap: MoveCapacity.Overlap) -> String {
+        func detail(_ name: String, _ interval: DateInterval?) -> String? {
+            guard let interval, let start = PlanClock(date: interval.start), let end = PlanClock(date: interval.end)
+            else { return nil }
+            let minutes = Int(ceil(interval.duration / GanttSlotPlan.secondsPerMinute))
+            return UI.overlap(name, start.label, end.label, minutes)
+        }
+        return [detail(UI.task, overlap.task), detail(UI.meeting, overlap.meeting)]
+            .compactMap { $0 }.joined(separator: PlanCalendarLayout.separator)
+    }
 
     var body: some View {
         let request = Request(version: version, generation: store.generation, unavailable: store.issue != nil,
@@ -108,14 +148,19 @@ struct MoveCapacityPreview: View {
                     if overloaded > .zero { Text(UI.overloaded(overloaded)).foregroundStyle(PlanCalendarLayout.amber) }
                     Spacer(minLength: .zero)
                     Button(applyTitle) {
+                        guard value.permitsConfirmation(acknowledged: acknowledged == request) else { return }
                         var next = request
                         next.token = UUID()
                         confirmation = next
+                        acknowledged = acknowledged == request ? next : nil
                         token = next.token
                     }
-                    .themedPrimary().disabled(!enabled || value.conflictCount > .zero)
+                    .themedPrimary().disabled(!enabled || !value.permitsConfirmation(acknowledged: acknowledged == request))
                 }
                 rows(value.days)
+                if value.needsAcknowledgement || !value.restricted.isEmpty {
+                    warnings(value, request: request)
+                }
                 if let warning = value.status.warning {
                     Text(warning).font(.caption).foregroundStyle(PlanCalendarLayout.amber).help(warning)
                 }
@@ -131,6 +176,37 @@ struct MoveCapacityPreview: View {
         .font(.callout)
         .task(id: request) { await load(request) }
         .onReceive(CalendarBusyFeed.changes) { _ in token = UUID() }
+    }
+
+    @ViewBuilder private func warnings(_ value: MoveCapacity, request: Request) -> some View {
+        let ids = value.conflicts
+        if checked == nil, !ids.isEmpty {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
+                    ForEach(store.items.filter { ids.contains($0.id) }) { item in
+                        let detail = value.overlaps[item.id].map(Self.description) ?? UI.restricted
+                        HStack(spacing: MistLayout.gap) {
+                            Text(verbatim: item.title).lineLimit(1).help(item.title)
+                            Spacer(minLength: .zero)
+                            Text(verbatim: detail).monospacedDigit().font(.caption).help(detail)
+                                .foregroundStyle(PlanCalendarLayout.amber)
+                            if let omit, changes.count > 1 {
+                                Button(UI.remove) { omit([item.id]) }
+                            }
+                        }
+                    }
+                }
+            }.frame(height: UI.rowHeight * CGFloat(min(UI.visibleRows, ids.count)))
+        }
+        HStack(spacing: MistLayout.interval) {
+            if value.needsAcknowledgement && value.restricted.isEmpty {
+                Toggle(UI.acknowledgement(value), isOn: Binding(get: { acknowledged == request },
+                    set: { acknowledged = $0 ? request : nil })).toggleStyle(.checkbox)
+            }
+            if let omit, !ids.isEmpty, ids.count < changes.count {
+                Button(UI.skip) { omit(ids) }
+            }
+        }
     }
 
     @ViewBuilder private func rows(_ days: [MoveCapacity.Day]) -> some View {
@@ -154,7 +230,9 @@ struct MoveCapacityPreview: View {
         let reviewed = loaded?.changes == request.changes ? snapshot : nil
         let submitting = confirmation == request
         confirmation = nil
+        if !submitting { acknowledged = nil }
         issue = nil
+        checked?(nil)
         do {
             guard store.issue == nil, store.generation == request.version else { throw PlanArchivePolicy.stale }
             guard skipped >= .zero, skipped <= store.items.count - changes.count else { throw PlanPolicy.invalid }
@@ -164,12 +242,10 @@ struct MoveCapacityPreview: View {
                 settings = store.preferences.effectiveCapacity
             ] in
                 try Task.checkCancellation()
-                let range = try MoveCapacity.range(for: request.changes)
                 let state = CalendarState()
-                let busy = state.settings.enabled ? CalendarBusyFeed.query(range) : .init(status: .off)
                 let capacity = try MoveCapacity(items: items, changes: request.changes, catalog: catalog,
                                                 constraintCatalog: constraints, dependencies: dependencies,
-                                                settings: settings, busy: busy)
+                                                settings: settings, query: state.settings.enabled ? CalendarBusyFeed.query : nil)
                 return Snapshot(capacity: capacity, calendar: state)
             }
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
@@ -179,16 +255,18 @@ struct MoveCapacityPreview: View {
             guard request.zone == .current, next.calendar == CalendarState() else { throw UI.stale }
             snapshot = next
             loaded = request
+            checked?(next.capacity)
             guard let reviewed else { return }
             guard reviewed == next else {
+                acknowledged = nil
                 issue = UI.changed
                 PlanArchivePolicy.log.info("Batch move capacity changed before confirmation")
                 return
             }
-            guard submitting, enabled, next.capacity.conflictCount == .zero else { return }
+            guard submitting, enabled, next.capacity.permitsConfirmation(acknowledged: acknowledged == request) else { return }
             try store.checkRevision(request.version)
             guard request.zone == .current, next.calendar == CalendarState() else { throw UI.stale }
-            PlanArchivePolicy.log.info("Batch capacity confirmed, tasks=\(request.changes.count), days=\(next.capacity.days.count)")
+            PlanArchivePolicy.log.info("Batch capacity confirmed, tasks=\(request.changes.count), days=\(next.capacity.days.count), collisions=\(next.capacity.overlaps.count), unverified=\(next.capacity.unverified.count)")
             apply()
         } catch {
             guard !Task.isCancelled, token == request.token else { return }

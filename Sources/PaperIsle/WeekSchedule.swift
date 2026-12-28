@@ -15,25 +15,35 @@ struct WeekSchedule: Sendable {
         var origin: PlanOrigin { item.origin }
         var status: PlanStatus { item.status }
         var extra: Bool { item.extra }
-        var locked: Bool { item.moves.count >= PlanPolicy.maxMoves }
+        var pinned: Bool { item.schedulePinned == true }
+        var locked: Bool { pinned || item.moves.count >= PlanPolicy.maxMoves }
+        let originalClock: PlanClock?
+        private let remoteClock: PlanClock?
+        private let inherited: Date?
+        func targetClock(on day: Date) -> PlanClock? {
+            item.plannedClock ?? (day == item.remotePlan ? remoteClock : nil)
+        }
         let project: PlanFacet?
         let due: Date?
 
         fileprivate init(item: PlanItem, day: Date, project: PlanFacet?, limits: GanttDateBounds.Index,
-                         showRemoteLimits: Bool) {
+                         catalog: OmniCatalog?) {
             self.item = item
             self.day = day
             self.project = project
+            originalClock = DayTimelineLayout.resolvedClock(for: item, on: day, catalog: catalog)
+            remoteClock = item.remotePlan.flatMap { MoveCapacity.clock(for: item, target: $0, catalog: catalog) }
+            inherited = item.remoteID.flatMap { limits.catalog?.plannedDates?[$0] }
             // A scoped review can omit a parent. Block that assignment only.
             let resolved = try? limits.resolve(item)
             bounds = resolved
-            due = item.origin == .omniFocus && !showRemoteLimits
+            due = item.origin == .omniFocus && catalog == nil
                 ? item.due : (resolved?.deadline(item.due) ?? item.due)
         }
 
         fileprivate func validate(on day: Date) throws {
             guard let bounds else { throw PlanArchivePolicy.stale }
-            try bounds.validateTimeBlock(for: item, day: day, clock: item.plannedClock)
+            try bounds.validateBatchDay(item, on: day, inherited: inherited)
         }
 
         func conflicts(on day: Date) -> Bool {
@@ -55,6 +65,7 @@ struct WeekSchedule: Sendable {
         static let empty = Problem("还没有安排需要改期的任务。")
         static let unchanged = Problem("目标日期与现有计划日相同。")
         static let otherSelection = Problem("还有选中任务未安排。请选择日期或清除选择。")
+        static let pinned = Problem("任务已固定，请先在任务详情中取消固定。")
     }
 
     let start: Date
@@ -105,7 +116,7 @@ struct WeekSchedule: Sendable {
             guard work.includes(item) else { continue }
             let project = item.project.map { projects[$0.id] ?? $0 }
             let row = Row(item: item, day: calendar.startOfDay(for: planned), project: project, limits: limits,
-                          showRemoteLimits: catalog != nil)
+                          catalog: catalog)
             rows.append(row)
             byID[item.id] = row
         }
@@ -124,6 +135,7 @@ struct WeekSchedule: Sendable {
 
     private func movable(_ id: UUID) throws -> Row {
         guard let row = byID[id] else { throw PlanArchivePolicy.stale }
+        guard !row.pinned else { throw Rules.pinned }
         guard !row.locked else { throw PlanArchivePolicy.historyFull }
         return row
     }

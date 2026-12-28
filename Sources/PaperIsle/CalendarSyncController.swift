@@ -38,6 +38,9 @@ final class CalendarSyncController: ObservableObject {
 
     @Published private(set) var config = CalendarSyncConfig()
     @Published private(set) var revision = UUID()
+    /// Only a durable receipt change or the loss of an existing snapshot
+    /// invalidates a local undo. A read-only preview never advances this token.
+    @Published private(set) var receiptRevision = UUID()
     @Published private(set) var busy = false
     @Published private(set) var message: String?
     @Published private(set) var problem: String?
@@ -62,6 +65,7 @@ final class CalendarSyncController: ObservableObject {
     private let settings: @Sendable () -> CalendarBusyFeed.Settings
     private let readable: @Sendable () -> Bool
     private let sources: @MainActor () -> [CalendarBusyFeed.Source]
+    private let readBusy: CalendarReceiveReview.Query
     private let live: Bool
     private var snapshot: Snapshot?
     private var opening: Feed.Settings?
@@ -81,7 +85,7 @@ final class CalendarSyncController: ObservableObject {
          settings: @escaping @Sendable () -> CalendarBusyFeed.Settings = { CalendarBusyFeed.settings() },
          readable: @escaping @Sendable () -> Bool = { CalendarBusyFeed.readable },
          sources: @escaping @MainActor () -> [CalendarBusyFeed.Source] = { CalendarBusyFeed.sources() },
-         live: Bool = true) {
+         live: Bool = true, readBusy: CalendarReceiveReview.Query? = nil) {
         self.model = model
         self.store = CalendarSyncStore(home: model.files.home)
         self.events = events
@@ -89,6 +93,10 @@ final class CalendarSyncController: ObservableObject {
         self.readable = readable
         self.sources = sources
         self.live = live
+        // An isolated transport must never query the user's real calendars.
+        self.readBusy = readBusy ?? { range in
+            live ? CalendarBusyFeed.query(range) : CalendarBusyFeed.Result(status: .ready)
+        }
     }
 
     func start() {
@@ -132,6 +140,7 @@ final class CalendarSyncController: ObservableObject {
             if saved != snapshot { accept(saved) }
             else { reconcile(saved) }
         } catch {
+            if snapshot != nil { receiptRevision = UUID() }
             snapshot = nil
             config.enabled = false
             invalidate()
@@ -141,6 +150,7 @@ final class CalendarSyncController: ObservableObject {
 
     private func accept(_ saved: Snapshot) {
         expireReport()
+        if snapshot != saved { receiptRevision = UUID() }
         snapshot = saved
         linkedOccurrences = Set(saved.value.links.keys)
         reconcile(saved)
@@ -251,7 +261,8 @@ final class CalendarSyncController: ObservableObject {
             problem = OmniWritePolicy.pending.message
         }
         return CalendarSyncInput(items: model.plans.items, preferences: model.plans.preferences,
-            catalog: model.omniEnabled ? model.plans.catalog : nil, omniEnabled: model.omniEnabled, config: rules)
+            catalog: model.omniEnabled ? model.plans.catalog : nil, omniEnabled: model.omniEnabled, config: rules,
+            dependencies: model.plans.dependencies)
     }
 
     func projection(for rules: CalendarSyncConfig) throws -> CalendarTaskProjection {
@@ -269,6 +280,16 @@ final class CalendarSyncController: ObservableObject {
         guard !busy, let snapshot else { throw Policy.changed }
         try store.check(snapshot)
         return snapshot
+    }
+
+    /// A second instance can replace the receipt file without sending a
+    /// process-local notification. Refresh the mirror index before retrying.
+    func checkBatchReceipts(_ expected: CalendarSyncStore.Snapshot?) throws {
+        guard !busy else { throw Policy.changed }
+        guard let expected, expected == snapshot else {
+            reload()
+            throw Policy.changed
+        }
     }
 
     func configure(_ rules: CalendarSyncConfig, replacing expected: UUID) throws {
@@ -390,7 +411,8 @@ final class CalendarSyncController: ObservableObject {
 private extension CalendarSyncController {
     func worker(_ model: Workspace, _ permit: CalendarSyncAccess) -> CalendarSyncWorker {
         return CalendarSyncWorker(store: store, events: events, access: permit,
-                           checkPlan: model.plans.reviewRevisionCheck(), live: live, scheduled: scheduledOccurrences(model))
+                           checkPlan: model.plans.reviewRevisionCheck(), live: live, scheduled: scheduledOccurrences(model),
+                           readBusy: readBusy)
     }
 
     private func scan(_ model: Workspace, permit: CalendarSyncAccess, version: UUID, saved: Snapshot) async throws -> [Decision] {

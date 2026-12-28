@@ -361,7 +361,10 @@ struct PlanCenter: View {
                     .overlay(alignment: .top) { timeCheckIndicator }
                 inspectorPane
             }
-            if let toast = quickMoveToast {
+            if let undo = store.smartBatchUndo, undo.version == store.generation,
+               undo.calendarRevision == calendarSync.receiptRevision {
+                batchUndoBar(undo)
+            } else if let toast = quickMoveToast {
                 WeekQuickMoveToast(
                     message: toast.message,
                     canEditReason: toast.canEditReason,
@@ -548,7 +551,7 @@ struct PlanCenter: View {
             }
             Button(MeetingSchedule.proceed) {
                 guard request == confirmation.request else { problem = MeetingSchedule.unknown; return }
-                applyTimeProposal(confirmation.proposal)
+                confirmTimeProposal(confirmation)
             }
         } message: { confirmation in
             Text(verbatim: confirmation.notice + PlanReport.Format.paragraph + MeetingSchedule.detail)
@@ -630,5 +633,30 @@ struct PlanCenter: View {
         filter.selected.removeAll()
         if historyCleared { feedback = Layout.Cleanup.copyDone }
         else { problem = Layout.Cleanup.copyDone + Layout.Cleanup.incomplete }
+    }
+}
+
+extension PlanCenter {
+    private enum BatchUndoUI {
+        static let restored = "已恢复本次批量排期前的本机安排。"
+        static func message(_ count: Int) -> String { "已在本机安排 \(count) 项任务" }
+    }
+
+    private func batchUndoBar(_ undo: PlanStore.SmartBatchUndo) -> some View {
+        WeekQuickMoveToast(
+            message: BatchUndoUI.message(undo.count), canEditReason: false,
+            onUndo: {
+                guard !calendarSync.busy, !writes.busy, !importing, !inspector.dirty,
+                      !entering, dialog == nil, pendingTimeCheck == nil else { return }
+                perform {
+                    try store.undoSmartBatch(undo, calendarRevision: calendarSync.receiptRevision)
+                    feedback = BatchUndoUI.restored
+                }
+            },
+            onUpdateReason: { _ in },
+            onDismiss: { store.dismissSmartBatchUndo(undo) }
+        )
+        .padding(.horizontal, Layout.margin)
+        .disabled(calendarSync.busy || writes.busy || importing || inspector.dirty || entering || pendingTimeCheck != nil)
     }
 }

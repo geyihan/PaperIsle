@@ -47,7 +47,7 @@ struct CalendarMirrorIndex: Sendable {
 struct CalendarSyncDecision: Equatable, Sendable {
     typealias State = CalendarSyncRow.State
     let item: PlanItem
-    let row: CalendarSyncRow
+    var row: CalendarSyncRow
     let draft: CalendarEventDraft?
     let event: CalendarEventRecord?
     let link: CalendarSyncLink?

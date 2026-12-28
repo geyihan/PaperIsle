@@ -70,14 +70,17 @@ struct PlannerTimeConflictsTests {
         #expect(try notice(proposal(), others: [group, lesson]) != nil)
     }
 
-    @Test func remoteGroupRequiresActiveScopeAndNoScheduledChild() throws {
+    @Test func remoteGroupUsesOnlyItsLocalClockUntilTheDirectoryIsEnabled() throws {
         let childID = "lesson"
         var group = ActionFixture.item(F.remoteID)
         group.planned = F.day
         group.plannedClock = F.start
         var child = ActionFixture.item(childID)
         let catalog = ActionFixture.catalog([group, child], parents: [childID: F.remoteID])
-        #expect(try notice(proposal(), others: [group, child], catalog: catalog) == nil)
+        #expect(try notice(proposal(), others: [group, child], catalog: catalog) != nil)
+        var withoutClock = group
+        withoutClock.plannedClock = nil
+        #expect(try notice(proposal(), others: [withoutClock, child], catalog: catalog) == nil)
         #expect(try notice(proposal(), others: [group, child], catalog: catalog, enabled: true) != nil)
         #expect(try notice(proposal(child), others: [group], catalog: catalog, enabled: true) == nil)
         var limited = PlanPreferences()

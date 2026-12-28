@@ -6,10 +6,9 @@ import OSLog
 /// when the selected day is outside the calendar page currently on screen.
 struct SmartSlotPanel: View {
     private enum Layout {
-        static let width: CGFloat = 472
-        static let height: CGFloat = 372
-        static let splitHeight: CGFloat = 460
-        static let rowHeight: CGFloat = 36
+        static let width: CGFloat = 520
+        static let height: CGFloat = 492
+        static let rowHeight: CGFloat = 28
         static let radius: CGFloat = 8
         static let highlight = 0.10
         static let titleLines = 1
@@ -18,6 +17,13 @@ struct SmartSlotPanel: View {
         static let loading = "正在查找可用时段…", checking = "重新核对中…"
         static let confirm = "确认排期", local = "只调整当前任务", remote = "下一步确认 OmniFocus 写入方式"
         static let customWindow = "按每周可用时段"
+        static let mode = "安排方式", period = "偏好时段", minimum = "每段至少"
+        static let more = "排期偏好", automatic = "自动"
+        static let remember = "在此 Mac 记住本项目偏好"
+        static let memoryHelp = "立即保存当前工作范围内的项目偏好。包含周末仅本次有效。"
+        static let continuous = "连续", earliest = "最早完成", balanced = "均衡安排", preferred = "偏好时段"
+        static let updated = "日历有变化，确认时会重新核对所选时段。"
+        static let changed = "所选时段已不可用，已重新查找，请重新选择。"
         static let split = "分段安排", replace = "替换原排期，实际用时不变", oneTask = "各段属于同一任务"
         static let selected = "checkmark.circle.fill", idle = "circle"
         static let calendar = "已避开所选日历的忙碌时段", calendarOff = "未计入 Apple 日历"
@@ -43,7 +49,7 @@ struct SmartSlotPanel: View {
 
     private enum Choice: Equatable {
         case single(DateInterval)
-        case split
+        case split(SmartSlotPlan.Split)
     }
 
     @ObservedObject var store: PlanStore
@@ -54,6 +60,11 @@ struct SmartSlotPanel: View {
     let commit: (DayTimelineTimeProposal) -> Void
     let commitParts: (PlanItem, GanttLagArchive.Snapshot) -> Void
     @UIState private var includeWeekends = false
+    @UIState private var options = SmartSlotOptions()
+    @UIState private var preference: SmartSlotPreference?
+    @UIState private var remembered = false
+    @UIState private var initialized: UUID?
+    @UIState private var notice: String?
     @UIState private var preview: Preview?
     @UIState private var issue: String?
     @UIState private var selection: Choice?
@@ -63,6 +74,14 @@ struct SmartSlotPanel: View {
 
     private var live: Bool {
         store.issue == nil && store.generation == request.version && request.zone == .current && isCurrent()
+    }
+
+    private var canSplit: Bool {
+        request.item.origin != .omniFocus && (request.minutes ?? request.item.estimatedMinutes) != nil
+    }
+
+    private var effectiveOptions: SmartSlotOptions {
+        canSplit ? options : SmartSlotOptions(mode: .continuous, period: options.period)
     }
 
     var body: some View {
@@ -78,12 +97,16 @@ struct SmartSlotPanel: View {
             Text(verbatim: request.item.title).font(.headline).lineLimit(Layout.titleLines)
             if !live {
                 Text(Layout.stale)
-            } else if let issue {
-                Label(issue, systemImage: CalendarBusyFeed.warningIcon).foregroundStyle(.secondary)
-            } else if let preview {
-                results(preview.plan)
             } else {
-                ProgressView(Layout.loading).controlSize(.small)
+                preferences
+                if let notice { Text(notice).font(.callout).foregroundStyle(.secondary) }
+                if let issue {
+                    Label(issue, systemImage: CalendarBusyFeed.warningIcon).foregroundStyle(.secondary)
+                } else if let preview {
+                    results(preview.plan)
+                } else {
+                    ProgressView(Layout.loading).controlSize(.small)
+                }
             }
             Spacer(minLength: .zero)
             Divider()
@@ -91,7 +114,7 @@ struct SmartSlotPanel: View {
                 if confirming {
                     ProgressView().controlSize(.small)
                     Text(Layout.checking)
-                } else if selection == .split {
+                } else if case .split = selection {
                     Text(request.item.planned == nil ? Layout.oneTask : Layout.replace)
                 } else {
                     Text(request.item.origin == .omniFocus ? Layout.remote : Layout.local)
@@ -104,16 +127,65 @@ struct SmartSlotPanel: View {
             }
         }
         .padding(PlannerLayout.margin)
-        .frame(width: Layout.width, height: preview?.plan.split?.canCommit == true ? Layout.splitHeight : Layout.height,
-               alignment: .topLeading)
+        .frame(width: Layout.width, height: Layout.height, alignment: .topLeading)
         .disabled(confirming)
         .interactiveDismissDisabled(confirming)
         .onReceive(CalendarBusyFeed.changes) { _ in
             calendarRevision = UUID()
-            if !confirming && live { reload() }
+            // A background calendar update must not select a different slot
+            // behind the user's back. Confirm always re-queries availability.
+            if !confirming && live {
+                if selection == nil { reload() } else { notice = Layout.updated }
+            }
         }
-        .task(id: refresh) { await load() }
+        .task(id: [request.id, refresh]) { await load() }
         .task(id: confirming) { if confirming { await confirm() } }
+    }
+
+    @ViewBuilder private var preferences: some View {
+        if canSplit {
+            Picker(Layout.mode, selection: optionBinding(\.mode)) {
+                ForEach(SmartSlotOptions.Mode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+        DisclosureGroup(Layout.more) {
+            HStack {
+                Picker(Layout.period, selection: optionBinding(\.period)) {
+                    ForEach(SmartSlotOptions.Period.allCases, id: \.self) { period in
+                        Text(period.label).tag(period)
+                    }
+                }
+                if canSplit && options.mode != .continuous {
+                    Picker(Layout.minimum, selection: optionBinding(\.minimumMinutes)) {
+                        Text(Layout.automatic).tag(Int?.none)
+                        ForEach(PlanCapacitySettings.blockChoices, id: \.self) { minutes in
+                            Text(PlanTimeModel.formatMinutes(minutes)).tag(Optional(minutes))
+                        }
+                    }
+                }
+            }
+            if let preference {
+                Toggle(Layout.remember, isOn: Binding(get: { remembered }, set: { enabled in
+                    guard live else { return }
+                    remembered = enabled
+                    preference.save(enabled ? options : nil)
+                }))
+                .toggleStyle(.checkbox).help(Layout.memoryHelp)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func optionBinding<T: Equatable>(_ path: WritableKeyPath<SmartSlotOptions, T>) -> Binding<T> {
+        Binding(get: { options[keyPath: path] }, set: { value in
+            guard live, value != options[keyPath: path] else { return }
+            options[keyPath: path] = value
+            if remembered { preference?.save(options) }
+            reload()
+        })
     }
 
     @ViewBuilder private func results(_ plan: SmartSlotPlan) -> some View {
@@ -124,18 +196,23 @@ struct SmartSlotPanel: View {
         let range = plan.range.start.formatted(.dateTime.month().day()) + " 起 \(GanttSlotPlan.horizon) 天"
         Text(verbatim: [range, window, duration].joined(separator: Layout.separator))
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-        if let split = plan.split, !split.canCommit {
-            Text(verbatim: Layout.shortfall(split, minutes: plan.minutes)).foregroundStyle(.secondary)
-        } else if plan.slots.isEmpty && plan.split == nil {
-            Text(Layout.empty).foregroundStyle(.secondary)
+        if plan.slots.isEmpty && plan.split?.canCommit != true && plan.balanced == nil {
+            Text(verbatim: plan.explanation ?? Layout.empty).foregroundStyle(.secondary)
+            if let split = plan.split, !split.canCommit, !split.slots.isEmpty {
+                Text(verbatim: Layout.shortfall(split, minutes: plan.minutes)).foregroundStyle(.secondary)
+            }
         } else {
             ScrollView {
                 VStack(spacing: .zero) {
-                    ForEach(plan.slots, id: \.start) { slot in
-                        option(.single(slot), slots: [slot])
+                    if let first = plan.slots.first {
+                        singleOption(first, plan: plan)
                     }
-                    if let split = plan.split, split.canCommit {
-                        option(.split, slots: split.slots)
+                    ForEach(plan.splitChoices, id: \.slots) { split in
+                        option(.split(split), slots: split.slots,
+                               label: split == plan.balanced ? Layout.balanced : Layout.split)
+                    }
+                    ForEach(plan.slots.dropFirst(), id: \.start) { slot in
+                        singleOption(slot, plan: plan)
                     }
                 }
             }
@@ -172,7 +249,17 @@ struct SmartSlotPanel: View {
         .frame(height: Layout.rowHeight)
     }
 
-    private func option(_ choice: Choice, slots: [DateInterval]) -> some View {
+    private func singleOption(_ slot: DateInterval, plan: SmartSlotPlan) -> some View {
+        let earliest = plan.slots.allSatisfy { slot.end <= $0.end } &&
+            [plan.split, plan.balanced].allSatisfy { candidate in
+                guard let candidate, candidate.canCommit, let last = candidate.slots.last else { return true }
+                return slot.end <= last.end
+            }
+        let label = plan.options.period.contains(slot) ? Layout.preferred : (earliest ? Layout.earliest : Layout.continuous)
+        return option(.single(slot), slots: [slot], label: label)
+    }
+
+    private func option(_ choice: Choice, slots: [DateInterval], label: String) -> some View {
         let selected = selection == choice
         return Button {
             selection = choice
@@ -182,11 +269,16 @@ struct SmartSlotPanel: View {
                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                     .frame(height: Layout.rowHeight)
                 VStack(alignment: .leading, spacing: .zero) {
-                    if choice == .split {
-                        Text("\(Layout.split) · \(slots.count) 段").font(.headline)
+                    if case .split = choice {
+                        Text("\(label) · \(slots.count) 段").font(.headline)
                             .frame(height: Layout.rowHeight)
+                        ForEach(slots, id: \.start) { slot in timeRow(slot) }
+                    } else if let first = slots.first {
+                        HStack {
+                            Text(label).font(.callout).foregroundStyle(.secondary)
+                            timeRow(first)
+                        }
                     }
-                    ForEach(slots, id: \.start) { slot in timeRow(slot) }
                 }
             }
             .padding(.horizontal, PlannerLayout.gap)
@@ -202,19 +294,34 @@ struct SmartSlotPanel: View {
         preview = nil
         selection = nil
         issue = nil
+        notice = nil
         refresh = UUID()
     }
 
     private func load() async {
         guard live else { return }
+        if initialized != request.id {
+            preview = nil
+            selection = nil
+            notice = nil
+            issue = nil
+            includeWeekends = false
+            let memory = SmartSlotPreference(project: request.item.project, home: store.reportHome,
+                                             work: store.preferences.workScope)
+            let saved = memory?.read()
+            preference = memory
+            remembered = saved != nil
+            options = saved ?? SmartSlotOptions()
+            initialized = request.id
+        }
         do {
             let next = try await search()
             try Task.checkCancellation()
             guard live else { throw PlanArchivePolicy.stale }
             preview = next
             selection = next.plan.slots.first.map(Choice.single)
-            if selection == nil && next.plan.split?.canCommit == true { selection = .split }
-            let partCount = next.plan.split?.slots.count ?? .zero
+            if selection == nil, let split = next.plan.splitChoices.first { selection = .split(split) }
+            let partCount = next.plan.splitChoices.first?.slots.count ?? .zero
             PlanArchivePolicy.log.debug("Smart schedule preview ready, slots=\(next.plan.slots.count), parts=\(partCount)")
         } catch {
             guard !Task.isCancelled else { return }
@@ -234,6 +341,8 @@ struct SmartSlotPanel: View {
         let archive = GanttLagArchive(home: store.reportHome)
         let check = store.reviewRevisionCheck()
         let prior = displayed?.plan.lags
+        let selectedOptions = effectiveOptions
+        let generation = refresh
         let worker = Task.detached(priority: .userInitiated) { [request, includeWeekends] in
             try Task.checkCancellation()
             try check()
@@ -243,7 +352,8 @@ struct SmartSlotPanel: View {
             let feed = configuration.enabled ? CalendarBusyFeed.query(range) : .init(status: .off)
             let next = try SmartSlotPlan(request: request, now: now, feed: feed, enabled: configuration.enabled,
                 readable: configuration.enabled && CalendarBusyFeed.readable, items: items, catalog: catalog,
-                preferences: preferences, dependencies: dependencies, archive: archive, includeWeekends: includeWeekends)
+                preferences: preferences, dependencies: dependencies, archive: archive, includeWeekends: includeWeekends,
+                options: selectedOptions)
             try Task.checkCancellation()
             try archive.check(next.lags)
             try check()
@@ -252,7 +362,8 @@ struct SmartSlotPanel: View {
         let next = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                          onCancel: { worker.cancel() })
         try Task.checkCancellation()
-        guard live, revision == calendarRevision, configuration == CalendarBusyFeed.settings(),
+        guard live, revision == calendarRevision, generation == refresh, selectedOptions == effectiveOptions,
+              configuration == CalendarBusyFeed.settings(),
               !configuration.enabled || CalendarBusyFeed.readable else { throw Problem(Layout.stale) }
         return Preview(plan: next, configuration: configuration)
     }
@@ -264,15 +375,22 @@ struct SmartSlotPanel: View {
             let fresh = try await search(checking: preview)
             try Task.checkCancellation()
             guard live, confirming, selection == self.selection else { throw Problem(Layout.stale) }
-            switch selection {
-            case .single(let slot):
-                let proposal = try preview.plan.proposal(for: slot, refreshed: fresh.plan, now: .now)
-                PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding time proposal")
-                commit(proposal)
-            case .split:
-                let updated = try preview.plan.splitProposal(refreshed: fresh.plan, now: .now)
-                PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding all parts together")
-                commitParts(updated, fresh.plan.lags)
+            do {
+                switch selection {
+                case .single(let slot):
+                    let proposal = try preview.plan.proposal(for: slot, refreshed: fresh.plan, now: .now)
+                    PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding time proposal")
+                    commit(proposal)
+                case .split(let split):
+                    let updated = try preview.plan.splitProposal(for: split, refreshed: fresh.plan, now: .now)
+                    PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding all parts together")
+                    commitParts(updated, fresh.plan.lags)
+                }
+            } catch {
+                self.preview = fresh
+                self.selection = nil
+                notice = Layout.changed
+                PlanArchivePolicy.log.notice("Smart schedule original slot unavailable, showing new choices")
             }
         } catch {
             guard !Task.isCancelled else { return }

@@ -9,6 +9,11 @@ struct CalendarTaskMove {
         Problem("日历时段须在同一天内按整分钟安排，至少 \(minimum) 分钟，且不能跨越夏令时切换。")
     }
     static let unavailable = Problem("仅可调整已排定时刻的未完成任务。父任务、里程碑和历史实例不能从日历改期。")
+    static let pinned = Problem("排期已固定，无法接收 Apple 日历改期。")
+
+    static func isPinned(_ item: PlanItem) -> Bool {
+        item.schedulePinned == true || item.scheduleParts?.first?.schedulePinned == true
+    }
 
     let zone: TimeZone
     private let day: Date
@@ -38,6 +43,26 @@ struct CalendarTaskMove {
 
     static func validate(_ interval: DateInterval, zone: TimeZone = .current, for item: PlanItem? = nil) throws {
         _ = try Self(interval, zone: zone, for: item)
+    }
+
+    /// Calendar supplies an actual end, unlike a date-only drop. Match the search
+    /// window for local civil dates and retain the exact OmniFocus deadline.
+    private func validateSingleSlot(for item: PlanItem, bounds: GanttDateBounds, reservation: DateInterval) throws {
+        try bounds.validateTimeBlock(for: item, day: day, clock: clock, zone: zone)
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = zone
+        guard let civilDay = calendar.dateInterval(of: .day, for: day), reservation.end <= civilDay.end else {
+            throw Self.invalid(minimum: DayTimelineLayout.minBlockMinutes)
+        }
+        for due in [item.due, bounds.inheritedDue].compactMap({ $0 }) {
+            try PlanPolicy.validateDate(due)
+            let end: Date
+            if item.origin != .omniFocus && due == calendar.startOfDay(for: due) {
+                guard let civil = calendar.dateInterval(of: .day, for: due) else { throw PlanPolicy.invalid }
+                end = civil.end
+            } else { end = due }
+            guard reservation.end <= end else { throw PlanDeadline.exceeded }
+        }
     }
 
     /// Keep the visible wall-clock minute. The sub-minute tail used by the
@@ -90,17 +115,27 @@ struct CalendarTaskMove {
         else { throw Self.unavailable }
         guard try preferences.workScope.resolve(catalog: catalog).includes(item) else { throw PlanWorkScope.outside }
         guard target != current else { return item }
+        guard !Self.isPinned(item) else { throw Self.pinned }
         var indexed = [UUID: PlanItem]()
         for row in items {
             guard indexed.updateValue(row, forKey: row.id) == nil else { throw PlanPolicy.invalid }
         }
         let bounds = try GanttDateBounds.Index(items: indexed, catalog: catalog).resolve(item)
         if item.scheduleParts != nil { return try movingFirstPart(of: item, bounds: bounds) }
-        guard minutes >= DayTimelineLayout.minBlockMinutes else {
+        return try projectSingleSlot(for: item, current: current, bounds: bounds, catalog: catalog, settings: settings).item
+    }
+
+    /// Returning to a synced clock can restore a sub-minute OmniFocus tail.
+    /// Check the same reservation at preview and commit, keeping the rounded
+    /// EventKit interval for matching receipts and preserving the task estimate.
+    func projectSingleSlot(for item: PlanItem, current: DateInterval, bounds: GanttDateBounds,
+                           catalog: OmniCatalog?, settings: PlanCapacitySettings) throws
+        -> (item: PlanItem, reservation: DateInterval) {
+        guard item.scheduleParts == nil, minutes >= DayTimelineLayout.minBlockMinutes else {
             throw Self.invalid(minimum: DayTimelineLayout.minBlockMinutes)
         }
-        try bounds.validate(day: day, clock: clock, due: item.due, zone: zone, exact: target.start)
-
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = zone
         var result = item
         if target.start != current.start {
             // schedule() keeps the archived midnight for a same-day move after
@@ -121,6 +156,10 @@ struct CalendarTaskMove {
                 result.estimatedMinutes = minutes
             }
         }
-        return result
+        guard let reservation = try MeetingSchedule.interval(for: result, catalog: catalog, settings: settings,
+                                                              calendar: calendar),
+              reservation.start == target.start, reservation.end >= target.end else { throw CalendarSyncPolicy.changed }
+        try validateSingleSlot(for: item, bounds: bounds, reservation: reservation)
+        return (result, reservation)
     }
 }

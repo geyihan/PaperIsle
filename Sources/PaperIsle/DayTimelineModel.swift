@@ -54,6 +54,7 @@ struct DayTimelineBlock: Identifiable, Equatable, Sendable {
     let exceedsDue: Bool
     let overlappingMeetings: [String]
     let availability: PlanAvailability
+    var overlapsVisibleTask = false
 
     var endMinute: Int { min(PlanClock.minutesPerDay, startMinute + durationMinutes) }
     var startClock: PlanClock { PlanClock(hour: startMinute / 60, minute: startMinute % 60) }
@@ -107,7 +108,7 @@ enum DayTimelineLayout {
     /// A short segment can be immediately followed by another one. Do not
     /// expand it to the legacy minimum height and cover the next hit target.
     static func blockHeight(for block: DayTimelineBlock, hourHeight: CGFloat, preview: Int? = nil) -> CGFloat {
-        if block.part != nil { return y(forMinute: block.durationMinutes, hourHeight: hourHeight) }
+        if block.part != nil { return y(forMinute: preview ?? block.durationMinutes, hourHeight: hourHeight) }
         return height(forDuration: preview ?? block.durationMinutes, hourHeight: hourHeight)
     }
 
@@ -265,6 +266,7 @@ enum DayTimelineLayout {
             let exceedsDue: Bool
             let overlappingMeetings: [String]
             let availability: PlanAvailability
+            var overlapsVisibleTask = false
             var endMinute: Int { min(PlanClock.minutesPerDay, startMinute + durationMinutes) }
         }
 
@@ -354,6 +356,23 @@ enum DayTimelineLayout {
             return a.item.title.localizedStandardCompare(b.item.title) == .orderedAscending
         }
 
+        // The visible column is sorted by start. The longest active reservation
+        // identifies each intersecting row in one pass. Completed items and
+        // milestones can share a column without reserving time.
+        var leader: Int?
+        for current in rawBlocks.indices {
+            let block = rawBlocks[current]
+            guard block.item.isUnfinished, !GanttScheduleSpan.isMilestone(block.item, settings: settings) else { continue }
+            if let previous = leader, rawBlocks[previous].endMinute > block.startMinute {
+                if rawBlocks[previous].item.id != block.item.id {
+                    rawBlocks[previous].overlapsVisibleTask = true
+                    rawBlocks[current].overlapsVisibleTask = true
+                }
+                if rawBlocks[previous].endMinute >= block.endMinute { continue }
+            }
+            leader = current
+        }
+
         // Greedy interval graph coloring by connected overlapping clusters.
         var placed = [DayTimelineBlock]()
         placed.reserveCapacity(rawBlocks.count)
@@ -390,7 +409,8 @@ enum DayTimelineLayout {
                     columnCount: totalColumns,
                     exceedsDue: block.exceedsDue,
                     overlappingMeetings: block.overlappingMeetings,
-                    availability: block.availability
+                    availability: block.availability,
+                    overlapsVisibleTask: block.overlapsVisibleTask
                 ))
             }
             index = end

@@ -7,6 +7,7 @@ enum WeekPlanBreakdown: String, Identifiable, Hashable, Sendable {
     case finished = "本周完成", running = "进行中", waiting = "未开始"
     case overdue = "已超期", extra = "临时完成", load = "时间负荷"
     case onTime = "按时", delayed = "延期"
+    case conflicts = "时间冲突"
 
     var id: Self { self }
 
@@ -14,7 +15,8 @@ enum WeekPlanBreakdown: String, Identifiable, Hashable, Sendable {
         matches(item, today: .now)
     }
 
-    func matches(_ item: PlanItem, today: Date, runningIDs: Set<UUID> = []) -> Bool {
+    func matches(_ item: PlanItem, today: Date, runningIDs: Set<UUID> = [],
+                 conflicts: WeekConflictSummary = .init()) -> Bool {
         guard !item.missing, item.status.countsAsWork else { return false }
         switch self {
         case .finished: return !item.extra && item.status == .done
@@ -26,6 +28,7 @@ enum WeekPlanBreakdown: String, Identifiable, Hashable, Sendable {
         case .overdue:
             return PlanCalendarMark(item: item, today: today).plannedOverdueDays(isContext: false) != nil
         case .load: return item.isUnfinished && item.planned != nil
+        case .conflicts: return item.isUnfinished && conflicts.first[item.id] != nil
         case .onTime: return PlanStats([item]).onTime > .zero
         // A task may have several delays. Show that task only once.
         case .delayed: return !item.moves.isEmpty && PlanStats([item]).delayed > .zero

@@ -101,6 +101,14 @@ private enum SyncPanelCopy {
     static let firstPart = "纸屿首段"
     static let blockedPart = "首段需核对"
     static let blockedPartHint = "无法接收日历改动。请核对首段起止、后续时段、任务估时与截止时间。"
+    static let pinned = "排期已固定"
+    static let missingBusy = "时间未核实"
+    static let overlap = "时间冲突"
+    static let fixedHint = "已暂停接收改期。若要采用日历时间，先在计划中心解除固定。"
+    static let unknownHint = "未能完整读取任务或日历忙碌时段。已暂停接收改期，刷新后再核对。"
+    static let invalidHint = "日历时段不符合排期限制。请核对起止时刻、延后与截止时间。"
+    static let confirmOverlap = "采用日历时间将保留重叠安排，其他任务和日程不会移动。"
+    static let adoptCalendar = "用日历时间覆盖纸屿排期，不改任务标题或 OmniFocus。"
     static let calendar = "Apple 日历"
     static let restored = "旧副本已有日程。请核对原目标日历和执行实例，身份不明确时暂停写入。"
     static let pending = "请刷新核对上次写入结果，暂不重复创建。"
@@ -126,6 +134,33 @@ private enum SyncPanelCopy {
 
     static func times(_ row: CalendarSyncRow) -> String {
         "\(row.firstPartOnly ? firstPart : task)  \(range(row.local))\n\(calendar)  \(range(row.remote))"
+    }
+
+    static func status(_ row: CalendarSyncRow, blockedPart: Bool) -> String {
+        if blockedPart { return self.blockedPart }
+        guard let review = row.receiveReview else { return row.state.rawValue }
+        let label: String
+        switch review.reason {
+        case .pinned: label = pinned
+        case .unknown: label = missingBusy
+        case .invalid: label = CalendarSyncRow.State.invalid.rawValue
+        case .overlap: label = overlap
+        }
+        return review.bothChanged ? row.state.rawValue + dot + label : label
+    }
+
+    static func reason(_ review: CalendarReceiveReview) -> String {
+        switch review.reason {
+        case .pinned: return fixedHint
+        case .unknown: return unknownHint
+        case .invalid: return invalidHint
+        case let .overlap(task, incoming, meetings):
+            var lines = [String]()
+            if let task { lines.append("与已有任务重叠  " + range(task)) }
+            if let incoming { lines.append("与另一项日历改期重叠  " + range(incoming)) }
+            if let first = meetings.first { lines.append("日历忙碌  " + range(first)) }
+            return lines.joined(separator: "\n")
+        }
     }
 
     static func action(_ action: CalendarSyncAction?) -> String {
@@ -163,7 +198,9 @@ struct CalendarSyncPanelConfirmation {
         guard let row = rows.first else { return CalendarSyncPolicy.changed.message }
         let target = "\(row.title) → \(destination)\n\(Copy.times(row))\n\n"
         switch action {
-        case .useCalendar: return target + "用日历时间覆盖纸屿排期，不改任务标题或 OmniFocus。"
+        case .useCalendar:
+            let warning = row.receiveReview.map { Copy.reason($0) + "\n" + Copy.confirmOverlap + "\n" } ?? ""
+            return target + warning + Copy.adoptCalendar
         case .useTask: return target + "用纸屿排期覆盖日历改动。\n" + privacy
         case .detach: return target + "保留任务与日历日程，停止此排期的双向同步。"
         case .relink: return target + "这是清除本机副本前的原日程。恢复关联后按当前同步设置处理改期，不会新建日程。"
@@ -326,13 +363,14 @@ struct CalendarSyncPanel: View {
                     .disabled(!chosen && selected.count >= CalendarSyncPolicy.batchLimit)
                 } else { Text(verbatim: row.title) }
                 Spacer()
-                Text(blockedPart ? Copy.blockedPart : row.state.rawValue)
+                Text(Copy.status(row, blockedPart: blockedPart))
                     .fixedSize().foregroundStyle(canBatch ? Ink.accent : Ink.secondary)
             }.font(.body.weight(.medium)).lineLimit(Copy.lineLimit).help(row.title)
             Text(verbatim: route).foregroundStyle(Ink.secondary)
                 .lineLimit(Copy.lineLimit).truncationMode(.middle).help(route)
             Text(verbatim: Copy.times(row)).monospacedDigit().foregroundStyle(Ink.secondary)
             if blockedPart { Text(Copy.blockedPartHint).foregroundStyle(Ink.secondary) }
+            if let review = row.receiveReview { Text(verbatim: Copy.reason(review)).foregroundStyle(.orange) }
             if row.state == .restored { Text(Copy.restored).foregroundStyle(Ink.secondary) }
             if row.state == .pending { Text(Copy.pending).foregroundStyle(Ink.secondary) }
             if !actions.isEmpty {

@@ -126,7 +126,7 @@ struct CascadeImpact: Identifiable, Equatable, Sendable {
     var deadline: Date?
     var dependsOnSkipped = false
     var applicable: Bool {
-        item.scheduleParts == nil && !isRemote && !dueConflict && !dependsOnSkipped &&
+        item.scheduleParts == nil && !item.hasSchedulePin && !isRemote && !dueConflict && !dependsOnSkipped &&
             item.moves.count < PlanPolicy.maxMoves
     }
 }

@@ -11,28 +11,39 @@ struct SmartSlotRequest: Identifiable, Equatable, Sendable {
     var minutes: Int?
     var after: PlanClock?
     let zone = TimeZone.current
+    /// An optional civil-day ceiling for a bounded batch (e.g. next week).
+    var endExclusive: Date? = nil
+    var partID: UUID? = nil
 
     func range(now: Date) throws -> DateInterval {
         try PlanPolicy.validateDate(day)
         try PlanPolicy.validateDate(now)
         try after?.validate()
         try item.validate()
-        guard item.scheduleParts == nil else { throw Self.editParts }
+        guard item.schedulePinned != true else { throw Self.pinned }
+        guard item.scheduleParts == nil && partID == nil else { throw Self.editParts }
         if let minutes, !PlanCapacitySettings.estimatedRange.contains(minutes) { throw PlanPolicy.invalid }
         guard zone == .current else { throw PlanArchivePolicy.stale }
         let calendar = PlanPolicy.calendar
         let first = calendar.startOfDay(for: max(day, now))
-        guard let end = calendar.date(byAdding: .day, value: GanttSlotPlan.horizon, to: first),
-              end > first else { throw PlanPolicy.invalid }
+        guard let limit = calendar.date(byAdding: .day, value: GanttSlotPlan.horizon, to: first),
+              limit > first else { throw PlanPolicy.invalid }
+        try PlanPolicy.validateDate(endExclusive)
+        if let endExclusive {
+            guard endExclusive == calendar.startOfDay(for: endExclusive),
+                  endExclusive > first else { throw PlanPolicy.invalid }
+        }
+        let end = min(limit, endExclusive ?? limit)
         try PlanPolicy.validateDate(end)
         return DateInterval(start: first, end: end)
     }
 
     private static let editParts = Problem("已分段的任务请在任务详情中逐段调整。")
+    private static let pinned = Problem("排期已固定，请先解除固定。")
 }
 
 struct SmartSlotPlan: Sendable {
-    private enum Rule {
+    enum Rule {
         static let singleDay = 1
         static let minimumParts = 2
         static let maxPath = PlanPolicy.maxDepth + 1
@@ -51,6 +62,9 @@ struct SmartSlotPlan: Sendable {
     let hasDefaultBlocks: Bool
     let slots: [DateInterval]
     let split: Split?
+    let balanced: Split?
+    let options: SmartSlotOptions
+    let explanation: String?
     let lags: GanttLagArchive.Snapshot
     private let request: SmartSlotRequest
     private let reference: Date
@@ -58,11 +72,15 @@ struct SmartSlotPlan: Sendable {
     private let usesOmni: Bool
     private let settings: PlanCapacitySettings
     private let workScope: PlanWorkScope
+    private let days: [GanttSlotPlan.Day]
+    private let window: Window
+    private let exactReservation: Bool
 
     init(request: SmartSlotRequest, now: Date, feed: CalendarBusyFeed.Result,
          enabled: Bool, readable: Bool, items: [PlanItem], catalog: OmniCatalog?,
          preferences: PlanPreferences, dependencies: [PlanDependency], archive: GanttLagArchive,
-         includeWeekends: Bool = false) throws {
+         includeWeekends: Bool = false, options: SmartSlotOptions = .init(),
+         checkedLags: GanttLagArchive.Snapshot? = nil, exactReservation: Bool = false) throws {
         try Task.checkCancellation()
         let range = try request.range(now: now)
         guard items.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies else {
@@ -82,6 +100,16 @@ struct SmartSlotPlan: Sendable {
         let minutes = item.origin == .omniFocus ? max(desired, prior ?? settings.defaultBlockMinutes) : desired
         guard PlanCapacitySettings.estimatedRange.contains(minutes) else { throw PlanPolicy.invalid }
         let canSplit = estimate != nil && (item.origin == .local || item.origin == .markdown)
+        // An explicit batch reservation is stored as one or more parts.
+        // Parts use their exact duration, even below the grid's display minimum.
+        if exactReservation {
+            guard canSplit, let requested = request.minutes,
+                  requested <= (prior ?? PlanCapacitySettings.estimatedRange.upperBound) else {
+                throw PlanPolicy.invalid
+            }
+        }
+        try options.validate()
+        guard canSplit || options.mode != .split else { throw SmartSlotOptions.unsplittable }
         guard !GanttScheduleSpan.isMilestone(item, settings: settings),
               (item.durationDays ?? Rule.singleDay) == Rule.singleDay,
               canSplit || minutes <= settings.dailyWorkMinutes else { throw Rule.tooLong }
@@ -101,7 +129,10 @@ struct SmartSlotPlan: Sendable {
         guard let card = board.cards[item.reviewIdentity], card.item == item,
               GanttMove.Access(catalog: catalog, items: items).canSchedule(item) else { throw Rule.unavailable }
         guard card.action == .ready else { throw Rule.dependency }
-        let lags = try archive.read(version: request.version, items: items, dependencies: dependencies)
+        // A batch reads and validates the lag archive once for its immutable
+        // version and checks the same snapshot again before committing.
+        let lags = try checkedLags ?? archive.read(version: request.version, items: items, dependencies: dependencies)
+        guard lags.version == request.version else { throw GanttLagPolicy.stale }
         let window = try Self.constrained(limits, item: item, records: records, catalog: catalog,
                                           dependencies: dependencies, lags: lags, preferences: preferences)
         let occupied = try board.occupiedTasks(excluding: item.id, items: items, catalog: catalog,
@@ -111,11 +142,17 @@ struct SmartSlotPlan: Sendable {
             includeWeekends: includeWeekends, meetingBudget: .civilDay)
         let existing = try MeetingSchedule.interval(for: item, catalog: catalog, settings: settings)
         let unchanged = request.minutes == nil || request.minutes == prior
-        let slots = try Self.recommend(plan, minutes: minutes, window: window, now: now,
-                                       excluding: unchanged ? existing?.start : nil)
-        self.slots = slots
-        self.split = canSplit ? try Self.recommendSplit(plan, minutes: minutes, window: window,
-                                                         earliestSingle: slots.first) : nil
+        let reserved = exactReservation ? minutes : max(minutes, DayTimelineLayout.minBlockMinutes)
+        let choices = try Self.choices(days: plan.days, minutes: minutes, reserved: reserved, window: window, now: now,
+            excluding: unchanged ? existing?.start : nil, canSplit: canSplit, options: options)
+        self.slots = choices.singles
+        self.split = choices.early
+        self.balanced = choices.balanced
+        self.explanation = choices.explanation
+        self.options = options
+        self.days = plan.days
+        self.window = window
+        self.exactReservation = exactReservation
         self.range = range
         self.request = request
         self.reference = now
@@ -132,12 +169,12 @@ struct SmartSlotPlan: Sendable {
     }
 
     /// Bounds can cross when a task is overdue. Never construct an inverted DateInterval.
-    private struct Window {
+    struct Window: Sendable {
         var start: Date
         var end: Date
     }
 
-    private static func limits(_ request: SmartSlotRequest, range: DateInterval, bounds: GanttDateBounds,
+    static func limits(_ request: SmartSlotRequest, range: DateInterval, bounds: GanttDateBounds,
                                now: Date) throws -> Window {
         let calendar = PlanPolicy.calendar
         var start = max(range.start, now, bounds.deferred ?? range.start)
@@ -162,7 +199,7 @@ struct SmartSlotPlan: Sendable {
 
     /// Explicit finish-to-start lags apply to each ancestor. A scheduled
     /// successor bounds this move and is never pushed silently.
-    private static func constrained(_ limits: Window, item: PlanItem, records: [UUID: PlanItem],
+    static func constrained(_ limits: Window, item: PlanItem, records: [UUID: PlanItem],
                                     catalog: OmniCatalog?, dependencies: [PlanDependency],
                                     lags: GanttLagArchive.Snapshot, preferences: PlanPreferences) throws -> Window {
         let graph = GanttDependencyGraph(items: Array(records.values), catalog: catalog, explicit: dependencies)
@@ -207,17 +244,16 @@ struct SmartSlotPlan: Sendable {
 
     /// Offer the earliest start in each free stretch first. On a mostly
     /// empty day spread the remaining alternatives across the stretch.
-    private static func recommend(_ plan: GanttSlotPlan, minutes: Int, window: Window, now: Date,
+    static func recommend(_ days: [GanttSlotPlan.Day], reserved: Int, window: Window, now: Date,
                                   excluding original: Date?) throws -> [DateInterval] {
-        let reserved = max(minutes, DayTimelineLayout.minBlockMinutes)
         let minute = GanttSlotPlan.secondsPerMinute
         let duration = TimeInterval(reserved) * minute
         let step = TimeInterval(DayTimelineLayout.snapMinutes) * minute
         let zone = TimeZone.current
         var choices = [DateInterval]()
-        for day in plan.days where day.availableMinutes >= reserved {
+        var alternatives = [DateInterval]()
+        for day in days where day.availableMinutes >= reserved {
             try Task.checkCancellation()
-            var alternatives = [DateInterval]()
             for gap in day.gaps {
                 let available = max(gap.start, window.start)
                 let lower = available.timeIntervalSinceReferenceDate
@@ -241,16 +277,17 @@ struct SmartSlotPlan: Sendable {
                     if !offered {
                         choices.append(slot)
                         offered = true
-                    } else if choices.last != slot && alternatives.last != slot {
+                    } else if choices.last != slot && alternatives.last != slot &&
+                              alternatives.count < GanttSlotPlan.resultLimit {
                         alternatives.append(slot)
                     }
                     if choices.count == GanttSlotPlan.resultLimit { break }
                 }
                 if choices.count == GanttSlotPlan.resultLimit { break }
             }
-            choices.append(contentsOf: alternatives.prefix(GanttSlotPlan.resultLimit - choices.count))
             if choices.count == GanttSlotPlan.resultLimit { break }
         }
+        choices.append(contentsOf: alternatives.prefix(GanttSlotPlan.resultLimit - choices.count))
         return choices.sorted { $0.start < $1.start }
     }
 
@@ -258,14 +295,15 @@ struct SmartSlotPlan: Sendable {
         try PlanPolicy.validateDate(now)
         guard request == refreshed.request, request.zone == .current, range == refreshed.range,
               usedCalendar == refreshed.usedCalendar, usesOmni == refreshed.usesOmni,
-              includesWeekends == refreshed.includesWeekends, settings == refreshed.settings,
+              includesWeekends == refreshed.includesWeekends, settings == refreshed.settings, options == refreshed.options,
+              exactReservation == refreshed.exactReservation,
               minutes == refreshed.minutes, workScope == refreshed.workScope, lags == refreshed.lags,
               reference <= refreshed.reference, refreshed.reference <= now, now <= start else { throw Rule.stale }
     }
 
     func proposal(for slot: DateInterval, refreshed: Self, now: Date) throws -> DayTimelineTimeProposal {
         try recheck(refreshed, start: slot.start, now: now)
-        guard slots.contains(slot), refreshed.slots.contains(slot),
+        guard !exactReservation, slots.contains(slot), refreshed.fits([slot]),
               let clock = PlanClock(date: slot.start, in: request.zone),
               clock.exactDate(on: slot.start, in: request.zone) == slot.start else { throw Rule.stale }
         return DayTimelineTimeProposal(item: request.item, targetDay: PlanPolicy.calendar.startOfDay(for: slot.start),
@@ -274,9 +312,15 @@ struct SmartSlotPlan: Sendable {
     }
 
     func splitProposal(refreshed: Self, now: Date) throws -> PlanItem {
-        guard let split, split.canCommit, split == refreshed.split,
+        guard let split else { throw Rule.stale }
+        return try splitProposal(for: split, refreshed: refreshed, now: now)
+    }
+
+    func splitProposal(for split: Split, refreshed: Self, now: Date) throws -> PlanItem {
+        guard split.canCommit, split == self.split || split == balanced,
               let first = split.slots.first else { throw Rule.stale }
         try recheck(refreshed, start: first.start, now: now)
+        guard refreshed.fits(split.slots) else { throw Rule.stale }
         // Stable identities are created only after every displayed interval
         // has survived a fresh search. The task itself keeps a single history.
         let parts = try split.slots.map { slot -> PlanSchedulePart in
@@ -289,11 +333,28 @@ struct SmartSlotPlan: Sendable {
             return part
         }
         var updated = request.item
-        updated.estimatedMinutes = minutes
+        if !exactReservation { updated.estimatedMinutes = minutes }
         try updated.setScheduleParts(parts)
         guard updated.scheduledPartMinutes == minutes else { throw Rule.stale }
         try updated.validate()
         return updated
+    }
+
+    /// A new earlier gap can demote an approved slot without making it
+    /// invalid. Check the original intervals against the fresh constraints,
+    /// including the combined load of multiple parts on the same day.
+    private func fits(_ slots: [DateInterval]) -> Bool {
+        var spent = [Int: Int]()
+        for slot in slots {
+            guard window.start <= slot.start, slot.end <= window.end,
+                  let minutes = Int(exactly: slot.duration / GanttSlotPlan.secondsPerMinute),
+                  let index = days.firstIndex(where: { day in
+                      day.gaps.contains { $0.start <= slot.start && slot.end <= $0.end }
+                  }) else { return false }
+            spent[index, default: .zero] += minutes
+            guard spent[index, default: .zero] <= days[index].availableMinutes else { return false }
+        }
+        return true
     }
 }
 
@@ -306,7 +367,7 @@ extension SmartSlotPlan {
         var canCommit: Bool { remainingMinutes == .zero && slots.count >= Rule.minimumParts }
     }
 
-    private struct Room {
+    struct Room {
         let start: Date
         var minutes: Int
 
@@ -334,12 +395,12 @@ extension SmartSlotPlan {
     /// Prefer an early finish. Within a daily budget the largest gaps give
     /// the most minutes for each part. Keep only the largest allowed number
     /// across days so early short gaps cannot displace a later usable block.
-    private static func recommendSplit(_ plan: GanttSlotPlan, minutes: Int, window: Window,
+    static func recommendSplit(_ days: [GanttSlotPlan.Day], minutes: Int, window: Window,
                                        earliestSingle: DateInterval?) throws -> Split? {
         let limit = PlanSchedulePart.maximumCount
         var rooms = [Room]()
         var available = Int.zero
-        for day in plan.days {
+        for day in days {
             var today = [Room]()
             var free = Int.zero
             for gap in day.gaps {

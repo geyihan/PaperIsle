@@ -2,9 +2,11 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.92.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.92.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 0.93.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.93.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[智能改期与冲突处理（0.93.0）](Documentation/Planner.md#智能改期与冲突处理0930)**　临时有会时，可只挪动受影响的一段。周待排栏和当日收尾可以批量预览新时段，周概览可筛选冲突。固定排期会升级本机计划格式，详见[计划升级和回退](Documentation/Planner.md#计划升级和回退)。
 
 **[分段排期与实际用时（0.92.0）](Documentation/Planner.md#在同一张时间网格里安排工作和学习0920)**　工作和学习共用一张时间网格。可以把一项练习分到几个晚上，逐次补录投入，按项目查看进度。分段任务只将首段同步到 Apple 日历。首次保存新版计划数据前会保留已有计划的副本，详见[计划升级和回退](Documentation/Planner.md#计划升级和回退)。
 

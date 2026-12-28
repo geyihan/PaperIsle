@@ -208,11 +208,15 @@ struct CalendarSyncRow: Identifiable, Equatable, Sendable {
     let calendarID: String?
     let local: DateInterval?
     let remote: DateInterval?
-    let state: State
+    var state: State
     var canUseCalendar = true
     var canRecreate = true
     var remoteCalendarID: String? = nil
     var firstPartOnly = false
     // Completion and remapping can also prevent an import without invalidating the first slot.
     var invalidFirstPart = false
+    var receiveReview: CalendarReceiveReview?
+    /// Verified local occupancy, including any seconds restored by a synced clock.
+    /// The original minute-level calendar event remains in remote and in its receipt.
+    var receiveReservation: DateInterval?
 }

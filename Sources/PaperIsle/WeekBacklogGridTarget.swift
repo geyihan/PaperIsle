@@ -17,6 +17,7 @@ struct WeekGridDropTarget: ViewModifier {
     let snapshot: DayTimelineSnapshot?
     let calendarVisible: Bool
     let source: PlanItem?
+    let partID: UUID?
     let bounds: GanttDateBounds?
     let catalog: OmniCatalog?
     let settings: PlanCapacitySettings
@@ -42,13 +43,16 @@ struct WeekGridDropTarget: ViewModifier {
 
     private func marker(_ item: PlanItem, minute: Int) -> some View {
         let slot = bounds.flatMap {
-            try? WeekGridDrop(item: item, day: day, minute: minute, catalog: catalog, settings: settings, bounds: $0)
+            try? WeekGridDrop(item: item, day: day, minute: minute, catalog: catalog, settings: settings,
+                              bounds: $0, partID: partID)
         }
         let warning = slot?.warning(for: item, snapshot: snapshot, calendarVisible: calendarVisible, settings: settings)
         let color = slot == nil ? Color.red : (warning == nil ? Ink.accent : PlanCalendarLayout.amber)
         let available = DayTimelineLayout.y(forMinute: PlanClock.minutesPerDay - minute, hourHeight: hourHeight)
-        let height = min(available, DayTimelineLayout.height(forDuration: slot?.minutes ?? DayTimelineLayout.minBlockMinutes,
-                                                             hourHeight: hourHeight))
+        let duration = slot?.minutes ?? DayTimelineLayout.minBlockMinutes
+        let height = min(available, DayTimelineLayout.y(forMinute: duration, hourHeight: hourHeight))
+        let overlap = snapshot?.overlapMinutes(excluding: .init(taskID: item.id, partID: partID),
+            start: minute, minutes: duration, calendarVisible: calendarVisible, settings: settings) ?? .zero
         let labelHeight = warning == nil ? Style.minimumLabelHeight : Style.warningHeight
         let y = DayTimelineLayout.y(forMinute: minute, hourHeight: hourHeight)
         return RoundedRectangle(cornerRadius: ControlLayout.radius)
@@ -62,7 +66,9 @@ struct WeekGridDropTarget: ViewModifier {
                 VStack(spacing: .zero) {
                     if let slot {
                         Text(slot.clock.label + PlanCalendarLayout.separator + PlanTimeModel.formatMinutes(slot.minutes))
-                        if let warning { Text(warning.rawValue) }
+                        if let warning {
+                            Text(overlap > .zero && warning != .deadline ? GridPartLabel.warning(overlap) : warning.rawValue)
+                        }
                     } else {
                         Text(Style.invalid)
                     }

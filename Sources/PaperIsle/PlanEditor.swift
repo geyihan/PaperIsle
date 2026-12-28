@@ -128,7 +128,10 @@ struct PlanForm {
 
     func checked(now: Date = .now) throws -> PlanItem {
         var draft = self
-        if draft.item.planned == nil { draft.item.plannedClock = nil }
+        if draft.item.planned == nil {
+            draft.item.plannedClock = nil
+            draft.item.schedulePinned = nil
+        }
         if item.origin != .omniFocus {
             try PlanPolicy.checkInput(item.title, "任务名称", limit: PlanPolicy.maxTitle)
             try draft.addTags()
@@ -460,7 +463,10 @@ struct PlanEditor: View {
     @ViewBuilder private var singleSchedule: some View {
         field("计划日") {
             Toggle("安排日期", isOn: Binding(get: { item.planned != nil }, set: { enabled in
-                if !enabled { form.item.plannedClock = nil }
+                if !enabled {
+                    form.item.plannedClock = nil
+                    form.item.schedulePinned = nil
+                }
                 form.item.planned = enabled ? (original?.planned ?? parentPlan?.day ?? Layout.calendar.startOfDay(for: .now)) : nil
             })).toggleStyle(.switch).labelsHidden().controlSize(.small)
             if item.planned != nil {

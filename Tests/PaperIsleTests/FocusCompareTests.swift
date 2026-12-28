@@ -15,7 +15,6 @@ struct FocusCompareTests {
         static let extra = "第三份资料", outside = "另一项任务的资料"
         static let draft = "保留未提交的专注备注", edit = "另一处编辑"
         static let body = String(repeating: "\n\n用于测试独立滚动的段落。", count: 64)
-        static let startup = Duration.seconds(12), poll = Duration.milliseconds(10)
         static let remote = "compareSeries", past = remote + ".1"
 
         static func snapshot(advanced: Bool) -> OmniSnapshot {
@@ -49,11 +48,11 @@ struct FocusCompareTests {
         return try ClippingAnchor.capture(entry: entry, page: page, selection: (page.text as NSString).range(of: quote))
     }
 
-    private func isolated(remote: Bool = false, _ run: (Fixture) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let home = try CompleteAwaitTests.home()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let files = WorkspaceFiles(home: home)
+    private struct Materials {
+        let local, shared, extra, outside: EntryKey
+    }
+
+    private func prepare(_ files: WorkspaceFiles, remote: Bool) throws -> Materials {
         // Two libraries share a document UUID and a title, but have different text and permissions.
         let first = Document(title: Sample.title, body: Sample.first + Sample.body)
         let second = Document(id: first.id, title: first.title, body: Sample.second + Sample.body)
@@ -61,7 +60,7 @@ struct FocusCompareTests {
         let outside = Document(title: Sample.outside, body: Sample.outside)
         let seed = try LibraryStore.create(at: files.myLibrary, name: Sample.local, hierarchical: true)
         let local = try LibraryStore.save(outside, in: LibraryStore.save(extra, in: LibraryStore.save(first, in: seed)))
-        let root = home.appending(path: Sample.shared, directoryHint: .isDirectory)
+        let root = files.home.appending(path: Sample.shared, directoryHint: .isDirectory)
         let shared = try LibraryStore.save(second, in: LibraryStore.create(at: root, name: Sample.shared, hierarchical: true))
         var settings = LocalState(examples: false)
         try settings.register(.init(library: shared, mode: .readOnly))
@@ -69,23 +68,25 @@ struct FocusCompareTests {
         extensions.set(.omniFocus, enabled: remote)
         settings.extensions = extensions
         try settings.save(to: files.settings)
-        let model = Workspace(files: files)
-        defer {
-            model.endFocusSession(reopenPlanner: false)
-            model.omniRefresh.stop()
-            model.markdownMonitor.synchronize([])
+        return Materials(local: .init(library: local.id, document: first.id),
+                         shared: .init(library: shared.id, document: second.id),
+                         extra: .init(library: local.id, document: extra.id),
+                         outside: .init(library: local.id, document: outside.id))
+    }
+
+    private func isolated(remote: Bool = false, _ run: (Fixture) async throws -> Void) async throws {
+        try await WorkspaceTestStartup.run(prepare: { try prepare($0, remote: remote) }) { model, keys in
+            defer { model.endFocusSession(reopenPlanner: false) }
+            let sample = try fixture(model, keys: keys, remote: remote)
+            try await run(sample)
         }
-        model.refresh()
-        let deadline = ContinuousClock.now.advanced(by: Sample.startup)
-        while model.inProgress || model.busySearching || model.indexStatus == .working || model.recognition.busy {
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: Sample.poll)
-        }
+    }
+
+    private func fixture(_ model: Workspace, keys: Materials, remote: Bool) throws -> Fixture {
         try #require(model.errorMessage == nil)
-        let a = try #require(model.materialEntry(.init(library: local.id, document: first.id)))
-        let b = try #require(model.materialEntry(.init(library: shared.id, document: second.id)))
-        let third = EntryKey(library: local.id, document: extra.id)
-        let unlinked = EntryKey(library: local.id, document: outside.id)
+        let a = try #require(model.materialEntry(keys.local))
+        let b = try #require(model.materialEntry(keys.shared))
+        let third = keys.extra, unlinked = keys.outside
         let store = model.plans
         let item: PlanItem
         if remote {
@@ -105,7 +106,7 @@ struct FocusCompareTests {
         focus.noteDraft = Sample.draft
         focus.elapsedSeconds = FocusTimerMath.secondsPerMinute
         model.installFocus(focus)
-        try await run(.init(model: model, focus: focus, local: a, shared: b, extra: third, outside: unlinked))
+        return .init(model: model, focus: focus, local: a, shared: b, extra: third, outside: unlinked)
     }
 
     @Test func swapKeepsQuotesWithTheirDocumentsAndDoesNotWrite() async throws {

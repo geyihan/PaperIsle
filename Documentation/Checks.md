@@ -2,6 +2,23 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.93.0 发布复审
+
+以 0.92.0（105）为基线，[本轮交付范围](Roadmap.md#0930-交付范围)使用隔离计划归档、模拟日历和合成任务验证。外部系统的真实权限、跨设备回流和实际写入未纳入这组测试。
+
+0.93.0（106）发布复审修复了撤销时缺少磁盘回执与依赖间隔校验、日历回流漏算来源时刻的秒数、关闭 OmniFocus 后遗漏本机保留时段三类问题。修复后全量并行和串行各通过 519 组、3,417 项。排期、冲突与同步专项通过 147 项。扩大覆盖范围后，上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛各通过 28 组、213 项。离屏界面检查通过 5 项，工程与分发脚本通过 31 项，内置插件模拟通过 11 项。各轮有重复用例，数量分别列出。严格并发检查保留 23 条已有诊断，新增 0 条。
+
+并行全量测试中，[资料对照](../Tests/PaperIsleTests/FocusCompareTests.swift)曾两次在工作区加载阶段超时。改用[共用启动流程](../Tests/PaperIsleTests/WorkspaceTestStartup.swift)，同时最多启动 3 个测试工作区，取得名额后仍在 12 秒内检查索引、识别和搜索是否完成。保留原有读写权限及资料定位断言。
+
+只读挂载 arm64 正式镜像后，核对了主程序、MCP 助手、两个内置插件、6 篇示例、签名和文件清单。镜像内助手通过 305 帧标准输入输出测试，Python 与 TypeScript 客户端分别核验了 7 个默认只读工具。使用同一助手副本运行计划工具和动态撤权测试，13 项通过。发布预览核对了 SHA-256 及 MCP 命令路径 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp`。镜像内应用和助手使用本机临时签名，未经 Apple 公证。
+
+- [分段改期](../Tests/PaperIsleTests/SegmentReschedulePlanTests.swift)与[网格拖动](../Tests/PaperIsleTests/GridPartEditTests.swift)分别移动中段、跨天拖动和拉伸，核对相邻段、固定、截止及改动后重新搜索的起点。已填的实际用时和既有分段身份保持不变。
+- [批量安排](../Tests/PaperIsleTests/SmartBatchPlanTests.swift)模拟选中多项任务、不同项目的时段偏好、低于默认预留的显式短预约和不可执行的任务。对比每个成功项与未移动任务的实际时段，检查每日余量和未排原因。[提交与撤销](../Tests/PaperIsleTests/PlannerOccupancyTests.swift)在刷新前补录实耗或变更同步记录，旧预览和旧撤销操作应被拒绝。另用第二份存储实例改写内容相同的日历回执，单独修改依赖间隔，确认旧排期不能覆盖新状态。
+- [冲突判断](../Tests/PaperIsleTests/MoveOverlapTests.swift)按移动后的完整时间表核对，同一批两项原本不同日期、相同时刻的任务改到同一天也要提示。取消一项后，重新计入原时段。筛选不得释放其他任务的占用。[停用 OmniFocus](../Tests/PaperIsleTests/InactiveCalendarOccupancyTests.swift)后，仍保留纸屿手动设置的时刻，检查网格、周概览与智能排期是否一致，再核对原日程不会重复扣减容量。
+- [Apple 日历回流](../Tests/PaperIsleTests/CalendarReceive93Tests.swift)模拟首段越界、同时改期、关联事件互撞和读取不完整。重复同步后逐项核对日程关联、工时和未改分段。另核对恢复 OmniFocus 原始时刻时的秒数，确保相邻任务、同批回流、会议、精确截止和跨日边界使用同一结束时刻。未获得确认前不允许自动覆盖。
+- [固定与回退](../Tests/PaperIsleTests/PlanSchedulePinTests.swift)在有、无同步目录的计划上分别执行首次固定、重载和解锁。校验升级前副本不被覆盖，备份失败时保持原档。
+- [界面回放](../Tests/PaperIsleTests/SmartPlannerRenderTests.swift)使用下周的示例任务。设置 `PAPERISLE_WEEK_PREVIEW=1` 时可在 `.build/plan93` 检查周概览与排期面板。测试宿主开启真实日历时跳过依赖该开关的面板。
+
 ## 0.92.0 发布复审
 
 以 0.91.0（104）为基线，按[交付范围](Roadmap.md#0920-交付范围)在隔离工作区构造学习和工作任务。以下为复审方法，使用模拟日历和外部任务副本。模拟输入不能验证真实系统授权、跨设备回流或外部写回。

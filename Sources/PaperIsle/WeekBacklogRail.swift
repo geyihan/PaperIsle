@@ -115,6 +115,15 @@ enum WeekBacklogModel {
 
 struct WeekBacklogRail: View {
     private typealias Layout = PlanCalendarLayout
+    private enum Batch {
+        static let start = "批量智能排期", cancel = "取消", check = "全选", clear = "清空"
+        static let limit = "前 \(SmartBatchRequest.maximumCount) 项"
+        static let hint = "仅选择当前列表的未分段、未固定任务，每批最多 \(SmartBatchRequest.maximumCount) 项。"
+        static let pinned = "排期已固定", parts = "请在详情中单独调整分段"
+        static let chosen = "checkmark.square.fill", unchecked = "square"
+        static func preview(_ count: Int) -> String { "预览 \(count) 项" }
+    }
+    let presentBatch: ([PlanItem]) -> Void
     let items: [PlanItem]
     @Binding var filter: WeekBacklogModel.Filter
     @Binding var query: String
@@ -129,6 +138,8 @@ struct WeekBacklogRail: View {
     let edit: (PlanItem) -> Void
     let close: () -> Void
     var gridDefaultMinutes: Int? = nil
+    @UIState private var picking = false
+    @UIState private var selected = Set<UUID>()
 
     private var gridHint: String {
         gridDefaultMinutes == nil ? WeekBacklogModel.listHint : WeekBacklogModel.gridHint
@@ -171,7 +182,13 @@ struct WeekBacklogRail: View {
                 .padding(.horizontal, Layout.columnInset)
                 .padding(.bottom, MistLayout.gap)
 
-            if gridDefaultMinutes != nil && !items.isEmpty {
+            if !items.isEmpty {
+                batchControls
+                    .padding(.horizontal, Layout.columnInset)
+                    .padding(.bottom, MistLayout.gap)
+            }
+
+            if gridDefaultMinutes != nil && !items.isEmpty && !picking {
                 Text(WeekBacklogModel.gridHint)
                     .font(.caption)
                     .foregroundStyle(Ink.secondary)
@@ -200,6 +217,41 @@ struct WeekBacklogRail: View {
         .frame(maxHeight: .infinity)
         .background(Ink.sheet, in: shape)
         .overlay { shape.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
+        .onChange(of: storeGeneration) { _, _ in resetBatch() }
+        .onChange(of: query) { _, _ in selected.removeAll() }
+        .onChange(of: filter) { _, _ in selected.removeAll() }
+        .onChange(of: picking ? items.map(\.id) : []) { _, visible in selected.formIntersection(visible) }
+    }
+
+    private var batchControls: some View {
+        HStack(spacing: MistLayout.gap) {
+            if picking {
+                let eligible = items.lazy.filter(SmartBatchInput.movable).prefix(SmartBatchRequest.maximumCount + 1)
+                let select = eligible.count > SmartBatchRequest.maximumCount ? Batch.limit : Batch.check
+                Button(selected.isEmpty ? select : Batch.clear) {
+                    if selected.isEmpty {
+                        selected = Set(eligible.prefix(SmartBatchRequest.maximumCount).map(\.id))
+                    } else { selected.removeAll() }
+                }.disabled(eligible.isEmpty)
+                Spacer(minLength: .zero)
+                Button(Batch.cancel, action: resetBatch)
+                Button(Batch.preview(selected.count)) {
+                    let rows = items.filter { selected.contains($0.id) && SmartBatchInput.movable($0) }
+                    guard !rows.isEmpty, rows.count == selected.count else { return }
+                    presentBatch(rows)
+                }.disabled(selected.isEmpty)
+            } else {
+                Button(Batch.start) { picking = true }
+                    .disabled(!items.contains(where: SmartBatchInput.movable))
+                Spacer(minLength: .zero)
+            }
+        }
+        .controlSize(.small).help(Batch.hint)
+    }
+
+    private func resetBatch() {
+        picking = false
+        selected.removeAll()
     }
 
     @ViewBuilder
@@ -213,11 +265,20 @@ struct WeekBacklogRail: View {
             projectStatuses: projectStatuses, blockedByDependency: blockedByDep
         )
         let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
-        let draggable = item.scheduleParts == nil && dragAccess.canSchedule(item)
-        let card = Button { edit(item) } label: {
+        let draggable = !picking && item.scheduleParts == nil && dragAccess.canSchedule(item)
+        let chosen = selected.contains(item.id)
+        let movable = SmartBatchInput.movable(item)
+        let card = Button {
+            if !picking { edit(item) }
+            else if chosen { selected.remove(item.id) }
+            else if movable, selected.count < SmartBatchRequest.maximumCount { selected.insert(item.id) }
+        } label: {
             VStack(alignment: .leading, spacing: MistLayout.compact) {
                 HStack(alignment: .top, spacing: MistLayout.verticalInset) {
-                    if draggable {
+                    if picking {
+                        Image(systemName: chosen ? Batch.chosen : Batch.unchecked)
+                            .foregroundStyle(chosen ? Ink.accent : Ink.secondary)
+                    } else if draggable {
                         Image(systemName: "line.3.horizontal")
                             .font(.caption2).foregroundStyle(Ink.secondary)
                             .padding(.top, 2)
@@ -228,6 +289,10 @@ struct WeekBacklogRail: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if picking && !movable {
+                    Text(item.hasSchedulePin ? Batch.pinned : Batch.parts)
+                        .font(.caption).foregroundStyle(Ink.secondary)
                 }
                 HStack(spacing: MistLayout.gap) {
                     if let duration = minutes ?? gridDefaultMinutes {
@@ -251,7 +316,7 @@ struct WeekBacklogRail: View {
             }
             .padding(MistLayout.gap)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+            .background(chosen ? Ink.selected : Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
             .overlay {
                 RoundedRectangle(cornerRadius: ControlLayout.radius)
                     .strokeBorder(Ink.edge, lineWidth: MistLayout.separator)
@@ -260,7 +325,9 @@ struct WeekBacklogRail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(draggable ? gridHint + Layout.separator + WeekBacklogModel.detailHint : WeekBacklogModel.detailHint)
+        .disabled(picking && (!movable || (!chosen && selected.count >= SmartBatchRequest.maximumCount)))
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .help(picking ? Batch.hint : (draggable ? gridHint + Layout.separator + WeekBacklogModel.detailHint : WeekBacklogModel.detailHint))
 
         if draggable {
             let payload = PlanDragPayload(

@@ -14,13 +14,15 @@ struct PlanSchedulePart: Codable, Equatable, Identifiable, Sendable {
     // A local day is stored as an absolute midnight. Capture its zone so the
     // archive remains valid when a later read happens in a different DST regime.
     fileprivate var sourceZone: String
+    var schedulePinned: Bool? = nil
 
-    init(id: UUID = UUID(), day: Date, clock: PlanClock, minutes: Int) {
+    init(id: UUID = UUID(), day: Date, clock: PlanClock, minutes: Int, schedulePinned: Bool? = nil) {
         self.id = id
         self.day = day
         self.clock = clock
         self.minutes = minutes
         self.sourceZone = PlanPolicy.calendar.timeZone.identifier
+        self.schedulePinned = schedulePinned
     }
 
     private var endMinute: Int? {
@@ -101,6 +103,15 @@ extension PlanItem {
         }
         ordered.sort { $0.day == $1.day ? $0.clock < $1.clock : $0.day < $1.day }
         var candidate = self
+        // The editor carries an existing pin on its row even if another
+        // reservation sorts before it. An explicit false releases that pin.
+        if candidate.schedulePinned == true, !ordered.isEmpty, ordered.allSatisfy({ $0.schedulePinned == nil }) {
+            ordered[ordered.startIndex].schedulePinned = true
+        }
+        for index in ordered.indices where ordered[index].schedulePinned == false {
+            ordered[index].schedulePinned = nil
+        }
+        candidate.schedulePinned = nil
         candidate.scheduleParts = ordered.isEmpty ? nil : ordered
         candidate.planned = ordered.first?.day
         candidate.plannedClock = ordered.first?.clock

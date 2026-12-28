@@ -124,6 +124,19 @@ struct UnfinishedCalendarTests {
                     return .init(status: .ready, spans: [meeting])
                 }
         }
+        var reviewer = PlannerTimeCheck(proposal: proposal, request: input)
+        func review(_ spans: [CalendarBusySpan]) throws -> PlannerTimeCheck.Result {
+            try reviewer.evaluate(items: items, preferences: .init(), catalog: nil, dependencies: []) { _ in
+                .init(status: .ready, spans: spans)
+            }
+        }
+        let reviewed = try review([meeting])
+        let accepted = try #require(reviewed.partConflicts)
+        reviewer.accepted = accepted
+        #expect(try review([meeting, meeting]).notice == nil)
+        let middle = meeting.start.addingTimeInterval(meeting.end.timeIntervalSince(meeting.start) / 2)
+        let shorter = CalendarBusySpan(start: meeting.start, end: middle, isAllDay: false)
+        #expect(try review([shorter]).notice != nil)
         var queries = [DateInterval]()
         let combined = try #require(check(input, queries: &queries))
         #expect(queries == [DateInterval(start: meeting.start, end: meeting.end)])

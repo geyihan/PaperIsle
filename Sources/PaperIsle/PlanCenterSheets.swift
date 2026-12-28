@@ -31,6 +31,7 @@ enum PlanDialog: Identifiable {
     case inbox(OmniInboxQueue)
     case dayMorning
     case dayEvening
+    case smartBatch(SmartBatchInput)
     case creation(PlanCreationRequest)
     case editor(PlanItem, PlanItem?)
     case omni(OmniEditDraft)
@@ -70,6 +71,7 @@ enum PlanDialog: Identifiable {
         case .inbox(let queue): queue.id.uuidString
         case .dayMorning: "day-morning"
         case .dayEvening: "day-evening"
+        case .smartBatch(let input): input.id.uuidString
         case .creation(let request): request.id.uuidString
         case .editor(let item, _): "plan-editor-" + item.id.uuidString
         case .omni(let draft): "omni-editor-" + (draft.id ?? draft.values.parentID ?? draft.version.uuidString)
@@ -147,6 +149,11 @@ extension PlanCenter {
                 dialog = nil
                 feedback = msg
             }
+        case .smartBatch(let input):
+            SmartBatchPanel(model: model, store: store, input: input, cancel: { dialog = nil }) { message in
+                dialog = nil
+                feedback = message
+            }.id(input.id)
         case .dayEvening:
             let canReport = model.omniEnabled && store.catalog != nil && store.lastSync != nil && !sync.requiresRefresh
             DayEveningSheet(model: model, store: store, today: filter.focus, filter: filter,

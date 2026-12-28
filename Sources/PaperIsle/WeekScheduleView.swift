@@ -19,6 +19,7 @@ struct WeekScheduleView: View {
         static let explanation = "下周数量包含临时工作，已完成、已取消及来源失联的任务不计入。"
         static let preview = "预览排期", apply = "确认应用", back = "返回调整"
         static let deadline = "截止 ", conflict = "时间受限", extra = "临时", locked = "改期已满"
+        static let pinned = "已固定", pinnedHelp = "已固定的任务保留原排期"
         static let reasonRequired = "填写统一改期原因后可确认应用。"
         static let changedDraft = "排期或原因已变化，请核对后重新确认。"
         static let invalidScope = "待排任务已变化或离开工作范围。请重置排期后重新选择。"
@@ -55,6 +56,7 @@ struct WeekScheduleView: View {
     @UIState private var notice: String?
     @UIState private var changedOnly = false
     @UIState private var confirming = false
+    @UIState private var inspection: MoveCapacity?
 
     init(store: PlanStore, start: Date, omniEnabled: Bool, draft: Binding<WeekScheduleDraft>,
          commit: @escaping ([UUID: Date], String) throws -> Void) {
@@ -71,7 +73,8 @@ struct WeekScheduleView: View {
             } else if let schedule, let page = try? schedule.preview(draft) {
                 VStack(spacing: .zero) {
                     if confirming && !page.changed.isEmpty {
-                        WeekScheduleReview(board: schedule, page: page, changes: draft.changes) { row, day in
+                        WeekScheduleReview(board: schedule, page: page, changes: draft.changes,
+                                           inspection: inspection?.changes == draft.changes ? inspection : nil) { row, day in
                             if let day {
                                 if perform({ try schedule.assigning([row.id], to: day, draft: draft) }) { focus = day }
                             } else {
@@ -259,13 +262,14 @@ struct WeekScheduleView: View {
         fields.append(row.status.label)
         if row.extra { fields.append(Layout.extra) }
         fields.append(row.origin.label)
-        if row.locked { fields.append(Layout.locked) }
+        if row.locked { fields.append(row.pinned ? Layout.pinned : Layout.locked) }
         let detail = fields.joined(separator: PlanCalendarLayout.separator)
         let conflict = draft.changes[row.id].map { row.conflicts(on: $0) } ?? false
         let path = row.project?.path.suffix(Layout.pathDepth).joined(separator: PlanPolicy.separator)
         let due = row.due.map { Layout.deadline + Layout.date($0) }
+        let lockReason = row.pinned ? Layout.pinnedHelp : PlanArchivePolicy.historyFull.message
         let help = [row.title, row.project?.fullName, detail, row.due.map(WeekPolicy.key),
-                    row.locked ? PlanArchivePolicy.historyFull.message : nil].compactMap { $0 }
+                    row.locked ? lockReason : nil].compactMap { $0 }
         return VStack(alignment: .leading, spacing: MistLayout.compact) {
             Text(verbatim: row.title)
             HStack(spacing: MistLayout.gap) {
@@ -331,6 +335,7 @@ struct WeekScheduleView: View {
                     Button(Layout.reset, action: reset).disabled(!draft.dirty && issue == nil)
                     Button(Layout.preview + " · \(draft.changes.count)") {
                         clear()
+                        inspection = nil
                         confirming = true
                         Layout.log.info("Weekly preview opened, changes=\(page.changed.count), conflicts=\(page.conflicts.count)")
                     }
@@ -341,7 +346,13 @@ struct WeekScheduleView: View {
                 MoveCapacityPreview(store: store, omniEnabled: query.omniEnabled, changes: reviewed.changes,
                                     version: query.version, skipped: .zero,
                                     applyTitle: Layout.apply + PlanCalendarLayout.separator + String(reviewed.changes.count),
-                                    enabled: reviewed.canApply && page.conflicts.isEmpty) {
+                                    enabled: reviewed.canApply && page.conflicts.isEmpty,
+                                    omit: { ids in
+                                        guard reviewed == draft else { issue = Layout.changedDraft; return }
+                                        clear()
+                                        draft.changes = reviewed.changes.filter { !ids.contains($0.key) }
+                                        if draft.changes.isEmpty { confirming = false; changedOnly = false }
+                                    }, checked: { inspection = $0 }) {
                     guard reviewed == draft else { issue = Layout.changedDraft; return }
                     save(index)
                 }

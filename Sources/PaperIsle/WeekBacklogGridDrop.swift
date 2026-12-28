@@ -55,13 +55,24 @@ struct WeekGridDrop {
     }
 
     init(item: PlanItem, day: Date, minute: Int, catalog: OmniCatalog?, settings: PlanCapacitySettings,
-         bounds: GanttDateBounds = .init(), calendar: Calendar = PlanPolicy.calendar) throws {
-        guard item.scheduleParts == nil else { throw Self.splitTask }
+         bounds: GanttDateBounds = .init(), calendar: Calendar = PlanPolicy.calendar, partID: UUID? = nil) throws {
         try PlanPolicy.validateDate(day)
         try PlanPolicy.validateDate(item.due)
         guard day == calendar.startOfDay(for: day), (.zero..<PlanClock.minutesPerDay).contains(minute),
               minute.isMultiple(of: DayTimelineLayout.snapMinutes) else { throw PlanPolicy.invalid }
         clock = PlanClock(hour: minute / PlanClock.minutesPerHour, minute: minute % PlanClock.minutesPerHour)
+        if let partID {
+            // PlanPolicy uses an autoupdating zone, which is not equal to the
+            // fixed TimeZone.current even when both identify the same region.
+            guard calendar.timeZone.identifier == TimeZone.current.identifier else { throw Self.stale }
+            let edit = try GridPartEdit(original: item, id: partID, day: day, clock: clock, bounds: bounds)
+            minutes = edit.moved.minutes
+            interval = try edit.moved.interval()
+            // The segment model rejects deadline overruns, including ancestor limits.
+            exceedsDue = false
+            return
+        }
+        guard item.scheduleParts == nil else { throw Self.splitTask }
         try bounds.validateTimeBlock(for: item, day: day, clock: clock, zone: calendar.timeZone)
         let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
         guard estimate != nil || PlanCapacitySettings.blockChoices.contains(settings.defaultBlockMinutes)
@@ -98,13 +109,29 @@ struct WeekGridDrop {
     static func resolve(_ receipt: Receipt, gridSession: UUID, backlogSession: UUID?,
                         backlogItems: [PlanItem], visibleTasks: Set<UUID>, visibleDates: [Date],
                         items: [PlanItem], version: UUID, access: GanttMove.Access,
-                        catalog: OmniCatalog?, settings: PlanCapacitySettings) throws -> DayTimelineTimeProposal? {
+                        catalog: OmniCatalog?, settings: PlanCapacitySettings,
+                        visibleBlocks: Set<DayTimelineBlock.GridID> = []) throws -> DayTimelineTimeProposal? {
         guard receipt.gridSession == gridSession, receipt.zone == .current,
               visibleDates.count <= PlanPolicy.weekDays, Set(visibleDates).count == visibleDates.count,
               visibleDates.contains(receipt.day),
               let payload = receipt.payload, payload.storeGeneration == version,
               items.count <= PlanPolicy.maxItems, backlogItems.count <= PlanPolicy.maxItems,
               let item = items.first(where: { $0.id == payload.taskID }) else { throw stale }
+        if let id = payload.partID {
+            guard payload.sessionID == gridSession, !payload.fromBacklog,
+                  visibleTasks.contains(item.id), visibleBlocks.contains(.init(taskID: item.id, partID: id)),
+                  let parts = item.scheduleParts, parts.count <= PlanSchedulePart.maximumCount,
+                  let source = parts.first(where: { $0.id == id }) else { throw stale }
+            try PlanPolicy.validateDate(source.day)
+            guard visibleDates.contains(PlanPolicy.calendar.startOfDay(for: source.day)) else { throw stale }
+            guard access.canSchedule(item) else { throw ineligible }
+            let bounds = try GanttDateBounds.timeBlock(for: item, items: items, catalog: catalog)
+            let slot = try Self(item: item, day: receipt.day, minute: receipt.minute, catalog: catalog,
+                                settings: settings, bounds: bounds, partID: id)
+            if source.day == receipt.day && source.clock == slot.clock { return nil }
+            return DayTimelineTimeProposal(item: item, targetDay: receipt.day, targetClock: slot.clock,
+                                           targetEstimatedMinutes: nil, version: version, partID: id)
+        }
         guard item.scheduleParts == nil else { throw splitTask }
         try PlanPolicy.validateDate(item.planned)
         let currentClock = item.planned.flatMap { DayTimelineLayout.resolvedClock(for: item, on: $0, catalog: catalog) }

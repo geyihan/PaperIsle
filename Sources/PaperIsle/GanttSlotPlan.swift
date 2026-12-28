@@ -16,6 +16,8 @@ struct GanttSlotPlan: Sendable {
         let availableMinutes: Int
     }
     let days: [Day]
+    /// Populated only for a capacity preview, instead of the available gaps.
+    let capacitySummaries: [DayCapacitySummary]
     private let calendar: Calendar
     private let settings: PlanCapacitySettings
     let usedCalendar: Bool
@@ -25,12 +27,14 @@ struct GanttSlotPlan: Sendable {
     init(range: DateInterval, now: Date, settings: PlanCapacitySettings,
          feed: CalendarBusyFeed.Result, enabled: Bool, readable: Bool,
          scheduled: [PlanItem], catalog: OmniCatalog?, calendar: Calendar = PlanPolicy.calendar,
-         includeWeekends: Bool = false, meetingBudget: MeetingBudget = .workingHours) throws {
+         includeWeekends: Bool = false, meetingBudget: MeetingBudget = .workingHours,
+         capacityOnly: Bool = false) throws {
         try settings.validate()
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(range.start)
         try PlanPolicy.validateDate(range.end)
         guard range.duration > 0, scheduled.count <= PlanPolicy.maxItems,
+              !capacityOnly || meetingBudget == .civilDay,
               !enabled || (readable && feed.status == .ready && feed.spans.count <= Self.maxEvents)
         else { throw PlanPolicy.invalid }
         self.calendar = calendar
@@ -47,7 +51,7 @@ struct GanttSlotPlan: Sendable {
         guard let stop = calendar.date(byAdding: .day, value: Self.horizon, to: first) else { throw PlanPolicy.invalid }
         let last = min(stop, range.end)
         var counts = [Date: Int](), loads = [Date: Int](), fixed = [CalendarBusySpan]()
-        var startDayEstimates = [Date: Int]()
+        var startDayEstimates = [Date: Int](), defaults = [Date: Int]()
         var floating = false, guessed = false
         for task in scheduled where !task.missing && (task.status == .todo || task.status == .doing) {
             try Task.checkCancellation()
@@ -65,7 +69,7 @@ struct GanttSlotPlan: Sendable {
                     if meetingBudget == .civilDay {
                         startDayEstimates[day, default: .zero] += part.minutes
                     }
-                    fixed.append(.init(start: interval.start, end: interval.end, isAllDay: false))
+                    if !capacityOnly { fixed.append(.init(start: interval.start, end: interval.end, isAllDay: false)) }
                 }
                 continue
             }
@@ -100,7 +104,7 @@ struct GanttSlotPlan: Sendable {
                 let blockEnd = start.addingTimeInterval(Double(held) * Self.secondsPerMinute + offset)
                 let end = span.durationDays > 1 ? min(blockEnd, tomorrow) : blockEnd
                 if end > first && start < last {
-                    fixed.append(.init(start: start, end: end, isAllDay: false))
+                    if !capacityOnly { fixed.append(.init(start: start, end: end, isAllDay: false)) }
                     guessed = guessed || estimate == nil
                 }
             }
@@ -109,6 +113,7 @@ struct GanttSlotPlan: Sendable {
                 counts[day, default: 0] += 1
                 let startsHere = resolved != nil && day == span.startDay
                 loads[day, default: 0] += startsHere ? max(load, DayTimelineLayout.minBlockMinutes) : load
+                if capacityOnly && estimate == nil { defaults[day, default: .zero] += 1 }
                 floating = floating || !startsHere
                 guessed = guessed || estimate == nil
                 guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { throw PlanPolicy.invalid }
@@ -117,15 +122,26 @@ struct GanttSlotPlan: Sendable {
         }
         hasFloatingWork = floating
         hasDefaultBlocks = guessed
-        let occupied = events + fixed
-        var output = [Day]()
+        let occupied = capacityOnly ? [] : events + fixed
+        var output = [Day](), summaries = [DayCapacitySummary]()
         var day = first
         while day < last {
             try Task.checkCancellation()
             guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { throw PlanPolicy.invalid }
             defer { day = next }
-            guard includeWeekends || !calendar.isDateInWeekend(day) else { continue }
+            guard capacityOnly || includeWeekends || !calendar.isDateInWeekend(day) else { continue }
             let budget = DayCapacityBudget(day: day, settings: settings, busy: events, calendar: calendar)
+            // Honor the higher of the start day's booked estimates and the
+            // distributed loads without charging the same work twice.
+            let reserved = max(loads[day, default: .zero], startDayEstimates[day, default: .zero])
+            if capacityOnly {
+                summaries.append(DayCapacitySummary(date: day, mode: settings.mode,
+                    dailyWorkMinutes: budget.dailyWorkMinutes, meetingMinutes: budget.meetingMinutes,
+                    availableMinutes: budget.availableMinutes, scheduledMinutes: reserved,
+                    unestimatedCount: defaults[day, default: .zero], scheduledCount: counts[day, default: .zero],
+                    dailyCountLimit: budget.dailyCountLimit))
+                continue
+            }
             guard let defaultWindow = budget.windows.first else { continue }
             let capacity: Int
             switch settings.mode {
@@ -145,10 +161,6 @@ struct GanttSlotPlan: Sendable {
                 } else {
                     free = budget.availableMinutes
                 }
-                // DayCapacityEngine books estimates on the planned day, whereas
-                // Gantt distributes them across the span. Honor both ceilings
-                // without charging the same work twice.
-                let reserved = max(loads[day, default: .zero], startDayEstimates[day, default: .zero])
                 capacity = free - reserved
             }
             guard capacity > 0 else { continue }
@@ -169,6 +181,7 @@ struct GanttSlotPlan: Sendable {
             if !gaps.isEmpty { output.append(Day(gaps: gaps, availableMinutes: capacity)) }
         }
         days = output
+        capacitySummaries = summaries
     }
 
     func slots(for task: PlanItem, earliest: Date? = nil) throws -> [DateInterval] {

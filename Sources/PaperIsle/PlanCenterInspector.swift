@@ -82,15 +82,46 @@ extension PlanCenter {
     }
 
     func suggestAlternative(_ proposal: DayTimelineTimeProposal) {
-        guard proposal.version == store.generation, proposal.item.isUnfinished else {
+        guard proposal.version == store.generation, proposal.item.isUnfinished, !entering, !inspector.dirty,
+              dialog == nil, !importing, !writes.busy, !calendarSync.busy, store.issue == nil,
+              store.items.contains(proposal.item), proposal.partZone == .current else {
             problem = PlanArchivePolicy.stale.message
+            return
+        }
+        if let id = proposal.partID {
+            guard let part = proposal.item.scheduleParts?.first(where: { $0.id == id })
+            else { problem = PlanArchivePolicy.stale.message; return }
+            if proposal.item.schedulePinned == true || part.schedulePinned == true {
+                edit(proposal.item)
+                return
+            }
+            perform { smartSlot = try GridPartEdit.alternative(proposal) }
             return
         }
         smartSlot = SmartSlotRequest(item: proposal.item, day: proposal.targetDay, version: proposal.version,
                                      minutes: proposal.targetEstimatedMinutes, after: proposal.targetClock)
     }
 
-    func smartSlotPanel(_ suggestion: SmartSlotRequest) -> some View {
+    @ViewBuilder func smartSlotPanel(_ suggestion: SmartSlotRequest) -> some View {
+        if let partID = suggestion.partID {
+            if let draft = try? GridPartEdit.draft(for: suggestion, settings: store.preferences.effectiveCapacity) {
+                SegmentRescheduleSheet(store: store, omniEnabled: model.omniEnabled, saved: { saved in
+                    guard smartSlot?.id == suggestion.id else { return }
+                    inspector.refresh(model: model)
+                    createdID = saved.id
+                }, draft: draft, target: partID)
+            } else {
+                VStack(spacing: MistLayout.interval) {
+                    Text(PlanArchivePolicy.stale.message)
+                    Button(Layout.cancel) { smartSlot = nil }
+                }.padding(Layout.margin)
+            }
+        } else {
+            singleSlotPanel(suggestion)
+        }
+    }
+
+    private func singleSlotPanel(_ suggestion: SmartSlotRequest) -> some View {
         SmartSlotPanel(store: store, request: suggestion, omniEnabled: model.omniEnabled, isCurrent: {
             smartSlot?.id == suggestion.id && suggestion.version == store.generation && !inspector.dirty &&
                 !importing && !writes.busy && !calendarSync.busy && store.issue == nil &&

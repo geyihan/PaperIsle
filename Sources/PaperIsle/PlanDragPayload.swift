@@ -14,6 +14,8 @@ struct PlanDragPayload: Codable, Equatable, Sendable, Transferable {
     let storeGeneration: UUID
     let taskID: UUID
     let fromBacklog: Bool
+    /// Set only by a visible segment in the weekly time grid.
+    var partID: UUID? = nil
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: .paperIslePlanSchedule)
@@ -36,9 +38,10 @@ struct WeekDragProposal: Identifiable, Equatable, Sendable {
         currentGeneration: UUID,
         access: GanttMove.Access
     ) throws -> WeekDragProposal? {
-        guard payload.storeGeneration == currentGeneration else { throw PlanArchivePolicy.stale }
+        guard payload.storeGeneration == currentGeneration, payload.partID == nil else { throw PlanArchivePolicy.stale }
         try PlanPolicy.validateDate(targetDay)
         guard let item = items.first(where: { $0.id == payload.taskID }) else { throw PlanArchivePolicy.stale }
+        guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
         let eligible = payload.fromBacklog ? access.canSchedule(item) : access.canMove(item)
         guard eligible else { throw Problem("此任务不支持直接拖拽改期。") }
         let day = PlanPolicy.calendar.startOfDay(for: targetDay)

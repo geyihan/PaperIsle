@@ -136,7 +136,9 @@ extension PlanCenter {
     func applyTimeProposal(_ proposal: DayTimelineTimeProposal) {
         guard dialog == nil, !importing, !writes.busy, store.issue == nil,
               proposal.version == store.generation else { problem = PlanArchivePolicy.stale.message; return }
-        if proposal.item.origin == .omniFocus {
+        if proposal.partID != nil || proposal.item.scheduleParts != nil || proposal.partMinutes != nil {
+            applyGridPart(proposal)
+        } else if proposal.item.origin == .omniFocus {
             dialog = .dayOmniTime(proposal)
         } else {
             commitLocalTimeBlock(proposal)

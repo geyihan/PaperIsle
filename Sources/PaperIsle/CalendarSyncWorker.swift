@@ -35,6 +35,7 @@ struct CalendarSyncInput: Sendable {
     let catalog: OmniCatalog?
     let omniEnabled: Bool
     let config: CalendarSyncConfig
+    let dependencies: [PlanDependency]
 
     func projection() throws -> CalendarTaskProjection {
         try CalendarTaskProjection(items: items, preferences: preferences, catalog: catalog,
@@ -93,6 +94,7 @@ struct CalendarSyncWorker: Sendable {
     let checkPlan: @Sendable () throws -> Void
     let live: Bool
     let scheduled: Set<UUID>
+    let readBusy: CalendarReceiveReview.Query
 
     func verifyOrigin(_ entry: Decision) throws {
         if entry.item.origin == .omniFocus {
@@ -130,6 +132,8 @@ struct CalendarSyncWorker: Sendable {
             catch { result.append(.unavailable(candidate)) }
         }
         try verify(snapshot)
+        try CalendarReceiveReview.inspect(&result, input: input, query: readBusy, checkAccess: access.check)
+        try verify(snapshot)
         return result.sorted {
             let a = $0.row.local ?? $0.row.remote, b = $1.row.local ?? $1.row.remote
             if a?.start == b?.start { return $0.row.id.uuidString < $1.row.id.uuidString }
@@ -146,9 +150,12 @@ struct CalendarSyncWorker: Sendable {
     func confirmReceive(_ decision: Decision, _ snapshot: Snapshot) throws -> CalendarEventRecord {
         try verify(snapshot)
         try verifyOrigin(decision)
-        guard let event = decision.event, let original = decision.link?.record,
-              try events.lookup(original) == event else { throw Policy.changed }
+        guard decision.row.canUseCalendar, decision.row.state == .receive || decision.row.state == .conflict,
+              let event = decision.event, let original = decision.link?.record else { throw Policy.changed }
         try CalendarTaskMove.validate(event.interval, zone: access.zone, for: decision.item)
+        try CalendarReceiveReview.recheck(decision, query: readBusy)
+        guard try events.lookup(original) == event else { throw Policy.changed }
+        try verify(snapshot)
         return event
     }
 

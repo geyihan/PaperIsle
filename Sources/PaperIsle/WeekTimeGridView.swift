@@ -109,12 +109,17 @@ struct WeekTimeGridView: View {
     var onDropFinished: () -> Void = {}
     var onDropProblem: (String) -> Void = { _ in }
     var runningIDs: Set<UUID> = []
+    var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
+    var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
 
     @AppStorage("PaperIsle.week.fiveDayMode") private var fiveDayPreferred = false
     @UIState private var untimedExpanded = false
     @UIState private var dragSession = UUID()
     @UIState private var activeGridItem: PlanItem?
+    @UIState private var activeGridPart: UUID?
+    @UIState private var resizingID: DayTimelineBlock.GridID?
+    @UIState private var resizeMinutes: Int?
     @UIState private var dragBounds: GanttDateBounds?
     @UIState private var delivery = WeekGridDrop.Delivery.idle
 
@@ -196,6 +201,14 @@ struct WeekTimeGridView: View {
         .clipShape(frame)
         .overlay { frame.strokeBorder(Ink.edge, lineWidth: MistLayout.separator).allowsHitTesting(false) }
         .onChange(of: storeGeneration) { _, _ in resetDropSession() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            cancelResize()
+        }
+        .onKeyPress(.escape) {
+            guard resizingID != nil else { return .ignored }
+            cancelResize()
+            return .handled
+        }
         .onChange(of: delivery) { _, state in
             guard case .received(let drop) = state, delivery == state else { return }
             accept(drop, visibleTasks: visibleTasks, dates: visibleDays.map(\.date))
@@ -225,24 +238,37 @@ struct WeekTimeGridView: View {
 
     private func finishDrag() {
         activeGridItem = nil
+        activeGridPart = nil
         dragBounds = nil
         if activeBacklogItem != nil { onDropFinished() }
     }
 
     private func resetDropSession() {
+        cancelResize()
         finishDrag()
         delivery = .idle
         dragSession = UUID()
+    }
+
+    private func cancelResize() {
+        resizingID = nil
+        resizeMinutes = nil
     }
 
     private func accept(_ drop: WeekGridDrop.Receipt, visibleTasks: Set<UUID>, dates: [Date]) {
         finishDrag()
         delivery = .idle
         do {
+            var visibleBlocks = Set<DayTimelineBlock.GridID>()
+            if drop.payload?.partID != nil {
+                for day in dates {
+                    if let column = snapshots[day] { visibleBlocks.formUnion(column.timedBlocks.map(\.gridID)) }
+                }
+            }
             guard let proposal = try WeekGridDrop.resolve(drop, gridSession: dragSession,
                 backlogSession: backlogSession, backlogItems: backlogItems, visibleTasks: visibleTasks,
                 visibleDates: dates, items: allItems, version: storeGeneration, access: dragAccess,
-                catalog: catalog, settings: settings) else { return }
+                catalog: catalog, settings: settings, visibleBlocks: visibleBlocks) else { return }
             PlanArchivePolicy.log.debug("Week grid time proposed, rail=\(drop.payload?.sessionID == backlogSession, privacy: .public)")
             commitBlock(proposal)
         } catch {
@@ -387,7 +413,7 @@ struct WeekTimeGridView: View {
             chip.weekTaskDrag(PlanDragPayload(
                 sessionID: dragSession, storeGeneration: storeGeneration,
                 taskID: item.id, fromBacklog: true
-            ), item: item) { activeGridItem = $0 }
+            ), item: item) { activeGridPart = nil; activeGridItem = $0 }
         } else {
             chip
         }
@@ -510,7 +536,8 @@ struct WeekTimeGridView: View {
                         let gap = min(WeekCalendarUI.inset, slotW * WeekCalendarUI.maxGapRatio)
                         let x = WeekCalendarUI.inset + CGFloat(block.column) * slotW
                         let y = DayTimelineLayout.y(forMinute: block.startMinute, hourHeight: hourHeight)
-                        let h = DayTimelineLayout.blockHeight(for: block, hourHeight: hourHeight)
+                        let h = DayTimelineLayout.blockHeight(for: block, hourHeight: hourHeight,
+                            preview: resizingID == block.gridID ? resizeMinutes : nil)
                         gridBlock(block, day: day.date, width: slotW - gap, height: h)
                             .offset(x: x, y: y)
                     }
@@ -519,7 +546,8 @@ struct WeekTimeGridView: View {
             }
             .contentShape(Rectangle())
             .modifier(WeekGridDropTarget(day: day.date, snapshot: snapshot, calendarVisible: calendarVisible,
-                source: dragSource, bounds: dragBounds, catalog: catalog, settings: settings, session: dragSession,
+                source: dragSource, partID: activeBacklogItem == nil ? activeGridPart : nil,
+                bounds: dragBounds, catalog: catalog, settings: settings, session: dragSession,
                 hourHeight: hourHeight, delivery: $delivery))
         }
     }
@@ -527,19 +555,34 @@ struct WeekTimeGridView: View {
     @ViewBuilder
     private func gridBlock(_ block: DayTimelineBlock, day: Date, width: CGFloat, height: CGFloat) -> some View {
         let item = block.item
-        let canEdit = item.scheduleParts == nil && dragAccess.canSchedule(item)
+        let canEdit = dragAccess.canSchedule(item)
         let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id))
         let compact = width < WeekCalendarUI.compactWidth
         let lines = height >= WeekCalendarUI.multilineHeight ? WeekCalendarUI.multilineCount : Layout.secondaryLines
-        let label = [day.formatted(Desktop.dateFormat), block.part?.label, block.timeRangeLabel, mark.stateLabel]
+        let label = [day.formatted(Desktop.dateFormat), block.part?.label, block.timeRangeLabel, mark.stateLabel,
+                     block.pinnedOnGrid ? GridPartLabel.pinned : nil,
+                     block.overlapsVisibleTask ? GridPartLabel.overlap : nil,
+                     block.overlappingMeetings.isEmpty ? nil : MeetingSchedule.warning]
             .compactMap { $0 }.joined(separator: Layout.separator)
+        let preview = resizingID == block.gridID ? resizeMinutes : nil
+        let overlap = preview.flatMap { duration in
+            snapshots[day]?.overlapMinutes(excluding: block.gridID, start: block.startMinute,
+                minutes: duration, calendarVisible: calendarVisible, settings: settings)
+        } ?? .zero
+        let highlight = preview == nil ? block.overlapsVisibleTask || !block.overlappingMeetings.isEmpty : overlap > .zero
+        let color = highlight ? Layout.amber : Ink.accent.opacity(0.7)
         let card = VStack(alignment: .leading, spacing: 1) {
             if height >= WeekCalendarUI.minimumLabelHeight || block.part == nil {
-                taskTitle(mark, compact: compact, lines: lines, part: block.part)
-                    .font(.caption.weight(.medium))
+                HStack(spacing: WeekCalendarUI.inset) {
+                    if block.pinnedOnGrid {
+                        Image(systemName: GridPartLabel.lock).accessibilityLabel(GridPartLabel.pinned)
+                    }
+                    taskTitle(mark, compact: compact, lines: lines, part: block.part)
+                }.font(.caption.weight(.medium))
             }
             if !compact && height >= WeekCalendarUI.clockHeight {
-                Text(block.startClock.label)
+                Text(overlap > .zero ? GridPartLabel.warning(overlap)
+                    : preview.map(PlanTimeModel.formatMinutes) ?? block.startClock.label)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Ink.secondary)
                     .lineLimit(Layout.secondaryLines)
@@ -553,7 +596,7 @@ struct WeekTimeGridView: View {
         .background(Ink.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
         .overlay {
             RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(block.exceedsDue ? Color.red : Ink.accent.opacity(0.7), lineWidth: 1)
+                .strokeBorder(block.exceedsDue ? Color.red : color, lineWidth: 1)
         }
         .opacity(block.availability.isAvailable || item.status == .done ? 1.0 : 0.55)
         .contentShape(Rectangle())
@@ -562,6 +605,10 @@ struct WeekTimeGridView: View {
             Button("查看详情") { edit(item) }
             if block.showsCalendarAction { PlanCalendarSyncButton(item: item) }
             if canEdit {
+                GridPartMenu(block: block, day: day, version: storeGeneration, togglePin: togglePin,
+                             suggest: suggestBlock)
+            }
+            if canEdit && block.part == nil {
                 Button("清除时刻") {
                     commitBlock(DayTimelineTimeProposal(
                         item: item, targetDay: day, targetClock: nil,
@@ -572,15 +619,32 @@ struct WeekTimeGridView: View {
         }
         .help(item.title + Layout.separator + label)
         .modifier(TimelineBlockControls(block: block, stateLabel: mark.stateLabel, day: day, version: storeGeneration,
-                                        editable: canEdit, edit: edit, commit: commitBlock))
+                                        editable: canEdit && block.part == nil, edit: edit, commit: commitBlock))
         .timelineFocus(item, selected: keyboardFocus)
         .id(block.gridID)
 
         if canEdit {
-            card.weekTaskDrag(PlanDragPayload(
-                sessionID: dragSession, storeGeneration: storeGeneration,
-                taskID: item.id, fromBacklog: false
-            ), item: item) { activeGridItem = $0 }
+            ZStack(alignment: .bottom) {
+                card.weekTaskDrag(PlanDragPayload(
+                    sessionID: dragSession, storeGeneration: storeGeneration,
+                    taskID: item.id, fromBacklog: false, partID: block.part?.id
+                ), item: item) {
+                    activeGridPart = block.part?.id
+                    activeGridItem = $0
+                }
+                if block.part != nil,
+                   DayTimelineLayout.blockHeight(for: block, hourHeight: hourHeight) >= GridPartLabel.minimumHeight {
+                    GridPartResizeHandle(block: block, width: width, hourHeight: hourHeight, preview: { minutes in
+                        resizingID = block.gridID
+                        resizeMinutes = minutes
+                    }, commit: { minutes in
+                        guard resizingID == block.gridID else { cancelResize(); return }
+                        cancelResize()
+                        guard minutes != block.durationMinutes else { return }
+                        commitBlock(block.proposal(day: day, version: storeGeneration, duration: minutes))
+                    })
+                }
+            }
         } else {
             card
         }

@@ -9,6 +9,45 @@ private enum DashboardCopy {
     static let byCount = "每日未完成任务数之和 ÷ 每日上限之和。同一任务每天只计一项，未估时也计入。"
     static let scope = "按容量设置统计，有独立排期子任务的父任务不重复计入。"
     static let empty = "所选范围暂无此类任务。"
+    static let taskConflicts = "按未完成任务计数，每项显示本周首次重叠，计入筛选外的已排任务。"
+    static let calendarOff = "未启用 Apple 日历，仅检查任务。"
+    static let calendarOn = "已核对所选日历的忙碌时段。"
+    static let calendarPartial = "日历未完整核实，仅显示已知冲突。"
+    static let unknown = "无法核实任务占用，冲突统计暂不可用。"
+    static let unknownCount = "冲突未核实"
+    static let noConflicts = "未发现时间冲突。"
+}
+
+extension WeekConflictSummary {
+    var label: String {
+        if incomplete {
+            return count == .zero ? DashboardCopy.unknownCount : "冲突 \(count) · 未核实"
+        }
+        return "\(WeekPlanBreakdown.conflicts.rawValue) \(count) 项"
+    }
+
+    var hint: String {
+        switch coverage {
+        case .tasksOnly: DashboardCopy.taskConflicts + DashboardCopy.calendarOff
+        case .complete: DashboardCopy.taskConflicts + DashboardCopy.calendarOn
+        case .calendarIncomplete: DashboardCopy.taskConflicts + DashboardCopy.calendarPartial
+        case .unavailable: DashboardCopy.unknown
+        }
+    }
+}
+
+private extension WeekConflictSummary.Hit {
+    var detail: String {
+        let calendar = PlanPolicy.calendar
+        let exact = calendar.component(.second, from: interval.start) != .zero ||
+            calendar.component(.second, from: interval.end) != .zero
+        let start = interval.start.formatted(date: .omitted, time: exact ? .standard : .shortened)
+        let end = interval.end.formatted(date: .omitted, time: exact ? .standard : .shortened)
+        let day = PlanCalendarLayout.weekday(interval.start)
+        let next = calendar.isDate(interval.start, inSameDayAs: interval.end)
+            ? "" : PlanCalendarLayout.weekday(interval.end) + " "
+        return "\(day) \(start)\(PlannerLayout.rangeSeparator)\(next)\(end)\(DashboardCopy.separator)\(source.rawValue)"
+    }
 }
 
 extension WeekDashboardLoad {
@@ -45,6 +84,7 @@ struct WeekDashboardDetails: View {
     let today: Date
     let stats: PlanStats
     var runningIDs: Set<UUID> = []
+    var conflicts = WeekConflictSummary()
     let load: WeekDashboardLoad
     let edit: (PlanItem) -> Void
 
@@ -84,34 +124,52 @@ struct WeekDashboardDetails: View {
     }
 
     @ViewBuilder private var tasks: some View {
-        let items = rows.filter { key.matches($0, today: today, runningIDs: runningIDs) }
+        let items = rows.filter { key.matches($0, today: today, runningIDs: runningIDs, conflicts: conflicts) }
         let title = key == .delayed ? "延期 \(stats.delayed) 次" : key.rawValue
-        Text("\(title) · \(items.count) 项").font(.headline)
+        if key == .conflicts {
+            Text(conflicts.label).font(.headline)
+            Text(conflicts.hint).font(.callout)
+                .foregroundStyle(conflicts.incomplete ? WeekPlanStyle.amber : Ink.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("\(title) · \(items.count) 项").font(.headline)
+        }
         if items.isEmpty {
-            Text(DashboardCopy.empty).font(.callout).foregroundStyle(Ink.secondary)
+            if key != .conflicts || !conflicts.incomplete {
+                Text(key == .conflicts ? DashboardCopy.noConflicts : DashboardCopy.empty)
+                    .font(.callout).foregroundStyle(Ink.secondary)
+            }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Layout.gap) {
-                    ForEach(items) { item in
-                        Button { edit(item) } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: WeekPlanStyle.gap) {
-                                if let day = item.planned {
-                                    Text(PlanCalendarLayout.weekday(day)).foregroundStyle(Ink.secondary)
-                                }
-                                Text(verbatim: item.title).lineLimit(2).multilineTextAlignment(.leading)
-                                Spacer(minLength: .zero)
-                                if key == .delayed {
-                                    Text("\(PlanStats([item]).delayed) 次").foregroundStyle(Ink.secondary)
-                                }
-                                Image(systemName: DashboardCopy.arrow).font(.caption).foregroundStyle(Ink.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).help(item.title)
-                    }
+                    ForEach(items) { item in taskRow(item) }
                 }
             }
             .frame(maxHeight: Layout.height)
         }
+    }
+
+    private func taskRow(_ item: PlanItem) -> some View {
+        Button { edit(item) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: WeekPlanStyle.gap) {
+                if key != .conflicts, let day = item.planned {
+                    Text(PlanCalendarLayout.weekday(day)).foregroundStyle(Ink.secondary)
+                }
+                VStack(alignment: .leading, spacing: MistLayout.compact) {
+                    Text(verbatim: item.title).lineLimit(2).multilineTextAlignment(.leading)
+                    if key == .conflicts, let hit = conflicts.first[item.id] {
+                        Text(hit.detail).font(.callout).monospacedDigit()
+                            .foregroundStyle(WeekPlanStyle.amber)
+                    }
+                }
+                Spacer(minLength: .zero)
+                if key == .delayed {
+                    Text("\(PlanStats([item]).delayed) 次").foregroundStyle(Ink.secondary)
+                }
+                Image(systemName: DashboardCopy.arrow).font(.caption).foregroundStyle(Ink.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(item.title)
     }
 }

@@ -16,9 +16,10 @@ struct DayEveningSheet: View {
         static let confirm = "确认顺延", cancel = "取消顺延", preview = "仅本机批量顺延"
         static let conflicts = "剩余任务均有时间冲突，请核对开始时刻、截止时间和上级任务限制。"
         static let batch = "仅本机批量调整", next = "移至次日…", monday = "移至下周一…", remove = "移回未排期"
-        static let movableOnly = "批量调整保留分段排期。"
+        static let movableOnly = "批量调整保留已分段和已固定的排期。"
+        static let smart = "智能顺延…", pinned = "排期已固定"
         static let write = "写回 OmniFocus…", remoteNext = "移至次日…", remoteMonday = "移至下周一…"
-        static let localNext = "本机移至次日", localRemove = "本机未排期"
+        static let localNext = "本机移至次日…", localRemove = "本机未排期", single = "仅本机顺延"
         static let deadline = "次日原时刻不可用，请核对截止时间和上级任务限制"
         static let nextReason = "当日收尾顺延至次日", mondayReason = "当日收尾顺延至下周一"
         static let removeReason = "当日收尾移回未排期"
@@ -49,6 +50,7 @@ struct DayEveningSheet: View {
         let changes: [UUID: Date]
         let updates: [Update]
         let skipped: Int
+        var single = false
     }
 
     let model: Workspace
@@ -69,6 +71,7 @@ struct DayEveningSheet: View {
 
     @UIState private var report: DayPersonalReportPreview.Input?
     @UIState private var pending: MoveDraft?
+    @UIState private var smartBatch: SmartBatchInput?
 
     private var summary: Result<DayRoutineModel.EveningSnapshot, Error> {
         Result {
@@ -90,7 +93,11 @@ struct DayEveningSheet: View {
 
     var body: some View {
         Group {
-            if let report {
+            if let smartBatch {
+                SmartBatchPanel(model: model, store: store, input: smartBatch,
+                                cancel: { self.smartBatch = nil }, finish: finish)
+                    .id(smartBatch.id)
+            } else if let report {
                 DayPersonalReportPreview(model: model, store: store, sync: model.omniRefresh,
                                          input: report, filter: filter, back: { self.report = nil })
                     .id(report.id)
@@ -128,6 +135,7 @@ struct DayEveningSheet: View {
 
     private func wrapUp(_ data: DayRoutineModel.EveningSnapshot) -> some View {
         let version = store.generation
+        let movable = data.movable
         let limits = try? GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
         let needsCatalog = store.preferences.workScope.requiresCatalog || filter.customer != nil
         return VStack(spacing: .zero) {
@@ -165,20 +173,26 @@ struct DayEveningSheet: View {
                         HStack {
                             Text(Layout.remaining).font(.headline)
                             Spacer()
+                            Button(Layout.smart) {
+                                error = nil
+                                message = nil
+                                smartBatch = SmartBatchInput(source: .evening, day: tomorrow, version: version,
+                                                            omniEnabled: model.omniEnabled, items: movable)
+                            }.disabled(movable.isEmpty)
                             Menu(Layout.batch) {
                                 Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
                                 Button(Layout.monday) { moveAllRemaining(to: nextMonday, reason: Layout.mondayReason) }
                                 Button(Layout.remove) { moveAllRemaining(to: nil, reason: Layout.removeReason) }
-                            }.fixedSize().disabled(data.movable.isEmpty)
-                            if model.omniEnabled, data.remainingToday.contains(where: { $0.origin == .omniFocus }) {
+                            }.fixedSize().disabled(movable.isEmpty)
+                            if model.omniEnabled, movable.contains(where: { $0.origin == .omniFocus }) {
                                 Menu(Layout.write) {
-                                    Button(Layout.remoteNext) { preview(data.remainingToday, to: tomorrow) }
-                                    Button(Layout.remoteMonday) { preview(data.remainingToday, to: nextMonday) }
+                                    Button(Layout.remoteNext) { preview(movable, to: tomorrow) }
+                                    Button(Layout.remoteMonday) { preview(movable, to: nextMonday) }
                                 }.fixedSize().disabled(model.omniRefresh.requiresRefresh)
                             }
                         }
 
-                        if data.movable.count < data.remainingToday.count {
+                        if movable.count < data.remainingToday.count {
                             Text(Layout.movableOnly).font(.caption).foregroundStyle(Ink.secondary)
                         }
                         ForEach(data.remainingToday) { item in
@@ -200,13 +214,15 @@ struct DayEveningSheet: View {
                                     Text(verbatim: item.title).font(.callout.weight(.medium))
                                     if item.scheduleParts != nil {
                                         Text(DayReportText.editParts).font(.caption2).foregroundStyle(Ink.secondary)
+                                    } else if item.hasSchedulePin {
+                                        Text(Layout.pinned).font(.caption2).foregroundStyle(Ink.secondary)
                                     } else if tomorrowConflict {
                                         Text(Layout.deadline)
                                             .font(.caption2).foregroundStyle(PlanCalendarLayout.amber)
                                     }
                                 }
                                 Spacer()
-                                if item.scheduleParts == nil {
+                                if SmartBatchInput.movable(item) {
                                     Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
                                         .disabled(tomorrowConflict)
                                     Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
@@ -302,9 +318,21 @@ struct DayEveningSheet: View {
 
     private func moveSingle(_ item: PlanItem, to target: Date?, reason: String) {
         error = nil
+        message = nil
         do {
+            guard SmartBatchInput.movable(item), store.items.contains(item) else { throw PlanArchivePolicy.stale }
+            if let target {
+                try PlanPolicy.validateDate(target)
+                let day = PlanPolicy.calendar.startOfDay(for: target)
+                var next = item
+                next.planned = day
+                pending = MoveDraft(version: store.generation, filter: filter, target: day,
+                                    changes: [item.id: day], updates: [(item, next, reason)], skipped: .zero,
+                                    single: true)
+                return
+            }
             _ = try store.quickMove(item, to: target, reason: reason, version: store.generation)
-            message = target.map(Layout.moved) ?? Layout.removed
+            message = Layout.removed
         } catch {
             self.error = error.localizedDescription
         }
@@ -347,7 +375,7 @@ struct DayEveningSheet: View {
     private func movePreview(_ draft: MoveDraft, to target: Date) -> some View {
         VStack(alignment: .leading, spacing: PlannerLayout.gap) {
             HStack {
-                Text(Layout.preview).font(.title3.weight(.semibold))
+                Text(draft.single ? Layout.single : Layout.preview).font(.title3.weight(.semibold))
                 Spacer()
                 Button(Layout.cancel) {
                     pending = nil
@@ -356,7 +384,8 @@ struct DayEveningSheet: View {
             }
             Text(Layout.target(target, count: draft.updates.count)).foregroundStyle(Ink.secondary)
             MoveCapacityPreview(store: store, omniEnabled: model.omniEnabled, changes: draft.changes,
-                                version: draft.version, skipped: draft.skipped, applyTitle: Layout.confirm) {
+                                version: draft.version, skipped: draft.skipped, applyTitle: Layout.confirm,
+                                omit: { omit($0, from: draft) }) {
                 guard pending?.id == draft.id else { return }
                 commit(draft)
             }.id(draft.id)
@@ -365,7 +394,11 @@ struct DayEveningSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
                     ForEach(draft.updates.map { $0.before }) { item in
-                        Text(verbatim: item.title).frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: MistLayout.compact) {
+                            Text(verbatim: item.title)
+                            Text(MoveCapacityPreview.timing(for: item, target: target, catalog: catalog))
+                                .font(.caption).foregroundStyle(Ink.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -373,10 +406,30 @@ struct DayEveningSheet: View {
         .padding(PlannerLayout.margin)
     }
 
+    private func omit(_ ids: Set<UUID>, from draft: MoveDraft) {
+        guard pending?.id == draft.id, !ids.isEmpty, ids.isSubset(of: draft.changes.keys),
+              draft.zone == .current, draft.version == store.generation else { return }
+        let updates = draft.updates.filter { !ids.contains($0.before.id) }
+        guard !updates.isEmpty else { return }
+        error = nil
+        pending = MoveDraft(version: draft.version, filter: draft.filter, target: draft.target,
+                            changes: draft.changes.filter { !ids.contains($0.key) },
+                            updates: updates, skipped: draft.skipped + ids.count)
+    }
+
     private func commit(_ draft: MoveDraft) {
         error = nil
         do {
             guard draft.zone == .current, draft.filter == filter else { throw PlanArchivePolicy.stale }
+            if draft.single {
+                guard let target = draft.target, let entry = draft.updates.first,
+                      draft.changes == [entry.before.id: target] else { throw PlanArchivePolicy.stale }
+                try store.quickMove(entry.before, to: target, reason: entry.reason, version: draft.version)
+                pending = nil
+                message = Layout.moved(target)
+                Desktop.log.info("Committed checked local day wrap-up move")
+                return
+            }
             try store.commitBatch(draft.updates, version: draft.version)
             pending = nil
             let msg = Layout.committed(draft.updates.count, skipped: draft.skipped)

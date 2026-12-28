@@ -279,6 +279,11 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var materials: [TaskMaterial]? = nil
     var scheduleParts: [PlanSchedulePart]? = nil
     var workLog: PlanWorkLog? = nil
+    var schedulePinned: Bool? = nil
+
+    var hasSchedulePin: Bool {
+        schedulePinned == true || scheduleParts?.contains { $0.schedulePinned == true } == true
+    }
 
     var lastScheduledDay: Date? { scheduleParts?.last?.day ?? planned }
     var completionTarget: Date? { scheduleParts?.last?.day ?? original ?? planned }
@@ -295,6 +300,11 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
         try validateMaterials()
         try validateStoredParts()
         try validateWorkLog()
+        // A split task owns pins on individual reservations only. Keeping one
+        // representation prevents a hidden whole-task pin after editing parts.
+        if schedulePinned == true {
+            guard planned != nil, scheduleParts == nil else { throw P.invalid }
+        }
         try P.check(title, "任务名", limit: P.maxTitle)
         try P.check(note, "计划备注", limit: P.maxNote, lines: true, empty: true)
         for date in [planned, original, completed, due, remotePlan] { try P.validateDate(date) }

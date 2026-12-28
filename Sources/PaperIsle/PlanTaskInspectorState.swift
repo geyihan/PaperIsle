@@ -81,7 +81,10 @@ final class PlanTaskInspectorDraft: ObservableObject, Identifiable {
     func setDay(_ date: Date?) {
         guard original.scheduleParts == nil else { return }
         form.item.planned = date.map(PlanPolicy.calendar.startOfDay)
-        if date == nil { form.item.plannedClock = nil }
+        if date == nil {
+            form.item.plannedClock = nil
+            form.item.schedulePinned = nil
+        }
         if !needsReason { form.reason = "" }
     }
 

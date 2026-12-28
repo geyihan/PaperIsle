@@ -95,7 +95,7 @@ extension PlanCenter {
             if filter.scope == .week, !focusItems.isEmpty {
                 focusStrip.disabled(entering)
             }
-            calendarSummary(page, weekStart: weekStart)
+            calendarSummary(snapshot, weekStart: weekStart)
             if filter.scope == .day && dayMode == PlanRequest.dayTimeline, let dayPage = snapshot.visibleDays.first,
                let data = snapshot.timeline[dayPage.date] {
                 DayTimelineView(
@@ -108,7 +108,8 @@ extension PlanCenter {
                     createAt: { day, clock in createTimedTask(day: day, clock: clock) },
                     commitBlock: { handleTimeBlockProposal($0) },
                     showBacklog: dayBacklogOpen && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold, meetingWorkspace: meetingWorkspace,
-                    keyboardFocus: focusedTaskID, completion: completion, runningIDs: page.runningIDs
+                    keyboardFocus: focusedTaskID, completion: completion, runningIDs: page.runningIDs,
+                    togglePin: toggleGridPin, suggestBlock: suggestAlternative
                 )
             } else if filter.scope == .week {
                 // Keep week expansion and timeline scroll positions across inspector changes.
@@ -126,7 +127,8 @@ extension PlanCenter {
     }
 
     @ViewBuilder
-    private func calendarSummary(_ page: PlanProjection, weekStart: Date) -> some View {
+    private func calendarSummary(_ snapshot: PlanCalendarSnapshot, weekStart: Date) -> some View {
+        let page = snapshot.projection
         let collapseDay = store.preferences.collapseDaySummary != false
         if filter.scope == .day {
             if collapseDay {
@@ -141,6 +143,7 @@ extension PlanCenter {
         } else if filter.scope == .week {
             WeekPlanSummary(stats: page.stats, rows: page.rows, start: weekStart, edit: edit,
                             dayCapacities: page.dayCapacities, runningIDs: page.runningIDs, today: request.today,
+                            conflicts: snapshot.weekConflicts,
                             selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
                             reflect: { weekReflection = true })
                 .disabled(entering || rendered != request)
@@ -167,6 +170,13 @@ extension PlanCenter {
             let calendar = weekSurface(snapshot, today: time.date, weekStart: weekStart, grid: grid, backlogItems: backlogItems)
             if backlogVisible {
                 let rail = WeekBacklogRail(
+                    presentBatch: { selection in
+                        guard !entering, rendered == request, dialog == nil, !importing,
+                              !writes.busy, !completing, !selection.isEmpty,
+                              selection.count <= SmartBatchRequest.maximumCount else { return }
+                        dialog = .smartBatch(SmartBatchInput(source: .backlog, day: weekStart, version: store.generation,
+                                                           omniEnabled: model.omniEnabled, items: selection))
+                    },
                     items: backlogItems, filter: $backlogFilter, query: $backlogQuery,
                     today: time.date, catalog: model.omniEnabled ? store.catalog : nil, timeIndex: snapshot.projection.timeIndex,
                     dragAccess: snapshot.access, dragSession: dragSession,
@@ -214,7 +224,8 @@ extension PlanCenter {
                 catalog: model.omniEnabled ? store.catalog : nil, backlogSession: dragSession,
                 backlogItems: backlogVisible ? backlogItems : [], activeBacklogItem: activeDraggedItem,
                 onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 },
-                runningIDs: snapshot.projection.runningIDs
+                runningIDs: snapshot.projection.runningIDs,
+                togglePin: toggleGridPin, suggestBlock: suggestAlternative
             )
         } else {
             makeCalendar(snapshot, today: today, weekStart: weekStart)

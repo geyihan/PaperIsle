@@ -38,6 +38,7 @@ private enum TaskInspectorUI {
     static let stale = "任务已更新。已保留输入，重新载入会放弃更改。"
     static let removed = "当前任务已移除或进入下一周期，无法保存。"
     static let slotIcon = "calendar.badge.clock", closeIcon = "xmark"
+    static let pin = "固定排期", pinHelp = "自动排期跳过此任务，仍可手动调整。"
     static let removeIcon = "xmark.circle.fill", fileIcon = "doc.text", tagIcon = "tag"
 }
 
@@ -250,10 +251,20 @@ private struct InspectorFields: View {
         }
         Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp).font(.callout)
         PlanWorkLogView(store: store, item: draft.original, saved: saved, active: { model.focusSession }).disabled(blocked)
-        if draft.original.isUnfinished, let suggest, item.scheduleParts == nil {
-            Button(UI.slot, systemImage: UI.slotIcon) {
-                if !blocked { suggest(draft.original) }
-            }.disabled(blocked)
+        if item.isUnfinished, item.scheduleParts == nil {
+            HStack(spacing: MistLayout.interval) {
+                if draft.original.isUnfinished, let suggest {
+                    Button(UI.slot, systemImage: UI.slotIcon) {
+                        if !blocked, item.schedulePinned != true { suggest(draft.original) }
+                    }.disabled(blocked || item.schedulePinned == true)
+                }
+                if item.planned != nil {
+                    Toggle(UI.pin, isOn: Binding(get: { item.schedulePinned == true }, set: {
+                        draft.form.item.schedulePinned = $0 ? true : nil
+                    }))
+                    .toggleStyle(.checkbox).help(UI.pinHelp).font(.callout)
+                }
+            }
         }
     }
 

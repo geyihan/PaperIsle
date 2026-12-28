@@ -9,6 +9,7 @@ struct WeekPlanSummary: View {
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var runningIDs: Set<UUID> = []
     var today: Date = .now
+    var conflicts = WeekConflictSummary()
     var selection: WeekPlanBreakdown?
     var onSelect: ((WeekPlanBreakdown?) -> Void)?
     var reflect: (() -> Void)?
@@ -78,12 +79,11 @@ struct WeekPlanSummary: View {
                 .weekMetric(width: middle, inset: inset, top: Layout.top,
                             selected: selection == .running || selection == .waiting)
                 .weekDivider()
-            metric(.overdue, value: overdue.count, help: Layout.overdueHelp,
-                   note: overdue.count == .zero ? Layout.emptyOverdue : "最长 \(overdue.longest) 天")
-                .weekMetric(width: middle, inset: inset, top: Layout.top, selected: selection == .overdue)
+            issues(overdue)
+                .weekMetric(width: middle, inset: inset, top: Layout.top,
+                            selected: selection == .overdue || selection == .conflicts)
                 .weekDivider()
-            metric(.extra, value: stats.extras, help: Layout.extraHelp,
-                   note: stats.unplanned == .zero ? Layout.extraHint : "共 \(stats.unplanned) 项临时任务")
+            extras
                 .weekMetric(width: middle, inset: inset, top: Layout.top, selected: selection == .extra)
                 .weekDivider()
             capacity(load)
@@ -148,13 +148,40 @@ struct WeekPlanSummary: View {
         }
     }
 
-    private func metric(_ key: WeekPlanBreakdown, value count: Int, help: String, note: String) -> some View {
-        control(key, help: help) {
+    private func issues(_ overdue: WeekDashboardOverdue) -> some View {
+        let longest = overdue.count == .zero ? Layout.emptyOverdue : "最长 \(overdue.longest) 天"
+        let alert = conflicts.incomplete || conflicts.count > .zero
+        return VStack(alignment: .leading, spacing: .zero) {
+            control(.overdue, help: Layout.overdueHelp + longest) {
+                VStack(alignment: .leading, spacing: .zero) {
+                    heading(.overdue, dot: Style.overdue)
+                    value(String(overdue.count), suffix: Layout.unit, rate: overdue.count > .zero ? longest : nil)
+                }
+                .padding(.bottom, Layout.trackSpace)
+            }
+            HStack(spacing: .zero) {
+                control(.conflicts, help: conflicts.hint) {
+                    HStack(spacing: MistLayout.compact) {
+                        Text(conflicts.label)
+                            .foregroundStyle(selection == .conflicts ? Style.running : (alert ? Style.amber : Style.secondary))
+                        selectedIcon(.conflicts)
+                    }
+                    .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: Layout.legendHeight)
+                }
+                detailButton(.conflicts) { arrow }
+            }
+        }
+    }
+
+    private var extras: some View {
+        control(.extra, help: Layout.extraHelp) {
             VStack(alignment: .leading, spacing: .zero) {
-                heading(key, dot: key == .overdue ? Style.overdue : nil)
-                value(String(count), suffix: Layout.unit)
-                Text(note).lineLimit(1).minimumScaleFactor(Layout.minimumScale)
-                    .foregroundStyle(key == .overdue && count > .zero ? Style.amber : Style.secondary)
+                heading(.extra)
+                value(String(stats.extras), suffix: Layout.unit)
+                Text(stats.unplanned == .zero ? Layout.extraHint : "共 \(stats.unplanned) 项临时任务")
+                    .lineLimit(1).minimumScaleFactor(Layout.minimumScale)
+                    .foregroundStyle(Style.secondary)
                     .frame(height: Layout.legendHeight)
                     .padding(.top, Layout.trackSpace)
             }
@@ -254,6 +281,7 @@ struct WeekPlanSummary: View {
         .contextMenu { Button(Layout.details) { showing = key } }
         .popover(isPresented: presented(key)) {
             WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats, runningIDs: runningIDs,
+                                 conflicts: conflicts,
                                  load: WeekDashboardLoad(start: start, capacities: dayCapacities)) { item in
                 showing = nil
                 edit(item)

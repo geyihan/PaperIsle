@@ -4,18 +4,20 @@ import IsleCore
 /// Editing a reservation never updates the task's estimate or its time log.
 /// Keep typed minutes as text until validated so an empty field cannot silently
 /// save the previous number. A row's UUID also survives sorting and splitting.
-struct PlanPartsEditorDraft: Identifiable, Equatable {
-    struct Row: Identifiable, Equatable {
+struct PlanPartsEditorDraft: Identifiable, Equatable, Sendable {
+    struct Row: Identifiable, Equatable, Sendable {
         let id: UUID
         var day: Date
         var clock: PlanClock
         var duration: String
+        var schedulePinned: Bool?
 
         init(_ part: PlanSchedulePart) {
             id = part.id
             day = part.day
             clock = part.clock
             duration = String(part.minutes)
+            schedulePinned = part.schedulePinned
         }
 
         var part: PlanSchedulePart? {
@@ -23,13 +25,14 @@ struct PlanPartsEditorDraft: Identifiable, Equatable {
                   duration.allSatisfy({ $0.isASCII && $0.isNumber }),
                   let minutes = Int(duration), PlanSchedulePart.minutesRange.contains(minutes),
                   (try? clock.validate()) != nil, (try? PlanPolicy.validateDate(day)) != nil else { return nil }
-            return PlanSchedulePart(id: id, day: day, clock: clock, minutes: minutes)
+            return PlanSchedulePart(id: id, day: day, clock: clock, minutes: minutes, schedulePinned: schedulePinned)
         }
 
         private static let maxDigits = String(PlanSchedulePart.minutesRange.upperBound).count
     }
 
     static let invalid = Problem("每段请输入 1 至 \(PlanSchedulePart.minutesRange.upperBound) 的整数分钟。")
+    static let zoneChanged = Problem("原排期的时区与当前时区不一致，无法保留其他时段。请在原时区调整，或清除全部时段后重新安排。")
     private static let halves = 2
     private static let full = Problem("已达到分段数量或估时上限。")
 
@@ -40,6 +43,9 @@ struct PlanPartsEditorDraft: Identifiable, Equatable {
     let settings: PlanCapacitySettings
     private let baseline: [Row]
     var rows: [Row]
+    /// When the user asks for alternatives after a drag, retain its proposed
+    /// time and length until they explicitly edit that row.
+    var suggestionAnchor: PlanSchedulePart? = nil
     var reason = ""
 
     static func allows(_ item: PlanItem, settings: PlanCapacitySettings) -> Bool {
@@ -59,8 +65,9 @@ struct PlanPartsEditorDraft: Identifiable, Equatable {
         if let parts = original.scheduleParts {
             baseline = parts.map(Row.init)
         } else {
-            let first = try Self.next(after: nil, original: original, settings: settings,
+            var first = try Self.next(after: nil, original: original, settings: settings,
                                       remaining: original.estimatedMinutes, now: now)
+            first.schedulePinned = original.schedulePinned
             baseline = [Row(first)]
         }
         rows = baseline
@@ -118,7 +125,7 @@ struct PlanPartsEditorDraft: Identifiable, Equatable {
         left.minutes -= tail
         let next = left.clock.totalMinutes + left.minutes
         let clock = PlanClock(hour: next / PlanClock.minutesPerHour, minute: next % PlanClock.minutesPerHour)
-        let right = PlanSchedulePart(day: left.day, clock: clock, minutes: tail)
+        let right = PlanSchedulePart(day: left.day, clock: clock, minutes: tail, schedulePinned: left.schedulePinned)
         _ = try left.interval()
         _ = try right.interval()
         rows.replaceSubrange(index...index, with: [Row(left), Row(right)])
@@ -130,12 +137,38 @@ struct PlanPartsEditorDraft: Identifiable, Equatable {
             guard !reason.clean.isEmpty, reason.count <= PlanPolicy.maxReason,
                   reason.rangeOfCharacter(from: PlanPolicy.singleLine) == nil else { throw PlanArchivePolicy.reason }
         }
+        return try previewParts()
+    }
+
+    /// Inspect the same normalized reservation set before the user edits a date
+    /// or supplies a reason. The final write still goes through checkedParts().
+    func previewParts() throws -> [PlanSchedulePart] {
+        guard rows.count <= PlanSchedulePart.maximumCount else { throw PlanPolicy.invalid }
+        guard zone == .current else { throw Self.zoneChanged }
+        if !rows.isEmpty { try Self.verifyZone(original) }
         var candidate = original
         try candidate.setScheduleParts(rows.map {
             guard let part = $0.part else { throw Self.invalid }
             return part
         })
-        return candidate.scheduleParts ?? []
+        var checked = candidate.scheduleParts ?? []
+        // Preserve an explicit release through the second normalization at
+        // store.saveScheduleParts. The persisted row is always true or nil.
+        if original.schedulePinned == true, !checked.isEmpty,
+           checked.allSatisfy({ $0.schedulePinned == nil }) {
+            checked[checked.startIndex].schedulePinned = false
+        }
+        return checked
+    }
+
+    /// setScheduleParts normalizes the zone on every row. Reject a conversion
+    /// even if the source and destination have the same offset today.
+    static func verifyZone(_ original: PlanItem) throws {
+        guard let stored = original.scheduleParts else { return }
+        var copy = original
+        guard (try? copy.setScheduleParts(stored)) != nil, copy.scheduleParts == stored else {
+            throw zoneChanged
+        }
     }
 
     private static func next(after latest: Date?, original: PlanItem, settings: PlanCapacitySettings,

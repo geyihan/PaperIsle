@@ -11,6 +11,7 @@ struct CalendarTaskMoveTests {
         static let morning = PlanClock(hour: 9, minute: 30)
         static let afternoon = PlanClock(hour: 14, minute: 15)
         static let short = 8, regular = 30, longer = 75, recorded = 18
+        static let beforeMidnight = PlanClock(hour: PlanClock.maxHour, minute: PlanClock.minutesPerHour - regular)
         static let day = "2026-12-14"
         static let pacific = "America/Los_Angeles"
         static let repeatedHour = DateComponents(year: 2026, month: 11, day: 1, hour: 1, minute: 30)
@@ -253,6 +254,41 @@ struct CalendarTaskMoveTests {
             try store.applyCalendarMove(changed, interval: base, version: store.generation)
             let loaded = PlanStore(home: home)
             #expect(loaded.items == [current] && loaded.catalog == catalog)
+        }
+    }
+
+    @Test("回流恢复的来源秒数影响精确截止和日界，不改分钟级日程、估时及实际用时")
+    func restoredClockBounds() throws {
+        let target = try block(first, S.morning)
+        let catalog = S.snapshot(planned: target.start.addingTimeInterval(S.second)).catalog
+        let move = try CalendarTaskMove(target)
+        let preferences = PlanPreferences()
+        var task = PlanItem(title: S.title, origin: .omniFocus, planned: first, original: first,
+                            due: target.end, remoteID: S.id, remotePlan: first, plannedClock: S.afternoon,
+                            actualMinutes: S.recorded)
+        #expect(throws: Problem.self) {
+            try move.applying(to: task, items: [task], catalog: catalog, preferences: preferences)
+        }
+        task.due = target.end.addingTimeInterval(S.second)
+        let restored = try move.applying(to: task, items: [task], catalog: catalog, preferences: preferences)
+        let settings = preferences.effectiveCapacity
+        #expect(try CalendarTaskMove.interval(for: restored, catalog: catalog, settings: settings) == target)
+        #expect(try MeetingSchedule.interval(for: restored, catalog: catalog, settings: settings)?.end == task.due)
+        #expect(restored.plannedClock == nil && restored.estimatedMinutes == nil && restored.actualMinutes == S.recorded)
+
+        // A duration-only edit with an explicit clock must not pick up the source seconds.
+        task.plannedClock = S.morning
+        task.estimatedMinutes = S.longer
+        task.due = target.end
+        let explicit = try move.applying(to: task, items: [task], catalog: catalog, preferences: preferences)
+        #expect(explicit.plannedClock == S.morning)
+        #expect(try MeetingSchedule.interval(for: explicit, catalog: catalog, settings: settings) == target)
+
+        let midnight = try block(first, S.beforeMidnight)
+        let late = S.snapshot(planned: midnight.start.addingTimeInterval(S.second)).catalog
+        task.due = nil
+        #expect(throws: Problem.self) {
+            try CalendarTaskMove(midnight).applying(to: task, items: [task], catalog: late, preferences: preferences)
         }
     }
 

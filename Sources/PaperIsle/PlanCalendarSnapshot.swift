@@ -41,6 +41,7 @@ struct PlanCalendarSnapshot: Sendable {
         timeline.isEmpty ? visibleRows : visibleRows.filter { timelineIDs.contains($0.id) }
     }
     let unfinishedCount: Int
+    let weekConflicts: WeekConflictSummary
     let access: GanttMove.Access
     let calendarEligibility: CalendarTaskProjection.Eligibility?
     let calendar: CalendarBusyFeed.Result
@@ -59,14 +60,19 @@ struct PlanCalendarSnapshot: Sendable {
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         guard Set(items.lazy.map(\.id)).count == items.count else { throw PlanArchivePolicy.invalidSync }
         let filter = request.filter
+        try PlanPolicy.validateDate(filter.focus)
         // The toggle or permission can change while an earlier calendar read is in flight.
         let status: CalendarBusyFeed.Status = request.calendarEnabled ? feed.status : .off
-        let calendar = status.showsBusy ? feed : CalendarBusyFeed.Result(status: status)
+        let visibleFeed = status.showsBusy ? feed : CalendarBusyFeed.Result(status: status)
+        let calendar = filter.scope == .week ? WeekConflictSummary.checked(visibleFeed, in: filter.interval) : visibleFeed
         self.calendar = calendar
         let page = try PlanProjection.make(items: items, preferences: preferences, filter: filter, libraries: libraries,
                                            catalog: catalog, projectDisplay: request.projectDisplay,
                                            dependencies: dependencies, busy: calendar.spans, now: now)
         projection = page
+        let conflicts = try WeekConflictSummary(request: request, rows: page.rows, items: items, preferences: preferences,
+                                                catalog: catalog, dependencies: dependencies, calendar: calendar)
+        weekConflicts = conflicts
         // Count independent assignments once, never inherited context or sidebar suggestions.
         if filter.scope == .review {
             unfinishedCount = .zero
@@ -76,7 +82,7 @@ struct PlanCalendarSnapshot: Sendable {
             if let selected = request.activeBreakdown {
                 // A summary counts assignments, not inherited OmniFocus context.
                 let matching = Set(page.rows.lazy.filter {
-                    selected.matches($0, today: request.today, runningIDs: page.runningIDs)
+                    selected.matches($0, today: request.today, runningIDs: page.runningIDs, conflicts: conflicts)
                 }.map(\.id))
                 visibleDays = try page.days.map { day in
                     try PlanDay(filtering: day) { matching.contains($0.id) }

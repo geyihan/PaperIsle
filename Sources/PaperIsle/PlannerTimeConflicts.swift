@@ -5,7 +5,7 @@ import OSLog
 extension TaskBoardScope {
     /// The board authorizes the task being moved. Occupancy also includes
     /// scheduled groups until an open child has its own date, as in DayCapacityEngine.
-    func occupiedTasks(excluding source: UUID, items: [PlanItem], catalog: OmniCatalog?,
+    func occupiedTasks(excluding source: UUID?, items: [PlanItem], catalog: OmniCatalog?,
                        preferences: PlanPreferences) throws -> [PlanItem] {
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         let directory = enabled ? catalog : nil
@@ -26,10 +26,15 @@ extension TaskBoardScope {
             guard item.id != source, item.isUnfinished, item.planned != nil, work.includes(item) else { return false }
             if cards[item.reviewIdentity] != nil { return true }
             if item.origin == .local { return localGroups.contains(item.id) }
-            guard item.origin == .omniFocus, let key = item.remoteID, remoteGroups.contains(key),
+            guard item.origin == .omniFocus, let key = item.remoteID, TaskLinkPolicy.validID(key),
                   !TaskLinkPolicy.isOccurrenceID(key), directory?.completionStates?[key]?.past != true else {
                 return false
             }
+            // With the extension off the grid still shows locally timed copies
+            // and suppresses their calendar mirrors. Reserve only that explicit
+            // clock, without using a remote clock or making the task editable.
+            if directory == nil { return item.plannedClock != nil && item.milestone != true }
+            guard remoteGroups.contains(key) else { return false }
             let status = item.project.flatMap { statuses[$0.id] }
             return status != .done && status != .dropped
         }
@@ -57,16 +62,14 @@ enum PlannerTimeConflicts {
     static func count(for intervals: [DateInterval], source: PlanItem, version: UUID, items: [PlanItem],
                       preferences: PlanPreferences, catalog: OmniCatalog?, dependencies: [PlanDependency],
                       omniEnabled: Bool) throws -> Int {
-        guard intervals.count <= PlanSchedulePart.maximumCount else { throw PlanPolicy.invalid }
-        for interval in intervals {
-            try PlanPolicy.validateDate(interval.start)
-            try PlanPolicy.validateDate(interval.end)
-            guard interval.end > interval.start else { throw PlanPolicy.invalid }
-        }
-        let targets = intervals.sorted { $0.start < $1.start }
-        for (prior, next) in zip(targets, targets.dropFirst()) where prior.end > next.start {
-            throw PlanPolicy.invalid
-        }
+        try overlaps(for: intervals, source: source, version: version, items: items, preferences: preferences,
+                     catalog: catalog, dependencies: dependencies, omniEnabled: omniEnabled).count
+    }
+
+    static func overlaps(for intervals: [DateInterval], source: PlanItem, version: UUID, items: [PlanItem],
+                         preferences: PlanPreferences, catalog: OmniCatalog?, dependencies: [PlanDependency],
+                         omniEnabled: Bool) throws -> [UUID: [DateInterval]] {
+        let targets = try PlannerOccupancy.validated(intervals)
         let directory = omniEnabled ? catalog : nil
         let settings = preferences.effectiveCapacity
         try settings.validate()
@@ -77,47 +80,14 @@ enum PlannerTimeConflicts {
             PlanArchivePolicy.log.warning("Rejected time proposal outside the current task scope")
             throw PlanArchivePolicy.stale
         }
-        guard let first = targets.first, let last = targets.last else { return .zero }
+        guard let first = targets.first, let last = targets.last else { return [:] }
         let occupied = try scope.occupiedTasks(excluding: source.id, items: items, catalog: directory,
                                                preferences: preferences)
-        var count = 0
-        for other in occupied {
-            try Task.checkCancellation()
-            if let parts = other.scheduleParts {
-                try other.validateStoredParts()
-                var target = targets.startIndex
-                for part in parts {
-                    guard let day = PlanPolicy.calendar.dateInterval(of: .day, for: part.day) else {
-                        throw PlanPolicy.invalid
-                    }
-                    guard day.end > first.start, day.start < last.end else { continue }
-                    let held = try part.interval()
-                    while target < targets.endIndex && targets[target].end <= held.start {
-                        targets.formIndex(after: &target)
-                    }
-                    if target == targets.endIndex { break }
-                    if CalendarBusyEngine.overlaps(targets[target], held) {
-                        count += 1
-                        break
-                    }
-                }
-                continue
-            }
-            guard let day = other.planned, !GanttScheduleSpan.isMilestone(other, settings: settings) else { continue }
-            // Avoid resolving an unrelated clock in a DST gap. The latest
-            // possible start, including remote seconds, is before day.end.
-            guard let civil = PlanPolicy.calendar.dateInterval(of: .day, for: day) else { throw PlanPolicy.invalid }
-            guard civil.start < last.end else { continue }
-            let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: other, catalog: directory)
-                ?? settings.defaultBlockMinutes
-            let longest = TimeInterval(max(minutes, DayTimelineLayout.minBlockMinutes)) * GanttSlotPlan.secondsPerMinute
-            guard civil.end.addingTimeInterval(longest) > first.start,
-                  let busy = try fixedBlock(for: other, catalog: directory, settings: settings),
-                  targets.contains(where: { CalendarBusyEngine.overlaps($0, busy) }) else { continue }
-            count += 1
-        }
-        PlanArchivePolicy.log.debug("Time proposal checked, conflicting tasks=\(count, privacy: .public)")
-        return count
+        let index = try PlannerOccupancy(occupied: occupied, settings: settings, catalog: directory,
+                                         range: DateInterval(start: first.start, end: last.end))
+        let result = try index.overlaps(for: targets, excluding: source.id)
+        PlanArchivePolicy.log.debug("Time proposal checked, conflicting tasks=\(result.count, privacy: .public)")
+        return result
     }
 
     /// Calendar and task overlap checks must use the same proposed duration,
@@ -142,7 +112,7 @@ enum PlannerTimeConflicts {
         return try fixedBlock(for: moved, catalog: catalog, settings: settings)
     }
 
-    private static func fixedBlock(for item: PlanItem, catalog: OmniCatalog?,
+    static func fixedBlock(for item: PlanItem, catalog: OmniCatalog?,
                                    settings: PlanCapacitySettings) throws -> DateInterval? {
         guard let block = try MeetingSchedule.interval(for: item, catalog: catalog, settings: settings) else { return nil }
         // Match GanttSlotPlan. Work spread over multiple days reserves later
