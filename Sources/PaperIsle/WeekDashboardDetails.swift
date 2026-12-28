@@ -5,8 +5,8 @@ private enum DashboardCopy {
     static let noTime = "净可用时间为零"
     static let daily = "查看每日负荷", count = "按件", countDays = "按件 · 每日明细"
     static let separator = " · ", arrow = "chevron.right"
-    static let byTime = "未完成任务的预计用时 ÷ 每天扣除日历忙碌后的可用时间之和。未估时任务单列。"
-    static let byCount = "按件计算，未完成任务数 ÷ 每日上限之和。未估时的任务同样计入件数。"
+    static let byTime = "未完成任务的已排用时 ÷ 每日净可用时间之和。分段按各段时长，其余按估时。未估时任务单列。"
+    static let byCount = "每日未完成任务数之和 ÷ 每日上限之和。同一任务每天只计一项，未估时也计入。"
     static let scope = "按容量设置统计，有独立排期子任务的父任务不重复计入。"
     static let empty = "所选范围暂无此类任务。"
 }
@@ -44,6 +44,7 @@ struct WeekDashboardDetails: View {
     let rows: [PlanItem]
     let today: Date
     let stats: PlanStats
+    var runningIDs: Set<UUID> = []
     let load: WeekDashboardLoad
     let edit: (PlanItem) -> Void
 
@@ -83,7 +84,7 @@ struct WeekDashboardDetails: View {
     }
 
     @ViewBuilder private var tasks: some View {
-        let items = rows.filter { key.matches($0, today: today) }
+        let items = rows.filter { key.matches($0, today: today, runningIDs: runningIDs) }
         let title = key == .delayed ? "延期 \(stats.delayed) 次" : key.rawValue
         Text("\(title) · \(items.count) 项").font(.headline)
         if items.isEmpty {

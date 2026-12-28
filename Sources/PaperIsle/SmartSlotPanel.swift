@@ -8,6 +8,7 @@ struct SmartSlotPanel: View {
     private enum Layout {
         static let width: CGFloat = 472
         static let height: CGFloat = 372
+        static let splitHeight: CGFloat = 460
         static let rowHeight: CGFloat = 36
         static let radius: CGFloat = 8
         static let highlight = 0.10
@@ -16,6 +17,8 @@ struct SmartSlotPanel: View {
         static let refresh = "刷新", refreshSymbol = "arrow.clockwise", refreshHelp = "重新查找空档"
         static let loading = "正在查找可用时段…", checking = "重新核对中…"
         static let confirm = "确认排期", local = "只调整当前任务", remote = "下一步确认 OmniFocus 写入方式"
+        static let customWindow = "按每周可用时段"
+        static let split = "分段安排", replace = "替换原排期，实际用时不变", oneTask = "各段属于同一任务"
         static let selected = "checkmark.circle.fill", idle = "circle"
         static let calendar = "已避开所选日历的忙碌时段", calendarOff = "未计入 Apple 日历"
         static let missingOmni = "未读取 OmniFocus 任务", floating = "未定时任务仅占每日容量"
@@ -25,11 +28,22 @@ struct SmartSlotPanel: View {
         static let empty = "没有能放下完整时长的空档。请核对截止日、可用时段和每日容量。"
         static let unavailable = "无法核对当前计划、依赖或日历，未执行排期。"
         static let separator = " · "
+
+        static func shortfall(_ split: SmartSlotPlan.Split, minutes: Int) -> String {
+            let available = PlanTimeModel.formatMinutes(minutes - split.remainingMinutes)
+            let remaining = PlanTimeModel.formatMinutes(split.remainingMinutes)
+            return "截止或搜索范围内可排 \(available)，还差 \(remaining)。未排入任何时段。"
+        }
     }
 
     private struct Preview {
         let plan: SmartSlotPlan
         let configuration: CalendarBusyFeed.Settings
+    }
+
+    private enum Choice: Equatable {
+        case single(DateInterval)
+        case split
     }
 
     @ObservedObject var store: PlanStore
@@ -38,11 +52,13 @@ struct SmartSlotPanel: View {
     let isCurrent: () -> Bool
     let cancel: () -> Void
     let commit: (DayTimelineTimeProposal) -> Void
+    let commitParts: (PlanItem, GanttLagArchive.Snapshot) -> Void
     @UIState private var includeWeekends = false
     @UIState private var preview: Preview?
     @UIState private var issue: String?
-    @UIState private var selection: DateInterval?
+    @UIState private var selection: Choice?
     @UIState private var refresh = UUID()
+    @UIState private var calendarRevision = UUID()
     @UIState private var confirming = false
 
     private var live: Bool {
@@ -75,6 +91,8 @@ struct SmartSlotPanel: View {
                 if confirming {
                     ProgressView().controlSize(.small)
                     Text(Layout.checking)
+                } else if selection == .split {
+                    Text(request.item.planned == nil ? Layout.oneTask : Layout.replace)
                 } else {
                     Text(request.item.origin == .omniFocus ? Layout.remote : Layout.local)
                 }
@@ -86,10 +104,12 @@ struct SmartSlotPanel: View {
             }
         }
         .padding(PlannerLayout.margin)
-        .frame(width: Layout.width, height: Layout.height, alignment: .topLeading)
+        .frame(width: Layout.width, height: preview?.plan.split?.canCommit == true ? Layout.splitHeight : Layout.height,
+               alignment: .topLeading)
         .disabled(confirming)
         .interactiveDismissDisabled(confirming)
         .onReceive(CalendarBusyFeed.changes) { _ in
+            calendarRevision = UUID()
             if !confirming && live { reload() }
         }
         .task(id: refresh) { await load() }
@@ -98,17 +118,25 @@ struct SmartSlotPanel: View {
 
     @ViewBuilder private func results(_ plan: SmartSlotPlan) -> some View {
         let capacity = store.preferences.effectiveCapacity
-        let window = capacity.workdayStart.label + PlannerLayout.rangeSeparator + capacity.workdayEnd.label
+        let window = capacity.availabilityWindows?.isEmpty == false ? Layout.customWindow :
+            capacity.workdayStart.label + PlannerLayout.rangeSeparator + capacity.workdayEnd.label
         let duration = (plan.usedDefault ? Layout.defaultTime : Layout.reservedTime) + PlanTimeModel.formatMinutes(plan.minutes)
         let range = plan.range.start.formatted(.dateTime.month().day()) + " 起 \(GanttSlotPlan.horizon) 天"
         Text(verbatim: [range, window, duration].joined(separator: Layout.separator))
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-        if plan.slots.isEmpty {
+        if let split = plan.split, !split.canCommit {
+            Text(verbatim: Layout.shortfall(split, minutes: plan.minutes)).foregroundStyle(.secondary)
+        } else if plan.slots.isEmpty && plan.split == nil {
             Text(Layout.empty).foregroundStyle(.secondary)
         } else {
-            VStack(spacing: .zero) {
-                ForEach(plan.slots, id: \.start) { slot in
-                    option(slot)
+            ScrollView {
+                VStack(spacing: .zero) {
+                    ForEach(plan.slots, id: \.start) { slot in
+                        option(.single(slot), slots: [slot])
+                    }
+                    if let split = plan.split, split.canCommit {
+                        option(.split, slots: split.slots)
+                    }
                 }
             }
         }
@@ -132,23 +160,36 @@ struct SmartSlotPanel: View {
         return notes.joined(separator: Layout.separator)
     }
 
-    private func option(_ slot: DateInterval) -> some View {
-        let selected = selection == slot
+    private func timeRow(_ slot: DateInterval) -> some View {
         let date = slot.start.formatted(.dateTime.month().day().weekday())
         let hours = slot.start.formatted(date: .omitted, time: .shortened) + PlannerLayout.rangeSeparator +
             slot.end.formatted(date: .omitted, time: .shortened)
+        return HStack {
+            Text(verbatim: date)
+            Spacer()
+            Text(verbatim: hours).monospacedDigit()
+        }
+        .frame(height: Layout.rowHeight)
+    }
+
+    private func option(_ choice: Choice, slots: [DateInterval]) -> some View {
+        let selected = selection == choice
         return Button {
-            selection = slot
+            selection = choice
         } label: {
-            HStack(spacing: PlannerLayout.gap) {
+            HStack(alignment: .top, spacing: PlannerLayout.gap) {
                 Image(systemName: selected ? Layout.selected : Layout.idle)
                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                Text(verbatim: date)
-                Spacer()
-                Text(verbatim: hours).monospacedDigit()
+                    .frame(height: Layout.rowHeight)
+                VStack(alignment: .leading, spacing: .zero) {
+                    if choice == .split {
+                        Text("\(Layout.split) · \(slots.count) 段").font(.headline)
+                            .frame(height: Layout.rowHeight)
+                    }
+                    ForEach(slots, id: \.start) { slot in timeRow(slot) }
+                }
             }
             .padding(.horizontal, PlannerLayout.gap)
-            .frame(height: Layout.rowHeight)
             .background(selected ? Color.accentColor.opacity(Layout.highlight) : .clear,
                         in: RoundedRectangle(cornerRadius: Layout.radius))
             .contentShape(Rectangle())
@@ -171,8 +212,10 @@ struct SmartSlotPanel: View {
             try Task.checkCancellation()
             guard live else { throw PlanArchivePolicy.stale }
             preview = next
-            selection = next.plan.slots.first
-            PlanArchivePolicy.log.debug("Smart schedule preview ready, slots=\(next.plan.slots.count)")
+            selection = next.plan.slots.first.map(Choice.single)
+            if selection == nil && next.plan.split?.canCommit == true { selection = .split }
+            let partCount = next.plan.split?.slots.count ?? .zero
+            PlanArchivePolicy.log.debug("Smart schedule preview ready, slots=\(next.plan.slots.count), parts=\(partCount)")
         } catch {
             guard !Task.isCancelled else { return }
             issue = (error as? Problem)?.message ?? Layout.unavailable
@@ -182,6 +225,7 @@ struct SmartSlotPanel: View {
 
     private func search(checking displayed: Preview? = nil) async throws -> Preview {
         let configuration = CalendarBusyFeed.settings()
+        let revision = calendarRevision
         guard live, displayed?.configuration == nil || displayed?.configuration == configuration else {
             throw Problem(Layout.stale)
         }
@@ -208,7 +252,7 @@ struct SmartSlotPanel: View {
         let next = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                          onCancel: { worker.cancel() })
         try Task.checkCancellation()
-        guard live, configuration == CalendarBusyFeed.settings(),
+        guard live, revision == calendarRevision, configuration == CalendarBusyFeed.settings(),
               !configuration.enabled || CalendarBusyFeed.readable else { throw Problem(Layout.stale) }
         return Preview(plan: next, configuration: configuration)
     }
@@ -220,9 +264,16 @@ struct SmartSlotPanel: View {
             let fresh = try await search(checking: preview)
             try Task.checkCancellation()
             guard live, confirming, selection == self.selection else { throw Problem(Layout.stale) }
-            let proposal = try preview.plan.proposal(for: selection, refreshed: fresh.plan, now: .now)
-            PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding time proposal")
-            commit(proposal)
+            switch selection {
+            case .single(let slot):
+                let proposal = try preview.plan.proposal(for: slot, refreshed: fresh.plan, now: .now)
+                PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding time proposal")
+                commit(proposal)
+            case .split:
+                let updated = try preview.plan.splitProposal(refreshed: fresh.plan, now: .now)
+                PlanArchivePolicy.log.info("Smart schedule rechecked, forwarding all parts together")
+                commitParts(updated, fresh.plan.lags)
+            }
         } catch {
             guard !Task.isCancelled else { return }
             issue = (error as? Problem)?.message ?? Layout.unavailable

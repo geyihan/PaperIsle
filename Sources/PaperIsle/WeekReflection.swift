@@ -7,8 +7,8 @@ struct WeekReflection: Sendable {
     struct Sample: Identifiable, Sendable {
         let id: UUID
         let title: String
-        let estimate, actual: Int
-        var delta: Int { actual - estimate }
+        let estimate, actualSeconds: Int
+        var deltaSeconds: Int { actualSeconds - estimate * PlanWorkPolicy.secondsPerMinute }
     }
 
     enum Lens: String, CaseIterable, Sendable {
@@ -26,13 +26,14 @@ struct WeekReflection: Sendable {
     enum Copy {
         static let title = "智能复盘", all = "全部来源", filtered = " · 已筛选"
         static let future = Problem("所选周尚未开始，开始后可查看实际完成情况。")
-        static let definition = "按当前排期重算。计划内完成须排期和完成时间都在该周，超额单列。"
+        static let definition = "按当前排期重算。该周有排期且在该周完成，计入计划内完成。多段只计一项，超额单列。"
+        static let effortNote = "按记录时段归周，含未完成和未排期任务。无日期的旧用时只计入任务累计。"
         static let timingNote = "仅比较该周计划内完成、同时有估时和实耗的独立任务。剔除父任务和里程碑，任务累计实耗可能跨周。"
         static let noSamples = "暂无可比时长"
         static let same = "持平"
         static let lineBreak = "\n"
         static let noPlan = "该周没有计划内任务。"
-        static let noData = "该周没有计划内任务或可核实的完成记录。"
+        static let noData = "该周没有计划内任务、完成或用时记录。"
         static func range(start: Date, last: Date) -> String {
             "\(WeekPolicy.key(start)) 至 \(WeekPolicy.key(last))"
         }
@@ -45,15 +46,19 @@ struct WeekReflection: Sendable {
         static func outstanding(_ open: Int, _ other: Int, _ unknown: Int) -> String {
             "计划内其余任务 · 仍未完成 \(open) · 其他周完成 \(other) · 完成时间待核实 \(unknown)"
         }
-        static func delta(_ value: Int) -> String {
+        static func effort(seconds: Int, count: Int) -> String {
+            count == .zero ? "该周实际投入 · 未记录" : "该周实际投入 \(PlanWorkFormat.duration(seconds)) · \(count) 项"
+        }
+        static func delta(seconds value: Int) -> String {
             guard value != .zero else { return same }
-            return (value > .zero ? "+" : "−") + PlanTimeModel.formatMinutes(abs(value))
+            return (value > .zero ? "+" : "−") + PlanWorkFormat.duration(abs(value))
         }
         static func coverage(_ count: Int, _ eligible: Int, _ over: Int) -> String {
             "可比 \(count)/\(eligible) 项 · 超出估时 \(over) 项"
         }
-        static func timing(_ estimated: Int, _ actual: Int) -> String {
-            "估时 \(PlanTimeModel.formatMinutes(estimated)) · 实耗 \(PlanTimeModel.formatMinutes(actual)) · 偏差 \(delta(actual - estimated))"
+        static func timing(_ estimated: Int, actualSeconds: Int) -> String {
+            let gap = actualSeconds - estimated * PlanWorkPolicy.secondsPerMinute
+            return "估时 \(PlanTimeModel.formatMinutes(estimated)) · 累计实耗 \(PlanWorkFormat.duration(actualSeconds)) · 偏差 \(delta(seconds: gap))"
         }
         static func open(_ count: Int) -> String {
             "有 \(count) 项仍未完成，先核对剩余步骤，再决定哪些需要顺延。"
@@ -64,9 +69,9 @@ struct WeekReflection: Sendable {
         static func missed(_ count: Int) -> String {
             "\(count) 项缺少估时或实耗。开始前记估时，结束后补实耗，便于下次对照。"
         }
-        static func variance(_ count: Int, _ value: Int) -> String {
+        static func variance(_ count: Int, seconds value: Int) -> String {
             let action = value > .zero ? "下次安排同类任务时多留缓冲。" : "核对是否漏记时间，再调整同类任务的估时。"
-            return "\(count) 项合计偏差 \(delta(value))。\(action)"
+            return "\(count) 项合计偏差 \(delta(seconds: value))。\(action)"
         }
         static func prompt(_ lens: Lens, _ finished: Int) -> String {
             "\(lens.rawValue)复盘 · 该周完成 \(finished) 项。\(lens.nextStep)"
@@ -77,17 +82,21 @@ struct WeekReflection: Sendable {
     let planned, finished, completed, crossWeek, undated, extra: Int
     let open, completedElsewhere, unknown: Int
     let samples: [Sample]
-    let eligible, estimated, actual, over: Int
+    let eligible, estimated, actualSeconds, over: Int
+    let effortSeconds, effortCount: Int
 
+    var actual: Int { actualSeconds / PlanWorkPolicy.secondsPerMinute }
     var delta: Int { actual - estimated }
-    var empty: Bool { planned == .zero && completed == .zero }
+    var deltaSeconds: Int { actualSeconds - estimated * PlanWorkPolicy.secondsPerMinute }
+    var empty: Bool { planned == .zero && completed == .zero && effortSeconds == .zero }
+    var effortSummary: String { Copy.effort(seconds: effortSeconds, count: effortCount) }
     var planSummary: String { planned == .zero ? Copy.noPlan : Copy.planned(finished, planned) }
     var outcomeSummary: String { Copy.completed(completed, finished, crossWeek, undated, extra) }
     var outstandingSummary: String? {
         planned > finished ? Copy.outstanding(open, completedElsewhere, unknown) : nil
     }
     var coverage: String { Copy.coverage(samples.count, eligible, over) }
-    var comparison: String { samples.isEmpty ? Copy.noSamples : Copy.timing(estimated, actual) }
+    var comparison: String { samples.isEmpty ? Copy.noSamples : Copy.timing(estimated, actualSeconds: actualSeconds) }
 
     init(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
          catalog: OmniCatalog? = nil, dependencies: [PlanDependency] = [], now: Date) throws {
@@ -113,6 +122,7 @@ struct WeekReflection: Sendable {
             if let parent = item.localParentID { parents.insert(parent) }
         }
         try WeekIdentities.validate(items)
+        try PlanWorkLog.validate(items)
         try LocalTaskTree.check(items)
         try catalog?.validate(items: items)
         try PlanDependencyValidator.validate(dependencies, items: items)
@@ -124,6 +134,19 @@ struct WeekReflection: Sendable {
         // Looking at the board alone loses completions scheduled in another week.
         // The current board still owns the denominator, including its availability filter.
         let scoped = try DayRoutineModel.inScopeItems(items, catalog: catalog, preferences: preferences, filter: filter)
+        let interval = DateInterval(start: period.start, end: min(period.end, now))
+        var spent = Int.zero, count = Int.zero
+        for item in scoped.items {
+            try Task.checkCancellation()
+            guard let seconds = item.workLog?.seconds(in: interval), seconds > .zero else { continue }
+            let day = item.planned ?? scoped.schedules[item]?.day ?? filter.focus
+            guard DayRoutineModel.visibleForReport(item, referenceDay: day, time: filter.hideUnavailable ? page.timeIndex : nil,
+                                                   catalog: catalog, calendar: period.calendar) else { continue }
+            spent += seconds
+            count += 1
+        }
+        effortSeconds = spent
+        effortCount = count
         let facts = try ReportFacts(period: period, items: scoped.items)
         let plannedItems = page.rows.filter { $0.status.countsAsWork && !$0.extra }
         let plannedIDs = Set(plannedItems.map(\.reviewIdentity))
@@ -131,22 +154,28 @@ struct WeekReflection: Sendable {
         completed = facts.completed.count
         extra = facts.extra
         var matched = Int.zero, outside = Int.zero, withoutDate = Int.zero, candidates = Int.zero
-        var pairs = [Sample]()
+        var pairs = [Sample](), laterPartFinishes = Int.zero
         for item in facts.completed where !item.extra {
             try Task.checkCancellation()
+            // The shared historical ledger uses the first reservation. A live
+            // board also includes this week's later parts of the same task.
+            let laterPart = !period.contains(item.planned) &&
+                item.scheduleParts?.contains(where: { period.contains($0.day) }) == true
             guard plannedIDs.contains(item.reviewIdentity) else {
-                guard !period.contains(item.planned) else { throw PlanPolicy.invalid }
+                guard !period.contains(item.planned), !laterPart else { throw PlanPolicy.invalid }
                 if item.planned == nil { withoutDate += 1 } else { outside += 1 }
                 continue
             }
+            if laterPart { laterPartFinishes += 1 }
             matched += 1
             guard !parents.contains(item.id), item.remoteID.map(remoteParents.contains) != true,
                   !GanttScheduleSpan.isMilestone(item, settings: preferences.effectiveCapacity) else { continue }
             candidates += 1
+            let seconds = item.actualSeconds
             guard let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog),
-                  let actual = item.actualMinutes else { continue }
+                  seconds > .zero else { continue }
             guard PlanCapacitySettings.estimatedRange.contains(estimate) else { throw PlanPolicy.invalid }
-            pairs.append(Sample(id: item.reviewIdentity, title: item.title, estimate: estimate, actual: actual))
+            pairs.append(Sample(id: item.reviewIdentity, title: item.title, estimate: estimate, actualSeconds: seconds))
         }
         finished = matched
         crossWeek = outside
@@ -154,21 +183,21 @@ struct WeekReflection: Sendable {
         open = plannedItems.filter(\.isUnfinished).count
         unknown = plannedItems.filter { $0.status == .done && ($0.completed ?? .distantFuture) > now }.count
         completedElsewhere = planned - finished - open - unknown
-        guard completedElsewhere >= .zero, matched == facts.finished else { throw PlanPolicy.invalid }
+        guard completedElsewhere >= .zero, matched == facts.finished + laterPartFinishes else { throw PlanPolicy.invalid }
         eligible = candidates
         samples = pairs.sorted {
-            if abs($0.delta) != abs($1.delta) { return abs($0.delta) > abs($1.delta) }
+            if abs($0.deltaSeconds) != abs($1.deltaSeconds) { return abs($0.deltaSeconds) > abs($1.deltaSeconds) }
             return $0.id.uuidString < $1.id.uuidString
         }
         estimated = pairs.reduce(.zero) { $0 + $1.estimate }
-        actual = pairs.reduce(.zero) { $0 + $1.actual }
-        over = pairs.filter { $0.delta > .zero }.count
+        actualSeconds = pairs.reduce(.zero) { $0 + $1.actualSeconds }
+        over = pairs.filter { $0.deltaSeconds > .zero }.count
     }
 
     func insights(for lens: Lens) -> [String] {
         guard !empty else { return [] }
         var lines = [String]()
-        if delta != .zero { lines.append(Copy.variance(samples.count, delta)) }
+        if deltaSeconds != .zero { lines.append(Copy.variance(samples.count, seconds: deltaSeconds)) }
         if eligible > samples.count { lines.append(Copy.missed(eligible - samples.count)) }
         if open > .zero { lines.append(Copy.open(open)) }
         if extra + undated > .zero { lines.append(Copy.unplanned(extra + undated)) }
@@ -178,7 +207,7 @@ struct WeekReflection: Sendable {
 
     /// Clipboard output intentionally contains no task titles, identifiers, tags or notes.
     func summary(for lens: Lens) -> String {
-        var lines = [Copy.title, dates, scope, planSummary, outcomeSummary]
+        var lines = [Copy.title, dates, scope, effortSummary, Copy.effortNote, planSummary, outcomeSummary]
         if let outstandingSummary { lines.append(outstandingSummary) }
         lines += [Copy.definition, coverage, comparison, Copy.timingNote]
         lines += insights(for: lens)

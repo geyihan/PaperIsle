@@ -33,6 +33,15 @@ struct PlanForm {
         return !PlanPolicy.calendar.isDate(before, inSameDayAs: after)
     }
 
+    /// An unestimated task can already have reservations exceeding the maximum
+    /// supported estimate. Leave it unestimated until its reservations fit.
+    var estimateRange: ClosedRange<Int>? {
+        let range = PlanCapacitySettings.estimatedRange
+        let minimum = max(range.lowerBound, item.scheduledPartMinutes)
+        guard minimum <= range.upperBound else { return nil }
+        return minimum...range.upperBound
+    }
+
     /// Both editors commit the same validated snapshot. The archive owns the
     /// normalized day, first scheduled day and move history.
     @MainActor
@@ -41,6 +50,10 @@ struct PlanForm {
                  prepare: ((PlanItem) throws -> PlanItem)? = nil) throws -> PlanItem {
         let checked = try checked()
         let next = try prepare?(checked) ?? checked
+        guard next.scheduleParts == original?.scheduleParts else { throw PlanArchivePolicy.editParts }
+        guard next.workLog == original?.workLog, next.actualMinutes == original?.actualMinutes else {
+            throw PlanArchivePolicy.editLog
+        }
         let store = model.plans
         let catalog = model.omniEnabled ? store.catalog : nil
         if store.preferences.workScope.active {
@@ -59,7 +72,11 @@ struct PlanForm {
             } else {
                 bounds = GanttDateBounds()
             }
-            try bounds.validateTimeBlock(for: next, day: day, clock: next.plannedClock)
+            if next.scheduleParts != nil {
+                try bounds.validateParts(for: next)
+            } else {
+                try bounds.validateTimeBlock(for: next, day: day, clock: next.plannedClock)
+            }
         }
         if next.origin != .omniFocus {
             try store.preferences.checkEditedTags(next.tags, replacing: original?.tags ?? [], catalog: catalog)
@@ -93,6 +110,7 @@ struct PlanForm {
 
     mutating func applySchedule(_ match: NaturalDateMatch, now: Date = .now) throws {
         guard match.hasStructuredFields, item.origin != .omniFocus else { throw PlanPolicy.invalid }
+        guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
         var next = item
         next.title = match.cleanedTitle
         if let day = match.plannedDay { next.planned = day }
@@ -136,6 +154,21 @@ struct PlanEditor: View {
         static let noteHeight: CGFloat = 64
         static let titleLines = 3
         static let nextDay = 1
+        static let estimateStep = 15
+        static let initialDuration = 2
+        static let clockWidth: CGFloat = 64
+        static let clockFormat = "%02d"
+        static let split = "分段排期"
+        static let editParts = "在计划中心的任务详情中调整各时段。"
+        static let noEstimate = "已排时长超过估时上限"
+        static let actual = "实际用时"
+        static let localLog = "仅本机记录"
+        static func parts(_ count: Int, minutes: Int) -> String {
+            "\(count) 段 · 已排 \(PlanTimeModel.formatMinutes(minutes))"
+        }
+        static func range(_ part: PlanSchedulePart) -> String {
+            "\(part.day.formatted(Desktop.dateFormat))  \(part.clock.label)–\(part.endLabel)"
+        }
         static let independent = "开启后单独安排日期，关闭后继续随上级。"
         static let externalPlan = "外部计划日 "
         static let revealBlocked = "还有未保存的复盘文字或排期，请先处理草稿再打开原文。"
@@ -234,7 +267,7 @@ struct PlanEditor: View {
                         if remote { Text(verbatim: item.title).textSelection(.enabled) }
                         else { TextField("任务名称", text: $form.item.title).focused($focusName) }
                     }
-                    if !remote {
+                    if !remote, item.scheduleParts == nil {
                         PlanScheduleSuggestion(title: item.title) { match in
                             perform { try form.applySchedule(match) }
                         }
@@ -273,58 +306,10 @@ struct PlanEditor: View {
                             }
                         }
                     }
-                    field("计划日") {
-                        Toggle("安排日期", isOn: Binding(get: { item.planned != nil }, set: { enabled in
-                            if !enabled { form.item.plannedClock = nil }
-                            form.item.planned = enabled ? (original?.planned ?? parentPlan?.day ?? Layout.calendar.startOfDay(for: .now)) : nil
-                        })).toggleStyle(.switch).labelsHidden().controlSize(.small)
-                        if item.planned != nil {
-                            datePicker($form.item.planned, time: false)
-                            Button("今天") { form.item.planned = Layout.calendar.startOfDay(for: .now) }
-                            Button("明天") { form.item.planned = Layout.calendar.date(byAdding: .day, value: UI.nextDay, to: .now) }
-                        } else if let parentPlan {
-                            Text(parentPlan.fullLabel).foregroundStyle(Ink.secondary).help(UI.independent)
-                        } else { Text(PlanScope.unscheduled.rawValue).foregroundStyle(Ink.secondary) }
-                    }
-                    .disabled(item.moves.count >= PlanPolicy.maxMoves)
-                    if item.moves.count >= PlanPolicy.maxMoves {
-                        Text(PlanArchivePolicy.historyFull.message).font(.callout).foregroundStyle(Ink.secondary)
-                    }
-                    if item.planned != nil {
-                        field("计划时刻") {
-                            Toggle("设置具体时刻", isOn: Binding(
-                                get: { item.plannedClock != nil },
-                                set: { enabled in
-                                    form.item.plannedClock = enabled
-                                        ? (original?.plannedClock ?? model.plans.preferences.effectiveCapacity.workdayStart)
-                                        : nil
-                                }
-                            )).toggleStyle(.switch).labelsHidden().controlSize(.small)
-                            if let clock = item.plannedClock {
-                                Picker("时", selection: Binding(
-                                    get: { clock.hour },
-                                    set: { form.item.plannedClock = PlanClock(hour: $0, minute: clock.minute) }
-                                )) {
-                                    ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d", h)).tag(h) }
-                                }.labelsHidden().frame(width: 64)
-                                Text(":")
-                                Picker("分", selection: Binding(
-                                    get: { clock.minute },
-                                    set: { form.item.plannedClock = PlanClock(hour: clock.hour, minute: $0) }
-                                )) {
-                                    ForEach(0...PlanClock.maxMinute, id: \.self) { m in
-                                        Text(String(format: "%02d", m)).tag(m)
-                                    }
-                                }.labelsHidden().frame(width: 64)
-                            } else {
-                                Text("未定时刻").foregroundStyle(Ink.secondary)
-                            }
-                        }
-                    }
-                    if changedDay {
-                        field("改期原因") {
-                            TextField("记录改期原因，复盘时可查看", text: $form.reason)
-                        }
+                    if let parts = item.scheduleParts {
+                        segmentSummary(parts)
+                    } else {
+                        singleSchedule
                     }
                     field("截止时间") {
                         if remote {
@@ -337,7 +322,7 @@ struct PlanEditor: View {
                             else { Text("不设置").foregroundStyle(Ink.secondary) }
                         }
                     }
-                    if CalendarBusyFeed.enabled,
+                    if item.scheduleParts == nil, CalendarBusyFeed.enabled,
                        let range = try? MeetingSchedule.interval(for: item,
                            catalog: model.omniEnabled ? model.plans.catalog : nil,
                            settings: model.plans.preferences.effectiveCapacity) {
@@ -354,62 +339,38 @@ struct PlanEditor: View {
                                 Text("· 推迟至 \(deferAt.formatted(TaskPanelLayout.date))")
                                     .font(.callout).foregroundStyle(Ink.secondary)
                             }
-                        } else {
+                        } else if let range = form.estimateRange {
                             Toggle("设置预计时长", isOn: Binding(get: { item.estimatedMinutes != nil }, set: { enabled in
-                                form.item.estimatedMinutes = enabled ? (original?.estimatedMinutes ?? model.plans.preferences.effectiveCapacity.defaultBlockMinutes) : nil
+                                let initial = original?.estimatedMinutes ?? model.plans.preferences.effectiveCapacity.defaultBlockMinutes
+                                form.item.estimatedMinutes = enabled ? max(range.lowerBound, initial) : nil
                             })).toggleStyle(.switch).labelsHidden().controlSize(.small)
                             if let minutes = item.estimatedMinutes {
                                 Stepper(value: Binding(
                                     get: { minutes },
-                                    set: { form.item.estimatedMinutes = min(PlanCapacitySettings.estimatedRange.upperBound, max(1, $0)) }
-                                ), in: PlanCapacitySettings.estimatedRange, step: 15) {
+                                    set: { form.item.estimatedMinutes = min(range.upperBound, max(range.lowerBound, $0)) }
+                                ), in: range, step: UI.estimateStep) {
                                     Text(PlanTimeModel.formatMinutes(minutes)).monospacedDigit()
                                 }
                                 ForEach(PlanCapacitySettings.blockChoices, id: \.self) { preset in
                                     Button(PlanTimeModel.formatMinutes(preset)) { form.item.estimatedMinutes = preset }
                                         .buttonStyle(.borderless)
                                         .foregroundStyle(minutes == preset ? Ink.accent : Ink.secondary)
+                                        .disabled(!range.contains(preset))
                                 }
                             } else {
                                 Text("未估时").foregroundStyle(Ink.secondary)
                             }
-                        }
-                    }
-                    if let actual = item.actualMinutes {
-                        field("专注累计") {
-                            Text(PlanTimeModel.formatMinutes(actual)).monospacedDigit().foregroundStyle(Ink.accent)
-                            Text("仅本机记录").font(.caption).foregroundStyle(Ink.secondary)
-                        }
-                    }
-                    field("甘特工期") {
-                        Toggle("显式天数", isOn: Binding(
-                            get: { item.durationDays != nil },
-                            set: { enabled in
-                                form.item.durationDays = enabled ? (original?.durationDays ?? 2) : nil
-                                if enabled { form.item.milestone = nil }
-                            }
-                        )).toggleStyle(.switch).labelsHidden().controlSize(.small)
-                        if let days = item.durationDays {
-                            Stepper(value: Binding(
-                                get: { days },
-                                set: { form.item.durationDays = min(365, max(1, $0)) }
-                            ), in: PlanCapacitySettings.durationDaysRange) {
-                                Text("\(days) 天").monospacedDigit()
-                            }
                         } else {
-                            Text("按预计时长或 1 天推导").font(.callout).foregroundStyle(Ink.secondary)
-                        }
-                        if !remote {
-                            Spacer(minLength: MistLayout.gap)
-                            Toggle("里程碑", isOn: Binding(
-                                get: { item.milestone == true },
-                                set: { enabled in
-                                    form.item.milestone = enabled ? true : nil
-                                    if enabled { form.item.durationDays = nil }
-                                }
-                            )).toggleStyle(.checkbox).fixedSize()
+                            Text(UI.noEstimate).foregroundStyle(Ink.secondary)
                         }
                     }
+                    if item.actualSeconds > .zero {
+                        field(UI.actual) {
+                            Text(PlanWorkFormat.duration(item.actualSeconds)).monospacedDigit().foregroundStyle(Ink.accent)
+                            Text(UI.localLog).font(.caption).foregroundStyle(Ink.secondary)
+                        }
+                    }
+                    if item.scheduleParts == nil { ganttDuration }
                     Divider()
                     classifications
                     if let creation {
@@ -481,6 +442,110 @@ struct PlanEditor: View {
             }
             Button(Layout.cancel, role: .cancel) {}
         } message: { _ in Text(UI.detachNotice) }
+    }
+
+    private func segmentSummary(_ parts: [PlanSchedulePart]) -> some View {
+        field(UI.split) {
+            VStack(alignment: .leading, spacing: MistLayout.gap) {
+                DisclosureGroup(UI.parts(parts.count, minutes: item.scheduledPartMinutes)) {
+                    ForEach(parts) { part in
+                        Text(UI.range(part)).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                Text(UI.editParts).font(.callout).foregroundStyle(Ink.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var singleSchedule: some View {
+        field("计划日") {
+            Toggle("安排日期", isOn: Binding(get: { item.planned != nil }, set: { enabled in
+                if !enabled { form.item.plannedClock = nil }
+                form.item.planned = enabled ? (original?.planned ?? parentPlan?.day ?? Layout.calendar.startOfDay(for: .now)) : nil
+            })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            if item.planned != nil {
+                datePicker($form.item.planned, time: false)
+                Button("今天") { form.item.planned = Layout.calendar.startOfDay(for: .now) }
+                Button("明天") { form.item.planned = Layout.calendar.date(byAdding: .day, value: UI.nextDay, to: .now) }
+            } else if let parentPlan {
+                Text(parentPlan.fullLabel).foregroundStyle(Ink.secondary).help(UI.independent)
+            } else { Text(PlanScope.unscheduled.rawValue).foregroundStyle(Ink.secondary) }
+        }
+        .disabled(item.moves.count >= PlanPolicy.maxMoves)
+        if item.moves.count >= PlanPolicy.maxMoves {
+            Text(PlanArchivePolicy.historyFull.message).font(.callout).foregroundStyle(Ink.secondary)
+        }
+        if item.planned != nil {
+            field("计划时刻") {
+                Toggle("设置具体时刻", isOn: Binding(
+                    get: { item.plannedClock != nil },
+                    set: { enabled in
+                        form.item.plannedClock = enabled
+                            ? (original?.plannedClock ?? model.plans.preferences.effectiveCapacity.workdayStart)
+                            : nil
+                    }
+                )).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                if let clock = item.plannedClock {
+                    Picker("时", selection: Binding(
+                        get: { clock.hour },
+                        set: { form.item.plannedClock = PlanClock(hour: $0, minute: clock.minute) }
+                    )) {
+                        ForEach(Int.zero...PlanClock.maxHour, id: \.self) { h in Text(String(format: UI.clockFormat, h)).tag(h) }
+                    }.labelsHidden().frame(width: UI.clockWidth)
+                    Text(":")
+                    Picker("分", selection: Binding(
+                        get: { clock.minute },
+                        set: { form.item.plannedClock = PlanClock(hour: clock.hour, minute: $0) }
+                    )) {
+                        ForEach(Int.zero...PlanClock.maxMinute, id: \.self) { m in
+                            Text(String(format: UI.clockFormat, m)).tag(m)
+                        }
+                    }.labelsHidden().frame(width: UI.clockWidth)
+                } else {
+                    Text("未定时刻").foregroundStyle(Ink.secondary)
+                }
+            }
+        }
+        if changedDay {
+            field("改期原因") {
+                TextField("记录改期原因，复盘时可查看", text: $form.reason)
+            }
+        }
+    }
+
+    private var ganttDuration: some View {
+        field("甘特工期") {
+            Toggle("显式天数", isOn: Binding(
+                get: { item.durationDays != nil },
+                set: { enabled in
+                    form.item.durationDays = enabled ? (original?.durationDays ?? UI.initialDuration) : nil
+                    if enabled { form.item.milestone = nil }
+                }
+            )).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            if let days = item.durationDays {
+                Stepper(value: Binding(
+                    get: { days },
+                    set: { value in
+                        let range = PlanCapacitySettings.durationDaysRange
+                        form.item.durationDays = min(range.upperBound, max(range.lowerBound, value))
+                    }
+                ), in: PlanCapacitySettings.durationDaysRange) {
+                    Text("\(days) 天").monospacedDigit()
+                }
+            } else {
+                Text("按预计时长或 1 天推导").font(.callout).foregroundStyle(Ink.secondary)
+            }
+            if !remote {
+                Spacer(minLength: MistLayout.gap)
+                Toggle("里程碑", isOn: Binding(
+                    get: { item.milestone == true },
+                    set: { enabled in
+                        form.item.milestone = enabled ? true : nil
+                        if enabled { form.item.durationDays = nil }
+                    }
+                )).toggleStyle(.checkbox).fixedSize()
+            }
+        }
     }
 
     private var cannotSave: Bool {

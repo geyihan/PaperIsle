@@ -75,7 +75,7 @@ struct PlanCapacitySettings: Codable, Equatable, Sendable {
     static let durationDaysRange = 1...365
     static let actualMinutesRange = 1...60_000
     static let maxWeeklyFocus = 3
-    static let invalid = Problem("每日容量或工作时段设置无效。")
+    static let invalid = Problem("每日容量或可用时段设置无效。")
 
     var mode: Mode = .hours
     var dailyCountLimit: Int = WorkloadPolicy.defaultCapacity
@@ -85,6 +85,9 @@ struct PlanCapacitySettings: Codable, Equatable, Sendable {
     var defaultBlockMinutes: Int = defaultBlock
     var includeUnavailableInWorkload = false
     var milestoneTagID: String? = nil
+    /// nil preserves legacy all-day accounting. An empty map explicitly uses
+    /// the default interval for the whole week. An empty day is unavailable.
+    var availabilityWindows: [Int: [PlanAvailabilityWindow]]? = nil
 
     func validate() throws {
         guard WorkloadPolicy.capacityRange.contains(dailyCountLimit),
@@ -97,6 +100,7 @@ struct PlanCapacitySettings: Codable, Equatable, Sendable {
             throw Self.invalid
         }
         guard workdayEnd > workdayStart else { throw Self.invalid }
+        try validateAvailability()
         if let milestoneTagID, !TaskLinkPolicy.validID(milestoneTagID) { throw Self.invalid }
     }
 }

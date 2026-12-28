@@ -95,7 +95,6 @@ struct WeekTimeGridView: View {
     let selectDay: (Date) -> Void
     let edit: (PlanItem) -> Void
     let toggle: (PlanItem) -> Void
-    let focus: (PlanItem) -> Void
     let createAt: (Date, PlanClock?) -> Void
     let commitBlock: (DayTimelineTimeProposal) -> Void
 
@@ -109,6 +108,7 @@ struct WeekTimeGridView: View {
     var activeBacklogItem: PlanItem? = nil
     var onDropFinished: () -> Void = {}
     var onDropProblem: (String) -> Void = { _ in }
+    var runningIDs: Set<UUID> = []
     @UIState private var meetingWindow: MeetingWindow?
 
     @AppStorage("PaperIsle.week.fiveDayMode") private var fiveDayPreferred = false
@@ -139,10 +139,11 @@ struct WeekTimeGridView: View {
         let visibleTasks = visibleDays.reduce(into: Set<UUID>()) { ids, day in
             ids.formUnion(TimelineVisibleTasks.ids(snapshots[day.date], limit: untimedLimit))
         }
-        let timedFocus: UUID? = keyboardFocus.flatMap { selected in
-            visibleDays.contains { day in
-                snapshots[day.date]?.timedBlocks.contains { $0.id == selected } == true
-            } ? selected : nil
+        let timedFocus: DayTimelineBlock.GridID? = keyboardFocus.flatMap { selected in
+            for day in visibleDays {
+                if let id = snapshots[day.date]?.firstGridID(for: selected) { return id }
+            }
+            return nil
         }
         let frame = RoundedRectangle(cornerRadius: Layout.frameRadius, style: .continuous)
 
@@ -336,12 +337,21 @@ struct WeekTimeGridView: View {
         .background(Ink.paper)
     }
 
-    private func taskTitle(_ mark: PlanCalendarMark, compact: Bool = false, lines: Int = Layout.secondaryLines) -> some View {
+    private func taskTitle(_ mark: PlanCalendarMark, compact: Bool = false, lines: Int = Layout.secondaryLines,
+                           part: DayTimelineBlock.Part? = nil) -> some View {
         HStack(spacing: WeekCalendarUI.inset) {
-            Image(systemName: mark.glyph)
-                .font(.caption2)
-                .foregroundStyle(mark.symbolTone)
-                .accessibilityHidden(true)
+            if let part {
+                Text(verbatim: part.counter)
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(Ink.accent)
+                    .lineLimit(Layout.secondaryLines)
+                    .minimumScaleFactor(WeekCalendarUI.minScale)
+            } else {
+                Image(systemName: mark.glyph)
+                    .font(.caption2)
+                    .foregroundStyle(mark.symbolTone)
+                    .accessibilityHidden(true)
+            }
             if !compact {
                 Text(verbatim: mark.item.title)
                     .foregroundStyle(mark.item.status == .done ? Ink.secondary : Ink.primary)
@@ -355,7 +365,7 @@ struct WeekTimeGridView: View {
 
     @ViewBuilder
     private func untimedChip(_ item: PlanItem) -> some View {
-        let mark = PlanCalendarMark(item: item, today: today)
+        let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id))
         let label = [mark.stateLabel, item.title].joined(separator: Layout.separator)
         let frame = RoundedRectangle(cornerRadius: Layout.secondaryInset)
         let chip = Button { edit(item) } label: {
@@ -373,7 +383,7 @@ struct WeekTimeGridView: View {
         .accessibilityLabel(Text(verbatim: label))
         .timelineFocus(item, selected: keyboardFocus)
         .contextMenu { PlanCalendarSyncButton(item: item) }
-        if dragAccess.canSchedule(item) {
+        if item.scheduleParts == nil && dragAccess.canSchedule(item) {
             chip.weekTaskDrag(PlanDragPayload(
                 sessionID: dragSession, storeGeneration: storeGeneration,
                 taskID: item.id, fromBacklog: true
@@ -495,12 +505,12 @@ struct WeekTimeGridView: View {
                     }
                 }
                 if let snapshot {
-                    ForEach(snapshot.timedBlocks) { block in
+                    ForEach(snapshot.timedBlocks, id: \.gridID) { block in
                         let slotW = block.columnCount > .zero ? max(.zero, colW - Layout.secondaryInset) / CGFloat(block.columnCount) : .zero
                         let gap = min(WeekCalendarUI.inset, slotW * WeekCalendarUI.maxGapRatio)
                         let x = WeekCalendarUI.inset + CGFloat(block.column) * slotW
                         let y = DayTimelineLayout.y(forMinute: block.startMinute, hourHeight: hourHeight)
-                        let h = DayTimelineLayout.height(forDuration: block.durationMinutes, hourHeight: hourHeight)
+                        let h = DayTimelineLayout.blockHeight(for: block, hourHeight: hourHeight)
                         gridBlock(block, day: day.date, width: slotW - gap, height: h)
                             .offset(x: x, y: y)
                     }
@@ -517,15 +527,17 @@ struct WeekTimeGridView: View {
     @ViewBuilder
     private func gridBlock(_ block: DayTimelineBlock, day: Date, width: CGFloat, height: CGFloat) -> some View {
         let item = block.item
-        let canEdit = dragAccess.canSchedule(item)
-        let mark = PlanCalendarMark(item: item, today: today)
+        let canEdit = item.scheduleParts == nil && dragAccess.canSchedule(item)
+        let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id))
         let compact = width < WeekCalendarUI.compactWidth
         let lines = height >= WeekCalendarUI.multilineHeight ? WeekCalendarUI.multilineCount : Layout.secondaryLines
-        let label = [day.formatted(Desktop.dateFormat), block.timeRangeLabel, mark.stateLabel]
-            .joined(separator: Layout.separator)
+        let label = [day.formatted(Desktop.dateFormat), block.part?.label, block.timeRangeLabel, mark.stateLabel]
+            .compactMap { $0 }.joined(separator: Layout.separator)
         let card = VStack(alignment: .leading, spacing: 1) {
-            taskTitle(mark, compact: compact, lines: lines)
-                .font(.caption.weight(.medium))
+            if height >= WeekCalendarUI.minimumLabelHeight || block.part == nil {
+                taskTitle(mark, compact: compact, lines: lines, part: block.part)
+                    .font(.caption.weight(.medium))
+            }
             if !compact && height >= WeekCalendarUI.clockHeight {
                 Text(block.startClock.label)
                     .font(.caption2.monospacedDigit())
@@ -548,8 +560,7 @@ struct WeekTimeGridView: View {
         .onTapGesture { edit(item) }
         .contextMenu {
             Button("查看详情") { edit(item) }
-            PlanCalendarSyncButton(item: item)
-            if item.status != .done { Button("进入专注") { focus(item) } }
+            if block.showsCalendarAction { PlanCalendarSyncButton(item: item) }
             if canEdit {
                 Button("清除时刻") {
                     commitBlock(DayTimelineTimeProposal(
@@ -560,11 +571,10 @@ struct WeekTimeGridView: View {
             }
         }
         .help(item.title + Layout.separator + label)
-        .modifier(TimelineBlockControls(block: block, day: day, version: storeGeneration, editable: canEdit,
-                                        edit: edit, commit: commitBlock))
-        .accessibilityValue(Text(verbatim: label))
+        .modifier(TimelineBlockControls(block: block, stateLabel: mark.stateLabel, day: day, version: storeGeneration,
+                                        editable: canEdit, edit: edit, commit: commitBlock))
         .timelineFocus(item, selected: keyboardFocus)
-        .id(item.id)
+        .id(block.gridID)
 
         if canEdit {
             card.weekTaskDrag(PlanDragPayload(

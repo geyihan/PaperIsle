@@ -84,12 +84,12 @@ enum WeekBacklogModel {
                 matchesBucket = item.planned == nil
             case .dueSoon:
                 if let due = item.due, due >= todayStart, due < soonEnd {
-                    matchesBucket = item.planned.map { calendar.startOfDay(for: $0) < todayStart } ?? true
+                    matchesBucket = item.lastScheduledDay.map { calendar.startOfDay(for: $0) < todayStart } ?? true
                 } else {
                     matchesBucket = false
                 }
             case .overdue:
-                let pastPlan = item.planned.map { calendar.startOfDay(for: $0) < weekDayStart } ?? false
+                let pastPlan = item.lastScheduledDay.map { calendar.startOfDay(for: $0) < weekDayStart } ?? false
                 let pastDue = item.due.map { $0 < todayStart } ?? false
                 matchesBucket = pastPlan || pastDue
             }
@@ -213,7 +213,7 @@ struct WeekBacklogRail: View {
             projectStatuses: projectStatuses, blockedByDependency: blockedByDep
         )
         let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
-        let draggable = dragAccess.canSchedule(item)
+        let draggable = item.scheduleParts == nil && dragAccess.canSchedule(item)
         let card = Button { edit(item) } label: {
             VStack(alignment: .leading, spacing: MistLayout.compact) {
                 HStack(alignment: .top, spacing: MistLayout.verticalInset) {

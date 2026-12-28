@@ -41,7 +41,7 @@ struct FocusTimerTests {
         }
     }
 
-    @Test("不足 1 分钟不写入，多轮专注正确累加至 actualMinutes 且永不覆盖 estimatedMinutes")
+    @Test("旧整分钟汇总忽略不足一分钟的部分，累计不覆盖估时")
     func accumulationDoesNotOverwriteEstimate() async throws {
         #expect(FocusTimerMath.accumulatedMinutes(existing: nil, addedSeconds: 59) == nil)
         #expect(FocusTimerMath.accumulatedMinutes(existing: nil, addedSeconds: 60) == 1)

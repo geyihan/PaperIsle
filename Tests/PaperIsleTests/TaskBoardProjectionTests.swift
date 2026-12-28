@@ -5,6 +5,91 @@ import Testing
 
 struct TaskBoardProjectionTests {
     typealias F = ActionFixture
+    private enum Shift {
+        static let day = PlanPolicy.calendar.startOfDay(for: F.now)
+        static let start = PlanClock(hour: 11, minute: .zero)
+        static let next = PlanClock(hour: 16, minute: .zero)
+        static let minutes = 90
+        static let shortWork: TimeInterval = 35
+        static let margin: TimeInterval = 1
+    }
+
+    @Test("OmniFocus 计划从精确开始时刻进入进行中，结束后不自动结算")
+    func remoteExecutionInterval() throws {
+        let start = try #require(Shift.start.exactDate(on: Shift.day))
+        let end = start.addingTimeInterval(TimeInterval(Shift.minutes * PlanWorkPolicy.secondsPerMinute))
+        var remote = F.item("scheduled")
+        remote.planned = Shift.day
+        remote.remotePlan = Shift.day
+        let key = try #require(remote.remoteID)
+        var catalog = F.catalog([remote])
+        catalog.plannedDates = [key: start]
+        catalog.taskMeta?[key] = .init(estimatedMinutes: Shift.minutes)
+        let version = UUID()
+        func scope(_ now: Date) throws -> TaskBoardScope {
+            try TaskBoardScope(items: [remote], catalog: catalog, version: version, enabled: true, now: now)
+        }
+        let before = try scope(start.addingTimeInterval(-Shift.margin))
+        #expect(before.nextChange == start)
+        #expect(try TaskBoardProjection(scope: before, state: .init()).location[remote.id] == .queue)
+        let active = try scope(start)
+        #expect(active.nextChange == end)
+        #expect(active.cards[remote.id]?.item == remote)
+        #expect(try TaskBoardProjection(scope: active, state: .init()).location[remote.id] == .doing)
+        let after = try scope(end)
+        #expect(try TaskBoardProjection(scope: after, state: .init()).location[remote.id] == .queue)
+        #expect(after.cards[remote.id]?.item.actualSeconds == .zero)
+        let off = try TaskBoardScope(items: [remote], catalog: catalog, version: version, enabled: false, now: start)
+        #expect(off.cards.isEmpty && off.nextChange == nil)
+    }
+
+    @Test("分段间隔保持待处理，自动排序随状态切换，手动移动优先")
+    func segmentsAndManualPositions() throws {
+        let parts = [Shift.start, Shift.next].map {
+            PlanSchedulePart(day: Shift.day, clock: $0, minutes: Shift.minutes)
+        }
+        var task = PlanItem(title: "阅读练习")
+        try task.setScheduleParts(parts)
+        let unspecific = PlanItem(title: "仅日期", planned: Shift.day)
+        let first = try parts[0].interval(), second = try parts[1].interval()
+        let version = UUID()
+        func projection(at now: Date, state: TaskBoardState) throws -> TaskBoardProjection {
+            let scope = try TaskBoardScope(items: [task, unspecific], catalog: nil, version: version,
+                                           enabled: false, now: now)
+            return try TaskBoardProjection(scope: scope, state: state)
+        }
+        var sorted = TaskBoardState()
+        sorted.columns[0].positions = [task.id]
+        sorted.columns[0].followsStatus = [task.id]
+        let active = try projection(at: first.start, state: sorted)
+        #expect(active.location[task.id] == .doing && active.location[unspecific.id] == .queue)
+        #expect(try projection(at: first.end, state: sorted).location[task.id] == .queue)
+        #expect(try projection(at: second.start, state: sorted).location[task.id] == .doing)
+        let pinned = try active.moving(task.id, to: .queue, before: nil)
+        #expect(try projection(at: second.start, state: pinned).location[task.id] == .queue)
+        let review = try active.moving(task.id, to: .review, before: nil)
+        #expect(try projection(at: second.start, state: review).location[task.id] == .review)
+    }
+
+    @Test("未满一分钟的投入可识别，等待标签和已完成优先")
+    func actualEffortAndWaiting() throws {
+        let span = PlanWorkSpan(start: F.now.addingTimeInterval(-Shift.shortWork), end: F.now)
+        var logged = PlanItem(title: "短练习")
+        try logged.recordWork(.init(kind: .focus, spans: [span]))
+        var waiting = F.item("awaiting")
+        waiting.tags = [F.wait]
+        waiting.actualMinutes = Shift.minutes
+        var rules = ActionRules()
+        rules.waitingTag = F.wait.id
+        let done = PlanItem(title: "已交付", status: .done, completed: F.now, actualMinutes: Shift.minutes)
+        let scope = try TaskBoardScope(items: [logged, waiting, done], catalog: F.catalog([waiting]),
+                                       version: UUID(), enabled: true, rules: rules, now: F.now)
+        let board = try TaskBoardProjection(scope: scope, state: .init())
+        #expect(board.location[logged.id] == .doing)
+        #expect(board.location[waiting.id] == .waiting)
+        #expect(board.done == [done.id] && board.location[done.id] == nil)
+    }
+
     @Test func hiddenWorkStillOccupiesCapacity() throws {
         let local = PlanItem(title:"显示")
         let source = PlanItem(title:"显示二", status:.doing)

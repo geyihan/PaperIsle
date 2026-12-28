@@ -3,6 +3,46 @@ import SwiftUI
 import IsleCore
 import OSLog
 
+/// Reserve the inspector at every window width. Only the left pane scrolls
+/// horizontally when a full week no longer fits beside it.
+struct PlannerSplit: Equatable {
+    let viewportWidth: CGFloat
+    let contentWidth: CGFloat
+    var scrolls: Bool { contentWidth > viewportWidth }
+
+    /// Start a narrow week on a column boundary, without cutting a task title in half.
+    var weekWidth: CGFloat {
+        let canvas = contentWidth - PlannerLayout.margin * 2
+        guard scrolls else { return canvas }
+        let available = max(.zero, viewportWidth - PlannerLayout.margin * 2)
+        let count = CGFloat(PlanPolicy.weekDays)
+        let visible = max(1, (available / (canvas / count)).rounded(.down))
+        return max(canvas, available * count / visible)
+    }
+
+    init(width: CGFloat, inspecting: Bool, calendar: Bool) {
+        let minimum = calendar ? PlannerLayout.weekSummaryMinimum + PlannerLayout.margin * 2 : PlannerLayout.min.width
+        let available = width.isFinite ? max(.zero, width) : PlannerLayout.min.width
+        viewportWidth = max(.zero, available - (inspecting ? PlannerLayout.inspectorWidth : .zero))
+        contentWidth = max(viewportWidth, minimum)
+    }
+}
+
+/// Keep a single SwiftUI identity for the board, projects and calendar when
+/// opening the inspector. Changing branches would discard search and undo.
+struct PlannerWorkPane<Content: View>: View {
+    let split: PlannerSplit
+    let content: Content
+
+    var body: some View {
+        // Disabling scrolling via the environment also disables nested lists.
+        ScrollView(split.scrolls ? .horizontal : []) {
+            content.frame(width: split.contentWidth).frame(maxHeight: .infinity)
+        }
+        .padding(.trailing, split.scrolls ? PlannerLayout.margin : .zero)
+    }
+}
+
 enum PlannerLayout {
     enum Work {
         static let title = "工作范围", active = "已限定工作范围"
@@ -22,6 +62,11 @@ enum PlannerLayout {
     static let footer: CGFloat = 38
     static let gap: CGFloat = 12
     static let stripHeight: CGFloat = 30
+    static let inspectorWidth: CGFloat = 350
+    static let weekSummaryMinimum: CGFloat = 680
+    static let compactFilters = "更多筛选与显示设置"
+    static let labelSettings = "标签显示设置"
+    static func stripInset(plain: Bool) -> CGFloat { plain ? MistLayout.verticalInset : gap }
     static let pickerWidth: CGFloat = 272
     static let compactPicker: CGFloat = 248
     static let compactChooserIcon = "ellipsis.circle"

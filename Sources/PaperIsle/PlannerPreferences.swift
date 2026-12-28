@@ -2,7 +2,7 @@ import SwiftUI
 import IsleCore
 
 enum PlannerSettingsRoute: String, CaseIterable, Identifiable, Sendable {
-    case capacity = "每日容量与工作时段"
+    case capacity = "每日容量与可用时段"
     case tags = "标签显示"
     case quadrants = "四象限"
     var id: Self { self }

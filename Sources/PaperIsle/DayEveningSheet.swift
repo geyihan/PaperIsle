@@ -9,13 +9,14 @@ struct DayEveningSheet: View {
         static let title = "当日收尾", icon = "moon.stars"
         static let unavailable = "无法核对所选范围", warning = "exclamationmark.triangle"
         static let remaining = "当日未完成任务", complete = "当前范围没有待收尾的任务"
-        static let doneIcon = "checkmark.circle", empty = "所选日期和范围内没有排期或完成记录。"
-        static let review = "可在个人日报中核对当日成果和其他日期完成的任务。"
+        static let doneIcon = "checkmark.circle", empty = "所选日期和范围内没有排期、完成或用时记录。"
+        static let review = "可在个人日报中核对当日投入和完成记录。"
         static let close = "关闭", work = "工作日报…"
         static let workHelp = "打开 OmniFocus 工作日报，默认使用今天和当前客户范围。"
         static let confirm = "确认顺延", cancel = "取消顺延", preview = "仅本机批量顺延"
         static let conflicts = "剩余任务均有时间冲突，请核对开始时刻、截止时间和上级任务限制。"
-        static let batch = "仅本机批量调整", next = "全部移至次日…", monday = "全部移至下周一…", remove = "移回未排期"
+        static let batch = "仅本机批量调整", next = "移至次日…", monday = "移至下周一…", remove = "移回未排期"
+        static let movableOnly = "批量调整保留分段排期。"
         static let write = "写回 OmniFocus…", remoteNext = "移至次日…", remoteMonday = "移至下周一…"
         static let localNext = "本机移至次日", localRemove = "本机未排期"
         static let deadline = "次日原时刻不可用，请核对截止时间和上级任务限制"
@@ -154,7 +155,7 @@ struct DayEveningSheet: View {
                         Text(DayReportText.progress(data))
                         Divider()
                         Text(DayReportText.times(data)).monospacedDigit()
-                        Text(DayReportText.timeNote).font(.caption).foregroundStyle(Ink.secondary)
+                        Text(DayReportText.timingNote(data)).font(.caption).foregroundStyle(Ink.secondary)
                     }
                     .font(.callout)
                     .padding(MistLayout.interval)
@@ -168,7 +169,7 @@ struct DayEveningSheet: View {
                                 Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
                                 Button(Layout.monday) { moveAllRemaining(to: nextMonday, reason: Layout.mondayReason) }
                                 Button(Layout.remove) { moveAllRemaining(to: nil, reason: Layout.removeReason) }
-                            }.fixedSize()
+                            }.fixedSize().disabled(data.movable.isEmpty)
                             if model.omniEnabled, data.remainingToday.contains(where: { $0.origin == .omniFocus }) {
                                 Menu(Layout.write) {
                                     Button(Layout.remoteNext) { preview(data.remainingToday, to: tomorrow) }
@@ -177,8 +178,11 @@ struct DayEveningSheet: View {
                             }
                         }
 
+                        if data.movable.count < data.remainingToday.count {
+                            Text(Layout.movableOnly).font(.caption).foregroundStyle(Ink.secondary)
+                        }
                         ForEach(data.remainingToday) { item in
-                            let tomorrowConflict = limits?.conflicts(item, on: tomorrow) ?? true
+                            let tomorrowConflict = item.scheduleParts == nil && (limits?.conflicts(item, on: tomorrow) ?? true)
                             HStack(spacing: MistLayout.gap) {
                                 if item.origin != .omniFocus {
                                     Button { markDone(item) } label: {
@@ -194,15 +198,19 @@ struct DayEveningSheet: View {
                                 }
                                 VStack(alignment: .leading, spacing: Layout.itemGap) {
                                     Text(verbatim: item.title).font(.callout.weight(.medium))
-                                    if tomorrowConflict {
+                                    if item.scheduleParts != nil {
+                                        Text(DayReportText.editParts).font(.caption2).foregroundStyle(Ink.secondary)
+                                    } else if tomorrowConflict {
                                         Text(Layout.deadline)
                                             .font(.caption2).foregroundStyle(PlanCalendarLayout.amber)
                                     }
                                 }
                                 Spacer()
-                                Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
-                                    .disabled(tomorrowConflict)
-                                Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
+                                if item.scheduleParts == nil {
+                                    Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
+                                        .disabled(tomorrowConflict)
+                                    Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
+                                }
                             }
                             .padding(MistLayout.gap)
                             .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
@@ -312,7 +320,7 @@ struct DayEveningSheet: View {
             let limits = try GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
             var updates = [MoveDraft.Update](), changes = [UUID: Date]()
             var skipped = 0
-            for item in data.remainingToday {
+            for item in data.movable {
                 if let day, limits.conflicts(item, on: day) {
                     skipped += 1
                     continue

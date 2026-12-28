@@ -42,7 +42,7 @@ struct InlineTaskDraft {
     var canOutdent: Bool { depth > .zero }
     var canIndent: Bool {
         depth < path.count && depth < PlanPolicy.maxDepth - Rule.level &&
-            LocalTaskTree.open(path[depth].status)
+            LocalTaskTree.canAddChild(to: path[depth])
     }
     var projects: [PlanFacet] { useOmni ? external?.projects ?? [] : local?.projects ?? [] }
     var tags: [PlanFacet] { useOmni ? external?.tags ?? [] : local?.labels ?? [] }
@@ -97,7 +97,7 @@ struct InlineTaskDraft {
         planned = useOmni ? external?.values.planned : local?.item.planned
         tagIDs = useOmni ? external?.values.tagIDs ?? [] : local?.item.tags.map(\.id) ?? []
         guard projectID == item.project?.id, depth < PlanPolicy.maxDepth,
-              parent.map({ LocalTaskTree.open($0.status) }) ?? true else { throw Rule.cannotMove }
+              parent.map({ LocalTaskTree.canAddChild(to: $0) }) ?? true else { throw Rule.cannotMove }
         switch item.origin {
         case .local:
             guard external == nil, let local, local.item.origin == .local,
@@ -132,7 +132,7 @@ struct InlineTaskDraft {
     func permitsPrevious(_ item: PlanItem?) -> Bool {
         guard anchor == nil, depth == .zero, path.isEmpty, let item,
               item.origin == origin, item.project?.id == projectID, !item.missing,
-              LocalTaskTree.open(item.status) else { return false }
+              LocalTaskTree.canAddChild(to: item) else { return false }
         if useOmni { return item.remoteID != nil }
         return item.localParentID == nil
     }
@@ -150,7 +150,7 @@ struct InlineTaskDraft {
         let target = next == .zero ? nil : path[next - Rule.level]
         if let target {
             guard target.origin == origin, target.project?.id == projectID,
-                  LocalTaskTree.open(target.status) else { throw Rule.cannotMove }
+                  LocalTaskTree.canAddChild(to: target) else { throw Rule.cannotMove }
         }
         if let remote = external, useOmni {
             external = try InlineOmniWrite.moving(remote, under: target?.remoteID)

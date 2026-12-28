@@ -310,3 +310,110 @@ struct SmartSlotTests {
         }
     }
 }
+
+extension SmartSlotTests {
+    private enum SplitDay {
+        static let morning = 9, evening = 19
+        static let next = WeekPolicy.next
+        static let half = PlanCapacitySettings.defaultBlock
+        static let daily = Sample.hour * 2
+        static let total = daily + Sample.hour
+        static let after = PlanClock(hour: morning, minute: half)
+
+        static func settings(longEvening: Bool = false) -> PlanCapacitySettings {
+            let defaultStart = PlanClock(hour: morning, minute: .zero)
+            let defaultEnd = PlanClock(hour: morning + next, minute: .zero)
+            let eveningEnd = PlanClock(hour: evening + next + (longEvening ? next : .zero), minute: .zero)
+            return PlanCapacitySettings(dailyWorkMinutes: daily, workdayStart: defaultStart, workdayEnd: defaultEnd,
+                availabilityWindows: [PlanPolicy.monday: [
+                    .init(start: defaultStart, end: defaultEnd),
+                    .init(start: .init(hour: evening, minute: .zero), end: eveningEnd)
+                ]])
+        }
+    }
+
+    @Test("长任务跨窗口和日期排完，估时、实际用时和日志不重复")
+    func splitAcrossDays() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let tomorrow = try at(.zero, offset: SplitDay.next)
+        var study = PlanItem(title: Sample.title, status: .doing, due: tomorrow, estimatedMinutes: SplitDay.total)
+        try study.recordWork(.init(kind: .manual, spans: [
+            .init(start: day, end: try at(.zero, minute: SplitDay.half))
+        ]))
+        let request = SmartSlotRequest(item: study, day: day, version: version)
+        let plan = try make(request, home: home, settings: SplitDay.settings())
+        let split = try #require(plan.split)
+        let starts = try [at(SplitDay.morning), at(SplitDay.evening), at(SplitDay.morning, offset: SplitDay.next)]
+        #expect(plan.slots.isEmpty && split.canCommit && split.remainingMinutes == .zero)
+        #expect(split.slots.map(\.start) == starts)
+        let rechecked = try make(request, home: home, settings: SplitDay.settings())
+        let result = try plan.splitProposal(refreshed: rechecked, now: day)
+        #expect(result.id == study.id && result.planned == day && result.status == study.status)
+        #expect(result.estimatedMinutes == study.estimatedMinutes && result.scheduledPartMinutes == SplitDay.total)
+        #expect(result.workLog == study.workLog && result.actualMinutes == SplitDay.half)
+        let parts = try #require(result.scheduleParts)
+        let intervals = try parts.map { try $0.interval() }
+        #expect(intervals == split.slots && Set(parts.map(\.id)).count == parts.count)
+        #expect(throws: Problem.self) { try make(.init(item: result, day: day, version: version), home: home) }
+    }
+
+    @Test("同日整段与更早结束的分段可并列，第二段变化时拒绝提交全部")
+    func splitConfirmation() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let study = PlanItem(title: Sample.title, due: day, estimatedMinutes: SplitDay.daily)
+        let request = SmartSlotRequest(item: study, day: day, version: version)
+        let settings = SplitDay.settings(longEvening: true)
+        let plan = try make(request, home: home, settings: settings)
+        let single = try #require(plan.slots.first)
+        let split = try #require(plan.split)
+        let first = try #require(split.slots.first)
+        let last = try #require(split.slots.last)
+        #expect(split.canCommit && last.end < single.end)
+        let event = CalendarBusySpan(start: last.start, end: last.end, isAllDay: false)
+        let changed = try make(request, home: home, feed: .init(status: .ready, spans: [event]), settings: settings)
+        #expect(throws: Problem.self) { try plan.splitProposal(refreshed: changed, now: day) }
+        let next = try make(.init(item: study, day: day, version: version), home: home, settings: settings)
+        #expect(throws: Problem.self) { try plan.splitProposal(refreshed: next, now: day) }
+        #expect(throws: Problem.self) { try plan.splitProposal(refreshed: plan, now: first.end) }
+        #expect(throws: Problem.self) { try plan.proposal(for: first, refreshed: plan, now: day) }
+    }
+
+    @Test("Markdown 拖拽改时长后按起点拆分，原文定位保持不变")
+    func splitMarkdown() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let note = PlanItem(title: Sample.title, origin: .markdown, due: day,
+                            key: .init(library: UUID(), document: UUID()),
+                            markdown: .init(line: SplitDay.next, text: Sample.title, heading: nil),
+                            estimatedMinutes: Sample.hour)
+        let desired = SplitDay.half + Sample.hour
+        let request = SmartSlotRequest(item: note, day: day, version: version, minutes: desired, after: SplitDay.after)
+        let plan = try make(request, home: home, settings: SplitDay.settings())
+        let changed = try plan.splitProposal(refreshed: make(request, home: home, settings: SplitDay.settings()), now: day)
+        #expect(changed.key == note.key && changed.markdown == note.markdown)
+        #expect(changed.estimatedMinutes == desired && changed.plannedClock == SplitDay.after)
+        #expect(changed.scheduleParts?.map(\.minutes) == [SplitDay.half, Sample.hour])
+    }
+
+    @Test("会议重复、窗口外日程和其他任务只扣有效分钟，不允许部分提交")
+    func splitShortfall() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let study = PlanItem(title: Sample.title, due: day, estimatedMinutes: SplitDay.total)
+        let other = PlanItem(title: Sample.privateTitle, planned: day,
+                             plannedClock: .init(hour: SplitDay.evening, minute: .zero),
+                             estimatedMinutes: SplitDay.half)
+        let request = SmartSlotRequest(item: study, day: day, version: version)
+        let event = CalendarBusySpan(start: try at(SplitDay.morning),
+                                     end: try at(SplitDay.morning, minute: SplitDay.half), isAllDay: false)
+        let lunch = CalendarBusySpan(start: try at(SplitDay.morning + SplitDay.next),
+                                     end: try at(SplitDay.evening), isAllDay: false)
+        let plan = try make(request, home: home, others: [other], feed: .init(status: .ready, spans: [event, event, lunch]),
+                            settings: SplitDay.settings())
+        let split = try #require(plan.split)
+        #expect(!split.canCommit && split.remainingMinutes == SplitDay.total - Sample.hour)
+        #expect(throws: Problem.self) { try plan.splitProposal(refreshed: plan, now: day) }
+    }
+}

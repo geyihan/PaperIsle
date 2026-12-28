@@ -11,6 +11,7 @@ struct WeekReflectionTests {
         static let remote = "weeklyLesson.0", other = "weeklyLesson"
         static let estimate = 35, actual = 50, shorter = 30
         static let one = 1, two = 2, three = 3, four = 4
+        static let before = 32, after = 25, clock = PlanClock(hour: 9, minute: .zero), part = 10
     }
 
     private let start, next, previous: Date
@@ -160,5 +161,38 @@ struct WeekReflectionTests {
         #expect(throws: (any Error).self) {
             try WeekReflection(items: [], preferences: .init(), filter: filter, now: previous)
         }
+    }
+
+    @Test("跨周投入只归相交时段，旧累计不归周，只有未完成未排期任务也可复盘")
+    func effortWithoutSchedule() throws {
+        var task = PlanItem(title: Fixture.title, status: .doing, actualMinutes: Fixture.actual)
+        let span = PlanWorkSpan(start: start.addingTimeInterval(-TimeInterval(Fixture.before)),
+                                end: start.addingTimeInterval(TimeInterval(Fixture.after)))
+        try task.recordWork(.init(kind: .focus, spans: [span]))
+        let report = try WeekReflection(items: [task], preferences: .init(), filter: filter, now: next)
+        #expect(!report.empty && report.planned == .zero && report.completed == .zero)
+        #expect(report.effortSeconds == Fixture.after && report.effortCount == Fixture.one)
+        #expect(report.summary(for: .everyday).contains(report.effortSummary))
+        #expect(!report.summary(for: .everyday).contains(task.title))
+        let prior = try WeekReflection(items: [task], preferences: .init(), filter: .init(focus: previous), now: next)
+        #expect(prior.effortSeconds == Fixture.before)
+        let atBoundary = try WeekReflection(items: [task], preferences: .init(), filter: filter, now: start)
+        #expect(atBoundary.empty && atBoundary.effortSeconds == .zero)
+    }
+
+    @Test("首段在上周，本周另一段完成仍计一项，按秒比较累计而非重复累加")
+    func completedLaterPart() throws {
+        var task = PlanItem(title: Fixture.title, status: .done, completed: start, estimatedMinutes: Fixture.estimate)
+        try task.setScheduleParts([
+            .init(day: previous, clock: Fixture.clock, minutes: Fixture.part),
+            .init(day: start, clock: Fixture.clock, minutes: Fixture.part)
+        ])
+        try task.recordWork(.init(kind: .manual, spans: [
+            .init(start: start.addingTimeInterval(-TimeInterval(Fixture.before)), end: start)
+        ]))
+        let report = try WeekReflection(items: [task], preferences: .init(), filter: filter, now: next)
+        #expect(report.planned == Fixture.one && report.finished == Fixture.one && report.crossWeek == .zero)
+        #expect(report.actualSeconds == Fixture.before && report.effortSeconds == .zero)
+        #expect(report.comparison.contains(PlanWorkFormat.duration(Fixture.before)))
     }
 }

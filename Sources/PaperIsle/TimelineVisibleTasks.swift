@@ -10,7 +10,7 @@ enum TimelineVisibleTasks: PreferenceKey {
 
     static func ids(_ data: DayTimelineSnapshot?, limit: Int?) -> Set<UUID> {
         guard let data else { return [] }
-        var ids = Set(data.timedBlocks.map(\.id))
+        var ids = Set(data.timedBlocks.map(\.item.id))
         let count = max(.zero, limit ?? data.untimedItems.count)
         ids.formUnion(data.untimedItems.prefix(count).map(\.id))
         return ids

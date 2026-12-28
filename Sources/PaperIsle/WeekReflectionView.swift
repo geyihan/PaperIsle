@@ -105,6 +105,8 @@ struct WeekReflectionView: View {
                         Text(value.scope)
                     }
                     .font(.callout).foregroundStyle(Ink.secondary)
+                    Text(value.effortSummary).font(.title3.bold())
+                    Text(Copy.effortNote).font(.callout).foregroundStyle(Ink.secondary)
                     Text(value.planSummary).font(.title3.bold())
                     if value.planned > .zero {
                         ProgressView(value: Double(value.finished), total: Double(value.planned))
@@ -127,8 +129,8 @@ struct WeekReflectionView: View {
                             HStack {
                                 Text(sample.title).lineLimit(UI.titleLines).help(sample.title)
                                 Spacer()
-                                Text(Copy.timing(sample.estimate, sample.actual))
-                                    .foregroundStyle(sample.delta > .zero ? Style.amber : Ink.secondary)
+                                Text(Copy.timing(sample.estimate, actualSeconds: sample.actualSeconds))
+                                    .foregroundStyle(sample.deltaSeconds > .zero ? Style.amber : Ink.secondary)
                                     .fixedSize()
                             }
                         }

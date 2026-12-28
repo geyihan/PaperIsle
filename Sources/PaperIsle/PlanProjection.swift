@@ -4,6 +4,11 @@ import IsleCore
 
 extension PlanItem {
     var isUnfinished: Bool { !missing && (status == .todo || status == .doing) }
+
+    /// Display only. Keep identity, persisted status and edit tokens unchanged.
+    func displayedStatus(running: Bool) -> PlanStatus {
+        running && !missing && status == .todo ? .doing : status
+    }
 }
 
 struct PlanStats: Equatable, Sendable {
@@ -20,7 +25,7 @@ struct PlanStats: Equatable, Sendable {
         return "\(Int((Double(finished) / Double(total) * Double(PlanPolicy.percent)).rounded()))%"
     }
 
-    init(_ items: [PlanItem] = []) {
+    init(_ items: [PlanItem] = [], runningIDs: Set<UUID> = []) {
         let calendar = PlanPolicy.calendar
         for item in items {
             if item.missing { missing += 1; continue }
@@ -40,10 +45,10 @@ struct PlanStats: Equatable, Sendable {
                 continue
             }
             total += 1
-            if item.status == .doing { running += 1 }
+            if item.displayedStatus(running: runningIDs.contains(item.id)) == .doing { running += 1 }
             guard item.status == .done else { continue }
             finished += 1
-            guard let goal = item.original ?? item.planned, let actual = item.completed else {
+            guard let goal = item.completionTarget, let actual = item.completed else {
                 unknownTime += 1
                 continue
             }
@@ -58,11 +63,18 @@ struct PlanDay: Identifiable, Sendable {
     let stats: PlanStats
     let outline: PlanCalendarOutline
     var id: Date { date }
-    init(date: Date, items: [PlanItem], outline: PlanCalendarOutline? = nil) {
+    init(date: Date, items: [PlanItem], outline: PlanCalendarOutline? = nil, runningIDs: Set<UUID> = []) {
         self.outline = outline ?? PlanCalendarOutline(flat: items)
         self.date = date
         self.items = items
-        stats = PlanStats(items)
+        stats = PlanStats(items, runningIDs: runningIDs)
+    }
+
+    /// Several civil days may share a task. Keep first display order for
+    /// keyboard navigation, report counts and totals.
+    static func uniqueItems(in days: [PlanDay]) -> [PlanItem] {
+        var ids = Set<UUID>()
+        return days.flatMap { $0.items.filter { ids.insert($0.id).inserted } }
     }
 
     /// A display filter narrows the cards while the progress bar still describes the full day.
@@ -285,6 +297,8 @@ struct PlanProjection: Sendable {
     let customerLabel: String?
     let workScope: PlanWorkScope.Resolution
     let workNeedsCatalog: Bool
+    let runningIDs: Set<UUID>
+    let nextExecutionChange: Date?
 
     /// The Gantt chart and the calendar's post-save reveal must respect the
     /// same collapsed tag branches and unassigned buckets.
@@ -314,8 +328,9 @@ struct PlanProjection: Sendable {
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
                      projectDisplay: PlanProjectDisplay = .automatic,
                      dependencies: [PlanDependency] = [],
-                     busy: [CalendarBusySpan] = []) throws -> Self {
+                     busy: [CalendarBusySpan] = [], now: Date = .now) throws -> Self {
         try Task.checkCancellation()
+        try PlanPolicy.validateDate(now)
         let selected = try filter.validatedSelection(preferences: preferences)
         guard snapshot.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         let showsPlanTime = filter.scope == .day || filter.scope == .week
@@ -369,11 +384,11 @@ struct PlanProjection: Sendable {
         var choices = [String: PlanBucket]()
         var hiddenCancelled = Int.zero
         var hiddenUnavailable = Int.zero
-        var results = [(item: PlanItem, day: Date, keys: Set<String>)]()
+        var results = [(item: PlanItem, dates: [Date], keys: Set<String>)]()
         let timeIndex = PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies)
         let projectStatuses = timeIndex.statuses
         let blockedByDep = timeIndex.blocked
-        let referenceToday = cal.startOfDay(for: .now)
+        let referenceToday = cal.startOfDay(for: now)
         let unassigned = PlanBucket(id: unassigned, label: grouping.unassigned, path: grouping.unassigned, count: .zero)
 
         // Establish the visible directory independently from the tasks in the
@@ -448,8 +463,20 @@ struct PlanProjection: Sendable {
             let planned = filter.scope == .review ? (item.original ?? item.planned) : item.planned
             // A follower is visible under its parent, but never becomes a
             // separate daily assignment or an entry in the unscheduled queue.
-            let inRange = filter.scope == .unscheduled ? planned == nil && hierarchy?.schedules[item] == nil :
-                planned.map { $0 >= span.start && $0 < span.end } ?? false
+            let dates: [Date]
+            if filter.scope == .unscheduled {
+                dates = planned == nil && hierarchy?.schedules[item] == nil ? [cal.startOfDay(for: filter.focus)] : []
+            } else if filter.scope != .review, let parts = item.scheduleParts {
+                try item.validateStoredParts()
+                var seenDays = Set<Date>()
+                dates = parts.compactMap { part in
+                    let day = cal.startOfDay(for: part.day)
+                    return day >= span.start && day < span.end && seenDays.insert(day).inserted ? day : nil
+                }
+            } else {
+                dates = planned.flatMap { $0 >= span.start && $0 < span.end ? [cal.startOfDay(for: $0)] : nil } ?? []
+            }
+            let inRange = !dates.isEmpty
             let inView = inRange && (item.status.countsAsWork || filter.includesCancelled)
             let canNest = showContext && item.origin == .omniFocus && item.planned == nil &&
                 (item.status.countsAsWork || filter.includesCancelled)
@@ -464,7 +491,7 @@ struct PlanProjection: Sendable {
             if inRange && !inView && matches {
                 hiddenCancelled += 1
             }
-            if inView { results.append((item, cal.startOfDay(for: planned ?? filter.focus), facets)) }
+            if inView { results.append((item, dates, facets)) }
         }
         // Even the last matching task can disappear after a remote edit. Keep
         // a removable, zero-count choice without exposing a raw remote ID.
@@ -475,8 +502,23 @@ struct PlanProjection: Sendable {
         }
         var byDay = [Date: [PlanItem]]()
         var availabilities = [UUID: PlanAvailability]()
+        var runningIDs = Set<UUID>()
+        var nextExecutionChange: Date?
+        let settings = preferences.effectiveCapacity
+        // Determine execution once per assignment before expanding its reservations.
+        // The same instant drives the counts, filters, status icons and report.
+        func trackExecution(_ item: PlanItem) {
+            guard filter.scope != .review, item.isUnfinished else { return }
+            let execution = PlanExecution(item, at: now, catalog: catalog, settings: settings)
+            if execution.status == .doing { runningIDs.insert(item.id) }
+            if let change = execution.nextChange,
+               change > now, change < (nextExecutionChange ?? .distantFuture) {
+                nextExecutionChange = change
+            }
+        }
         for row in results where selected.isEmpty || !selected.isDisjoint(with: row.keys) {
-            let refDay = filter.scope == .unscheduled ? referenceToday : row.day
+            guard let first = row.dates.first else { continue }
+            let refDay = filter.scope == .unscheduled ? referenceToday : first
             let availability = PlanTimeModel.availability(
                 for: row.item, referenceDay: refDay, catalog: catalog,
                 projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
@@ -488,30 +530,33 @@ struct PlanProjection: Sendable {
                 hiddenUnavailable += 1
                 continue
             }
-            byDay[row.day, default: []].append(row.item)
+            trackExecution(row.item)
+            for date in row.dates { byDay[date, default: []].append(row.item) }
         }
         let days = try filter.dates.map { date in
             let assigned = (byDay[date] ?? []).sorted(by: ordered)
             let outline = try hierarchy.map { try PlanCalendarOutline(items: assigned, tree: $0, context: context) }
             if let outline {
                 for row in outline.rows where availabilities[row.id] == nil {
-                    availabilities[row.id] = PlanTimeModel.availability(
+                    let availability = PlanTimeModel.availability(
                         for: row.item, referenceDay: date, catalog: catalog,
                         projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
                         calendar: cal
                     )
+                    availabilities[row.id] = availability
+                    trackExecution(row.item)
                 }
             }
-            return PlanDay(date: date, items: assigned, outline: outline)
+            return PlanDay(date: date, items: assigned, outline: outline, runningIDs: runningIDs)
         }
-        let all = days.flatMap(\.items)
+        let all = PlanDay.uniqueItems(in: days)
         let dayCapacities = DayCapacityEngine.summarize(
             days: filter.dates,
             items: all,
             allItems: snapshot,
             catalog: catalog,
             timeIndex: timeIndex,
-            settings: preferences.effectiveCapacity,
+            settings: settings,
             busy: busy,
             calendar: cal
         )
@@ -531,14 +576,15 @@ struct PlanProjection: Sendable {
         let buckets = grouping == .tag && preferences.hideEmpty
             ? chooserBuckets.filter { $0.count > .zero || selected.contains($0.id) } : chooserBuckets
         return Self(days: days, buckets: buckets, chooserBuckets: chooserBuckets,
-                    projectLabels: projectLabels, stats: PlanStats(all), count: results.count,
+                    projectLabels: projectLabels, stats: PlanStats(all, runningIDs: runningIDs), count: results.count,
                     hiddenCancelled: hiddenCancelled, hiddenUnavailable: hiddenUnavailable,
                     includesCancelled: filter.includesCancelled,
                     tree: tree, selected: selected, rows: all,
                     timeIndex: timeIndex, dayCapacities: dayCapacities, availabilities: availabilities,
                     needsOmniMetaRefresh: needsOmniMetaRefresh,
                     customer: filter.customer, customerLabel: customer?.label, workScope: work,
-                    workNeedsCatalog: preferences.workScope.requiresCatalog)
+                    workNeedsCatalog: preferences.workScope.requiresCatalog,
+                    runningIDs: runningIDs, nextExecutionChange: nextExecutionChange)
     }
 
     private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {

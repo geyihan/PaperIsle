@@ -100,6 +100,7 @@ struct PlanCalendarView: View {
     var mixedCustomer = false
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var availabilities: [UUID: PlanAvailability] = [:]
+    var runningIDs: Set<UUID> = []
     var catalog: OmniCatalog? = nil
     var dragAccess: GanttMove.Access? = nil
     var dragSession = UUID()
@@ -110,9 +111,9 @@ struct PlanCalendarView: View {
     var onDropTask: ((PlanDragPayload, Date) -> Void)? = nil
     var onToggleWeeklyFocus: ((PlanItem) -> Void)? = nil
     var selectDayCapacity: ((Date) -> Void)? = nil
-    var enterFocus: ((PlanItem) -> Void)? = nil
     var quickReschedule: ((PlanItem, Date?, String) -> Void)? = nil
     var changeProgress: ((PlanItem) -> Void)? = nil
+    var narrowWeek = false
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
     @UIState private var hoveredDropDay: Date? = nil
@@ -126,7 +127,10 @@ struct PlanCalendarView: View {
     @UIState private var hoveredHeader: Date?
     @FocusState private var capacityFocus: Date?
     @FocusState private var addFocus: Date?
-    private var columnInset: CGFloat { weekly ? WeekStyle.dayInset : Layout.columnInset }
+    private var columnInset: CGFloat {
+        guard weekly else { return Layout.columnInset }
+        return narrowWeek ? WeekStyle.narrowDayInset : WeekStyle.dayInset
+    }
     private var dayTint: Double { plain ? Layout.Plain.dayTint : Layout.selectedTint }
     private var calendar: Calendar { PlanPolicy.calendar }
     private func isToday(_ date: Date) -> Bool { calendar.isDate(date, inSameDayAs: today) }
@@ -137,8 +141,15 @@ struct PlanCalendarView: View {
         let path: Set<UUID>
     }
 
-    private var target: Target? {
-        guard let createdID = locating else { return nil }
+    /// One task can appear in several columns. Only a single visible row
+    /// should host inline insertion or receive the navigation scroll.
+    private struct RowKey: Hashable {
+        let id: UUID
+        let day: Date
+    }
+
+    private func target(for id: UUID?) -> Target? {
+        guard let createdID = id else { return nil }
         for day in days {
             let path = day.outline.path(to: createdID)
             if !path.isEmpty { return Target(id: createdID, date: day.date, path: path) }
@@ -148,7 +159,7 @@ struct PlanCalendarView: View {
 
     var body: some View {
         let frame = RoundedRectangle(cornerRadius: weekly ? WeekStyle.radius : Layout.frameRadius, style: .continuous)
-        let destination = target
+        let destination = target(for: locating)
         ScrollViewReader { proxy in
             Group {
                 if let first = days.first {
@@ -168,7 +179,12 @@ struct PlanCalendarView: View {
             .task(id: inline?.entry.id) {
                 guard let entry = inline?.entry else { return }
                 await Task.yield()
-                if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
+                guard !Task.isCancelled else { return }
+                if let row = target(for: entry.anchor) {
+                    proxy.scrollTo(RowKey(id: row.id, day: row.date), anchor: .center)
+                } else {
+                    proxy.scrollTo(entry.id, anchor: .center)
+                }
             }
             .task(id: destination) {
                 guard let destination else { return }
@@ -176,7 +192,7 @@ struct PlanCalendarView: View {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 if scope == .month { proxy.scrollTo(destination.date, anchor: .center) }
-                else { proxy.scrollTo(destination.id, anchor: .center) }
+                else { proxy.scrollTo(RowKey(id: destination.id, day: destination.date), anchor: .center) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -305,13 +321,15 @@ struct PlanCalendarView: View {
             else { selectDay(date) }
         } label: {
             HStack(spacing: Layout.secondaryInset) {
-                GeometryReader { geometry in
-                    Capsule().fill(Ink.completionTrack)
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(tone).frame(width: geometry.size.width * summary.loadFraction)
-                        }
+                if !weekly || !narrowWeek {
+                    GeometryReader { geometry in
+                        Capsule().fill(Ink.completionTrack)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(tone).frame(width: geometry.size.width * summary.loadFraction)
+                            }
+                    }
+                    .frame(height: Layout.capacityHeight).accessibilityHidden(true)
                 }
-                .frame(height: Layout.capacityHeight).accessibilityHidden(true)
                 Text(summary.compactLabel)
                     .foregroundStyle(summary.isOverloaded ? Layout.amber : Ink.secondary)
                     .fontWeight(summary.isOverloaded ? .semibold : .regular)
@@ -406,7 +424,7 @@ struct PlanCalendarView: View {
         // seven columns of offscreen controls for the first accessibility pass.
         return LazyVStack(alignment: .leading, spacing: weekly ? WeekStyle.rowGap : (plain ? Layout.Plain.rowGap : Layout.rowGap)) {
             ForEach(preview) { row in
-                calendarRow(row, compact: true).id(row.id)
+                calendarRow(row, day: day.date, compact: true).id(RowKey(id: row.id, day: day.date))
             }
             if let inline, inline.entry.anchor == nil, let date = inline.entry.day,
                calendar.isDate(day.date, inSameDayAs: date) {
@@ -525,12 +543,12 @@ struct PlanCalendarView: View {
                 LazyVStack(spacing: .zero) {
                     let rows = visibleRows(day)
                     ForEach(rows) { row in
-                        calendarRow(row, compact: false)
+                        calendarRow(row, day: day.date, compact: false)
                             .padding(.vertical, Layout.columnInset)
                             .overlay(alignment: .bottom) {
                                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
                             }
-                            .id(row.id)
+                            .id(RowKey(id: row.id, day: day.date))
                     }
                     if let inline {
                         if inline.entry.anchor == nil {
@@ -551,9 +569,9 @@ struct PlanCalendarView: View {
         day.outline.visible(collapsed: collapsed)
     }
 
-    private func calendarRow(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {
+    private func calendarRow(_ row: PlanCalendarOutline.Row, day: Date, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: .zero) {
-            let rowCard = card(row, compact: compact).disabled(inline != nil)
+            let rowCard = card(row, day: day, compact: compact).disabled(inline != nil)
             if scope == .week, compact, inline == nil, let dragAccess, dragAccess.canMove(row.item) {
                 rowCard.draggable(PlanDragPayload(
                     sessionID: dragSession,
@@ -571,13 +589,13 @@ struct PlanCalendarView: View {
             } else {
                 rowCard
             }
-            if let inline, inline.entry.anchor == row.id {
+            if let inline, inline.entry.anchor == row.id, target(for: row.id)?.date == day {
                 InlineTaskRow(inline, depth: row.depth, compact: compact)
             }
         }
     }
 
-    private func card(_ row: PlanCalendarOutline.Row, compact: Bool) -> some View {
+    private func card(_ row: PlanCalendarOutline.Row, day: Date, compact: Bool) -> some View {
         typealias Outline = Layout.Outline
         let item = row.item
         let folded = collapsed.contains(row.id)
@@ -586,7 +604,9 @@ struct PlanCalendarView: View {
         let gap = compact ? (plain ? Layout.Plain.taskGap : Layout.taskGap) : Layout.columnInset
         return VStack(alignment: .leading, spacing: Layout.secondaryInset) {
             PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
-                                weekly: scope == .week, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+                                weekly: scope == .week, running: runningIDs.contains(item.id),
+                                reservations: scope == .review ? nil : PlanCalendarReservations(item, on: day),
+                                edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,
                                 isContext: row.isContext, schedule: row.schedule, hasDisclosure: row.childCount > .zero,
                                 showOrigin: mixedCustomer || showOrigins, justCreated: row.id == createdID,
@@ -594,7 +614,6 @@ struct PlanCalendarView: View {
                                 estimatedMinutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog),
                                 isWeeklyFocus: weeklyFocusIDs.contains(item.id),
                                 toggleWeeklyFocus: onToggleWeeklyFocus.map { action in { action(item) } },
-                                enterFocus: enterFocus.map { action in { action(item) } },
                                 quickReschedule: quickReschedule.map { action in { day, reason in action(item, day, reason) } },
                                 changeProgress: changeProgress.map { action in { action(item) } })
             if row.childCount > .zero {

@@ -72,12 +72,13 @@ struct CalendarSyncDecision: Equatable, Sendable {
                prior.acceptedLocalTitle == proposal.localTitleHash { proposal.retainedTitleHash = prior.titleHash }
             draft = proposal
         }
-        func make(_ state: State, _ event: CalendarEventRecord? = nil) -> Self {
+        func make(_ state: State, _ event: CalendarEventRecord? = nil, invalidFirstPart: Bool = false) -> Self {
             let row = CalendarSyncRow(id: item.reviewIdentity, taskID: item.id, title: item.title, origin: item.origin,
                 project: item.project?.fullName, calendarID: candidate.calendarID ?? prior?.calendarID,
                 local: slot, remote: event?.interval, state: state,
-                canUseCalendar: item.isUnfinished && event?.calendarID == draft?.calendarID,
-                canRecreate: item.isUnfinished && draft != nil, remoteCalendarID: event?.calendarID ?? prior?.calendarID)
+                canUseCalendar: item.isUnfinished && !invalidFirstPart && event?.calendarID == draft?.calendarID,
+                canRecreate: item.isUnfinished && draft != nil, remoteCalendarID: event?.calendarID ?? prior?.calendarID,
+                firstPartOnly: item.scheduleParts != nil, invalidFirstPart: invalidFirstPart)
             return Self(item: item, row: row, draft: draft, event: event, link: prior)
         }
         if candidate.invalidTime { return make(.invalid) }
@@ -109,8 +110,16 @@ struct CalendarSyncDecision: Equatable, Sendable {
             draft.localTitleHash != (prior.acceptedLocalTitle ?? baseline.titleHash)
         if draft.matches(live) { return make(.current, live) }
         if live == baseline { return make(localChanged ? .update : .current, live) }
+        if item.scheduleParts != nil, item.isUnfinished, live.interval != draft.interval {
+            do {
+                let move = try CalendarTaskMove(live.interval, for: item)
+                _ = try move.movingFirstPart(of: item, bounds: candidate.partBounds ?? GanttDateBounds())
+            } catch {
+                return make(.conflict, live, invalidFirstPart: true)
+            }
+        }
         guard !localChanged, live.titleHash == baseline.titleHash, item.isUnfinished else { return make(.conflict, live) }
-        do { try CalendarTaskMove.validate(live.interval, zone: .current) }
+        do { try CalendarTaskMove.validate(live.interval, zone: .current, for: item) }
         catch { return make(.invalid, live) }
         return make(.receive, live)
     }
@@ -152,7 +161,7 @@ struct CalendarSyncDecision: Equatable, Sendable {
     func allows(_ action: CalendarSyncAction) -> Bool {
         switch (action, row.state) {
         case (.useTask, .conflict), (.detach, .conflict), (.detach, .current): return true
-        case (.useCalendar, .conflict): return item.isUnfinished && event?.calendarID == draft?.calendarID
+        case (.useCalendar, .conflict): return row.canUseCalendar && item.isUnfinished && event?.calendarID == draft?.calendarID
         case (.relink, .restored): return event != nil && link?.record != nil
         case (.remove, .unscheduled): return event != nil
         case (.recreate, .detached): return item.isUnfinished && draft != nil

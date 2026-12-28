@@ -64,7 +64,7 @@ struct WorkloadScope: Sendable {
         PlanArchivePolicy.log.debug("Workload scope resolved, items=\(items.count), pending=\(pending.count), groups=\(selected.count)")
     }
 
-    private static func validate(_ items: [PlanItem]) throws {
+    static func validate(_ items: [PlanItem]) throws {
         var ids = Set<UUID>(), remote = Set<String>()
         for item in items {
             try Task.checkCancellation()
@@ -78,8 +78,8 @@ struct WorkloadScope: Sendable {
     /// Local and Markdown items can retain a former project name. Use the
     /// directory by ID, falling back to live cached tasks for older archives.
     /// Only projects in the result participate in same-name numbering.
-    private static func paths(for pending: [PlanItem], snapshot: [PlanItem],
-                              catalog: OmniCatalog?) throws -> [String: String] {
+    static func paths(for pending: [PlanItem], snapshot: [PlanItem],
+                      catalog: OmniCatalog?) throws -> [String: String] {
         var current = [String: PlanFacet]()
         if pending.contains(where: { $0.origin != .omniFocus && $0.project != nil }) {
             if let catalog {

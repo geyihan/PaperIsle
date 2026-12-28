@@ -24,6 +24,7 @@ enum TimelineStep: String, CaseIterable {
     }
 
     func proposal(for block: DayTimelineBlock, day: Date, version: UUID) -> DayTimelineTimeProposal? {
+        guard block.item.scheduleParts == nil else { return nil }
         let step = DayTimelineLayout.snapMinutes
         var minute = block.startMinute
         var date = day
@@ -51,6 +52,7 @@ enum TimelineStep: String, CaseIterable {
 
 struct TimelineBlockControls: ViewModifier {
     let block: DayTimelineBlock
+    let stateLabel: String
     let day: Date
     let version: UUID
     let editable: Bool
@@ -58,10 +60,12 @@ struct TimelineBlockControls: ViewModifier {
     let commit: (DayTimelineTimeProposal) -> Void
 
     func body(content: Content) -> some View {
-        content.focusable()
+        let summary = [day.formatted(Desktop.dateFormat), block.part?.label, block.timeRangeLabel, stateLabel]
+            .compactMap { $0 }.joined(separator: PlanCalendarLayout.separator)
+        return content.focusable()
             .accessibilityElement(children: .contain)
             .accessibilityLabel(Text(verbatim: block.item.title))
-            .accessibilityValue(Text("\(day.formatted(Desktop.dateFormat))，\(block.timeRangeLabel)，\(block.item.status.label)"))
+            .accessibilityValue(Text(verbatim: summary))
             .accessibilityHint(editable ? "回车查看详情，按住 Option 和方向键改期，加 Shift 和上下键调整时长" : "回车查看详情")
             .accessibilityAction { edit(block.item) }
             .accessibilityActions {

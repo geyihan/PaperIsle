@@ -7,6 +7,8 @@ struct PlanCalendarMark {
     let item: PlanItem
     let today: Date
     var completion: OmniCompletionAccess = .disabled
+    var running = false
+    var displayedStatus: PlanStatus { item.displayedStatus(running: running) }
 
     private var calendar: Calendar { PlanPolicy.calendar }
 
@@ -24,7 +26,7 @@ struct PlanCalendarMark {
     var canReveal: Bool { !item.documentKeys.isEmpty || (item.remoteID != nil && !item.missing) }
     var glyph: String {
         if item.missing { return "questionmark.circle" }
-        switch item.status {
+        switch displayedStatus {
         case .todo: return "circle"
         case .doing: return "circle.lefthalf.filled"
         case .done: return "checkmark.circle.fill"
@@ -34,14 +36,14 @@ struct PlanCalendarMark {
 
     var symbolTone: Color {
         guard !item.missing else { return Layout.amber }
-        switch item.status {
+        switch displayedStatus {
         case .todo, .cancelled: return Ink.secondary
         case .doing: return Layout.running
         case .done: return Ink.completion
         }
     }
 
-    var stateLabel: String { item.missing ? "来源未找到" : item.status.label }
+    var stateLabel: String { item.missing ? "来源未找到" : displayedStatus.label }
     var toggleLabel: String {
         if item.origin == .omniFocus { return completion.hint(item) }
         if !canToggle { return Layout.details }
@@ -86,7 +88,7 @@ struct PlanCalendarMark {
 
     var lateDays: Int? {
         guard !item.missing, item.status == .done, let completion = item.completed,
-              let original = item.original ?? item.planned else { return nil }
+              let original = item.completionTarget else { return nil }
         return max(.zero, calendar.dateComponents([.day], from: calendar.startOfDay(for: original),
                                                   to: calendar.startOfDay(for: completion)).day ?? .zero)
     }
@@ -94,7 +96,7 @@ struct PlanCalendarMark {
     /// A current assignment can slip even when the deadline is still ahead.
     /// Keep completion lateness and the precise deadline warning independent.
     func plannedOverdueDays(isContext: Bool) -> Int? {
-        guard !isContext, item.isUnfinished, let planned = item.planned,
+        guard !isContext, item.isUnfinished, let planned = item.lastScheduledDay,
               planned.timeIntervalSinceReferenceDate.isFinite, today.timeIntervalSinceReferenceDate.isFinite,
               let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: planned),
                                                 to: calendar.startOfDay(for: today)).day,
@@ -114,6 +116,26 @@ struct PlanCalendarMark {
         case .cancelled: return nil
         }
         return nil
+    }
+}
+
+/// A day column labels only that day's reservations. The full task remains
+/// the target of editing and completion.
+struct PlanCalendarReservations: Equatable {
+    private static let single = 1
+    let label: String
+    let detail: String
+    let minutes: Int
+
+    init?(_ item: PlanItem, on day: Date, calendar: Calendar = PlanPolicy.calendar) {
+        guard let parts = item.scheduleParts, parts.count <= PlanSchedulePart.maximumCount,
+              day.timeIntervalSinceReferenceDate.isFinite else { return nil }
+        let slots = parts.filter { calendar.isDate($0.day, inSameDayAs: day) }
+        guard let first = slots.first, slots.allSatisfy({ PlanSchedulePart.minutesRange.contains($0.minutes) })
+        else { return nil }
+        label = slots.count == Self.single ? first.clock.label : "\(slots.count) 段"
+        detail = slots.map { "\($0.clock.label)–\($0.endLabel)" }.joined(separator: PlanCalendarLayout.separator)
+        minutes = slots.reduce(.zero) { $0 + $1.minutes }
     }
 }
 
@@ -211,7 +233,7 @@ struct PlanTaskStatusButton: View {
     }
 
     @ViewBuilder private var weeklySymbol: some View {
-        switch mark.item.status {
+        switch mark.displayedStatus {
         case .todo:
             Circle().strokeBorder(WeekPlanStyle.waiting, lineWidth: WeekRowStyle.ring)
         case .doing:
@@ -239,6 +261,8 @@ struct PlanCalendarTaskRow: View {
     let compact: Bool
     let review: Bool
     var weekly = false
+    var running = false
+    var reservations: PlanCalendarReservations? = nil
     let edit: () -> Void
     let toggle: () -> Void
     let reveal: () -> Void
@@ -253,7 +277,6 @@ struct PlanCalendarTaskRow: View {
     var estimatedMinutes: Int? = nil
     var isWeeklyFocus = false
     var toggleWeeklyFocus: (() -> Void)? = nil
-    var enterFocus: (() -> Void)? = nil
     var quickReschedule: ((Date?, String) -> Void)? = nil
     var quadrant: PlanQuadrantRowActions? = nil
     var changeProgress: (() -> Void)? = nil
@@ -261,7 +284,7 @@ struct PlanCalendarTaskRow: View {
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
     private var mark: PlanCalendarMark {
-        PlanCalendarMark(item: item, today: today, completion: omniEnabled ? completion : .disabled)
+        PlanCalendarMark(item: item, today: today, completion: omniEnabled ? completion : .disabled, running: running)
     }
 
     var body: some View {
@@ -275,7 +298,7 @@ struct PlanCalendarTaskRow: View {
                         .foregroundStyle(hovered ? Ink.accent : titleTone)
                         .multilineTextAlignment(.leading)
                         .strikethrough(item.status == .cancelled && !item.missing)
-                        .lineLimit(Layout.titleLines)
+                        .lineLimit(weekly ? WeekPlanStyle.taskTitleLines : Layout.titleLines)
                         .fixedSize(horizontal: false, vertical: true)
                     if let quadrant {
                         quadrant.details
@@ -301,9 +324,6 @@ struct PlanCalendarTaskRow: View {
                 if canReveal {
                     IconButton("arrow.up.right.square", mark.sourceLabel, action: reveal)
                 }
-                if let enterFocus, item.status != .done, !item.missing {
-                    IconButton("scope", "进入专注", action: enterFocus)
-                }
                 IconButton("ellipsis.circle", Layout.details, action: edit)
             }
         }
@@ -322,13 +342,10 @@ struct PlanCalendarTaskRow: View {
                 Button(item.status == .todo ? WeekRowStyle.start : WeekRowStyle.reset, action: changeProgress)
             }
             if mark.canToggle { Button(mark.toggleLabel, action: toggle) }
-            if let enterFocus, item.status != .done, !item.missing {
-                Button("进入专注", action: enterFocus)
-            }
             if let toggleWeeklyFocus, item.status.countsAsWork, !item.missing {
                 Button(isWeeklyFocus ? "取消本周重点" : "设为本周重点", action: toggleWeeklyFocus)
             }
-            if let quickReschedule, item.status == .todo || item.status == .doing, !item.missing {
+            if let quickReschedule, item.scheduleParts == nil, item.isUnfinished {
                 Menu("快速改期") {
                     QuickRescheduleMenuContent(item: item, today: today, onSelect: quickReschedule)
                 }
@@ -340,7 +357,8 @@ struct PlanCalendarTaskRow: View {
     private var rowHelp: String {
         var parts = [item.title, item.origin.label]
         if justCreated { parts.append(Layout.created) }
-        if !review, let schedule { parts.append(schedule.fullLabel) }
+        if let reservations { parts.append(reservations.detail) }
+        else if !review, let schedule { parts.append(schedule.fullLabel) }
         if group == .project, item.project != nil { parts.append(mark.path(group, projectLabels: projectLabels)) }
         return parts.joined(separator: Layout.separator)
     }
@@ -365,14 +383,17 @@ struct PlanCalendarTaskRow: View {
     }
 
     @ViewBuilder private var flags: some View {
-        if !review, let label = schedule?.clockLabel ?? item.plannedClock?.label {
+        if let reservations {
+            Text(reservations.label).monospacedDigit().foregroundStyle(Ink.secondary)
+                .help(reservations.detail)
+        } else if !review, let label = schedule?.clockLabel ?? item.plannedClock?.label {
             Text(label).monospacedDigit().foregroundStyle(Ink.secondary)
                 .help(isContext ? Layout.Outline.contextHelp : schedule?.fullLabel ?? label)
         } else if isContext {
             Text(Layout.Outline.unscheduled).foregroundStyle(Ink.secondary)
         }
-        if let estimatedMinutes {
-            Text(PlanTimeModel.formatMinutes(estimatedMinutes))
+        if let minutes = reservations?.minutes ?? estimatedMinutes {
+            Text(PlanTimeModel.formatMinutes(minutes))
                 .monospacedDigit().foregroundStyle(Ink.secondary)
         }
         if !availability.isAvailable, item.status != .done, let badge = availability.badge() {
@@ -386,9 +407,9 @@ struct PlanCalendarTaskRow: View {
             Text(marker.rawValue).foregroundStyle(Ink.secondary)
         }
         if item.extra { Text("临时").foregroundStyle(weekly ? WeekPlanStyle.amber : Layout.amber) }
-        if item.status == .doing && !item.missing {
-            if weekly { weekBadge(item.status.label, color: WeekPlanStyle.running) }
-            else { Text(item.status.label).foregroundStyle(Layout.running) }
+        if mark.displayedStatus == .doing && !item.missing {
+            if weekly { weekBadge(mark.stateLabel, color: WeekPlanStyle.running) }
+            else { Text(mark.stateLabel).foregroundStyle(Layout.running) }
         } else if item.status == .cancelled && !item.missing {
             Text(item.status.label).foregroundStyle(Ink.secondary)
         }

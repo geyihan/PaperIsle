@@ -135,9 +135,11 @@ struct WeekEntry: Codable, Equatable, Sendable, Identifiable {
         day = offset
         // A missing duration in a legacy snapshot represents the start day only.
         let span = GanttScheduleSpan.resolve(for: item, planned: planned, catalog: catalog, settings: settings)
-        durationDays = span.flatMap { $0.durationDays > 1 ? $0.durationDays : nil }
+        durationDays = span.flatMap {
+            $0.durationDays > 1 ? min($0.durationDays, PlanCapacitySettings.durationDaysRange.upperBound) : nil
+        }
         moveCount = item.moves.lazy.filter { $0.from != nil }.count
-        let goal = item.original ?? planned
+        let goal = item.completionTarget ?? planned
         func afterGoal(_ date: Date) -> Bool {
             cal.compare(date, to: goal, toGranularity: .day) == .orderedDescending
         }

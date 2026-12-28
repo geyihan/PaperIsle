@@ -1,9 +1,17 @@
 import SwiftUI
 import IsleCore
+import OSLog
 
 struct PlanCapacityPopover: View {
-    static let windowLabel = "可用时段"
-    static let heading = "每日容量与" + windowLabel
+    private enum UI {
+        static let width: CGFloat = 454
+        static let step = 30
+        static let mode = "负荷模式", workMinutes = "每日可用时长", count = "每日项数上限"
+        static let block = "默认时间块", unavailable = "负荷统计包含推迟、阻塞或暂停项"
+        static let reset = "恢复默认", save = "保存"
+        static func countLabel(_ count: Int) -> String { "\(count) 项" }
+    }
+    static let heading = PlannerSettingsRoute.capacity.rawValue
     static let help = heading + "设置"
     @ObservedObject var store: PlanStore
     let close: () -> Void
@@ -37,91 +45,97 @@ struct PlanCapacityPopover: View {
     }
 
     private var capacity: some View {
-        VStack(alignment: .leading, spacing: MistLayout.interval) {
+        let issue = PlanAvailabilityWindowEditor.issue(in: draft)
+        return VStack(alignment: .leading, spacing: MistLayout.interval) {
             HStack {
                 Text(Self.heading).font(.headline)
                 Spacer()
-                Picker("负荷模式", selection: $draft.mode) {
+                Picker(UI.mode, selection: $draft.mode) {
                     ForEach(PlanCapacitySettings.Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .navigationSegments().fixedSize()
             }
             Divider()
-            HStack {
-                Text("每日可用时长").frame(width: 96, alignment: .leading)
-                Stepper(value: $draft.dailyWorkMinutes, in: PlanCapacitySettings.workMinutesRange, step: 30) {
-                    Text(PlanTimeModel.formatHours(draft.dailyWorkMinutes)).monospacedDigit()
-                }
-            }
-            HStack {
-                Text("每日项数上限").frame(width: 96, alignment: .leading)
-                Stepper(value: $draft.dailyCountLimit, in: WorkloadPolicy.capacityRange) {
-                    Text("\(draft.dailyCountLimit) 项").monospacedDigit()
-                }
-            }
-            HStack {
-                Text(Self.windowLabel).frame(width: 96, alignment: .leading)
-                Picker("开始", selection: Binding(
-                    get: { draft.workdayStart.hour },
-                    set: { draft.workdayStart = PlanClock(hour: $0, minute: 0) }
-                )) {
-                    ForEach(0..<23, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
-                }.labelsHidden().frame(width: 80)
-                Text("–").foregroundStyle(Ink.secondary)
-                Picker("结束", selection: Binding(
-                    get: { draft.workdayEnd.hour },
-                    set: { draft.workdayEnd = PlanClock(hour: $0, minute: 0) }
-                )) {
-                    ForEach(1..<24, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
-                }.labelsHidden().frame(width: 80)
-            }
-            HStack {
-                Text("默认时间块").frame(width: 96, alignment: .leading)
-                Picker("默认时间块", selection: $draft.defaultBlockMinutes) {
-                    ForEach(PlanCapacitySettings.blockChoices, id: \.self) { m in
-                        Text(PlanTimeModel.formatMinutes(m)).tag(m)
+            ScrollView {
+                VStack(alignment: .leading, spacing: MistLayout.interval) {
+                    dailyLimits
+                    Divider()
+                    PlanAvailabilityWindowEditor(settings: $draft)
+                    Divider()
+                    HStack {
+                        Button(AppleCalendarUI.shortcut) { showingCalendar = true }
+                        if includeCalendar { Text(AppleCalendarUI.count(CalendarBusyFeed.selection.count)) }
                     }
-                }.labelsHidden().frame(width: 96)
+                    Text(AppleCalendarUI.link).font(.caption).foregroundStyle(Ink.secondary)
+                    Toggle(UI.unavailable, isOn: $draft.includeUnavailableInWorkload)
+                        .toggleStyle(.checkbox)
+                }
+                .padding(.trailing, MistLayout.gap)
             }
-            HStack {
-                Button(AppleCalendarUI.shortcut) { showingCalendar = true }
-                if includeCalendar { Text(AppleCalendarUI.count(CalendarBusyFeed.selection.count)) }
-            }
-            Text(AppleCalendarUI.link).font(.caption).foregroundStyle(Ink.secondary)
-            Toggle("负荷统计包含推迟、阻塞或暂停项", isOn: $draft.includeUnavailableInWorkload)
-                .toggleStyle(.checkbox)
-            if let error {
-                Text(error).font(.callout).foregroundStyle(.red)
+            if let problem = issue ?? error {
+                Text(problem).font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             HStack {
-                Button("恢复默认") {
+                Button(UI.reset) {
                     draft = PlanCapacitySettings()
                     error = nil
                 }
                 Spacer()
                 Button(PlannerLayout.cancel, action: close)
-                Button("保存") {
-                    do {
-                        try store.checkRevision(openingVersion)
-                        try draft.validate()
-                        var next = store.preferences
-                        next.capacitySettings = draft == PlanCapacitySettings() ? nil : draft
-                        if next != store.preferences { try store.configure(next) }
-                        close()
-                    } catch {
-                        self.error = error.localizedDescription
-                    }
-                }
-                .mistPrimaryAction()
+                Button(UI.save, action: save).mistPrimaryAction().disabled(issue != nil)
             }
         }
         .font(.callout)
         .padding(PlannerLayout.margin)
-        .frame(width: 340)
+        .frame(width: UI.width, height: PlannerLayout.editorHeight)
         .background(Ink.sheet)
         .foregroundStyle(Ink.primary)
         .onChange(of: draft) { _, _ in error = nil }
+    }
+
+    @ViewBuilder private var dailyLimits: some View {
+        HStack {
+            Text(UI.workMinutes).frame(width: PlannerLayout.filterWidth, alignment: .leading)
+            Stepper(value: $draft.dailyWorkMinutes, in: PlanCapacitySettings.workMinutesRange, step: UI.step) {
+                Text(PlanTimeModel.formatHours(draft.dailyWorkMinutes)).monospacedDigit()
+            }
+        }
+        HStack {
+            Text(UI.count).frame(width: PlannerLayout.filterWidth, alignment: .leading)
+            Stepper(value: $draft.dailyCountLimit, in: WorkloadPolicy.capacityRange) {
+                Text(UI.countLabel(draft.dailyCountLimit)).monospacedDigit()
+            }
+        }
+        HStack {
+            Text(UI.block).frame(width: PlannerLayout.filterWidth, alignment: .leading)
+            Picker(UI.block, selection: $draft.defaultBlockMinutes) {
+                ForEach(PlanCapacitySettings.blockChoices, id: \.self) { m in
+                    Text(PlanTimeModel.formatMinutes(m)).tag(m)
+                }
+            }.labelsHidden().frame(width: PlannerLayout.filterWidth)
+        }
+    }
+
+    private func save() {
+        do {
+            try store.checkRevision(openingVersion)
+            try draft.validate()
+            var updated = draft
+            updated.availabilityWindows = try draft.availabilityWindows?.mapValues(PlanAvailabilityWindow.ordered)
+            var next = store.preferences
+            next.capacitySettings = updated == PlanCapacitySettings() ? nil : updated
+            if next != store.preferences {
+                try store.configure(next)
+                let count = updated.availabilityWindows?.count ?? .zero
+                PlanArchivePolicy.log.info("Planner capacity saved, weekday overrides \(count, privacy: .public)")
+            }
+            close()
+        } catch {
+            PlanArchivePolicy.log.notice("Planner capacity update rejected, keeping draft")
+            self.error = error.localizedDescription
+        }
     }
 }
 

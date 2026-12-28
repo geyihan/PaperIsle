@@ -1,11 +1,14 @@
 import Foundation
 import Observation
+import OSLog
 
 enum FocusTimerMath {
     static let secondsPerMinute = 60
+    static let tick = Duration.seconds(1)
+    static let attosecondsPerMillisecond = Duration.milliseconds(1).components.attoseconds
+    static let longestInterval = Duration.seconds(PlanPolicy.latest.timeIntervalSince(PlanPolicy.earliest))
 
-    /// Accumulate focus elapsed minutes strictly into local `actualMinutes`.
-    /// Sessions under 1 minute are ignored; `estimatedMinutes` is never overwritten.
+    /// Legacy whole-minute projection only. New saves retain seconds and their dates.
     static func accumulatedMinutes(existing: Int?, addedSeconds: Int) -> Int? {
         guard addedSeconds >= secondsPerMinute else { return nil }
         let added = addedSeconds / secondsPerMinute
@@ -15,13 +18,88 @@ enum FocusTimerMath {
 
     static func formatClock(_ totalSeconds: Int) -> String {
         let clamped = max(.zero, totalSeconds)
-        let hours = clamped / 3600
-        let minutes = (clamped % 3600) / 60
-        let seconds = clamped % 60
+        let (allMinutes, seconds) = clamped.quotientAndRemainder(dividingBy: secondsPerMinute)
+        let (hours, minutes) = allMinutes.quotientAndRemainder(dividingBy: PlanClock.minutesPerHour)
         if hours > .zero {
             return String(format: "%d:%02d:%02d", hours, minutes, seconds)
         }
         return String(format: "%02d:%02d", minutes, seconds)
+    }
+}
+
+/// Project the monotonic clock onto a common millisecond timeline. A pause never
+/// gets shifted by a fraction of a second carried over from the previous run.
+private struct FocusRecording {
+    private typealias P = PlanWorkPolicy
+    private(set) var id: UUID
+    private(set) var spans: [PlanWorkSpan]
+    private var origin: (instant: ContinuousClock.Instant, milliseconds: Int)?
+    private var cursor: Int?
+
+    init(resuming value: FocusResume? = nil) {
+        id = value?.work?.id ?? value?.pendingID ?? UUID()
+        spans = value?.work?.spans ?? []
+        cursor = value?.sleepStartedAt.flatMap { P.milliseconds($0) }
+    }
+
+    var cursorDate: Date? { cursor.map(Self.date) }
+    var datedMilliseconds: Int { spans.reduce(Int.zero) { $0 + $1.milliseconds } }
+
+    private static func date(_ milliseconds: Int) -> Date {
+        Date(timeIntervalSinceReferenceDate: TimeInterval(milliseconds) / TimeInterval(P.millisecondsPerSecond))
+    }
+
+    private func timestamp(at instant: ContinuousClock.Instant) throws -> Int {
+        guard let origin, instant >= origin.instant else { throw FocusPolicy.unavailable }
+        let offset = origin.instant.duration(to: instant)
+        guard offset <= FocusTimerMath.longestInterval else { throw FocusPolicy.unavailable }
+        let parts = offset.components
+        let delta = Int(parts.seconds) * P.millisecondsPerSecond
+            + Int(parts.attoseconds / FocusTimerMath.attosecondsPerMillisecond)
+        let result = origin.milliseconds + delta
+        try PlanPolicy.validateDate(Self.date(result))
+        return result
+    }
+
+    mutating func begin(at instant: ContinuousClock.Instant, wallTime: Date?) throws {
+        guard spans.count < P.maxSpansPerSession else { throw FocusPolicy.saveBeforeContinuing }
+        if origin == nil || wallTime != nil {
+            let start = wallTime ?? .now
+            try PlanPolicy.validateDate(start)
+            guard let milliseconds = P.milliseconds(start) else { throw FocusPolicy.unavailable }
+            origin = (instant, milliseconds)
+        }
+        cursor = try timestamp(at: instant)
+    }
+
+    func elapsed(to instant: ContinuousClock.Instant) throws -> Int {
+        guard let cursor else { throw FocusPolicy.unavailable }
+        return try timestamp(at: instant) - cursor
+    }
+
+    mutating func append(milliseconds: Int) {
+        // Pre-upgrade sleep decisions have no wall-clock timestamp.
+        guard milliseconds > .zero, let cursor else { return }
+        let start = Self.date(cursor)
+        let end = Self.date(cursor + milliseconds)
+        if let previous = spans.last, previous.end == start {
+            spans[spans.count - 1] = PlanWorkSpan(start: previous.start, end: end)
+        } else {
+            spans.append(PlanWorkSpan(start: start, end: end))
+        }
+        self.cursor = cursor + milliseconds
+    }
+
+    func work(seconds: Int) -> PlanWorkSession? {
+        guard seconds > .zero else { return nil }
+        let dated = datedMilliseconds / P.millisecondsPerSecond
+        return PlanWorkSession(id: id, kind: .focus, spans: spans, undatedSeconds: seconds - dated)
+    }
+
+    mutating func didSave() {
+        id = UUID()
+        spans.removeAll()
+        cursor = nil
     }
 }
 
@@ -51,7 +129,8 @@ final class FocusSessionState {
     var message: String?
     @ObservationIgnored var onCountdownFinished: (() -> Void)?
     @ObservationIgnored private var sleepStart: ContinuousClock.Instant?
-    @ObservationIgnored private var carry = Duration.zero
+    @ObservationIgnored private var carryMilliseconds = Int.zero
+    @ObservationIgnored private var recording = FocusRecording()
     var collapsed = false
     var noteDraft: String
     @ObservationIgnored var jot: FocusJotDraft?
@@ -97,7 +176,19 @@ final class FocusSessionState {
         elapsedSeconds = value.elapsed
         bankedSeconds = value.banked
         sleepSeconds = value.sleep
+        recording = FocusRecording(resuming: value)
+        carryMilliseconds = recording.datedMilliseconds % PlanWorkPolicy.millisecondsPerSecond
         message = FocusPolicy.resumed
+    }
+
+    /// The shared archive cannot see a running or paused, unsaved session.
+    /// Resolve sleep first. A break between two intervals is free for a manual entry.
+    func conflicts(with manual: PlanWorkSession) -> Bool {
+        if sleepSeconds > .zero || sleepStart != nil { return true }
+        if running { advance(to: .now) }
+        return manual.spans.contains { proposed in
+            recording.spans.contains { $0.start < proposed.end && proposed.start < $0.end }
+        }
     }
 
     func checkpoint() -> FocusResume {
@@ -106,7 +197,10 @@ final class FocusSessionState {
         return FocusResume(schema: FocusPolicy.version, taskID: taskID, identity: reviewIdentity,
                            original: baseNote, draft: noteDraft, elapsed: elapsedSeconds,
                            banked: bankedSeconds, countdown: minutes, sleep: sleepSeconds,
-                           scope: hasFocusScope ? FocusReturnScope(returnFilter) : nil)
+                           scope: hasFocusScope ? FocusReturnScope(returnFilter) : nil,
+                           work: recording.work(seconds: pendingSeconds),
+                           sleepStartedAt: sleepSeconds > .zero ? recording.cursorDate : nil,
+                           pendingID: pendingSeconds == .zero && sleepSeconds > .zero ? recording.id : nil)
     }
 
     /// Rebuild the directory only when the plan or extension changes. The
@@ -153,16 +247,22 @@ final class FocusSessionState {
 
     var pendingMinutes: Int { pendingSeconds / FocusTimerMath.secondsPerMinute }
 
-    func start(at now: ContinuousClock.Instant = .now) {
+    func start(at now: ContinuousClock.Instant = .now, wallTime: Date? = nil) {
         guard !running, !countdownFinished, sleepSeconds == .zero, sleepStart == nil,
               pendingSeconds < FocusPolicy.maxSeconds else { return }
+        do {
+            try recording.begin(at: now, wallTime: wallTime)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
         message = nil
         running = true
         lastTick = now
         ticker?.cancel()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: FocusTimerMath.tick) } catch { return }
                 guard !Task.isCancelled, let self, self.running else { return }
                 self.advance(to: .now)
             }
@@ -173,20 +273,28 @@ final class FocusSessionState {
     func advance(to now: ContinuousClock.Instant) {
         guard running, let lastTick, now >= lastTick else { return }
         self.lastTick = now
-        let delta = carry + lastTick.duration(to: now)
-        let seconds = delta.components.seconds
-        carry = delta - .seconds(seconds)
-        credit(Int(seconds))
+        do {
+            credit(milliseconds: try recording.elapsed(to: now))
+        } catch {
+            halt()
+            message = error.localizedDescription
+            PlanArchivePolicy.log.error("Invalid focus time, paused with existing work retained")
+        }
     }
 
-    private func credit(_ seconds: Int) {
-        guard seconds > .zero, !countdownFinished else { return }
+    private func credit(milliseconds: Int) {
+        guard milliseconds > .zero, !countdownFinished else { return }
+        let scale = PlanWorkPolicy.millisecondsPerSecond
         let limit = min(roundLimit, FocusPolicy.maxSeconds - bankedSeconds)
         let elapsed = min(limit, max(.zero, elapsedSeconds))
-        elapsedSeconds = elapsed + min(seconds, limit - elapsed)
+        let credited = min(milliseconds, (limit - elapsed) * scale - carryMilliseconds)
+        recording.append(milliseconds: credited)
+        let delta = carryMilliseconds + credited
+        elapsedSeconds = elapsed + delta / scale
+        carryMilliseconds = delta % scale
         if elapsedSeconds == limit {
             halt()
-            carry = .zero
+            carryMilliseconds = .zero
             if countdownFinished { onCountdownFinished?() }
         }
     }
@@ -243,13 +351,16 @@ final class FocusSessionState {
         let seconds = sleepSeconds
         sleepSeconds = .zero
         message = nil
-        if include { credit(seconds) }
+        if include { credit(milliseconds: seconds * PlanWorkPolicy.millisecondsPerSecond) }
     }
 
     func stop() { pause() }
 
     func save(to store: PlanStore, recordTime: Bool) throws {
-        if recordTime { pause() }
+        if recordTime {
+            pause()
+            guard sleepSeconds == .zero, sleepStart == nil else { throw FocusPolicy.sleepUnresolved }
+        }
         guard let current = store.items.first(where: {
             $0.id == taskID && !$0.missing && $0.reviewIdentity == reviewIdentity
         }) else {
@@ -258,17 +369,13 @@ final class FocusSessionState {
         var next = current
         let noteEdited = noteDraft != baseNote
         if noteEdited {
-            guard current.note == baseNote else {
+            guard current.note == baseNote || current.note == noteDraft else {
                 throw PlanArchivePolicy.stale
             }
             next.note = noteDraft
         }
-        if recordTime,
-           let updatedMinutes = FocusTimerMath.accumulatedMinutes(
-               existing: current.actualMinutes,
-               addedSeconds: pendingSeconds
-           ) {
-            next.actualMinutes = updatedMinutes
+        if recordTime, let work = recording.work(seconds: pendingSeconds) {
+            try next.recordWork(work)
         }
         if next != current {
             try store.save(next, replacing: current)
@@ -277,9 +384,13 @@ final class FocusSessionState {
             baseNote = noteDraft
         }
         if recordTime {
+            if pendingSeconds > .zero {
+                PlanArchivePolicy.log.info("Committed focus record or confirmed matching replay")
+            }
+            recording.didSave()
             elapsedSeconds = .zero
             bankedSeconds = .zero
-            carry = .zero
+            carryMilliseconds = .zero
         }
     }
 }

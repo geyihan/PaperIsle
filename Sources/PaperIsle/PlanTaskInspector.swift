@@ -2,7 +2,6 @@ import SwiftUI
 import IsleCore
 
 private enum TaskInspectorUI {
-    static let width: CGFloat = 350
     static let timeWidth: CGFloat = 62
     static let nextDay = 1
     static let noteLines = 2...6
@@ -10,10 +9,16 @@ private enum TaskInspectorUI {
     static let timeFormat = "%02d"
     static let heading = "任务详情", close = "关闭任务详情"
     static let name = "任务名称", state = "任务状态"
-    static let focus = "专注", slot = "智能排期", advanced = "完整编辑…"
+    static let slot = "智能排期", advanced = "完整编辑…"
     static let extra = "计划外任务", extraHelp = "单独统计完成量，不计入计划完成率。"
-    static let finished = "完成于", actual = "累计专注"
+    static let finished = "完成于", parts = "分段排期"
+    static func partSummary(_ count: Int, _ minutes: Int) -> String {
+        "\(count) 段 · " + PlanTimeModel.formatMinutes(minutes)
+    }
     static let when = "排期", date = "计划日", today = "今天", tomorrow = "明天", clear = "清除排期"
+    static let fromOmni = "来自 OmniFocus", adjust = "本机调整"
+    static let scheduled = "按排期或实际用时显示，不修改任务状态。"
+    static let automatic = "自动", inSlot = "进行中 · 当前处于排期时段", logged = "进行中 · 已记录实际用时"
     static let time = "开始时间", hour = "时", minute = "分", untimed = "仅安排日期"
     static let reason = "改期原因（必填）", due = "截止时间", noDue = "无截止时间"
     static let estimate = "预计时长", unestimated = "未估时", presets = "常用时长"
@@ -32,16 +37,15 @@ private enum TaskInspectorUI {
     static let confirm = "已保存的任务保持不变。"
     static let stale = "任务已更新。已保留输入，重新载入会放弃更改。"
     static let removed = "当前任务已移除或进入下一周期，无法保存。"
-    static let focusIcon = "timer", slotIcon = "calendar.badge.clock", closeIcon = "xmark"
+    static let slotIcon = "calendar.badge.clock", closeIcon = "xmark"
     static let removeIcon = "xmark.circle.fill", fileIcon = "doc.text", tagIcon = "tag"
 }
 
 struct PlanTaskInspector: View {
     private typealias UI = TaskInspectorUI
-    static let width = UI.width
+    static let width = PlannerLayout.inspectorWidth
     @ObservedObject var model: Workspace
     @ObservedObject var state: PlanTaskInspectorState
-    let focus: (PlanItem) -> Void
     let more: (PlanItem) -> Void
     let write: (OmniEditTarget) -> Void
     let saved: (PlanItem) -> Void
@@ -52,7 +56,7 @@ struct PlanTaskInspector: View {
 
     var body: some View {
         if let draft = state.draft {
-            InspectorFields(model: model, store: model.plans, state: state, draft: draft, focus: focus,
+            InspectorFields(model: model, store: model.plans, state: state, draft: draft,
                             more: more, write: write, saved: saved, suggest: suggest)
                 .id(draft.id)
                 .frame(width: Self.width)
@@ -68,12 +72,17 @@ struct PlanTaskInspector: View {
 }
 
 private struct InspectorFields: View {
+    private struct Boundary: Equatable {
+        let next: Date?
+        let revision: UUID
+    }
+
     typealias UI = TaskInspectorUI
     @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
     @ObservedObject var state: PlanTaskInspectorState
     @ObservedObject var draft: PlanTaskInspectorDraft
-    let focus: (PlanItem) -> Void
+    @Environment(\.paperStyle) private var style
     let more: (PlanItem) -> Void
     let write: (OmniEditTarget) -> Void
     let saved: (PlanItem) -> Void
@@ -82,9 +91,10 @@ private struct InspectorFields: View {
     @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var checkedTime: InspectorTimeChange?
     @UIState private var conflict: String?
+    @UIState private var clockRevision = UUID()
 
     private var timeChange: InspectorTimeChange? {
-        guard !stale else { return nil }
+        guard !stale, item.scheduleParts == nil else { return nil }
         return InspectorTimeChange(original: draft.original, proposed: item, version: store.generation,
                                    omniEnabled: model.omniEnabled, settings: store.preferences.effectiveCapacity)
     }
@@ -110,17 +120,22 @@ private struct InspectorFields: View {
     }
 
     var body: some View {
+        let progress = PlanExecution(item, at: .now, catalog: catalog, settings: store.preferences.effectiveCapacity)
         VStack(spacing: .zero) {
             HStack(spacing: MistLayout.gap) {
                 Text(UI.heading).font(.headline)
                 Text(item.origin.label).font(.caption).foregroundStyle(Ink.secondary)
                 Spacer()
                 IconButton(UI.closeIcon, UI.close, action: state.close).keyboardShortcut(.cancelAction)
-            }.padding(.horizontal, MistLayout.toolbarInset).padding(.vertical, MistLayout.gap)
+            }
+            .frame(height: PlannerLayout.stripHeight)
+            .padding(.horizontal, MistLayout.toolbarInset)
+            .padding(.top, PlannerLayout.stripInset(plain: style == .plain))
+            .padding(.bottom, MistLayout.verticalInset)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: PlannerLayout.gap) {
-                    identity
+                    identity(progress.status)
                     Divider()
                     schedule
                     Divider()
@@ -140,6 +155,21 @@ private struct InspectorFields: View {
         .onChange(of: store.generation, initial: true) { _, _ in state.refresh(model: model) }
         .task(id: directory) { await draft.loadDirectory(directory, model: model) }
         .task(id: timeChange) { await checkTime(timeChange) }
+        .task(id: Boundary(next: progress.nextChange, revision: clockRevision)) {
+            guard let next = progress.nextChange else { return }
+            let delay = next.timeIntervalSinceNow
+            guard delay.isFinite else { return }
+            if delay > .zero {
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
+            }
+            if !Task.isCancelled { clockRevision = UUID() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in clockRevision = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in clockRevision = UUID() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            clockRevision = UUID()
+        }
         .onChange(of: item) { _, _ in error = nil }
     }
 
@@ -168,11 +198,15 @@ private struct InspectorFields: View {
         checkedTime = change
     }
 
-    @ViewBuilder private var identity: some View {
+    private var catalog: OmniCatalog? { model.omniEnabled ? store.catalog : nil }
+
+    @ViewBuilder private func identity(_ status: PlanStatus) -> some View {
         if remote {
             Text(verbatim: item.title).font(.title3.weight(.semibold)).textSelection(.enabled)
             HStack {
-                Text(item.missing ? UI.missing : item.status.label).foregroundStyle(Ink.secondary)
+                Text(item.missing ? UI.missing : status.label)
+                    .foregroundStyle(status == .doing ? Ink.accent : Ink.secondary)
+                    .help(status == item.status ? status.label : UI.scheduled)
                 Spacer()
                 if model.omniEnabled && !item.missing {
                     Button(UI.openOmni) {
@@ -194,11 +228,19 @@ private struct InspectorFields: View {
         } else {
             TextField(UI.name, text: $draft.form.item.title, axis: .vertical)
                 .font(.title3.weight(.semibold)).lineLimit(UI.titleLines)
+            // Keep automatic progress separate from the editable, stored state.
+            let automatic = status != item.status
             Picker(UI.state, selection: Binding(get: { item.status }, set: { value in
                 perform { draft.form.item = try PlanWorkflow.updating(item, status: value) }
             })) {
-                ForEach(PlanStatus.allCases) { Text($0.label).tag($0) }
+                ForEach(PlanStatus.allCases) { choice in
+                    Text(automatic && choice == .todo ? UI.automatic : choice.label).tag(choice)
+                }
             }.pickerStyle(.segmented).labelsHidden()
+            if automatic {
+                Text(item.actualSeconds > .zero ? UI.logged : UI.inSlot)
+                    .font(.caption).foregroundStyle(Ink.accent).help(UI.scheduled)
+            }
             if item.origin == .markdown {
                 Text(UI.markdown).font(.caption).foregroundStyle(Ink.secondary)
             }
@@ -206,24 +248,11 @@ private struct InspectorFields: View {
         if let completed = item.completed {
             row(UI.finished) { Text(completed.formatted(TaskPanelLayout.date)) }
         }
-        HStack {
-            Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp)
-            Spacer()
-            if let actual = item.actualMinutes {
-                Text(UI.actual + " " + PlanTimeModel.formatMinutes(actual)).monospacedDigit()
-                    .foregroundStyle(Ink.accent)
-            }
-        }.font(.callout)
-        if draft.original.isUnfinished {
-            HStack(spacing: MistLayout.interval) {
-                Button(UI.focus, systemImage: UI.focusIcon) {
-                    if !blocked { focus(draft.original) }
-                }
-                if let suggest {
-                    Button(UI.slot, systemImage: UI.slotIcon) {
-                        if !blocked { suggest(draft.original) }
-                    }
-                }
+        Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp).font(.callout)
+        PlanWorkLogView(store: store, item: draft.original, saved: saved, active: { model.focusSession }).disabled(blocked)
+        if draft.original.isUnfinished, let suggest, item.scheduleParts == nil {
+            Button(UI.slot, systemImage: UI.slotIcon) {
+                if !blocked { suggest(draft.original) }
             }.disabled(blocked)
         }
     }
@@ -232,14 +261,22 @@ private struct InspectorFields: View {
         HStack(spacing: MistLayout.interval) {
             Text(UI.when).font(.headline)
             Spacer()
-            Button(UI.today) { draft.setDay(.now) }
-            Button(UI.tomorrow) { draft.setDay(PlanPolicy.calendar.date(byAdding: .day, value: UI.nextDay, to: .now)) }
-            if item.planned != nil { Button(UI.clear) { draft.setDay(nil) } }
+            if item.scheduleParts == nil {
+                Button(UI.today) { draft.setDay(.now) }
+                Button(UI.tomorrow) { draft.setDay(PlanPolicy.calendar.date(byAdding: .day, value: UI.nextDay, to: .now)) }
+                if item.planned != nil { Button(UI.clear) { draft.setDay(nil) } }
+            }
         }.controlSize(.small).disabled(historyFull)
         if historyFull {
             Text(PlanArchivePolicy.historyFull.message).font(.caption).foregroundStyle(Ink.secondary)
         }
-        if let day = item.planned {
+        PlanPartsEditor(store: store, item: draft.original, omniEnabled: model.omniEnabled, saved: saved)
+            .disabled(blocked)
+        if let parts = item.scheduleParts {
+            if !item.isUnfinished {
+                row(UI.parts) { Text(UI.partSummary(parts.count, item.scheduledPartMinutes)) }
+            }
+        } else if let day = item.planned {
             row(UI.date) {
                 DatePicker(UI.date, selection: Binding(get: { day }, set: { draft.setDay($0) }),
                            in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: .date)
@@ -265,7 +302,7 @@ private struct InspectorFields: View {
                 }
             }
         }
-        if includeCalendar, let range = try? MeetingSchedule.interval(
+        if includeCalendar, item.scheduleParts == nil, let range = try? MeetingSchedule.interval(
             for: item, catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity
         ) {
             MeetingWarningLabel(interval: range)
@@ -274,18 +311,30 @@ private struct InspectorFields: View {
 
     private var time: some View {
         row(UI.time) {
-            Toggle(UI.time, isOn: Binding(get: { item.plannedClock != nil }, set: {
-                draft.form.item.plannedClock = $0 ? (draft.original.plannedClock ?? store.preferences.effectiveCapacity.workdayStart) : nil
-            })).toggleStyle(.switch).labelsHidden().controlSize(.small)
-            if let clock = item.plannedClock {
-                timePicker(UI.hour, value: clock.hour, maximum: PlanClock.maxHour) {
-                    draft.form.item.plannedClock = PlanClock(hour: $0, minute: clock.minute)
-                }
-                timePicker(UI.minute, value: clock.minute, maximum: PlanClock.maxMinute) {
-                    draft.form.item.plannedClock = PlanClock(hour: clock.hour, minute: $0)
-                }
-            } else { Text(UI.untimed).foregroundStyle(Ink.secondary) }
+            if item.plannedClock == nil, let day = item.planned,
+               let synced = DayTimelineLayout.resolvedClock(for: item, on: day, catalog: catalog) {
+                Text(synced.label).monospacedDigit()
+                Text(UI.fromOmni).font(.caption).foregroundStyle(Ink.secondary)
+                Spacer(minLength: .zero)
+                Button(UI.adjust) { draft.form.item.plannedClock = synced }.controlSize(.small)
+            } else {
+                localTime
+            }
         }
+    }
+
+    @ViewBuilder private var localTime: some View {
+        Toggle(UI.time, isOn: Binding(get: { item.plannedClock != nil }, set: {
+            draft.form.item.plannedClock = $0 ? (draft.original.plannedClock ?? store.preferences.effectiveCapacity.workdayStart) : nil
+        })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+        if let clock = item.plannedClock {
+            timePicker(UI.hour, value: clock.hour, maximum: PlanClock.maxHour) {
+                draft.form.item.plannedClock = PlanClock(hour: $0, minute: clock.minute)
+            }
+            timePicker(UI.minute, value: clock.minute, maximum: PlanClock.maxMinute) {
+                draft.form.item.plannedClock = PlanClock(hour: clock.hour, minute: $0)
+            }
+        } else { Text(UI.untimed).foregroundStyle(Ink.secondary) }
     }
 
     private func timePicker(_ name: String, value: Int, maximum: Int, update: @escaping @MainActor @Sendable (Int) -> Void) -> some View {
@@ -299,7 +348,7 @@ private struct InspectorFields: View {
 
     private var estimate: some View {
         row(UI.estimate) {
-            if remote {
+            if remote || draft.form.estimateRange == nil {
                 let value = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: model.omniEnabled ? store.catalog : nil)
                 Text(value.map(PlanTimeModel.formatMinutes) ?? UI.unestimated)
             } else {
@@ -307,13 +356,14 @@ private struct InspectorFields: View {
                     Button(UI.unestimated) { draft.form.item.estimatedMinutes = nil }
                     ForEach(PlanCapacitySettings.blockChoices, id: \.self) { minutes in
                         Button(PlanTimeModel.formatMinutes(minutes)) { draft.form.item.estimatedMinutes = minutes }
+                            .disabled(draft.form.estimateRange?.contains(minutes) != true)
                     }
                 } label: {
                     Text(item.estimatedMinutes.map(PlanTimeModel.formatMinutes) ?? UI.unestimated).monospacedDigit()
                 }.fixedSize().help(UI.presets)
-                if let minutes = item.estimatedMinutes {
+                if let minutes = item.estimatedMinutes, let range = draft.form.estimateRange {
                     Stepper(UI.estimate, value: Binding(get: { minutes }, set: { draft.form.item.estimatedMinutes = $0 }),
-                            in: PlanCapacitySettings.estimatedRange).labelsHidden()
+                            in: range).labelsHidden()
                 }
             }
         }

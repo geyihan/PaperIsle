@@ -21,7 +21,8 @@ struct MoveCapacity: Equatable, Sendable {
         private func remaining(_ summary: DayCapacitySummary) -> Int? {
             switch summary.mode {
             case .hours:
-                calendarKnown ? max(.zero, summary.availableMinutes - summary.scheduledMinutes) : nil
+                calendarKnown || summary.dailyWorkMinutes == .zero
+                    ? max(.zero, summary.availableMinutes - summary.scheduledMinutes) : nil
             case .count:
                 max(.zero, summary.dailyCountLimit - summary.scheduledCount)
             }
@@ -73,7 +74,7 @@ struct MoveCapacity: Equatable, Sendable {
                !PlanCapacitySettings.estimatedRange.contains(estimate) { throw PlanPolicy.invalid }
             guard let day = changes[item.id] else { continue }
             try item.validate()
-            guard item.isUnfinished, let old = item.planned,
+            guard item.isUnfinished, item.scheduleParts == nil, let old = item.planned,
                   calendar.startOfDay(for: old) != day else { throw PlanArchivePolicy.stale }
             guard item.moves.count < PlanPolicy.maxMoves else { throw PlanArchivePolicy.historyFull }
             incoming[day, default: .zero] += 1
@@ -99,7 +100,7 @@ struct MoveCapacity: Equatable, Sendable {
                 throw PlanPolicy.invalid
             }
             // Keep only deducted intervals for confirmation, never event text.
-            let meetings = CalendarBusyEngine.clampedIntervals(on: day, spans: spans, calendar: calendar)
+            let meetings = DayCapacityBudget(day: day, settings: settings, busy: spans, calendar: calendar).meetings
             return Day(date: day, before: original, after: adjusted, incoming: count,
                        conflicts: conflicts[day] ?? .zero, meetings: meetings,
                        calendarKnown: busy.status == .ready || busy.status == .off)

@@ -11,6 +11,8 @@ struct CalendarSyncDecisionTests {
         static let clock = PlanClock(hour: 9, minute: 0)
         static let minutes = 45
         static let duration = TimeInterval(minutes) * GanttSlotPlan.secondsPerMinute
+        static let next = PlanClock(hour: 10, minute: 0)
+        static let partMinutes = 30
         static let title = "示例任务", renamed = "示例日程"
         static let calendar = "calendar", event = "event", other = "other", action = "action"
         static let partialMinute = TimeInterval(1)
@@ -126,6 +128,50 @@ struct CalendarSyncDecisionTests {
         #expect(repeated.row.state == .current && repeated.draft?.matches(moved) == true)
         let partial = DateInterval(start: slot.start.addingTimeInterval(F.partialMinute), duration: slot.duration)
         #expect(try inspect(slot, link: linked, remote: event(at: partial)).row.state == .invalid)
+    }
+
+    @Test("拆段更新原镜像，日历移动首段若重叠、越过后续段或超出总估时，停止自动回流")
+    func firstPartConflicts() throws {
+        let day = try #require(item.planned)
+        let other = PlanSchedulePart(day: day, clock: F.next, minutes: F.partMinutes)
+        var divided = item
+        var first = PlanSchedulePart(day: day, clock: F.clock, minutes: F.minutes - F.partMinutes)
+        try divided.setScheduleParts([first, other])
+        let shortened = try first.interval()
+        let update = try inspect(shortened, link: linked, remote: baseline, task: divided)
+        #expect(update.row.state == .update && update.row.firstPartOnly && update.draft?.token == linked.token)
+        #expect(update.draft?.interval == shortened && update.row.id == item.reviewIdentity)
+        let mirrors = CalendarMirrorIndex(links: [linked.occurrence: linked])
+        #expect(mirrors.contains(url: CalendarEventMarker.url(linked.token), eventID: F.event, calendarID: F.calendar,
+                                 start: slot.start, end: slot.end))
+        first.minutes = F.minutes
+        divided.estimatedMinutes = F.minutes + F.partMinutes
+        try divided.setScheduleParts([first, other])
+        let allowed = try inspect(slot, link: linked, remote: event(at: earlier), task: divided)
+        #expect(allowed.row.state == .receive && allowed.row.firstPartOnly && !allowed.row.invalidFirstPart)
+        let adjacent = try other.interval()
+        let after = DateInterval(start: adjacent.end, duration: slot.duration)
+        let tooLong = DateInterval(start: slot.start, duration: slot.duration + GanttSlotPlan.secondsPerMinute)
+        let calendars = [F.calendar: F.calendar]
+        for target in [later, after, tooLong] {
+            let blocked = try inspect(slot, link: linked, remote: event(at: target), task: divided)
+            #expect(blocked.row.state == .conflict && !blocked.row.canBatch(in: calendars))
+            #expect(blocked.row.invalidFirstPart)
+            #expect(!blocked.allows(.useCalendar) && blocked.row.reviewActions(in: calendars) == [.useTask, .detach])
+        }
+    }
+
+    @Test("完成分段任务后日历也有改动，保留双方冲突提示，不误报首段无效")
+    func completedPartConflict() throws {
+        var completed = item
+        let day = try #require(completed.planned)
+        try completed.setScheduleParts([.init(day: day, clock: F.clock, minutes: F.minutes)])
+        completed.status = .done
+        completed.completed = slot.end
+        let conflict = try inspect(slot, link: linked, remote: event(at: earlier), task: completed)
+        #expect(conflict.row.state == .conflict && conflict.row.firstPartOnly)
+        #expect(!conflict.row.invalidFirstPart && !conflict.allows(.useCalendar))
+        #expect(conflict.row.reviewActions(in: [F.calendar: F.calendar]) == [.useTask, .detach])
     }
 
     @Test("同时改期必须人工选择，跨日历和完成任务不能用日历覆盖")

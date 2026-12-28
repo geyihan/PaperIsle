@@ -77,7 +77,8 @@ struct ProjectDelivery: Equatable, Sendable {
         let overdue: Bool
         let milestone: Bool
         let extra: Bool
-        let actual: Int?
+        let actualSeconds: Int?
+        var actual: Int? { actualSeconds.map { $0 / PlanWorkPolicy.secondsPerMinute } }
         let estimate: Int?
         let changes: Int // All stored observations, including restorations and unverified dates.
         let rescheduled: Int
@@ -143,13 +144,14 @@ struct ProjectDelivery: Equatable, Sendable {
             guard !row.hasChildren else { continue }
             selected.append(item)
             let done = item.status == .done
+            let seconds = item.actualSeconds
             records.append(Record(id: item.reviewIdentity, title: item.title, origin: item.origin,
                                   followUp: .init(item: item, project: project, catalog: catalog),
                                   planned: done ? item.planned : row.schedule?.day, due: item.due,
                                   completed: item.completed.flatMap { $0 <= now ? $0 : nil },
                                   done: done, overdue: !done && item.due.map { $0 < now } == true,
                                   milestone: GanttScheduleSpan.isMilestone(item, settings: settings), extra: item.extra,
-                                  actual: item.actualMinutes,
+                                  actualSeconds: seconds > .zero ? seconds : nil,
                                   estimate: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog),
                                   changes: item.moves.count,
                                   rescheduled: try DossierTimelineMoves.rescheduledCount(for: item, now: now),

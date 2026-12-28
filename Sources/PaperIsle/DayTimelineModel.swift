@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import OSLog
 
 enum DayTimelineZoom: CGFloat, CaseIterable, Identifiable, Sendable {
     case compact = 40
@@ -19,8 +20,32 @@ enum DayTimelineZoom: CGFloat, CaseIterable, Identifiable, Sendable {
 }
 
 struct DayTimelineBlock: Identifiable, Equatable, Sendable {
-    var id: UUID { item.id }
+    /// Segment identifiers are unique within one task. SwiftUI scroll anchors
+    /// must also distinguish two tasks containing the same segment identifier.
+    struct GridID: Hashable, Sendable {
+        let taskID: UUID
+        let partID: UUID?
+    }
+
+    struct Part: Equatable, Sendable {
+        let id: UUID
+        let number: Int
+        let count: Int
+
+        var counter: String { "\(number)/\(count)" }
+        var label: String { "第 \(number) 段，共 \(count) 段" }
+    }
+
+    var id: UUID { part?.id ?? item.id }
+    var gridID: GridID { GridID(taskID: item.id, partID: part?.id) }
+    /// One calendar receipt per task. Never offer to export a later segment
+    /// when CalendarTaskMove can only write the first one.
+    var showsCalendarAction: Bool {
+        guard let part else { return true }
+        return item.scheduleParts?.first?.id == part.id
+    }
     let item: PlanItem
+    let part: Part?
     let startMinute: Int
     let durationMinutes: Int
     let isEstimated: Bool
@@ -61,6 +86,10 @@ struct DayTimelineSnapshot: Equatable, Sendable {
     let untimedItems: [PlanItem]
     let allDayMeetings: [CalendarBusySpan]
     let meetingBlocks: [DayTimelineMeetingBlock]
+
+    func firstGridID(for taskID: UUID) -> DayTimelineBlock.GridID? {
+        timedBlocks.first { $0.item.id == taskID }?.gridID
+    }
 }
 
 enum DayTimelineLayout {
@@ -73,6 +102,13 @@ enum DayTimelineLayout {
 
     static func height(forDuration minutes: Int, hourHeight: CGFloat) -> CGFloat {
         max(CGFloat(minBlockMinutes) * hourHeight / 60.0, CGFloat(minutes) * hourHeight / 60.0)
+    }
+
+    /// A short segment can be immediately followed by another one. Do not
+    /// expand it to the legacy minimum height and cover the next hit target.
+    static func blockHeight(for block: DayTimelineBlock, hourHeight: CGFloat, preview: Int? = nil) -> CGFloat {
+        if block.part != nil { return y(forMinute: block.durationMinutes, hourHeight: hourHeight) }
+        return height(forDuration: preview ?? block.durationMinutes, hourHeight: hourHeight)
     }
 
     static func snappedMinute(forY y: CGFloat, hourHeight: CGFloat, step: Int = snapMinutes) -> Int {
@@ -222,6 +258,7 @@ enum DayTimelineLayout {
 
         struct RawBlock {
             let item: PlanItem
+            let part: DayTimelineBlock.Part?
             let startMinute: Int
             let durationMinutes: Int
             let isEstimated: Bool
@@ -233,8 +270,52 @@ enum DayTimelineLayout {
 
         var rawBlocks = [RawBlock]()
         var untimed = [PlanItem]()
+        var seenTasks = Set<UUID>()
+        var skippedInvalidParts = false
 
         for item in items where !item.missing && item.status.countsAsWork {
+            guard seenTasks.insert(item.id).inserted else { continue }
+            func exceedsDue(start: Date, finish: Date) -> Bool {
+                guard let due = item.due else { return false }
+                let bound: Date
+                if item.origin != .omniFocus && due == calendar.startOfDay(for: due),
+                   let civil = calendar.dateInterval(of: .day, for: due) {
+                    bound = civil.end
+                } else { bound = due }
+                return start >= bound || finish > bound
+            }
+            let avail = PlanTimeModel.availability(
+                for: item, referenceDay: dayStart, catalog: catalog,
+                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                calendar: calendar
+            )
+            if let parts = item.scheduleParts {
+                // The task clock mirrors the first segment for compatibility.
+                // Never also project that clock or reserve the full estimate.
+                guard !parts.isEmpty, parts.count <= PlanSchedulePart.maximumCount else {
+                    skippedInvalidParts = true
+                    continue
+                }
+                var seenParts = Set<UUID>()
+                for (index, part) in parts.enumerated() {
+                    guard seenParts.insert(part.id).inserted else {
+                        skippedInvalidParts = true
+                        continue
+                    }
+                    guard part.day >= dayStart, part.day < dayEnd else { continue }
+                    guard let interval = try? part.interval(calendar: calendar) else {
+                        skippedInvalidParts = true
+                        continue
+                    }
+                    rawBlocks.append(RawBlock(
+                        item: item, part: .init(id: part.id, number: index + 1, count: parts.count),
+                        startMinute: part.clock.totalMinutes, durationMinutes: part.minutes,
+                        isEstimated: true, exceedsDue: exceedsDue(start: interval.start, finish: interval.end),
+                        overlappingMeetings: meetingIntervals.labels(for: interval), availability: avail
+                    ))
+                }
+                continue
+            }
             guard let clock = resolvedClock(for: item, on: dayStart, catalog: catalog, calendar: calendar) else {
                 untimed.append(item)
                 continue
@@ -248,35 +329,25 @@ enum DayTimelineLayout {
             let endDate = startDate.addingTimeInterval(TimeInterval(duration * Seconds.perMinute) + offset)
             let blockInterval = DateInterval(start: startDate, end: max(startDate, endDate))
 
-            let exceedsDue: Bool = {
-                guard let due = item.due else { return false }
-                let bound: Date
-                if item.origin != .omniFocus && due == calendar.startOfDay(for: due),
-                   let civil = calendar.dateInterval(of: .day, for: due) {
-                    bound = civil.end
-                } else { bound = due }
-                // Compare the actual reservation, not the part visible before midnight.
-                let reserved = max(minBlockMinutes, est ?? settings.defaultBlockMinutes)
-                let finish = startDate.addingTimeInterval(TimeInterval(reserved) * TimeInterval(Seconds.perMinute) + offset)
-                return startDate >= bound || finish > bound
-            }()
+            // Compare the actual reservation, not the part visible before midnight.
+            let reserved = max(minBlockMinutes, est ?? settings.defaultBlockMinutes)
+            let finish = startDate.addingTimeInterval(TimeInterval(reserved) * TimeInterval(Seconds.perMinute) + offset)
             let conflicts = meetingIntervals.labels(for: blockInterval)
-            let avail = PlanTimeModel.availability(
-                for: item, referenceDay: dayStart, catalog: catalog,
-                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
-                calendar: calendar
-            )
             rawBlocks.append(RawBlock(
                 item: item,
+                part: nil,
                 startMinute: clock.totalMinutes,
                 durationMinutes: duration,
                 isEstimated: est != nil,
-                exceedsDue: exceedsDue,
+                exceedsDue: exceedsDue(start: startDate, finish: finish),
                 overlappingMeetings: conflicts,
                 availability: avail
             ))
         }
 
+        if skippedInvalidParts {
+            PlanArchivePolicy.log.warning("Skipped invalid schedule parts while projecting the timeline")
+        }
         rawBlocks.sort { a, b in
             if a.startMinute != b.startMinute { return a.startMinute < b.startMinute }
             if a.durationMinutes != b.durationMinutes { return a.durationMinutes > b.durationMinutes }
@@ -311,6 +382,7 @@ enum DayTimelineLayout {
             for (block, col) in assigned {
                 placed.append(DayTimelineBlock(
                     item: block.item,
+                    part: block.part,
                     startMinute: block.startMinute,
                     durationMinutes: block.durationMinutes,
                     isEstimated: block.isEstimated,

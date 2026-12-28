@@ -7,7 +7,7 @@ import OSLog
 struct MoveCapacityPreview: View {
     private enum UI {
         static let heading = "目标日容量 · 全部计划"
-        static let hint = "按容量设置汇总所有项目的未完成任务。按时长时，未估时任务单列，余量只扣除已估时任务与已知日程。"
+        static let hint = "汇总所有项目的未完成任务。分段任务按当天各段时长，其余按估时，未估时任务单列。重叠的日历忙碌时段只扣一次。"
         static let closed = "日历已关闭"
         static let unknown = "时间余量未知"
         static let validating = "正在核对目标日容量…"
@@ -32,7 +32,7 @@ struct MoveCapacityPreview: View {
                 if let left = day.remainingBefore {
                     let net = PlanTimeModel.formatMinutes(summary.availableMinutes)
                     parts += ["原余 " + PlanTimeModel.formatMinutes(left), "调整后 \(used)/\(net)"]
-                } else { parts += [unknown, "调整后已估时 \(used)"] }
+                } else { parts += [unknown, "调整后已排 \(used)"] }
                 if summary.meetingMinutes > .zero {
                     parts.append("日程 " + PlanTimeModel.formatMinutes(summary.meetingMinutes))
                 }

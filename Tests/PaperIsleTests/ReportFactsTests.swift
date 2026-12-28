@@ -4,6 +4,24 @@ import Testing
 
 @Suite("工作报告周期与实例")
 struct ReportFactsTests {
+    @Test("跨任务用时重复时停止汇总，同一交付任务重复出现时只计一次")
+    func overlappingEffort() throws {
+        let now = Date.now
+        let period = try ReportPeriod(unit: .month, focus: now, now: now)
+        let seconds = PlanWorkPolicy.secondsPerMinute / 2
+        let span = PlanWorkSpan(start: now.addingTimeInterval(-TimeInterval(seconds)), end: now)
+        var first = PlanItem(title: "第一项", status: .done, completed: now)
+        var second = PlanItem(title: "第二项", status: .done, completed: now)
+        try first.recordWork(.init(kind: .focus, spans: [span]))
+        try second.recordWork(.init(kind: .focus, spans: [span]))
+        let facts = try ReportFacts(period: period, items: [first])
+        #expect(facts.actualSeconds == seconds && facts.recorded == 1 && facts.minutes == .zero)
+        let totals = try DeliveryTotals(items: [first, first], now: now)
+        #expect(totals.actualSeconds == seconds && totals.actualCount == 1 && totals.actualMinutes == .zero)
+        #expect(throws: (any Error).self) { try ReportFacts(period: period, items: [first, second]) }
+        #expect(throws: (any Error).self) { try DeliveryTotals(items: [first, second], now: now) }
+    }
+
     @Test func boundaries() throws {
         let zone = try #require(TimeZone(identifier: "America/Los_Angeles"))
         var cal = PlanPolicy.calendar

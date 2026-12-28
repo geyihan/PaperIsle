@@ -2,6 +2,18 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 0.92.0 发布复审
+
+以 0.91.0（104）为基线，按[交付范围](Roadmap.md#0920-交付范围)在隔离工作区构造学习和工作任务。以下为复审方法，使用模拟日历和外部任务副本。模拟输入不能验证真实系统授权、跨设备回流或外部写回。
+
+0.92.0（105）全量串行、并行各通过 505 组、3,331 项。专项回归通过 204 项。上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛各通过 113 项。严格并发检查保留 23 条已有诊断，新增 0 条。工程与分发脚本通过 31 项，内置插件模拟通过 11 项。各轮包含重复用例，数量分别列出。
+
+- **分段与容量**　[同一任务分三天排期](../Tests/PaperIsleTests/PlanSessionIntegrationTests.swift)，核对各段在网格中的位置、周任务计数和末段截止。再安排同日两段，核对按件只占一次。[每日容量测试](../Tests/PaperIsleTests/DayCapacityBudgetTests.swift)覆盖跨午休会议、重复占用、休息日和旧设置。
+- **实耗与重复提交**　[用时测试](../Tests/PaperIsleTests/PlanWorkLogTests.swift)重放同一次会话，再让不同任务重叠一秒，前者不重复累计，后者应拒绝保存。首尾相接、暂停空档内补录可保存。跨午夜和夏令时切换后，各日秒数之和应等于原记录。
+- **详情与看板**　运行 `PAPERISLE_WEEK_PREVIEW=1 Scripts/test.sh --filter PlannerInteractionRenderTests` 开启[离屏截图](../Tests/PaperIsleTests/PlannerInteractionRenderTests.swift)，在 `.build/plan92` 检查窄屏与宽屏的侧栏、日期和筛选控件。截图状态受运行时刻影响。[看板测试](../Tests/PaperIsleTests/TaskBoardProjectionTests.swift)用指定时间核对开始前、开始时、段间和结束时的自动归列，另验等待标签、手动移列和已完成任务。打开详情和经过排期边界都不应新增工时。
+- **日历回流**　[调整首段](../Tests/PaperIsleTests/CalendarTaskMoveTests.swift)后重放同一改期，核对只改一次，后续段、总估时和实耗不变。[同步决策](../Tests/PaperIsleTests/CalendarSyncDecisionTests.swift)核对与下一段重叠时暂停接收，旧确认不得覆盖新记录。
+- **格式与回退**　用有无同步目录的旧计划分别验证。只读打开后原档不变，首次写入分段、用时明细或可用时段时核对格式 11 或 12 及 `plans-before-0.92.0.json`。备份失败应保留原档。按[回退说明](Planner.md#计划升级和回退)验证旧版能读升级前的副本，不能只替换应用包。
+
 ## 0.91.0 发布复审
 
 本轮基于 0.90.0（103），对应[周计划与个人复盘](Planner.md#从周计划到个人复盘0910)。使用临时工作区、合成的学习任务和模拟日历，避免操作真实任务和日程。

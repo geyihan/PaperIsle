@@ -46,7 +46,8 @@ struct ReportFacts: Sendable {
     let period: ReportPeriod
     private(set) var completed = [PlanItem](), upcoming = [PlanItem](), overdue = [PlanItem]()
     private(set) var planned = 0, finished = 0, carried = 0, unscheduled = 0, extra = 0
-    private(set) var leaf = 0, minutes = 0, recorded = 0, late = 0
+    private(set) var leaf = 0, actualSeconds = 0, recorded = 0, late = 0
+    var minutes: Int { actualSeconds / PlanWorkPolicy.secondsPerMinute }
     private(set) var firstScheduled: Date?
     var observed: Bool { !completed.isEmpty || (firstScheduled ?? .distantFuture) <= period.now }
     var rate: String { PlanStats.rate(finished: finished, total: planned) }
@@ -77,9 +78,14 @@ struct ReportFacts: Sendable {
             else if !scheduled { carried += 1 }
             if !parents.contains(item.id) { leaf += 1 }
             if let due = item.due, at > due { late += 1 }
-            if let value = item.actualMinutes {
-                guard PlanCapacitySettings.actualMinutesRange.contains(value) else { throw PlanPolicy.invalid }
-                minutes += value
+        }
+        // Completed work uses lifetime effort. Validate the ledger across tasks
+        // and round only the final total for callers that still need minutes.
+        try PlanWorkLog.validate(completed)
+        for item in completed {
+            let seconds = item.actualSeconds
+            if seconds > .zero {
+                actualSeconds += seconds
                 recorded += 1
             }
         }

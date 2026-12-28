@@ -18,6 +18,7 @@ enum CalendarSyncPolicy {
     static let manage = "日历同步…"
     static let export = "同步到 Apple 日历…"
     static let icon = "calendar.badge.clock"
+    static let partsHint = "启用日历写入后，仅首段与 Apple 日历同步，其余时段保留在计划中心。"
 
     private static let digestLength = LibraryFormat.sha(Data()).utf8.count
     static func digest(_ value: String) -> Bool {
@@ -211,4 +212,7 @@ struct CalendarSyncRow: Identifiable, Equatable, Sendable {
     var canUseCalendar = true
     var canRecreate = true
     var remoteCalendarID: String? = nil
+    var firstPartOnly = false
+    // Completion and remapping can also prevent an import without invalidating the first slot.
+    var invalidFirstPart = false
 }

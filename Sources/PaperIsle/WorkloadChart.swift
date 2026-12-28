@@ -20,7 +20,7 @@ enum WorkloadUI {
     static let noMatch = "没有匹配的待办", noRisk = "当前范围没有命中风险条件的待办"
     static let showAll = "查看全部待办", unscheduled = "未排期", open = "打开任务详情"
     static let countsHelp = "按全范围统计，一项任务可命中多个原因。「有风险」按任务去重。"
-    static let scopeHelp = "按未完成的任务件数计算，包含临时工作，父子任务分别计数。随上级任务计入生效的计划日。截止数单列，未排期任务只计截止。"
+    static let scopeHelp = "按件时父子任务分别计数，跟随上级的任务计入生效日。分段任务每天只计一项，按小时只计当天各段时长。截止数单列，未排期任务只计截止。"
     static let listHelp = "左侧统计覆盖全部日期。点图表日期后可切换按计划或按截止核对明细。筛选只影响右侧清单，任务件数不代表工时。"
     static let expiredDay = "所选日期已移出七日范围，已清除日期筛选。"
     static let separator = PlanReport.Format.separator
@@ -43,14 +43,14 @@ enum WorkloadUI {
         switch page.mode {
         case .count:
             let scheduled = page.days.reduce(Int.zero) { $0 + $1.planned }
-            let busy = page.days.filter { $0.planned > page.capacity }.count
+            let busy = page.days.filter { $0.isOverloaded(mode: .count, countLimit: page.capacity) }.count
             return "计划 \(scheduled) 项 · 截止 \(deadlines) 项 · 超限 \(busy) 天"
         case .hours:
             let minutes = page.days.reduce(Int.zero) { $0 + $1.plannedMinutes }
             let unestimated = page.days.reduce(Int.zero) { $0 + $1.unestimatedCount }
             let busy = page.days.filter { $0.isOverloaded(mode: .hours, countLimit: page.capacity) }.count
             let unestPart = unestimated > .zero ? " (+\(unestimated)未估时)" : ""
-            return "已估时 \(PlanTimeModel.formatHours(minutes))\(unestPart) · 截止 \(deadlines) 项 · 超限 \(busy) 天"
+            return "已排 \(PlanTimeModel.formatHours(minutes))\(unestPart) · 截止 \(deadlines) 项 · 超限 \(busy) 天"
         }
     }
 }
@@ -60,7 +60,7 @@ extension WorkloadAnalysis.Risk {
         switch self {
         case .overdue: "已过截止时刻，任务仍未完成。"
         case .conflict: "计划晚于截止。有具体时刻时比较时刻，只有日期时允许截止当天。"
-        case .slipped: "有效计划日在今天之前，任务仍未完成。"
+        case .slipped: "有效计划日在今天之前，任务仍未完成。分段任务按最后一段判断。"
         case .soon: "截止时间在含今天的 \(WorkloadPolicy.soonDays) 个自然日内，尚未逾期。"
         case .repeated: "有原计划的改期累计至少 \(WorkloadPolicy.repeatedMoves) 次，包括提前、延后和清除排期。"
         case .overload: "七日内某天计划的待办超过每日上限，当天全部计划任务都会标记。"
@@ -97,19 +97,8 @@ struct WorkloadChart: View {
         let limitValue = page.mode == .hours ? max(1, page.dailyWorkMinutes) : max(1, page.capacity)
         let peak = max(limitValue, page.days.map { page.mode == .hours ? $0.plannedMinutes : $0.planned }.max() ?? .zero)
         let height = compact ? UI.chartCompact : UI.chartHeight
-        let limit = height * CGFloat(limitValue) / CGFloat(peak)
         HStack(alignment: .bottom, spacing: MistLayout.compact) {
             ForEach(page.days) { day in column(day, scale: height / CGFloat(peak), height: height) }
-        }
-        .background(alignment: .top) {
-            GeometryReader { proxy in
-                Path { path in
-                    let y = height - limit + UI.countHeight + MistLayout.verticalInset
-                    path.move(to: CGPoint(x: .zero, y: y))
-                    path.addLine(to: CGPoint(x: proxy.size.width, y: y))
-                }
-                .stroke(Ink.secondary.opacity(UI.faded), style: StrokeStyle(lineWidth: MistLayout.separator, dash: UI.ticks))
-            }
         }
         .monospacedDigit()
         .lineLimit(UI.oneLine)
@@ -120,6 +109,7 @@ struct WorkloadChart: View {
         let today = day.date == page.days.first?.date
         let high = day.isOverloaded(mode: page.mode, countLimit: page.capacity)
         let metric = page.mode == .hours ? day.plannedMinutes : day.planned
+        let limit = page.mode == .hours ? day.availableMinutes : day.dailyCountLimit
         let topText: String = {
             switch page.mode {
             case .count: return day.planned.formatted()
@@ -135,10 +125,11 @@ struct WorkloadChart: View {
             switch page.mode {
             case .count:
                 parts.append(UI.count(UI.planned, day.planned))
+                parts.append(UI.limit(day.dailyCountLimit))
                 parts.append(UI.count(UI.due, day.due))
-                if high { parts.append(UI.excess(day.planned - page.capacity)) }
+                if high { parts.append(UI.excess(day.planned - day.dailyCountLimit)) }
             case .hours:
-                parts.append("已估时 \(PlanTimeModel.formatHours(day.plannedMinutes))")
+                parts.append("已排 \(PlanTimeModel.formatHours(day.plannedMinutes))")
                 if day.unestimatedCount > .zero { parts.append("\(day.unestimatedCount) 项未估时") }
                 parts.append("可用 \(PlanTimeModel.formatHours(day.availableMinutes))")
                 parts.append(UI.count(UI.due, day.due))
@@ -157,6 +148,15 @@ struct WorkloadChart: View {
                     .frame(height: UI.countHeight)
                 ZStack(alignment: .bottom) {
                     Color.clear
+                    GeometryReader { proxy in
+                        Path { path in
+                            let y = height - CGFloat(limit) * scale
+                            path.move(to: CGPoint(x: .zero, y: y))
+                            path.addLine(to: CGPoint(x: proxy.size.width, y: y))
+                        }
+                        .stroke(Ink.secondary.opacity(UI.faded),
+                                style: StrokeStyle(lineWidth: MistLayout.separator, dash: UI.ticks))
+                    }
                     if metric > .zero {
                         RoundedRectangle(cornerRadius: UI.barRadius)
                             .fill(high ? PlanCalendarLayout.amber : Ink.accent)

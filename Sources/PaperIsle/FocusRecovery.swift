@@ -14,7 +14,7 @@ enum FocusPolicy: LocalArchivePolicy {
     static let longRound = 45
     static let customRound = 5...240
     static let sound = NSSound.Name("Glass")
-    static let maxSeconds = PlanCapacitySettings.actualMinutesRange.upperBound * FocusTimerMath.secondsPerMinute
+    static let maxSeconds = PlanWorkPolicy.maxSeconds
     static let recoverJots = "找回专注随手记…"
     static let unverifiedScope = Problem("无法恢复原筛选范围。请保留草稿，结束本次专注后从计划中心重新选择任务。")
     static let dailyBlocked = "工作日报正在保存，请等待保存结果再结束或切换专注。"
@@ -26,6 +26,19 @@ enum FocusPolicy: LocalArchivePolicy {
     static let resumed = "已恢复上次专注，计时已暂停。"
     static let finished = "本轮专注已结束。"
     static let wake = "休眠期间已暂停。"
+    static let sleepUnresolved = Problem("请先确定是否计入休眠时间。")
+    static let saveBeforeContinuing = Problem("本次专注的分段已达上限。请先保存，再开始下一次专注。")
+    static let recordMessage = "实际用时按秒累计，仅保存在纸屿本机。预计时长和 OmniFocus 保持不变。"
+    static func switchSummary(seconds: Int) -> String {
+        guard seconds > .zero else { return "保存将保留本机备注。" }
+        return "保存将保留本机备注并累计本次专注 \(FocusTimerMath.formatClock(seconds))。实际用时按秒累计。"
+    }
+    static func recordAndReturn(seconds: Int) -> String {
+        "记录 \(FocusTimerMath.formatClock(seconds)) 并返回计划"
+    }
+    static func pendingTime(seconds: Int) -> String {
+        "待记录 \(FocusTimerMath.formatClock(seconds))"
+    }
 }
 
 /// Preserve the branch, never its old set of descendants. A missing scope
@@ -75,6 +88,11 @@ struct FocusResume: Codable, Equatable {
     let countdown: Int?
     let sleep: Int
     var scope: FocusReturnScope? = nil
+    // Older drafts carry only whole seconds. Never assign them to the day of recovery.
+    var work: PlanWorkSession? = nil
+    var sleepStartedAt: Date? = nil
+    // A sleep-only draft has no credited seconds and hence no work session yet.
+    var pendingID: UUID? = nil
 
     func validate() throws {
         try scope?.validate()
@@ -85,6 +103,19 @@ struct FocusResume: Codable, Equatable {
         if let countdown {
             guard (1...FocusPolicy.customRound.upperBound).contains(countdown),
                   elapsed <= countdown * FocusTimerMath.secondsPerMinute else { throw FocusPolicy.unavailable }
+        }
+        if let work {
+            try work.validate()
+            guard work.kind == .focus, work.seconds == banked + elapsed else { throw FocusPolicy.unavailable }
+        }
+        if pendingID != nil {
+            guard work == nil, banked + elapsed == .zero, sleep > .zero else { throw FocusPolicy.unavailable }
+        }
+        if let sleepStartedAt {
+            try PlanPolicy.validateDate(sleepStartedAt)
+            try PlanPolicy.validateDate(sleepStartedAt.addingTimeInterval(TimeInterval(sleep)))
+            guard sleep > .zero else { throw FocusPolicy.unavailable }
+            if let end = work?.spans.last?.end, end > sleepStartedAt { throw FocusPolicy.unavailable }
         }
         for text in [original, draft] {
             try PlanPolicy.check(text, FocusPolicy.note, limit: PlanPolicy.maxNote, lines: true, empty: true)
@@ -104,8 +135,16 @@ struct FocusResume: Codable, Equatable {
     /// Consume only a validated draft under compare-and-replace. A second launch cannot replay saved minutes.
     static func take(home: URL) throws -> Self? {
         let file = try File(home: home)
-        guard let data = try file.read(), let value = try JSONDecoder().decode(Self?.self, from: data) else { return nil }
+        guard let data = try file.read(), var value = try JSONDecoder().decode(Self?.self, from: data) else { return nil }
         try value.validate()
+        if value.work == nil {
+            let seconds = value.banked + value.elapsed
+            if seconds > .zero {
+                value.work = PlanWorkSession(kind: .focus, spans: [], undatedSeconds: seconds)
+            } else if value.sleep > .zero, value.pendingID == nil {
+                value.pendingID = UUID()
+            }
+        }
         try file.publish(JSONEncoder().encode(Self?.none), replacing: data)
         return value
     }
@@ -180,7 +219,7 @@ extension Workspace {
         }
         let prompt = NSAlert()
         prompt.messageText = FocusPolicy.switchTitle
-        prompt.informativeText = "保存将保留本机备注并累计 \(session.pendingMinutes) 分钟。未满一分钟的余数不计入实际工时。"
+        prompt.informativeText = FocusPolicy.switchSummary(seconds: session.pendingSeconds)
         prompt.addButton(withTitle: FocusPolicy.save)
         prompt.addButton(withTitle: FocusPolicy.keepCurrent).keyEquivalent = "\u{1B}"
         prompt.addButton(withTitle: FocusPolicy.discard).hasDestructiveAction = true

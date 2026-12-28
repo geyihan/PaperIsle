@@ -5,9 +5,9 @@ import IsleCore
 /// the recorded time or the OmniFocus snapshot that supplied its defaults.
 struct CalendarTaskMove {
     static let reason = "Apple 日历改期"
-    private static let invalid = Problem(
-        "日历时段须在同一天内按整分钟安排，至少 \(DayTimelineLayout.minBlockMinutes) 分钟，且不能跨越夏令时切换。"
-    )
+    private static func invalid(minimum: Int) -> Problem {
+        Problem("日历时段须在同一天内按整分钟安排，至少 \(minimum) 分钟，且不能跨越夏令时切换。")
+    }
     static let unavailable = Problem("仅可调整已排定时刻的未完成任务。父任务、里程碑和历史实例不能从日历改期。")
 
     let zone: TimeZone
@@ -16,18 +16,19 @@ struct CalendarTaskMove {
     private let minutes: Int
     private let target: DateInterval
 
-    init(_ interval: DateInterval, zone: TimeZone = .current) throws {
+    init(_ interval: DateInterval, zone: TimeZone = .current, for item: PlanItem? = nil) throws {
         try CalendarSyncPolicy.check(interval)
         var calendar = PlanPolicy.calendar
         calendar.timeZone = zone
+        let minimum = item?.scheduleParts == nil ? DayTimelineLayout.minBlockMinutes : PlanSchedulePart.minutesRange.lowerBound
         guard let minutes = Int(exactly: interval.duration / GanttSlotPlan.secondsPerMinute),
-              PlanCapacitySettings.estimatedRange.contains(minutes), minutes >= DayTimelineLayout.minBlockMinutes,
+              PlanCapacitySettings.estimatedRange.contains(minutes), minutes >= minimum,
               let bounds = calendar.dateInterval(of: .day, for: interval.start), interval.end <= bounds.end,
               zone.secondsFromGMT(for: interval.start) == zone.secondsFromGMT(for: interval.end),
               let clock = PlanClock(date: interval.start, in: zone),
               clock.exactDate(on: bounds.start, in: zone) == interval.start,
               let end = PlanClock(date: interval.end, in: zone),
-              end.exactDate(on: interval.end, in: zone) == interval.end else { throw Self.invalid }
+              end.exactDate(on: interval.end, in: zone) == interval.end else { throw Self.invalid(minimum: minimum) }
         self.zone = zone
         day = bounds.start
         self.clock = clock
@@ -35,14 +36,22 @@ struct CalendarTaskMove {
         target = interval
     }
 
-    static func validate(_ interval: DateInterval, zone: TimeZone = .current) throws {
-        _ = try Self(interval, zone: zone)
+    static func validate(_ interval: DateInterval, zone: TimeZone = .current, for item: PlanItem? = nil) throws {
+        _ = try Self(interval, zone: zone, for: item)
     }
 
     /// Keep the visible wall-clock minute. The sub-minute tail used by the
     /// meeting conflict check is a reservation, not additional task time.
     static func interval(for item: PlanItem, catalog: OmniCatalog?, settings: PlanCapacitySettings,
                          calendar: Calendar = PlanPolicy.calendar) throws -> DateInterval? {
+        // One occurrence owns one EventKit receipt. Never stretch its first
+        // reservation to the whole estimate or round a short part up to grid height.
+        if let parts = item.scheduleParts {
+            guard let first = parts.first else { throw PlanPolicy.invalid }
+            let block = try first.interval(calendar: calendar)
+            try validate(block, zone: calendar.timeZone, for: item)
+            return block
+        }
         guard let day = item.planned,
               let clock = DayTimelineLayout.resolvedClock(for: item, on: day, catalog: catalog, calendar: calendar)
         else { return nil }
@@ -50,6 +59,25 @@ struct CalendarTaskMove {
         let block = try MeetingSchedule.interval(day: day, clock: clock, minutes: minutes, calendar: calendar)
         try validate(block, zone: calendar.timeZone)
         return block
+    }
+
+    /// Used both for the preview and at commit. Deliberately preserve order:
+    /// moving past another part must not silently switch the linked reservation.
+    func movingFirstPart(of item: PlanItem, bounds: GanttDateBounds) throws -> PlanItem {
+        guard zone == .current, var parts = item.scheduleParts, var first = parts.first else {
+            throw CalendarSyncPolicy.changed
+        }
+        if !PlanPolicy.calendar.isDate(first.day, inSameDayAs: day) { first.day = day }
+        first.clock = clock
+        first.minutes = minutes
+        parts[parts.startIndex] = first
+        var result = item
+        result.scheduleParts = parts
+        result.planned = first.day
+        result.plannedClock = clock
+        try result.validateStoredParts()
+        try bounds.validateParts(for: result)
+        return result
     }
 
     func applying(to item: PlanItem, items: [PlanItem], catalog: OmniCatalog?,
@@ -67,6 +95,10 @@ struct CalendarTaskMove {
             guard indexed.updateValue(row, forKey: row.id) == nil else { throw PlanPolicy.invalid }
         }
         let bounds = try GanttDateBounds.Index(items: indexed, catalog: catalog).resolve(item)
+        if item.scheduleParts != nil { return try movingFirstPart(of: item, bounds: bounds) }
+        guard minutes >= DayTimelineLayout.minBlockMinutes else {
+            throw Self.invalid(minimum: DayTimelineLayout.minBlockMinutes)
+        }
         try bounds.validate(day: day, clock: clock, due: item.due, zone: zone, exact: target.start)
 
         var result = item

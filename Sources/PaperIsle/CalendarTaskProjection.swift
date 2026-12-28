@@ -18,6 +18,7 @@ struct CalendarTaskProjection: Sendable {
         let calendarID: String?
         let interval: DateInterval?
         var invalidTime = false
+        var partBounds: GanttDateBounds?
     }
 
     /// Share the same full-snapshot leaf and occurrence rules between the task
@@ -182,6 +183,8 @@ struct CalendarTaskProjection: Sendable {
 
         let settings = preferences.effectiveCapacity
         let eligibility = Eligibility(items: items, catalog: source, settings: settings)
+        let limits = items.contains { $0.scheduleParts != nil }
+            ? try GanttDateBounds.Index(timeBlocks: items, catalog: source) : nil
         var rows = [UUID: Candidate]()
         var invalidTimes = Int.zero
         for item in items where !item.missing && config.origins.contains(item.origin) && work.includes(item) {
@@ -194,6 +197,7 @@ struct CalendarTaskProjection: Sendable {
                     let interval = try CalendarTaskMove.interval(for: item, catalog: source,
                                                                  settings: settings, calendar: calendar)
                     row = Candidate(item: item, calendarID: destination, interval: interval)
+                    if item.scheduleParts != nil { row.partBounds = try limits?.resolve(item) }
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     row.invalidTime = true

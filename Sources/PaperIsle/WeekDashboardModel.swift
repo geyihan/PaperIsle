@@ -14,12 +14,14 @@ enum WeekPlanBreakdown: String, Identifiable, Hashable, Sendable {
         matches(item, today: .now)
     }
 
-    func matches(_ item: PlanItem, today: Date) -> Bool {
+    func matches(_ item: PlanItem, today: Date, runningIDs: Set<UUID> = []) -> Bool {
         guard !item.missing, item.status.countsAsWork else { return false }
         switch self {
         case .finished: return !item.extra && item.status == .done
-        case .running: return !item.extra && item.status == .doing
-        case .waiting: return !item.extra && item.status == .todo
+        case .running, .waiting:
+            guard !item.extra, item.isUnfinished else { return false }
+            let status = item.displayedStatus(running: runningIDs.contains(item.id))
+            return self == .running ? status == .doing : status == .todo
         case .extra: return item.extra && item.status == .done
         case .overdue:
             return PlanCalendarMark(item: item, today: today).plannedOverdueDays(isContext: false) != nil
@@ -43,7 +45,8 @@ struct WeekDashboardOverdue {
         let boundary = calendar.startOfDay(for: today)
         var earliest = boundary
         for item in rows where item.isUnfinished {
-            guard let day = item.planned, day.timeIntervalSinceReferenceDate.isFinite, day < boundary else { continue }
+            guard let day = item.lastScheduledDay,
+                  day.timeIntervalSinceReferenceDate.isFinite, day < boundary else { continue }
             count += 1
             earliest = min(earliest, day)
         }
@@ -74,10 +77,14 @@ struct WeekDashboardLoad: Sendable {
     }
 
     private static func valid(_ day: DayCapacitySummary) -> Bool {
-        PlanCapacitySettings.workMinutesRange.contains(day.dailyWorkMinutes) &&
-        WorkloadPolicy.capacityRange.contains(day.dailyCountLimit) &&
+        // Settings constrain the global limit. A short window can reduce an
+        // individual day below that minimum. On closed days both limits are 0.
+        let closed = day.dailyWorkMinutes == .zero
+        return (.zero...PlanCapacitySettings.workMinutesRange.upperBound).contains(day.dailyWorkMinutes) &&
+        (closed ? day.dailyCountLimit == .zero && day.meetingMinutes == .zero :
+            WorkloadPolicy.capacityRange.contains(day.dailyCountLimit)) &&
         (.zero...PlanClock.minutesPerDay).contains(day.meetingMinutes) &&
-        (.zero...day.dailyWorkMinutes).contains(day.availableMinutes) &&
+        day.availableMinutes == max(.zero, day.dailyWorkMinutes - day.meetingMinutes) &&
         (.zero...PlanPolicy.maxItems).contains(day.scheduledCount) &&
         (.zero...day.scheduledCount).contains(day.unestimatedCount) &&
         (.zero...PlanPolicy.maxItems * PlanCapacitySettings.estimatedRange.upperBound).contains(day.scheduledMinutes)

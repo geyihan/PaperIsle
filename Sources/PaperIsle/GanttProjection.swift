@@ -81,6 +81,10 @@ struct GanttProjection: Sendable {
         }
 
         fileprivate func intersects(_ window: DateInterval) -> Bool {
+            if let parts = item.scheduleParts {
+                // A gap between reservations is not a scheduled day.
+                return window.includesMarker(item.due) || parts.contains { window.includesMarker($0.day) }
+            }
             // The due day and estimated duration span both belong to the window.
             if let planned, !conflict {
                 let endEdge = [item.due, scheduleSpan?.estimatedEnd].compactMap { $0 }.max() ?? planned

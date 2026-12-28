@@ -12,6 +12,8 @@ struct DayPersonalReportTests {
         static let title = "[自学](lesson)", note = "个人备注", source = "原文中的补充信息"
         static let estimate = 25, actual = 42, partial = 10, line = 1
         static let single = 1, pair = 2
+        static let morning = 9, evening = 20
+        static let before = 41, after = 37, later = 12
     }
 
     private let day: Date, next: Date
@@ -135,5 +137,89 @@ struct DayPersonalReportTests {
         #expect(throws: Problem.self) { try snapshot([], on: .distantPast) }
         let empty = try snapshot([task], on: day)
         #expect(throws: Problem.self) { try empty.personalReport() }
+    }
+
+    @Test("未排期任务跨午夜按秒归日，已录的旧累计不重算，单有投入也能导出")
+    func unplannedEffort() throws {
+        let study = try PlanFacet.local(Sample.study)
+        var task = PlanItem(title: Sample.reading, status: .doing, tags: [study], note: Sample.note,
+                            actualMinutes: Sample.actual)
+        let end = next.addingTimeInterval(TimeInterval(Sample.after))
+        let session = PlanWorkSession(kind: .focus, spans: [
+            .init(start: next.addingTimeInterval(-TimeInterval(Sample.before)), end: end)
+        ])
+        try task.recordWork(session)
+        try task.recordWork(session)
+        try task.recordWork(.init(kind: .manual, spans: [
+            .init(start: end, end: end.addingTimeInterval(TimeInterval(Sample.later)))
+        ]))
+        let today = try snapshot([task], on: day)
+        #expect(today.hasTasks && today.effortOnly == [task])
+        #expect(today.completedToday.isEmpty && today.remainingToday.isEmpty && today.plan.total == .zero)
+        #expect(today.totalEffortSeconds == Sample.before && today.totalActualMinutes == .zero)
+        let tomorrow = try snapshot([task], on: next, selected: [study.id])
+        #expect(tomorrow.effortSeconds == [task.id: Sample.after + Sample.later])
+        let report = try tomorrow.personalReport().markdown
+        #expect(report.contains(PlanWorkFormat.duration(Sample.after + Sample.later)))
+        #expect(report.components(separatedBy: task.title).count == Sample.pair)
+        #expect(!report.contains(task.note) && !report.contains(task.id.uuidString))
+        let other = try PlanFacet.local(Sample.work)
+        #expect(try !snapshot([task], on: next, selected: [other.id]).hasTasks)
+        #expect(try !snapshot([task], on: next, source: .markdown).hasTasks)
+        var duplicate = PlanItem(title: Sample.work)
+        try duplicate.recordWork(session)
+        #expect(throws: Problem.self) { try snapshot([task, duplicate], on: day) }
+        task.status = .cancelled
+        #expect(try !snapshot([task], on: day).hasTasks)
+    }
+
+    @Test("当日排期和实际投入显示进行中，历史日报不借用后一天的状态")
+    func inferredProgress() throws {
+        let clock = PlanClock(hour: Sample.morning, minute: .zero)
+        let start = try #require(clock.exactDate(on: next))
+        let finish = start.addingTimeInterval(TimeInterval(Sample.partial * PlanWorkPolicy.secondsPerMinute))
+        var task = PlanItem(title: Sample.practice)
+        try task.setScheduleParts([.init(day: day, clock: clock, minutes: Sample.partial),
+                                   .init(day: next, clock: clock, minutes: Sample.partial)])
+        func report(_ date: Date, at now: Date) throws -> DayRoutineModel.EveningSnapshot {
+            try DayRoutineModel.eveningSummary(in: [task], today: date, catalog: nil, preferences: .init(),
+                                                filter: .init(scope: .day, focus: date), now: now)
+        }
+        let active = try report(next, at: start)
+        #expect(active.plan.running == Sample.single && active.totalEffortSeconds == .zero)
+        #expect(active.remainingToday == [task] && task.status == .todo)
+        #expect(try active.personalReport().markdown.contains(PlanStatus.doing.label))
+        #expect(try report(next, at: finish).plan.running == .zero)
+        try task.recordWork(.init(kind: .manual, spans: [.init(start: start, end: finish)]))
+        let recorded = try report(next, at: finish)
+        #expect(recorded.plan.running == Sample.single)
+        #expect(recorded.totalEffortSeconds == Sample.partial * PlanWorkPolicy.secondsPerMinute)
+        #expect(try !recorded.personalReport().markdown.contains(PlanStatus.todo.label))
+        let previous = try report(day, at: finish)
+        #expect(previous.plan.running == .zero && previous.totalEffortSeconds == .zero)
+        #expect(try previous.personalReport().markdown.contains(PlanStatus.todo.label))
+    }
+
+    @Test("同日多段只计一项，分段跨日按当天计划分钟计入，不能整项顺延")
+    func partSchedule() throws {
+        var task = PlanItem(title: Sample.practice, estimatedMinutes: Sample.actual)
+        let clock = PlanClock(hour: Sample.morning, minute: .zero)
+        try task.setScheduleParts([
+            .init(day: day, clock: clock, minutes: Sample.partial),
+            .init(day: day, clock: .init(hour: Sample.evening, minute: .zero), minutes: Sample.partial),
+            .init(day: next, clock: clock, minutes: Sample.partial)
+        ])
+        let ordinary = PlanItem(title: Sample.reading, planned: day)
+        let data = try snapshot([task, ordinary], on: day)
+        #expect(data.plan.total == Sample.pair && data.movable == [ordinary])
+        #expect(data.totalEstimatedMinutes == Sample.partial * Sample.pair && data.totalEffortSeconds == .zero)
+        let morning = try DayRoutineModel.morning(in: [task], today: next, catalog: nil, preferences: .init(),
+                                                  filter: .init(scope: .day, focus: next))
+        #expect(morning.existing == [task] && morning.carryover.isEmpty && morning.suggestions.isEmpty)
+        task.status = .done
+        task.completed = next
+        let finished = try snapshot([task], on: next)
+        #expect(finished.plan.finished == Sample.single && finished.completedToday == [task])
+        #expect(finished.catchUp == .zero && finished.totalEstimatedMinutes == Sample.partial)
     }
 }

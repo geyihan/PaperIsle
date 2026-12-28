@@ -196,9 +196,14 @@ struct OmniTodayIndex: Sendable {
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
 
-        func row(in group: Group) -> Row {
-            Row(item: item, project: project, group: group, parentTitle: parentTitle,
-                hasChildren: hasChildren, schedule: schedule)
+        func row(in group: Group, day: DateInterval) -> Row {
+            var displayed = schedule
+            if let part = item.scheduleParts?.first(where: { day.start <= $0.day && $0.day < day.end }) {
+                displayed = .own(day: part.day, external: part.day,
+                                 instant: try? part.interval().start)
+            }
+            return Row(item: item, project: project, group: group, parentTitle: parentTitle,
+                       hasChildren: hasChildren, schedule: displayed)
         }
     }
 
@@ -212,6 +217,9 @@ struct OmniTodayIndex: Sendable {
         if let due = item.due {
             if due < now { return .overdue }
             if due < day.end { return .dueToday }
+        }
+        if let parts = item.scheduleParts {
+            return parts.contains(where: { day.start <= $0.day && $0.day < day.end }) ? .planned : nil
         }
         let planned = item.origin == .omniFocus ? schedule?.day : item.planned
         guard let local = planned, local >= day.start, local < day.end else { return nil }
@@ -371,7 +379,7 @@ struct OmniTodayIndex: Sendable {
                 next = min(next, due.addingTimeInterval(Self.afterDeadline))
             }
             guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
-            groups[group, default: []].append(entry.row(in: group))
+            groups[group, default: []].append(entry.row(in: group, day: day))
         }
         // Stable sort retains catalog order when timestamps tie or are absent.
         for group in Group.allCases {

@@ -13,7 +13,35 @@ private enum WeekFilterHint {
     }
 }
 
+enum ProjectProgressEntry {
+    static let title = "项目进度", icon = "chart.pie"
+    static let help = "查看项目完成率、累计用时和所选周投入"
+}
+
 extension PlanCenter {
+    private var progressButton: some View {
+        Button {
+            clearFeedback()
+            dialog = .projectProgress
+        } label: {
+            Label(ProjectProgressEntry.title, systemImage: ProjectProgressEntry.icon)
+        }.help(ProjectProgressEntry.help)
+            .disabled(importing || writes.busy || store.issue != nil || inspector.dirty)
+    }
+
+    @ViewBuilder private var sessionControls: some View {
+        let resume = PlanResumeButton(store: store, filter: filter, omniEnabled: model.omniEnabled,
+                                      edit: edit, model: model)
+            .disabled(importing || writes.busy || entering || inspector.dirty || store.issue != nil)
+        if compact || compactHeader {
+            resume.labelStyle(.iconOnly)
+            progressButton.labelStyle(.iconOnly)
+        } else {
+            resume
+            progressButton
+        }
+    }
+
     var materialCustomer: OmniCustomerScope? {
         guard viewingProjects else { return activeCustomer }
         return projectEntry.map { OmniCustomerScope(folderID: $0, sources: projectSources) }
@@ -218,6 +246,7 @@ extension PlanCenter {
                 .help(OmniSyncUI.entryHint)
             }
             if viewingCalendar {
+                sessionControls
                 workloadButton
                 if filter.customer == nil {
                     Button {
@@ -244,6 +273,7 @@ extension PlanCenter {
                     }
                     .disabled(!canOpenCalendarSync)
                 }
+                if viewingCalendar { progressButton }
                 Button(TaskPaperSheet.UI.title) { dialog = .taskPaper }
                 Button(MaterialReviewUI.menu(updateCount)) { dialog = .materialReview(materialCustomer) }
                     .disabled(store.issue != nil || writes.busy || (model.omniEnabled && sync.requiresRefresh))

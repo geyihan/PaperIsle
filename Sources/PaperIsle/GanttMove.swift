@@ -38,7 +38,7 @@ struct GanttMove: Identifiable {
         }
 
         func canMove(_ item: PlanItem) -> Bool {
-            item.planned != nil && canSchedule(item)
+            item.scheduleParts == nil && item.planned != nil && canSchedule(item)
         }
     }
 
@@ -66,6 +66,7 @@ struct GanttMove: Identifiable {
         if kind == .moveDue {
             guard item.due != nil && access.canSchedule(item) else { throw Rule.unavailable }
         } else {
+            guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
             guard access.canMove(item) else { throw Rule.unavailable }
         }
         var byID = [UUID:PlanItem]()
@@ -100,6 +101,7 @@ struct GanttMove: Identifiable {
     }
 
     private func checkedLocalDay(_ date: Date) throws -> Date {
+        guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
         let target = try checkedDay(date)
         try bounds.validateTimeBlock(for: item, day: target, clock: item.plannedClock, zone: zone)
         return target
@@ -174,7 +176,11 @@ struct GanttMove: Identifiable {
         if item.origin != .omniFocus, let planned = item.planned {
             var updated = item
             updated.due = instant
-            try bounds.validateTimeBlock(for: updated, day: planned, clock: updated.plannedClock, zone: zone)
+            if updated.scheduleParts != nil {
+                try bounds.validateParts(for: updated)
+            } else {
+                try bounds.validateTimeBlock(for: updated, day: planned, clock: updated.plannedClock, zone: zone)
+            }
         }
         if let planned = remoteTime ?? item.planned, planned > instant { throw Rule.lateTime }
         if let deferred = bounds.deferred, instant < deferred { throw GanttDateBounds.tooEarly }
@@ -235,6 +241,7 @@ struct GanttMove: Identifiable {
     @MainActor
     func saveLocalDuration(days: Int, store: PlanStore, cascade: [(PlanItem, Date)] = [],
                            review: GanttCascadePlan? = nil) throws {
+        guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
         guard PlanCapacitySettings.durationDaysRange.contains(days) else { throw PlanPolicy.invalid }
         try store.checkRevision(version)
         var updated = item
@@ -265,6 +272,7 @@ struct GanttMove: Identifiable {
     func saveLocalShift(day: Date, syncDue: Bool, durationDays: Int?, reason: String,
                         store: PlanStore, cascade: [(PlanItem, Date)] = [],
                            review: GanttCascadePlan? = nil) throws {
+        guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
         try PlanPolicy.validateDate(day)
         guard zone == .current else { throw Rule.zoneChanged }
         try WeekSchedule.checkReason(reason)

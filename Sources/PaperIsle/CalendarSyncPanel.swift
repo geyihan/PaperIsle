@@ -98,6 +98,9 @@ private enum SyncPanelCopy {
     static let unknown = CalendarWriteUI.unavailable
     static let unassigned = "未指定日历"
     static let task = "纸屿排期"
+    static let firstPart = "纸屿首段"
+    static let blockedPart = "首段需核对"
+    static let blockedPartHint = "无法接收日历改动。请核对首段起止、后续时段、任务估时与截止时间。"
     static let calendar = "Apple 日历"
     static let restored = "旧副本已有日程。请核对原目标日历和执行实例，身份不明确时暂停写入。"
     static let pending = "请刷新核对上次写入结果，暂不重复创建。"
@@ -122,7 +125,7 @@ private enum SyncPanelCopy {
     }
 
     static func times(_ row: CalendarSyncRow) -> String {
-        "\(task)  \(range(row.local))\n\(calendar)  \(range(row.remote))"
+        "\(row.firstPartOnly ? firstPart : task)  \(range(row.local))\n\(calendar)  \(range(row.remote))"
     }
 
     static func action(_ action: CalendarSyncAction?) -> String {
@@ -173,7 +176,8 @@ struct CalendarSyncPanelConfirmation {
             let summary = "新建 \(creates) 项日程，更新 \(updates) 项日程，按日历时间调整 \(imports) 项纸屿排期。"
             let prefix = rows.dropFirst().isEmpty ? target : ""
             let incoming = imports > .zero ? "\n改期只回到纸屿，不会改写 OmniFocus。" : ""
-            return prefix + summary + incoming + (creates + updates > .zero ? "\n" + privacy : "")
+            let parts = rows.contains(where: \.firstPartOnly) ? "\n" + CalendarSyncPolicy.partsHint : ""
+            return prefix + summary + incoming + parts + (creates + updates > .zero ? "\n" + privacy : "")
         }
     }
 }
@@ -310,6 +314,7 @@ struct CalendarSyncPanel: View {
         let chosen = selected.contains(row.id)
         let canBatch = row.canBatch(in: calendars)
         let actions = row.reviewActions(in: calendars)
+        let blockedPart = row.invalidFirstPart && row.calendarID == row.remoteCalendarID
         return VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
             HStack {
                 if canBatch {
@@ -321,11 +326,13 @@ struct CalendarSyncPanel: View {
                     .disabled(!chosen && selected.count >= CalendarSyncPolicy.batchLimit)
                 } else { Text(verbatim: row.title) }
                 Spacer()
-                Text(row.state.rawValue).fixedSize().foregroundStyle(canBatch ? Ink.accent : Ink.secondary)
+                Text(blockedPart ? Copy.blockedPart : row.state.rawValue)
+                    .fixedSize().foregroundStyle(canBatch ? Ink.accent : Ink.secondary)
             }.font(.body.weight(.medium)).lineLimit(Copy.lineLimit).help(row.title)
             Text(verbatim: route).foregroundStyle(Ink.secondary)
                 .lineLimit(Copy.lineLimit).truncationMode(.middle).help(route)
             Text(verbatim: Copy.times(row)).monospacedDigit().foregroundStyle(Ink.secondary)
+            if blockedPart { Text(Copy.blockedPartHint).foregroundStyle(Ink.secondary) }
             if row.state == .restored { Text(Copy.restored).foregroundStyle(Ink.secondary) }
             if row.state == .pending { Text(Copy.pending).foregroundStyle(Ink.secondary) }
             if !actions.isEmpty {

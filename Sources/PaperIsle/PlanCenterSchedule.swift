@@ -42,10 +42,6 @@ extension PlanCenter {
         filter.selectDay(date)
     }
 
-    func startFocus(_ item: PlanItem) {
-        model.startFocusSession(item, returnFilter: filter)
-    }
-
     func handleQuickReschedule(_ item: PlanItem, to target: Date?, reason: String) {
         guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
         perform {
@@ -117,17 +113,13 @@ extension PlanCenter {
         }
 
         if lower == "r", let item = currentItem, item.isUnfinished {
-            quickRescheduleTarget = item
+            if item.scheduleParts != nil { edit(item) }
+            else { quickRescheduleTarget = item }
             return .handled
         }
-        if lower == "f", let item = currentItem, !item.missing {
-            if filter.scope == .day && item.isUnfinished {
-                startFocus(item)
-                return .handled
-            } else if filter.scope == .week && item.status.countsAsWork {
-                toggleWeeklyFocus(item, weekStart: filter.interval.start)
-                return .handled
-            }
+        if lower == "f", filter.scope == .week, let item = currentItem, !item.missing, item.status.countsAsWork {
+            toggleWeeklyFocus(item, weekStart: filter.interval.start)
+            return .handled
         }
         return .ignored
     }

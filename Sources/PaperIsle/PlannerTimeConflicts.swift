@@ -39,46 +39,92 @@ extension TaskBoardScope {
 /// Check the immutable store snapshot, not the filtered day or week. The UI
 /// checks the generation again after this work returns from its background task.
 enum PlannerTimeConflicts {
+    private static let editParts = Problem("已分段的任务请在任务详情中逐段调整。")
+
     static func notice(for proposal: DayTimelineTimeProposal, items: [PlanItem], preferences: PlanPreferences,
                        catalog: OmniCatalog?, dependencies: [PlanDependency], omniEnabled: Bool) throws -> String? {
         let directory = omniEnabled ? catalog : nil
         let settings = preferences.effectiveCapacity
         guard let target = try interval(for: proposal, catalog: directory, settings: settings) else { return nil }
-        let scope = try TaskBoardScope(items: items, catalog: directory, version: proposal.version,
+        let count = try Self.count(for: [target], source: proposal.item, version: proposal.version, items: items,
+                                   preferences: preferences, catalog: directory, dependencies: dependencies,
+                                   omniEnabled: omniEnabled)
+        return count > .zero ? "与已排期的 \(count) 项任务重叠。其他任务的时间将保持不变。" : nil
+    }
+
+    /// Both the existing and proposed schedules can contain many parts.
+    /// Report each other task at most once, regardless of how many pairs overlap.
+    static func count(for intervals: [DateInterval], source: PlanItem, version: UUID, items: [PlanItem],
+                      preferences: PlanPreferences, catalog: OmniCatalog?, dependencies: [PlanDependency],
+                      omniEnabled: Bool) throws -> Int {
+        guard intervals.count <= PlanSchedulePart.maximumCount else { throw PlanPolicy.invalid }
+        for interval in intervals {
+            try PlanPolicy.validateDate(interval.start)
+            try PlanPolicy.validateDate(interval.end)
+            guard interval.end > interval.start else { throw PlanPolicy.invalid }
+        }
+        let targets = intervals.sorted { $0.start < $1.start }
+        for (prior, next) in zip(targets, targets.dropFirst()) where prior.end > next.start {
+            throw PlanPolicy.invalid
+        }
+        let directory = omniEnabled ? catalog : nil
+        let settings = preferences.effectiveCapacity
+        try settings.validate()
+        let scope = try TaskBoardScope(items: items, catalog: directory, version: version,
                                        enabled: omniEnabled, preferences: preferences, dependencies: dependencies,
                                        now: .now)
-        let source = proposal.item
         guard source.isUnfinished, scope.cards[source.reviewIdentity]?.item == source else {
             PlanArchivePolicy.log.warning("Rejected time proposal outside the current task scope")
             throw PlanArchivePolicy.stale
         }
-
+        guard let first = targets.first, let last = targets.last else { return .zero }
         let occupied = try scope.occupiedTasks(excluding: source.id, items: items, catalog: directory,
                                                preferences: preferences)
         var count = 0
         for other in occupied {
             try Task.checkCancellation()
+            if let parts = other.scheduleParts {
+                try other.validateStoredParts()
+                var target = targets.startIndex
+                for part in parts {
+                    guard let day = PlanPolicy.calendar.dateInterval(of: .day, for: part.day) else {
+                        throw PlanPolicy.invalid
+                    }
+                    guard day.end > first.start, day.start < last.end else { continue }
+                    let held = try part.interval()
+                    while target < targets.endIndex && targets[target].end <= held.start {
+                        targets.formIndex(after: &target)
+                    }
+                    if target == targets.endIndex { break }
+                    if CalendarBusyEngine.overlaps(targets[target], held) {
+                        count += 1
+                        break
+                    }
+                }
+                continue
+            }
             guard let day = other.planned, !GanttScheduleSpan.isMilestone(other, settings: settings) else { continue }
             // Avoid resolving an unrelated clock in a DST gap. The latest
             // possible start, including remote seconds, is before day.end.
             guard let civil = PlanPolicy.calendar.dateInterval(of: .day, for: day) else { throw PlanPolicy.invalid }
-            guard civil.start < target.end else { continue }
+            guard civil.start < last.end else { continue }
             let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: other, catalog: directory)
                 ?? settings.defaultBlockMinutes
             let longest = TimeInterval(max(minutes, DayTimelineLayout.minBlockMinutes)) * GanttSlotPlan.secondsPerMinute
-            guard civil.end.addingTimeInterval(longest) > target.start,
+            guard civil.end.addingTimeInterval(longest) > first.start,
                   let busy = try fixedBlock(for: other, catalog: directory, settings: settings),
-                  CalendarBusyEngine.overlaps(target, busy) else { continue }
+                  targets.contains(where: { CalendarBusyEngine.overlaps($0, busy) }) else { continue }
             count += 1
         }
         PlanArchivePolicy.log.debug("Time proposal checked, conflicting tasks=\(count, privacy: .public)")
-        return count > .zero ? "与已排期的 \(count) 项任务重叠。其他任务的时间将保持不变。" : nil
+        return count
     }
 
     /// Calendar and task overlap checks must use the same proposed duration,
     /// including a resize that has not yet been saved.
     static func interval(for proposal: DayTimelineTimeProposal, catalog: OmniCatalog?,
                          settings: PlanCapacitySettings) throws -> DateInterval? {
+        guard proposal.item.scheduleParts == nil else { throw editParts }
         guard let clock = proposal.targetClock else { return nil }
         try settings.validate()
         var moved = proposal.item

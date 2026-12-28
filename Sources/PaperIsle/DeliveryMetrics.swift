@@ -20,8 +20,6 @@ struct DeliveryMetrics: View {
         static let actual = "实际耗时"
         static let estimated = "预计耗时"
         static let excluded = "已排除"
-        static let unrecorded = "未记录"
-        static let minuteUnit = "分钟"
         static let sep = " · "
         static let excludedLabels = ("缺失", "父任务", "已取消")
     }
@@ -37,8 +35,8 @@ struct DeliveryMetrics: View {
             row(Spec.pendingLabels.0, "\(max(0, t.pending))\(Spec.sep)\(Spec.pendingLabels.1) \(max(0, t.overdue))")
             row(Spec.milestones, "\(max(0, t.milestones))")
             Divider()
-            row(Spec.actual, duration(t.actualMinutes, covered: t.actualCount, total: t.count))
-            row(Spec.estimated, duration(t.estimatedMinutes, covered: t.estimatedCount, total: t.count))
+            row(Spec.actual, duration(DeliveryUI.actualDuration(t.actualSeconds), covered: t.actualCount, total: t.count))
+            row(Spec.estimated, duration(String(t.estimatedMinutes) + DeliveryUI.minutes, covered: t.estimatedCount, total: t.count))
             Divider()
             row(Spec.excluded, excludedText)
         }
@@ -58,8 +56,8 @@ struct DeliveryMetrics: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func duration(_ minutes: Int, covered: Int, total: Int) -> String {
-        guard covered > 0 else { return Spec.unrecorded }
-        return "\(max(0, minutes)) \(Spec.minuteUnit)（\(covered)/\(max(0, total))）"
+    private func duration(_ value: String, covered: Int, total: Int) -> String {
+        guard covered > .zero else { return DeliveryUI.unrecorded }
+        return "\(value)（\(covered)/\(max(0, total))）"
     }
 }

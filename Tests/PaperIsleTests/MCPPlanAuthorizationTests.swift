@@ -11,6 +11,12 @@ struct MCPPlanAuthorizationTests {
     private typealias Session = MCPPlanAuthorization
     private typealias Registry = MCPAccess.Registry
 
+    private enum PrivateSchedule {
+        static let hours = [9, 18]
+        static let minutes = PlanClock.minutesPerHour
+        static let privateFields = ["scheduleParts", "workLog", "actualMinutes"]
+    }
+
     private func session(_ model: Workspace) throws -> (Registry, Session) {
         let registry = Registry(home: model.files.home)
         let client = try registry.issue(name: "合成客户端").client
@@ -50,6 +56,63 @@ struct MCPPlanAuthorizationTests {
             #expect(try registry.catalog() == original)
             #expect(try Data(contentsOf: plan) == bytes)
             #expect(try LibraryStore.load(at: entry.library.root).revision == entry.library.revision)
+        }
+    }
+
+    @Test("分段和计时使旧授权失效，重新授权仍只输出末级任务标题和状态")
+    func scheduleAndTimeRecordsRemainPrivate() async throws {
+        try await SOPFixture.run { model, _ in
+            let store = model.plans, home = model.files.home
+            let record = OmniPlanRecord(id: "remote", title: "授权任务", project: ActionFixture.facet,
+                                        tags: [], planned: nil, due: nil, completed: nil, status: .open)
+            let catalog = ActionFixture.catalog([ActionFixture.item(record.id)])
+            try store.mergeSnapshot(OmniSnapshot(items: [record], catalog: catalog), links: [])
+            await store.syncActivity.waitForComparison()
+            let local = PlanItem(title: "本机分段", project: record.project, estimatedMinutes: PrivateSchedule.minutes)
+            try store.save(local, replacing: nil)
+            let remote = try #require(store.items.first { $0.remoteID == record.id })
+            let registry = Registry(home: home)
+            let issued = try registry.issue(name: "时间隔离")
+            let key = try #require(MCPAccess.Key(issued.token))
+            let initial = try Session.load(client: issued.client, registry: registry, home: home)
+            let scope = try await initial.prepare(in: model, customerID: nil)
+            let oldPreview = try scope.preview(selection)
+            let parts = PrivateSchedule.hours.map {
+                PlanSchedulePart(day: ActionFixture.now, clock: PlanClock(hour: $0, minute: .zero),
+                                 minutes: PrivateSchedule.minutes / PrivateSchedule.hours.count)
+            }
+            _ = try store.saveScheduleParts(parts, for: local, version: store.generation, reason: "分段练习")
+            await #expect(throws: Problem.self) { try await oldPreview.confirm(in: model) }
+
+            let fresh = try Session.load(client: issued.client, registry: registry, home: home)
+            let current = try await fresh.prepare(in: model, customerID: nil)
+            let choices = Session.Choices(projects: selection.projects, rights: [.review, .tasks, .proposals])
+            try await current.preview(choices).confirm(in: model)
+            let request = try registry.authorize(key)
+            try request.pinPlan()
+            let snapshot = try #require(try request.plan())
+            let project = try #require(snapshot.content.projects.first)
+            let proposal = try MCPAccess.PlanProposal(id: UUID(), revision: snapshot.grant.generation,
+                                                      project: project.id, title: "旧提案")
+            let part = try #require(parts.first)
+            let span = try part.interval()
+            let session = PlanWorkSession(kind: .manual, spans: [.init(start: span.start, end: span.end)])
+            _ = try store.recordWork(session, for: remote, version: store.generation)
+            #expect(throws: Problem.self) { try registry.currentPlan(for: issued.client) }
+            #expect(throws: Problem.self) { try request.submitProposal(proposal) }
+            #expect(try MCPProposalDrafts.load(home: home).isEmpty)
+
+            let renewed = try Session.load(client: issued.client, registry: registry, home: home)
+            let review = try await renewed.prepare(in: model, customerID: nil)
+            try await review.preview(choices).confirm(in: model)
+            let saved = try #require(try registry.currentPlan(for: issued.client))
+            #expect(saved.content.tasks.map(\.title) == [record.title])
+            #expect(saved.content.projects.first?.summary == .init(open: 1, completed: 0))
+            let data = try JSONEncoder().encode(saved)
+            let hidden = [local.title, session.id.uuidString] + PrivateSchedule.privateFields + parts.map(\.id.uuidString)
+            for field in hidden {
+                #expect(data.range(of: Data(field.utf8)) == nil)
+            }
         }
     }
 

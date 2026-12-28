@@ -17,6 +17,7 @@ enum GanttMoveUI {
     static let width: CGFloat = 502, lines = 3
     static let impactHeight: CGFloat = 120
     static let impactRowHeight: CGFloat = 46
+    static let split = "分段任务单独调整"
     static let next = " → "
     static func shift(from source: Date, to target: Date) -> String {
         let calendar = PlanPolicy.calendar
@@ -359,7 +360,8 @@ struct GanttMoveSheet: View {
     }
 
     private func impactRow(_ impact: CascadeImpact) -> some View {
-        let status = impact.dueConflict ? "超截止" : impact.isRemote ? "外部单独确认" :
+        let status = impact.item.scheduleParts != nil ? UI.split :
+            impact.dueConflict ? "超截止" : impact.isRemote ? "外部单独确认" :
             impact.applicable ? "本机可顺延" : "需单独核对"
         let dates = PlanReport.Format.date(impact.originalStart, time: false) + UI.next +
             PlanReport.Format.date(impact.suggestedStart, time: false)

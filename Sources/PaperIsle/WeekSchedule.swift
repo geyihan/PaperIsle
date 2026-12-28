@@ -99,7 +99,7 @@ struct WeekSchedule: Sendable {
             try Task.checkCancellation()
             guard let planned = item.planned else { continue }
             try PlanPolicy.validateDate(planned)
-            guard planned >= start, planned < following.end, !item.missing,
+            guard planned >= start, planned < following.end, !item.missing, item.scheduleParts == nil,
                   item.status == .todo || item.status == .doing else { continue }
             try item.validate()
             guard work.includes(item) else { continue }

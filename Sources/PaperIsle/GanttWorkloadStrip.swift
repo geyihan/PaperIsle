@@ -20,7 +20,7 @@ enum GanttWorkloadModel {
     }
 
     /// Aggregate ONLY visible, non-hidden open leaf tasks present in `listing.lines`.
-    /// Distributes a multi-day task's estimated minutes evenly across its duration days.
+    /// Explicit reservations take precedence over the duration-based estimate.
     static func compute(
         listing: GanttListing,
         catalog: OmniCatalog?,
@@ -43,21 +43,27 @@ enum GanttWorkloadModel {
             calendar.date(byAdding: .day, value: offset, to: listing.period.interval.start)
                 .map { calendar.startOfDay(for: $0) }
         }
+        let daySet = Set(dates)
+        var partMinutes = [UUID: [Date: Int]]()
+        for row in visibleLeaves {
+            if let parts = row.item.scheduleParts {
+                partMinutes[row.id] = DayCapacityEngine.partMinutes(parts, days: daySet, calendar: calendar)
+            }
+        }
 
         return dates.map { day in
-            let meeting = CalendarBusyEngine.meetingMinutes(on: day, spans: busy, calendar: calendar)
-            let available = max(.zero, settings.dailyWorkMinutes - meeting)
+            let budget = DayCapacityBudget(day: day, settings: settings, busy: busy, calendar: calendar)
             var minutes = Int.zero
             var unestimated = Int.zero
-            var count = Int.zero
             var covering = Set<UUID>()
 
             for row in visibleLeaves {
-                guard let span = row.scheduleSpan, !span.conflict, span.covers(day: day, calendar: calendar) else {
+                if let reservations = partMinutes[row.id] {
+                    if let reserved = reservations[day], covering.insert(row.id).inserted { minutes += reserved }
                     continue
                 }
-                count += 1
-                covering.insert(row.id)
+                guard let span = row.scheduleSpan, !span.conflict, span.covers(day: day, calendar: calendar),
+                      covering.insert(row.id).inserted else { continue }
                 if let est = PlanTimeModel.effectiveEstimatedMinutes(for: row.item, catalog: catalog) {
                     minutes += max(1, Int((Double(est) / Double(max(1, span.durationDays))).rounded()))
                 } else {
@@ -66,8 +72,8 @@ enum GanttWorkloadModel {
             }
             return DayLoad(
                 date: day, minutes: minutes, unestimatedCount: unestimated,
-                count: count, availableMinutes: available,
-                dailyCountLimit: settings.dailyCountLimit, coveringTaskIDs: covering
+                count: covering.count, availableMinutes: budget.availableMinutes,
+                dailyCountLimit: budget.dailyCountLimit, coveringTaskIDs: covering
             )
         }
     }
@@ -205,7 +211,7 @@ struct GanttWorkloadStrip: View {
     private func dayTooltip(_ load: GanttWorkloadModel.DayLoad) -> String {
         let d = load.date.formatted(Desktop.dateFormat)
         let metric = mode == .hours
-            ? "已估时 \(PlanTimeModel.formatHours(load.minutes)) (+\(load.unestimatedCount)未估时) / 可用 \(PlanTimeModel.formatHours(load.availableMinutes))"
+            ? "已排 \(PlanTimeModel.formatHours(load.minutes)) (+\(load.unestimatedCount)未估时) / 可用 \(PlanTimeModel.formatHours(load.availableMinutes))"
             : "已排 \(load.count) / 上限 \(load.dailyCountLimit) 项"
         return "\(d) · \(metric) · 点击高亮当天任务"
     }

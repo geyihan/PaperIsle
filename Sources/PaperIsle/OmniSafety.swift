@@ -35,8 +35,14 @@ enum OmniSafety {
     }
     """#
 
+    // The whole-minute projection stays nil until the first full minute.
+    // Both precise sessions and legacy totals belong to the original occurrence.
+    static func hasRecordedTime(_ item: PlanItem) -> Bool {
+        item.workLog != nil || item.actualMinutes != nil
+    }
+
     static func checkAmbiguousTime(_ item: PlanItem) throws {
-        guard (item.actualMinutes ?? .zero) == .zero else {
+        guard !hasRecordedTime(item) else {
             OmniWritePolicy.log.error("Ambiguous occurrence with recorded time, merge stopped")
             throw uncertainTime
         }

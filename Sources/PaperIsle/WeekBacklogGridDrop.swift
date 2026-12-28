@@ -41,6 +41,7 @@ struct WeekGridDrop {
 
     static let stale = Problem("拖动来源或当前视图已变化，未修改排期。")
     static let ineligible = Problem("此任务不支持拖动排期。")
+    static let splitTask = Problem("请在任务详情中调整分段排期。")
 
     let clock: PlanClock
     let minutes: Int
@@ -55,6 +56,7 @@ struct WeekGridDrop {
 
     init(item: PlanItem, day: Date, minute: Int, catalog: OmniCatalog?, settings: PlanCapacitySettings,
          bounds: GanttDateBounds = .init(), calendar: Calendar = PlanPolicy.calendar) throws {
+        guard item.scheduleParts == nil else { throw Self.splitTask }
         try PlanPolicy.validateDate(day)
         try PlanPolicy.validateDate(item.due)
         guard day == calendar.startOfDay(for: day), (.zero..<PlanClock.minutesPerDay).contains(minute),
@@ -85,7 +87,7 @@ struct WeekGridDrop {
             !$0.displayOnly && $0.startMinute < end && start < $0.endMinute
         }) == true { return .busy }
         if snapshot?.timedBlocks.contains(where: {
-            $0.id != item.id && $0.startMinute < end && start < $0.endMinute &&
+            $0.item.id != item.id && $0.startMinute < end && start < $0.endMinute &&
                 $0.item.isUnfinished && !GanttScheduleSpan.isMilestone($0.item, settings: settings)
         }) == true { return .task }
         return end > PlanClock.minutesPerDay ? .overnight : nil
@@ -103,6 +105,7 @@ struct WeekGridDrop {
               let payload = receipt.payload, payload.storeGeneration == version,
               items.count <= PlanPolicy.maxItems, backlogItems.count <= PlanPolicy.maxItems,
               let item = items.first(where: { $0.id == payload.taskID }) else { throw stale }
+        guard item.scheduleParts == nil else { throw splitTask }
         try PlanPolicy.validateDate(item.planned)
         let currentClock = item.planned.flatMap { DayTimelineLayout.resolvedClock(for: item, on: $0, catalog: catalog) }
         if payload.sessionID == gridSession {

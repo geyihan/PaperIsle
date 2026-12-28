@@ -27,6 +27,7 @@ enum WeekFocusModel {
 
 struct WeekFocusStrip: View {
     let focusItems: [PlanItem]
+    let runningIDs: Set<UUID>
     let candidates: [PlanItem]
     let edit: (PlanItem) -> Void
     let toggleFocus: (PlanItem) -> Void
@@ -73,10 +74,11 @@ struct WeekFocusStrip: View {
     }
 
     private func focusPill(_ item: PlanItem) -> some View {
-        HStack(spacing: MistLayout.verticalInset) {
-            Image(systemName: item.status == .done ? "checkmark.circle.fill" : (item.status == .doing ? "circle.lefthalf.filled" : "circle"))
+        let status = item.displayedStatus(running: runningIDs.contains(item.id))
+        return HStack(spacing: MistLayout.verticalInset) {
+            Image(systemName: item.status == .done ? "checkmark.circle.fill" : (status == .doing ? "circle.lefthalf.filled" : "circle"))
                 .font(.caption)
-                .foregroundStyle(item.status == .done ? Ink.completion : (item.status == .doing ? PlanCalendarLayout.running : Ink.secondary))
+                .foregroundStyle(item.status == .done ? Ink.completion : (status == .doing ? PlanCalendarLayout.running : Ink.secondary))
             Button { edit(item) } label: {
                 Text(verbatim: item.title)
                     .font(.caption.weight(.medium))
@@ -86,7 +88,8 @@ struct WeekFocusStrip: View {
                     .frame(maxWidth: 200, alignment: .leading)
             }
             .buttonStyle(.plain)
-            .help("\(item.title) · \(item.status.label)")
+            .help("\(item.title) · \(status.label)")
+            .accessibilityValue(status.label)
             Button { toggleFocus(item) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))

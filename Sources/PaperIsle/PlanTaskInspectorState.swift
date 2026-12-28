@@ -14,7 +14,8 @@ struct InspectorTimeChange: Equatable, Sendable {
     let zone = TimeZone.current
 
     init?(original: PlanItem, proposed: PlanItem, version: UUID, omniEnabled: Bool, settings: PlanCapacitySettings) {
-        guard original.id == proposed.id, proposed.isUnfinished, let day = proposed.planned,
+        guard original.scheduleParts == nil, proposed.scheduleParts == nil,
+              original.id == proposed.id, proposed.isUnfinished, let day = proposed.planned,
               let clock = proposed.plannedClock, proposed.planned != original.planned ||
               proposed.plannedClock != original.plannedClock || proposed.estimatedMinutes != original.estimatedMinutes
         else { return nil }
@@ -78,6 +79,7 @@ final class PlanTaskInspectorDraft: ObservableObject, Identifiable {
     }
 
     func setDay(_ date: Date?) {
+        guard original.scheduleParts == nil else { return }
         form.item.planned = date.map(PlanPolicy.calendar.startOfDay)
         if date == nil { form.item.plannedClock = nil }
         if !needsReason { form.reason = "" }

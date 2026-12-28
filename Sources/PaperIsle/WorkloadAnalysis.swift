@@ -34,13 +34,15 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         let availableMinutes: Int
         let meetingMinutes: Int
         let unestimatedCount: Int
+        let dailyCountLimit: Int
+        fileprivate let scheduledCount: Int
 
         func isOverloaded(mode: PlanCapacitySettings.Mode, countLimit: Int) -> Bool {
             switch mode {
             case .hours:
-                return plannedMinutes > availableMinutes || (availableMinutes == .zero && planned > .zero)
+                return plannedMinutes > availableMinutes || (availableMinutes == .zero && scheduledCount > .zero)
             case .count:
-                return planned > countLimit
+                return planned > min(dailyCountLimit, countLimit)
             }
         }
     }
@@ -51,6 +53,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         let risks: [Risk]
         let moves: Int
         fileprivate let plannedDay: Date?
+        fileprivate let partDays: Set<Date>?
         fileprivate var plannedTime: Date? { task.schedule?.time ?? plannedDay }
     }
 
@@ -93,6 +96,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         let window = today.start..<end
         var planned = [Date: Int](), due = [Date: Int]()
         var plans = [Date?](), seen = Set<UUID>()
+        var partDays = [UUID: Set<Date>]()
         plans.reserveCapacity(scope.rows.count)
         var refresh = today.end
         for task in scope.rows {
@@ -107,7 +111,13 @@ struct WorkloadAnalysis: Sendable, Identifiable {
             // Only schedule.time provides a real clock time for a conflict.
             let day = task.schedule.map { calendar.startOfDay(for: $0.day) }
             plans.append(day)
-            if let day, window.contains(day) { planned[day, default: .zero] += 1 }
+            if let parts = item.scheduleParts {
+                let dates = Set(parts.map { calendar.startOfDay(for: $0.day) })
+                partDays[task.id] = dates
+                for date in dates where window.contains(date) { planned[date, default: .zero] += 1 }
+            } else if let day, window.contains(day) {
+                planned[day, default: .zero] += 1
+            }
             if let deadline = item.due, window.contains(deadline) {
                 due[calendar.startOfDay(for: deadline), default: .zero] += 1
                 if deadline >= now && deadline < today.end {
@@ -134,18 +144,14 @@ struct WorkloadAnalysis: Sendable, Identifiable {
                 plannedMinutes: summary?.scheduledMinutes ?? .zero,
                 availableMinutes: summary?.availableMinutes ?? settings.dailyWorkMinutes,
                 meetingMinutes: summary?.meetingMinutes ?? .zero,
-                unestimatedCount: summary?.unestimatedCount ?? .zero
+                unestimatedCount: summary?.unestimatedCount ?? .zero,
+                dailyCountLimit: summary?.dailyCountLimit ?? settings.dailyCountLimit,
+                scheduledCount: summary?.scheduledCount ?? .zero
             )
         }
-        let overloaded: Set<Date>
-        switch settings.mode {
-        case .count:
-            overloaded = Set(days.lazy.filter { $0.planned > settings.dailyCountLimit }.map(\.date))
-        case .hours:
-            overloaded = Set(days.lazy.filter { summaryDay in
-                summaries[summaryDay.date]?.isOverloaded ?? false
-            }.map(\.date))
-        }
+        let overloaded = Set(days.lazy.filter {
+            $0.isOverloaded(mode: settings.mode, countLimit: settings.dailyCountLimit)
+        }.map(\.date))
 
         // The day's final load determines the risk for all its tasks,
         // independently of which task happened to pass the capacity limit.
@@ -155,6 +161,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         for (task, day) in zip(scope.rows, plans) {
             try Task.checkCancellation()
             let deadline = task.item.due, plan = task.schedule?.time ?? day
+            let reservations = partDays[task.id]
             var moves = Int.zero
             for move in task.item.moves {
                 try Task.checkCancellation()
@@ -163,13 +170,16 @@ struct WorkloadAnalysis: Sendable, Identifiable {
             var risks = [Risk]()
             if let deadline, deadline < now { risks.append(.overdue) }
             if let plan, let deadline, plan > deadline { risks.append(.conflict) }
-            if let day, day < today.start { risks.append(.slipped) }
+            let last = reservations == nil ? day : task.item.lastScheduledDay
+            if let last, last < today.start { risks.append(.slipped) }
             if let deadline, deadline >= now, deadline < soonEnd { risks.append(.soon) }
             if moves >= WorkloadPolicy.repeatedMoves { risks.append(.repeated) }
-            if let day, overloaded.contains(day) { risks.append(.overload) }
+            if let reservations {
+                if !reservations.isDisjoint(with: overloaded) { risks.append(.overload) }
+            } else if let day, overloaded.contains(day) { risks.append(.overload) }
             if !risks.isEmpty { atRisk += 1 }
             for risk in risks { counts[risk, default: .zero] += 1 }
-            rows.append(Row(task: task, risks: risks, moves: moves, plannedDay: day))
+            rows.append(Row(task: task, risks: risks, moves: moves, plannedDay: day, partDays: reservations))
         }
         try rows.sort(by: Self.earlier)
         try Task.checkCancellation()
@@ -231,7 +241,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
             try Task.checkCancellation()
             if let deadlineRange {
                 guard let due = row.task.item.due, deadlineRange.contains(due) else { return false }
-            } else if let day, row.plannedDay != day { return false }
+            } else if let day, !(row.partDays?.contains(day) ?? (row.plannedDay == day)) { return false }
             if onlyRisk && row.risks.isEmpty { return false }
             if let risk, !row.risks.contains(risk) { return false }
             if term.isEmpty || row.task.item.title.localizedCaseInsensitiveContains(term) { return true }

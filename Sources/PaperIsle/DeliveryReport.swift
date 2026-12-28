@@ -48,6 +48,7 @@ enum DeliveryUI {
     static let missing = "资料不可用", link = "项目关联", pending = "未完成", overdue = "已逾期"
     static let milestone = "里程碑", done = "已完成", unknown = "完成时间待核"
     static let planned = "计划 ", finished = "完成 ", changes = "改期 ", minutes = " 分钟"
+    static let seconds = " 秒", unitGap = " ", unrecorded = "未记录"
     static let estimate = "预计 ", actual = "实际 ", bullet = "- "
     static let mode = "受众", preview = "交付预览", back = "核对来源"
     static let noWork = "选择要交付的任务、资料，或填写交付说明。"
@@ -70,8 +71,17 @@ enum DeliveryUI {
     static func progress(_ totals: DeliveryTotals) -> String {
         "共 \(totals.count) 项，完成 \(totals.completed) 项，完成时间待核 \(totals.undated) 项，未完成 \(totals.pending) 项，其中逾期 \(totals.overdue) 项。里程碑 \(totals.milestones) 项。"
     }
+    static func actualDuration(_ value: Int) -> String {
+        let (whole, remainder) = value.quotientAndRemainder(dividingBy: PlanWorkPolicy.secondsPerMinute)
+        if remainder == .zero { return String(whole) + minutes }
+        let prefix = whole > .zero ? String(whole) + minutes + unitGap : ""
+        return prefix + String(remainder) + seconds
+    }
     static func coverage(_ label: String, _ sum: Int, _ count: Int, _ total: Int) -> String {
-        label + (count == .zero ? "未记录" : "\(sum) 分钟") + "（覆盖 \(count)/\(total)）"
+        coverage(label, duration: String(sum) + minutes, count, total)
+    }
+    static func coverage(_ label: String, duration: String, _ count: Int, _ total: Int) -> String {
+        label + (count == .zero ? unrecorded : duration) + "（覆盖 \(count)/\(total)）"
     }
 }
 
@@ -91,7 +101,8 @@ extension ProjectDelivery {
             if layout == nil { try writer.append(UI.heading + UI.overview + F.paragraph) }
             try writer.append(UI.boundary + F.paragraph)
             try writer.append(UI.progress(totals) + F.paragraph)
-            try writer.append(UI.coverage(UI.actual, totals.actualMinutes, totals.actualCount, totals.count) + F.separator)
+            try writer.append(UI.coverage(UI.actual, duration: UI.actualDuration(totals.actualSeconds),
+                                          totals.actualCount, totals.count) + F.separator)
             try writer.append(UI.coverage(UI.estimate, totals.estimatedMinutes, totals.estimatedCount, totals.count) + F.paragraph)
         } else if selected.summary.clean.isEmpty && selected.records.isEmpty && selected.materials.isEmpty {
             throw UI.empty
@@ -121,7 +132,7 @@ extension ProjectDelivery {
                     fields.append(row.origin.label)
                     if row.extra { fields.append(F.temporary) }
                     if let plan = row.planned { fields.append(UI.planned + F.date(plan)) }
-                    if let actual = row.actual { fields.append(UI.actual + String(actual) + UI.minutes) }
+                    if let seconds = row.actualSeconds { fields.append(UI.actual + UI.actualDuration(seconds)) }
                     if let estimate = row.estimate { fields.append(UI.estimate + String(estimate) + UI.minutes) }
                     if row.rescheduled > .zero { fields.append(UI.changes + String(row.rescheduled)) }
                 }

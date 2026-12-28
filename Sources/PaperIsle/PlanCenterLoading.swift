@@ -4,15 +4,33 @@ import IsleCore
 import OSLog
 
 extension PlanCenter {
-    func load(_ input: PlanRequest) async {
+    /// Refresh derived progress at a start/end boundary without reading EventKit
+    /// again. A schedule, permission or timezone change cancels this task.
+    func observeCalendar(_ input: PlanRequest) async {
+        var feed: CalendarBusyFeed.Result?
+        while !Task.isCancelled, request == input, store.issue == nil {
+            await load(input, feed: feed)
+            guard !Task.isCancelled, request == input, rendered == input,
+                  let page = calendarPage, let change = page.nextExecutionChange else { return }
+            feed = page.calendar
+            let delay = change.timeIntervalSinceNow
+            guard delay.isFinite else { return }
+            if delay > .zero {
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func load(_ input: PlanRequest, feed: CalendarBusyFeed.Result?) async {
         guard store.issue == nil else { return }
         let prefs = store.preferences, items = store.items, deps = store.dependencies
         let catalog = input.omniEnabled ? store.catalog : nil
         var libraries = [UUID: String]()
         for shelf in model.shelves { libraries[shelf.id] = shelf.displayName }
         let work = Task.detached(priority: .userInitiated) { [libraries] in
-            let calendar = input.calendarEnabled && input.filter.scope != .unscheduled
-                ? CalendarBusyFeed.query(input.filter.interval) : .init(status: .off)
+            let calendar = feed ?? (input.calendarEnabled && input.filter.scope != .unscheduled
+                ? CalendarBusyFeed.query(input.filter.interval) : .init(status: .off))
             return try PlanCalendarSnapshot(request: input, items: items, preferences: prefs, libraries: libraries,
                                             catalog: catalog, dependencies: deps, calendar: calendar)
         }

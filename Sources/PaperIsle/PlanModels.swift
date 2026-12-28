@@ -277,15 +277,24 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var actualMinutes: Int? = nil
     var milestone: Bool? = nil
     var materials: [TaskMaterial]? = nil
+    var scheduleParts: [PlanSchedulePart]? = nil
+    var workLog: PlanWorkLog? = nil
+
+    var lastScheduledDay: Date? { scheduleParts?.last?.day ?? planned }
+    var completionTarget: Date? { scheduleParts?.last?.day ?? original ?? planned }
+
+    var hasSessionFields: Bool { scheduleParts != nil || workLog != nil }
 
     var hasScheduledFields: Bool {
         plannedClock != nil || estimatedMinutes != nil || durationDays != nil ||
-            actualMinutes != nil || milestone == true
+            actualMinutes != nil || milestone == true || hasSessionFields
     }
 
     func validate() throws {
         typealias P = PlanPolicy
         try validateMaterials()
+        try validateStoredParts()
+        try validateWorkLog()
         try P.check(title, "任务名", limit: P.maxTitle)
         try P.check(note, "计划备注", limit: P.maxNote, lines: true, empty: true)
         for date in [planned, original, completed, due, remotePlan] { try P.validateDate(date) }

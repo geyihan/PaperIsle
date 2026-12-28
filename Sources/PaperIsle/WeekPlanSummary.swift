@@ -7,6 +7,7 @@ struct WeekPlanSummary: View {
     let start: Date
     let edit: (PlanItem) -> Void
     var dayCapacities: [Date: DayCapacitySummary] = [:]
+    var runningIDs: Set<UUID> = []
     var today: Date = .now
     var selection: WeekPlanBreakdown?
     var onSelect: ((WeekPlanBreakdown?) -> Void)?
@@ -15,8 +16,15 @@ struct WeekPlanSummary: View {
     private typealias Style = WeekPlanStyle
     private enum Layout {
         static let height: CGFloat = 112, inset: CGFloat = 16, narrowInset: CGFloat = 10
-        static let minimumWidth: CGFloat = 680, wide: CGFloat = 1000
+        static let minimumWidth = PlannerLayout.weekSummaryMinimum, wide: CGFloat = 1000
         static let mainShare: CGFloat = 0.27, middleShare: CGFloat = 0.165
+        // Leave a complete group of metrics visible before the first horizontal scroll.
+        static func scrollingWidth(for available: CGFloat) -> CGFloat {
+            let throughExtra = mainShare + middleShare * 3
+            let throughOverdue = mainShare + middleShare * 2
+            let share = available >= minimumWidth * throughExtra ? throughExtra : throughOverdue
+            return max(minimumWidth, available / share)
+        }
         static let titleSize: CGFloat = 12, mainSize: CGFloat = 29, middleSize: CGFloat = 24
         static let titleHeight: CGFloat = 18, valueHeight: CGFloat = 39
         static let legendHeight: CGFloat = 22, top: CGFloat = 12, legendGap: CGFloat = 10
@@ -44,7 +52,7 @@ struct WeekPlanSummary: View {
                 columns(width: proxy.size.width, overdue: overdue, load: load)
             } else {
                 ScrollView(.horizontal) {
-                    columns(width: Layout.minimumWidth, overdue: overdue, load: load)
+                    columns(width: Layout.scrollingWidth(for: proxy.size.width), overdue: overdue, load: load)
                 }
             }
         }
@@ -245,7 +253,7 @@ struct WeekPlanSummary: View {
         .help(help + action)
         .contextMenu { Button(Layout.details) { showing = key } }
         .popover(isPresented: presented(key)) {
-            WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats,
+            WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats, runningIDs: runningIDs,
                                  load: WeekDashboardLoad(start: start, capacities: dayCapacities)) { item in
                 showing = nil
                 edit(item)

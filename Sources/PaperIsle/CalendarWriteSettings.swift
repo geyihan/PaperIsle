@@ -6,7 +6,7 @@ enum CalendarWriteUI {
     static let title = "将任务排期写入 Apple 日历"
     static let configure = "配置写入…", pause = "暂停写入", off = "写入已关闭"
     static let overview = "选择任务来源和目标日历。暂停写入或关闭日历时保留已有日程。"
-    static let inbound = "关联日程改期时只更新纸屿本机排期，写回 OmniFocus 仍需单独确认。"
+    static let inbound = "关联日程改期时只更新纸屿本机排期，写回 OmniFocus 仍需单独确认。" + CalendarSyncPolicy.partsHint
     static let automatic = "自动同步", manual = "手动同步", mode = "同步方式"
     static let titles = "使用任务标题", privateTitle = "用「\(CalendarSyncPolicy.busyTitle)」代替任务标题写入日历。"
     static let disclose = "任务标题将写入目标日历，共享日历的其他人也可能看到。"

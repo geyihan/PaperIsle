@@ -63,7 +63,7 @@ struct PlanInsertionButtons: View {
 
     var body: some View {
         if let action, action.allows(item) {
-            if allowChild && LocalTaskTree.open(item.status) {
+            if allowChild && LocalTaskTree.canAddChild(to: item) {
                 Button(PlanInsertion.child.title) { action.submit(item, .child) }
             }
             Button(PlanInsertion.sibling.title) { action.submit(item, .sibling) }
@@ -76,7 +76,7 @@ struct PlanChildButton: View {
     let item: PlanItem
 
     var body: some View {
-        if let action, action.allows(item), LocalTaskTree.open(item.status) {
+        if let action, action.allows(item), LocalTaskTree.canAddChild(to: item) {
             Button { action.submit(item, .child) } label: {
                 Image(systemName: PlanOutlineUI.insert)
                     .font(.callout.weight(.medium)).foregroundStyle(Ink.accent)

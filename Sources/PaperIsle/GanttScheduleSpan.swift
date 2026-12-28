@@ -3,7 +3,8 @@ import CoreGraphics
 import SwiftUI
 
 /// Separates task duration from its deadline (`P-01`).
-/// Priority: explicit `durationDays` -> ceil(`estimatedMinutes / dailyWorkMinutes`) -> 1 day.
+/// A split task spans the first through the last reservation for dependency
+/// purposes. Only the reserved minutes count toward the individual days.
 struct GanttScheduleSpan: Equatable, Sendable {
     let startDay: Date
     let durationDays: Int
@@ -32,8 +33,16 @@ struct GanttScheduleSpan: Equatable, Sendable {
     static func durationDays(
         for item: PlanItem,
         catalog: OmniCatalog?,
-        dailyWorkMinutes: Int = PlanCapacitySettings.defaultWorkMinutes
+        dailyWorkMinutes: Int = PlanCapacitySettings.defaultWorkMinutes,
+        calendar: Calendar = PlanPolicy.calendar
     ) -> Int {
+        if let parts = item.scheduleParts, let first = parts.first, let last = parts.last,
+           first.day.timeIntervalSinceReferenceDate.isFinite, last.day.timeIntervalSinceReferenceDate.isFinite,
+           let gap = calendar.dateComponents([.day], from: calendar.startOfDay(for: first.day),
+                                              to: calendar.startOfDay(for: last.day)).day,
+           gap >= .zero, gap < Int.max {
+            return gap + PlanCapacitySettings.durationDaysRange.lowerBound
+        }
         if let explicit = item.durationDays {
             return max(1, min(PlanCapacitySettings.durationDaysRange.upperBound, explicit))
         }
@@ -46,6 +55,8 @@ struct GanttScheduleSpan: Equatable, Sendable {
     }
 
     static func isMilestone(_ item: PlanItem, settings: PlanCapacitySettings) -> Bool {
+        // Changing a tag preference must never hide existing reservations.
+        guard item.scheduleParts == nil else { return false }
         if item.milestone == true { return true }
         if let tagID = settings.milestoneTagID {
             return item.tags.contains { $0.id == tagID }
@@ -71,7 +82,8 @@ struct GanttScheduleSpan: Equatable, Sendable {
         }
         let startDay = calendar.startOfDay(for: planned)
         let conflict = dueDay.map { calendar.compare($0, to: startDay, toGranularity: .day) == .orderedAscending } ?? false
-        let days = milestone ? 1 : durationDays(for: item, catalog: catalog, dailyWorkMinutes: settings.dailyWorkMinutes)
+        let days = milestone ? 1 : durationDays(for: item, catalog: catalog,
+                                               dailyWorkMinutes: settings.dailyWorkMinutes, calendar: calendar)
         let end = calendar.date(byAdding: .day, value: max(0, days - 1), to: startDay) ?? startDay
         return GanttScheduleSpan(
             startDay: startDay,

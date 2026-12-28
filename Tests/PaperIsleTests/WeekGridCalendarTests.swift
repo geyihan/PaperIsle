@@ -100,7 +100,7 @@ struct WeekGridCalendarTests {
             let grid = WeekTimeGridView(days: days, today: monday, allItems: items, snapshots: snapshots,
                 settings: PlanCapacitySettings(), dayCapacities: [:], dragAccess: access,
                 storeGeneration: UUID(), availableWidth: size.width, selectDay: { _ in }, edit: { _ in },
-                toggle: { _ in }, focus: { _ in }, createAt: { _, _ in }, commitBlock: { _ in },
+                toggle: { _ in }, createAt: { _, _ in }, commitBlock: { _ in },
                 fixedNow: start, calendarVisible: true, keyboardFocus: timed.id)
             let renderer = ImageRenderer(content: grid)
             renderer.proposedSize = ProposedViewSize(size)

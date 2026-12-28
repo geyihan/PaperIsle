@@ -46,12 +46,15 @@ struct PlanCalendarSnapshot: Sendable {
     let calendar: CalendarBusyFeed.Result
     let timeline: [Date: DayTimelineSnapshot]
     let focus: [PlanItem]
+    let focusRunningIDs: Set<UUID>
+    let nextExecutionChange: Date?
     let carryover: [PlanItem]
     let urgent: [PlanItem]
     let backlog: [PlanItem]
 
     init(request: PlanRequest, items: [PlanItem], preferences: PlanPreferences, libraries: [UUID: String],
-         catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result) throws {
+         catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result,
+         now: Date = .now) throws {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         guard Set(items.lazy.map(\.id)).count == items.count else { throw PlanArchivePolicy.invalidSync }
@@ -62,7 +65,7 @@ struct PlanCalendarSnapshot: Sendable {
         self.calendar = calendar
         let page = try PlanProjection.make(items: items, preferences: preferences, filter: filter, libraries: libraries,
                                            catalog: catalog, projectDisplay: request.projectDisplay,
-                                           dependencies: dependencies, busy: calendar.spans)
+                                           dependencies: dependencies, busy: calendar.spans, now: now)
         projection = page
         // Count independent assignments once, never inherited context or sidebar suggestions.
         if filter.scope == .review {
@@ -72,7 +75,9 @@ struct PlanCalendarSnapshot: Sendable {
             unfinishedCount = Set(page.rows.lazy.filter(\.isUnfinished).map(\.id)).count
             if let selected = request.activeBreakdown {
                 // A summary counts assignments, not inherited OmniFocus context.
-                let matching = Set(page.rows.lazy.filter { selected.matches($0, today: request.today) }.map(\.id))
+                let matching = Set(page.rows.lazy.filter {
+                    selected.matches($0, today: request.today, runningIDs: page.runningIDs)
+                }.map(\.id))
                 visibleDays = try page.days.map { day in
                     try PlanDay(filtering: day) { matching.contains($0.id) }
                 }
@@ -85,7 +90,7 @@ struct PlanCalendarSnapshot: Sendable {
             }
         }
         let narrowed = request.activeBreakdown != nil || (request.onlyUnfinished && filter.scope != .review)
-        visibleRows = narrowed ? visibleDays.flatMap(\.items) : page.rows
+        visibleRows = narrowed ? PlanDay.uniqueItems(in: visibleDays) : page.rows
         access = GanttMove.Access(catalog: catalog, items: items)
         if request.calendarEnabled && !request.calendarSyncOrigins.isEmpty && filter.scope != .review {
             let useOmni = request.omniEnabled && request.calendarSyncOrigins.contains(.omniFocus)
@@ -120,6 +125,17 @@ struct PlanCalendarSnapshot: Sendable {
             focus = []
             backlog = []
         }
+        // Unrestricted pins may follow a task out of this week. Refresh its badge
+        // independently without adding it back to this week's counts or reports.
+        var activePins = Set<UUID>()
+        var next = page.nextExecutionChange
+        for pin in focus {
+            let state = PlanExecution(pin, at: now, catalog: catalog, settings: preferences.effectiveCapacity)
+            if state.status == .doing { activePins.insert(pin.id) }
+            if let change = state.nextChange, change > now, change < (next ?? .distantFuture) { next = change }
+        }
+        focusRunningIDs = activePins
+        nextExecutionChange = next
         if filter.scope == .day {
             let day = try DayRoutineModel.morning(in: items, today: filter.focus, catalog: catalog,
                 preferences: preferences, filter: filter, timeline: request.timeline)

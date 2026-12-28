@@ -74,9 +74,13 @@ struct LocalTaskTree: Sendable {
 
     static func open(_ status: PlanStatus) -> Bool { status == .todo || status == .doing }
 
+    static func canAddChild(to item: PlanItem) -> Bool {
+        item.scheduleParts == nil && open(item.status)
+    }
+
     func permits(_ parent: PlanItem, for item: PlanItem) -> Bool {
         guard item.origin == .local, parent.origin == .local, parent.project?.id == item.project?.id,
-              let level = levels[parent.id], Self.open(parent.status),
+              let level = levels[parent.id], Self.canAddChild(to: parent),
               level + (heights[item.id] ?? Rule.rootDepth) <= PlanPolicy.maxDepth else { return false }
         var key: UUID? = parent.id
         while let id = key {
@@ -103,7 +107,7 @@ struct LocalTaskTree: Sendable {
         try anchor.validate()
         let parent = insertion == .child ? anchor.id : anchor.localParentID
         if let parent {
-            guard let record = records[parent], Self.open(record.status) else { throw Rule.inactive }
+            guard let record = records[parent], Self.canAddChild(to: record) else { throw Rule.inactive }
             guard let level = levels[parent], level < PlanPolicy.maxDepth else { throw Rule.tooDeep }
         }
         return PlanItem(title: "", planned: anchor.planned, project: anchor.project, tags: anchor.tags,

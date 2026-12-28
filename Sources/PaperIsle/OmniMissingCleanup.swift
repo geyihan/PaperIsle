@@ -132,7 +132,7 @@ enum OmniMissingCleanup {
                 return .series
             }
             if !item.documentKeys.isEmpty || linked.contains(remote) { return .linked }
-            if item.actualMinutes != nil { return .time }
+            if OmniSafety.hasRecordedTime(item) { return .time }
             if !item.note.isEmpty { return .note }
             if item.extra { return .extra }
             if !item.moves.isEmpty { return .moves }

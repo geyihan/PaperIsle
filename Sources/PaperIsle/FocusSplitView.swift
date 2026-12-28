@@ -41,7 +41,7 @@ struct FocusSplitRail: View {
                     isPresented: $confirmExit,
                     titleVisibility: .visible
                 ) {
-                    Button("累加 +\(session.pendingMinutes) 分钟并返回计划") {
+                    Button(FocusPolicy.recordAndReturn(seconds: session.pendingSeconds)) {
                         saveFocusTimeAndExit(recordTime: true)
                     }
                     Button("不记录，直接返回计划") {
@@ -49,7 +49,7 @@ struct FocusSplitRail: View {
                     }
                     Button("继续专注", role: .cancel) {}
                 } message: {
-                    Text("实际用时仅保存在纸屿本机，不会覆盖预计时长或写回 OmniFocus。")
+                    Text(FocusPolicy.recordMessage)
                 }
     }
 
@@ -109,7 +109,7 @@ struct FocusSplitRail: View {
                         Text("任务已移除或换期。可先复制本次备注。")
                         FocusChildrenRescue(session: session)
                         FocusJotRescueButton(model: model, session: session)
-                        Text("待记录 \(session.pendingMinutes) 分钟").font(.caption)
+                        Text(FocusPolicy.pendingTime(seconds: session.pendingSeconds)).font(.caption)
                         TextEditor(text: $session.noteDraft)
                     }
                     if let notice {
@@ -157,8 +157,8 @@ struct FocusSplitRail: View {
                     Text("预计 \(PlanTimeModel.formatMinutes(est))")
                         .font(.caption.monospacedDigit()).foregroundStyle(Ink.secondary)
                 }
-                if let actual = item.actualMinutes {
-                    Text("已累计 \(PlanTimeModel.formatMinutes(actual))")
+                if item.actualSeconds > .zero {
+                    Text("已累计 \(PlanWorkFormat.duration(item.actualSeconds))")
                         .font(.caption.monospacedDigit()).foregroundStyle(Ink.accent)
                 }
                 if let due = item.due {
@@ -277,7 +277,7 @@ struct FocusSplitRail: View {
         guard model.protectFocusDrafts(session) else { return }
         session.pause()
         guard session.sleepSeconds == .zero else { session.collapsed = false; return }
-        if session.pendingMinutes > .zero, item != nil {
+        if session.pendingSeconds > .zero, item != nil {
             confirmExit = true
         } else {
             saveFocusTimeAndExit(recordTime: false)

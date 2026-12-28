@@ -43,11 +43,11 @@ extension PlanCenter {
         let carryoverItems = snapshot.carryover
         let urgentItems = snapshot.urgent
         let focusStrip = WeekFocusStrip(
-            focusItems: focusItems, candidates: snapshot.visibleRows, edit: edit,
+            focusItems: focusItems, runningIDs: snapshot.focusRunningIDs, candidates: snapshot.visibleRows, edit: edit,
             toggleFocus: { toggleWeeklyFocus($0, weekStart: weekStart) }
         )
         return VStack(spacing: Layout.gap) {
-            HStack(spacing: MistLayout.gap) {
+            HStack(alignment: .top, spacing: MistLayout.gap) {
                 filters(page, backlogCount: backlogItems.count, unfinishedCount: snapshot.unfinishedCount)
                 if filter.scope == .week, focusItems.isEmpty { focusStrip.fixedSize() }
             }
@@ -105,18 +105,24 @@ extension PlanCenter {
                     settings: store.preferences.effectiveCapacity,
                     dragAccess: dragAccess, storeGeneration: store.generation,
                     edit: edit, toggle: toggle,
-                    focus: { startFocus($0) },
                     createAt: { day, clock in createTimedTask(day: day, clock: clock) },
                     commitBlock: { handleTimeBlockProposal($0) },
                     showBacklog: dayBacklogOpen && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold, meetingWorkspace: meetingWorkspace,
-                    keyboardFocus: focusedTaskID, completion: completion
+                    keyboardFocus: focusedTaskID, completion: completion, runningIDs: page.runningIDs
                 )
+            } else if filter.scope == .week {
+                // Keep week expansion and timeline scroll positions across inspector changes.
+                ScrollView(scrollsWeek ? .horizontal : []) {
+                    calendarColumns(snapshot, weekStart: weekStart, backlogItems: backlogItems)
+                        .frame(width: split.weekWidth).frame(maxHeight: .infinity)
+                }
+                .scrollIndicators(.visible, axes: .horizontal)
             } else {
                 calendarColumns(snapshot, weekStart: weekStart, backlogItems: backlogItems)
             }
         }
         .environment(\.planCalendarSync, calendarSyncAction(snapshot))
-        .padding(.horizontal, Layout.margin).padding(.top, plain ? MistLayout.verticalInset : Layout.gap)
+        .padding(.horizontal, Layout.margin).padding(.top, Layout.stripInset(plain: plain))
     }
 
     @ViewBuilder
@@ -134,7 +140,7 @@ extension PlanCenter {
             }
         } else if filter.scope == .week {
             WeekPlanSummary(stats: page.stats, rows: page.rows, start: weekStart, edit: edit,
-                            dayCapacities: page.dayCapacities, today: request.today,
+                            dayCapacities: page.dayCapacities, runningIDs: page.runningIDs, today: request.today,
                             selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
                             reflect: { weekReflection = true })
                 .disabled(entering || rendered != request)
@@ -200,14 +206,15 @@ extension PlanCenter {
                 days: snapshot.visibleDays, today: today, allItems: store.items, snapshots: snapshot.timeline,
                 settings: store.preferences.effectiveCapacity, dayCapacities: snapshot.projection.dayCapacities,
                 dragAccess: snapshot.access, storeGeneration: store.generation,
-                availableWidth: max(.zero, plannerWorkWidth - Layout.margin - Layout.margin - rail),
-                selectDay: showDayTimeline, edit: edit, toggle: toggle, focus: startFocus,
+                availableWidth: max(.zero, split.weekWidth - rail),
+                selectDay: showDayTimeline, edit: edit, toggle: toggle,
                 createAt: createTimedTask, commitBlock: { handleTimeBlockProposal($0) },
                 meetingWorkspace: calendarVisible && snapshot.calendar.status == .ready ? model : nil,
                 calendarVisible: calendarVisible, keyboardFocus: focusedTaskID,
                 catalog: model.omniEnabled ? store.catalog : nil, backlogSession: dragSession,
                 backlogItems: backlogVisible ? backlogItems : [], activeBacklogItem: activeDraggedItem,
-                onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 }
+                onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 },
+                runningIDs: snapshot.projection.runningIDs
             )
         } else {
             makeCalendar(snapshot, today: today, weekStart: weekStart)
@@ -224,7 +231,7 @@ extension PlanCenter {
             omniEnabled: model.omniEnabled, completion: completion, createdID: createdID,
             onlyUnfinished: request.onlyUnfinished,
             mixedCustomer: filter.customer?.sources == .all,
-            dayCapacities: page.dayCapacities, availabilities: page.availabilities,
+            dayCapacities: page.dayCapacities, availabilities: page.availabilities, runningIDs: page.runningIDs,
             catalog: catalog, dragAccess: dragAccess, dragSession: dragSession,
             storeGeneration: store.generation, activeDraggedItem: activeDraggedItem,
             weeklyFocusIDs: Set(snapshot.focus.map(\.id)),
@@ -232,9 +239,9 @@ extension PlanCenter {
             onDropTask: { payload, day in handleWeekDrop(payload, targetDay: day, access: dragAccess) },
             onToggleWeeklyFocus: filter.scope == .week ? { toggleWeeklyFocus($0, weekStart: weekStart) } : nil,
             selectDayCapacity: { showDayTimeline($0) },
-            enterFocus: { startFocus($0) },
             quickReschedule: { item, day, reason in handleQuickReschedule(item, to: day, reason: reason) },
-            changeProgress: { changeWeekProgress($0) }
+            changeProgress: { changeWeekProgress($0) },
+            narrowWeek: plannerWorkWidth < Layout.min.width
         )
     }
 }

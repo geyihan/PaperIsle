@@ -9,6 +9,7 @@ struct TaskBoardScope: Sendable {
         let parent: String?
         let action: ActionState?
         let deadline: Date?
+        let execution: PlanStatus
         var id: UUID { item.reviewIdentity }
         var finished: Bool { item.status == .done }
     }
@@ -20,6 +21,7 @@ struct TaskBoardScope: Sendable {
     let order: [UUID]
     let visible: Set<UUID>
     let retained: Set<UUID>
+    let nextChange: Date?
 
     init(items: [PlanItem], catalog: OmniCatalog?, version: UUID, enabled: Bool,
          preferences: PlanPreferences = .init(), dependencies: [PlanDependency] = [],
@@ -51,6 +53,8 @@ struct TaskBoardScope: Sendable {
         })
         var cards = [UUID:Card](), order = [UUID](), visible = Set<UUID>()
         let external = directory?.taskIDs.compactMap { remote[$0] } ?? []
+        let settings = preferences.effectiveCapacity
+        var nextChange: Date?
         for item in external + items.filter({ $0.origin != .omniFocus }) {
             try Task.checkCancellation()
             guard !item.missing, item.status.countsAsWork, work.includes(item), !groups.contains(item.id) else { continue }
@@ -63,7 +67,15 @@ struct TaskBoardScope: Sendable {
             }
             let action = graph.actions[item.id]
             guard item.status == .done || action != nil else { continue }
-            let card = Card(item: item, parent: parent, action: action?.state, deadline: action?.due ?? item.due)
+            // Only project progress for display. Editors, dependency checks and
+            // external writes use the unchanged task from the authorized scope.
+            let execution = PlanExecution(item, at: now, catalog: directory, settings: settings)
+            // A hidden card also occupies a place in the lane's work limit.
+            if action?.state != .waiting, let change = execution.nextChange, change > now {
+                nextChange = min(nextChange ?? change, change)
+            }
+            let card = Card(item: item, parent: parent, action: action?.state,
+                            deadline: action?.due ?? item.due, execution: execution.status)
             cards[card.id] = card
             order.append(card.id)
             if selected.contains(item.id) { visible.insert(card.id) }
@@ -75,5 +87,6 @@ struct TaskBoardScope: Sendable {
         self.cards = cards
         self.order = order
         self.visible = visible
+        self.nextChange = nextChange
     }
 }

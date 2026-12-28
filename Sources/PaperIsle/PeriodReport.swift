@@ -52,7 +52,7 @@ extension PeriodPage {
         try writer.append(counts.joined(separator: F.separator) + F.paragraph)
         try writer.append(UI.extraNote + F.paragraph)
         try writer.append(UI.plan + " \(facts.finished)/\(facts.planned)" + F.separator + facts.rate + F.paragraph)
-        let time = facts.recorded == .zero ? UI.empty : String(facts.minutes) + DeliveryUI.minutes
+        let time = facts.recorded == .zero ? UI.empty : DeliveryUI.actualDuration(facts.actualSeconds)
         try writer.append(UI.coverage + " \(time)（\(facts.recorded)/\(facts.completed.count)）" + F.paragraph)
         if !months.isEmpty {
             try writer.append(UI.table)

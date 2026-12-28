@@ -15,6 +15,9 @@ struct CalendarTaskProjectionTests {
         static let root = "root-calendar", child = "child-calendar", fallback = "default-calendar"
         static let project = PlanFacet(id: key, path: [outer, inner, projectName])
         static let estimate = 45
+        static let short = 8
+        static let afternoon = PlanClock(hour: 14, minute: 30)
+        static let line = 1
     }
 
     private let day: Date
@@ -153,6 +156,27 @@ struct CalendarTaskProjectionTests {
         settings.defaultBlockMinutes = try #require(PlanCapacitySettings.blockChoices.last)
         let result = try page([local], preferences: PlanPreferences(capacitySettings: settings))
         #expect(result.tasks[local.id]?.interval?.duration == TimeInterval(settings.defaultBlockMinutes) * GanttSlotPlan.secondsPerMinute)
+    }
+
+    @Test("本地和 Markdown 的分段排期均只投影首段，短段不放大，任务总估时不参与镜像")
+    func firstPart() throws {
+        var local = PlanItem(title: F.title, project: F.project, estimatedMinutes: F.estimate)
+        var note = PlanItem(title: F.title, origin: .markdown, key: EntryKey(library: UUID(), document: UUID()),
+                            project: F.project, markdown: .init(line: F.line, text: F.title, heading: nil))
+        let first = PlanSchedulePart(day: day, clock: F.clock, minutes: F.short)
+        let next = PlanSchedulePart(day: day, clock: F.afternoon, minutes: F.estimate - F.short)
+        try local.setScheduleParts([next, first])
+        try note.setScheduleParts([.init(day: day, clock: F.clock, minutes: F.short),
+                                   .init(day: day, clock: F.afternoon, minutes: F.estimate)])
+        let items = [local, note]
+        let result = try page(items)
+        let firstInterval = try first.interval()
+        #expect(result.tasks.count == items.count)
+        for item in items {
+            let row = try #require(result.tasks[item.reviewIdentity])
+            #expect(!row.invalidTime && row.interval == firstInterval && row.item == item)
+        }
+        #expect(CalendarMirrorIndex.scheduled(items, catalog: nil) == Set(items.map(\.reviewIdentity)))
     }
 
     @Test("只同步叶任务，子项已完成或未定时也不能把父任务当作独立任务同步")

@@ -33,15 +33,22 @@ enum DayRoutineModel {
         let completedElsewhere: [PlanItem]
         let unknownCompletions: [PlanItem]
         let remainingToday: [PlanItem]
+        let effortOnly: [PlanItem]
+        let effortSeconds: [UUID: Int]
+        let runningIDs: Set<UUID>
         let catchUp: Int
         let early: Int
         let unscheduled: Int
         let totalEstimatedMinutes: Int
-        let totalActualMinutes: Int
+        // All-time effort for today's completed tasks, kept distinct from today's work.
+        let totalCompletedSeconds: Int
+        var totalActualMinutes: Int { totalCompletedSeconds / PlanWorkPolicy.secondsPerMinute }
         let estimatedCount: Int
         let recordedCount: Int
 
-        var hasTasks: Bool { plan.hasReportRows || !completedToday.isEmpty }
+        var totalEffortSeconds: Int { effortSeconds.values.reduce(.zero, +) }
+        var hasTasks: Bool { plan.hasReportRows || !completedToday.isEmpty || !effortOnly.isEmpty }
+        var movable: [PlanItem] { remainingToday.filter { $0.scheduleParts == nil } }
     }
 
     static func nextMonday(after day: Date, calendar: Calendar = PlanPolicy.calendar) -> Date {
@@ -91,6 +98,15 @@ enum DayRoutineModel {
         return (scoped, schedules)
     }
 
+    static func visibleForReport(_ item: PlanItem, referenceDay: Date, time: PlanTimeIndex?,
+                                 catalog: OmniCatalog?, calendar: Calendar = PlanPolicy.calendar) -> Bool {
+        guard !item.missing, item.status.countsAsWork else { return false }
+        guard item.isUnfinished, let time else { return true }
+        return PlanTimeModel.availability(for: item, referenceDay: referenceDay, catalog: catalog,
+                                           projectStatuses: time.statuses, blockedByDependency: time.blocked,
+                                           calendar: calendar).isAvailable
+    }
+
     struct MorningSnapshot {
         var carryover = [PlanItem]()
         var suggestions = [MorningSuggestion]()
@@ -107,6 +123,16 @@ enum DayRoutineModel {
         let horizon = calendar.date(byAdding: .hour, value: 48, to: start) ?? start
         var result = MorningSnapshot()
         for item in scoped where item.status == .todo || item.status == .doing {
+            if let parts = item.scheduleParts {
+                // A past first part does not make the whole task overdue.
+                // Keep the remaining reservations out of whole-task scheduling.
+                if parts.contains(where: { start <= $0.day && $0.day < end }) {
+                    result.existing.append(item)
+                } else if let last = parts.last, last.day < start {
+                    result.carryover.append(item)
+                }
+                continue
+            }
             if let planned = item.planned, planned < end {
                 if planned >= start { result.existing.append(item); continue }
                 result.carryover.append(item)
@@ -154,9 +180,11 @@ enum DayRoutineModel {
         preferences: PlanPreferences,
         filter: PlanFilter,
         calendar: Calendar = PlanPolicy.calendar,
-        dependencies: [PlanDependency] = []
+        dependencies: [PlanDependency] = [],
+        now: Date = .now
     ) throws -> EveningSnapshot {
         try PlanPolicy.validateDate(today)
+        try PlanPolicy.validateDate(now)
         guard snapshot.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies,
               let day = calendar.dateInterval(of: .day, for: today), day.end > day.start else {
             throw PlanPolicy.invalid
@@ -169,28 +197,50 @@ enum DayRoutineModel {
         // identities must be unique before date or source filters hide a collision.
         try WeekIdentities.validate(snapshot)
         guard Set(snapshot.lazy.map(\.id)).count == snapshot.count else { throw PlanArchivePolicy.invalidSync }
+        try PlanWorkLog.validate(snapshot)
         let (scoped, _) = try inScopeItems(snapshot, catalog: catalog, preferences: preferences, filter: filter)
         let time = filter.hideUnavailable && filter.scope != .review
             ? PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies) : nil
         let range = day.start..<day.end
+        let currentDay = range.contains(now)
+        let settings = preferences.effectiveCapacity
+        var runningIDs = Set<UUID>()
         var planned = [PlanItem](), completed = [PlanItem](), remaining = [PlanItem]()
         var unknown = [PlanItem](), elsewhere = [PlanItem]()
+        var effortOnly = [PlanItem](), effortSeconds = [UUID: Int]()
         var estimated = 0, recorded = 0, estimatedCount = 0, recordedCount = 0
         var catchUp = 0, early = 0, unscheduled = 0
 
         // Planned progress follows the current schedule. The completion ledger
         // follows the timestamp only, so a late finish belongs to one day.
-        for item in scoped where item.status.countsAsWork {
-            let scheduled = item.planned.map(range.contains) == true
+        for item in scoped {
+            guard visibleForReport(item, referenceDay: day.start, time: time, catalog: catalog, calendar: calendar)
+            else { continue }
+            try item.validateStoredParts()
+            let partMinutes = item.scheduleParts?.reduce(Int.zero) {
+                range.contains($1.day) ? $0 + $1.minutes : $0
+            } ?? .zero
+            let scheduled = partMinutes > .zero || item.planned.map(range.contains) == true
             let finished = item.status == .done && item.completed.map(range.contains) == true
+            // Attribute execution independently of scheduling and completion.
+            // A task with work only must still produce a personal report.
+            if let seconds = item.workLog?.seconds(in: day), seconds > .zero {
+                effortSeconds[item.id] = seconds
+                if !scheduled && !finished { effortOnly.append(item) }
+            }
+            // Outside today's report only that day's recorded effort can infer
+            // progress. A later reservation or undated total is not evidence.
+            if item.isUnfinished && (scheduled || effortSeconds[item.id] != nil) {
+                let running = currentDay
+                    ? PlanExecution(item, at: now, catalog: catalog, settings: settings).status == .doing
+                    : item.status == .doing || effortSeconds[item.id] != nil
+                if running { runningIDs.insert(item.id) }
+            }
             guard scheduled || finished else { continue }
-            if item.isUnfinished, let time,
-               !PlanTimeModel.availability(for: item, referenceDay: day.start, catalog: catalog,
-                                           projectStatuses: time.statuses, blockedByDependency: time.blocked,
-                                           calendar: calendar).isAvailable { continue }
             if scheduled {
                 planned.append(item)
-                if !item.extra, let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
+                let estimate = partMinutes > .zero ? partMinutes : PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+                if !item.extra, let minutes = estimate {
                     guard PlanCapacitySettings.estimatedRange.contains(minutes) else { throw PlanPolicy.invalid }
                     estimated += minutes
                     estimatedCount += 1
@@ -198,13 +248,15 @@ enum DayRoutineModel {
             }
             if finished {
                 completed.append(item)
-                if let date = item.planned {
-                    if date < day.start { catchUp += 1 }
-                    if date >= day.end { early += 1 }
-                } else { unscheduled += 1 }
-                if let minutes = item.actualMinutes {
-                    guard PlanCapacitySettings.actualMinutesRange.contains(minutes) else { throw PlanPolicy.invalid }
-                    recorded += minutes
+                if !scheduled {
+                    if let date = item.lastScheduledDay {
+                        if date < day.start { catchUp += 1 }
+                        if date >= day.end { early += 1 }
+                    } else { unscheduled += 1 }
+                }
+                let actual = item.actualSeconds
+                if actual > .zero {
+                    recorded += actual
                     recordedCount += 1
                 }
             } else if item.isUnfinished {
@@ -217,9 +269,11 @@ enum DayRoutineModel {
         }
         return EveningSnapshot(
             day: day.start, filter: filter, group: preferences.group, workRestricted: preferences.workScope.active,
-            plan: PlanStats(planned), completedToday: completed, completedElsewhere: elsewhere,
-            unknownCompletions: unknown, remainingToday: remaining, catchUp: catchUp, early: early,
-            unscheduled: unscheduled, totalEstimatedMinutes: estimated, totalActualMinutes: recorded,
+            plan: PlanStats(planned, runningIDs: runningIDs), completedToday: completed, completedElsewhere: elsewhere,
+            unknownCompletions: unknown, remainingToday: remaining, effortOnly: effortOnly, effortSeconds: effortSeconds,
+            runningIDs: runningIDs,
+            catchUp: catchUp, early: early,
+            unscheduled: unscheduled, totalEstimatedMinutes: estimated, totalCompletedSeconds: recorded,
             estimatedCount: estimatedCount, recordedCount: recordedCount
         )
     }
@@ -250,7 +304,7 @@ struct DayMorningSheet: View {
     private func projectedCapacity(_ data: DayRoutineModel.MorningSnapshot) -> DayCapacitySummary {
         let dayStart = PlanPolicy.calendar.startOfDay(for: today)
         var simulated = data.existing
-        for item in data.carryover where carryoverActions[item.id] == .today {
+        for item in data.carryover where item.scheduleParts == nil && carryoverActions[item.id] == .today {
             var copy = item
             copy.planned = dayStart
             simulated.append(copy)
@@ -360,7 +414,7 @@ struct DayMorningSheet: View {
                     HStack {
                         Text(verbatim: item.title).font(.headline).lineLimit(1)
                         Spacer()
-                        if let planned = item.planned {
+                        if let planned = item.lastScheduledDay {
                             Text("原定 \(planned.formatted(Desktop.dateFormat))")
                                 .font(.caption).foregroundStyle(Ink.secondary)
                         }
@@ -370,30 +424,38 @@ struct DayMorningSheet: View {
                                 .foregroundStyle(PlanDeadline.hasPassed(item, at: today) ? PlanCalendarLayout.amber : Ink.secondary)
                         }
                     }
-                    HStack(spacing: MistLayout.compact) {
-                        ForEach(DayRoutineModel.CarryoverAction.allCases) { option in
-                            let target = DayRoutineModel.targetDate(for: option, today: today)
-                            let conflicts = target.map { PlanDeadline.conflicts(day: $0, due: item.due) } ?? false
-                            let disabled = conflicts || (option == .cancel && item.origin == .omniFocus)
-                            Button {
-                                carryoverActions[item.id] = option
-                                error = nil
-                            } label: {
-                                Text(option.rawValue)
-                                    .font(.caption)
-                                    .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .foregroundStyle(action == option ? Ink.sheet : (disabled ? Ink.secondary.opacity(0.45) : Ink.primary))
-                                    .background(action == option ? Ink.accent : Ink.sheet, in: Capsule())
-                                    .overlay { Capsule().strokeBorder(Ink.edge, lineWidth: MistLayout.separator) }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(disabled)
-                            .help(conflicts ? PlanDeadline.exceeded.message : option.rawValue)
-                        }
+                    if item.scheduleParts != nil {
+                        Text(DayReportText.editParts).font(.caption).foregroundStyle(Ink.secondary)
+                    } else {
+                        actionButtons(for: item, action: action)
                     }
                 }
                 .padding(MistLayout.interval)
                 .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+            }
+        }
+    }
+
+    private func actionButtons(for item: PlanItem, action: DayRoutineModel.CarryoverAction) -> some View {
+        HStack(spacing: MistLayout.compact) {
+            ForEach(DayRoutineModel.CarryoverAction.allCases) { option in
+                let target = DayRoutineModel.targetDate(for: option, today: today)
+                let conflicts = target.map { PlanDeadline.conflicts(day: $0, due: item.due) } ?? false
+                let disabled = conflicts || (option == .cancel && item.origin == .omniFocus)
+                Button {
+                    carryoverActions[item.id] = option
+                    error = nil
+                } label: {
+                    Text(option.rawValue)
+                        .font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .foregroundStyle(action == option ? Ink.sheet : (disabled ? Ink.secondary.opacity(0.45) : Ink.primary))
+                        .background(action == option ? Ink.accent : Ink.sheet, in: Capsule())
+                        .overlay { Capsule().strokeBorder(Ink.edge, lineWidth: MistLayout.separator) }
+                }
+                .buttonStyle(.plain)
+                .disabled(disabled)
+                .help(conflicts ? PlanDeadline.exceeded.message : option.rawValue)
             }
         }
     }
@@ -476,7 +538,7 @@ struct DayMorningSheet: View {
         let explanation = reason.clean.isEmpty ? "每日规划" : reason.clean
         var updates = [(before: PlanItem, after: PlanItem, reason: String)]()
         let data = snapshot
-        for item in data.carryover {
+        for item in data.carryover where item.scheduleParts == nil {
             guard let action = carryoverActions[item.id], action != .skip else { continue }
             var next = item
             switch action {

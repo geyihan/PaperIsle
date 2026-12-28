@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import CoreTransferable
 import IsleCore
@@ -13,6 +14,7 @@ enum TaskBoardUI {
     static let maxMatches = 40
     static let bindingWidth: CGFloat = 396, bindingHeight: CGFloat = 245
     static let delay = Duration.milliseconds(140)
+    static let minimumRefresh: TimeInterval = 0.25
 }
 
 struct TaskBoardTransfer: Codable, Transferable {
@@ -156,7 +158,17 @@ struct TaskBoardView: View {
             }
         }
         .padding(MistLayout.interval)
-        .task(id: current) { await load(current) }
+        .task(id: current) {
+            await load(current)
+            guard !Task.isCancelled, request == current else { return }
+            // Keep the normal availability heartbeat, but don't wait a full
+            // minute when a card starts or ends just after the last tick.
+            let heartbeat = current.input.clock.addingTimeInterval(ActionRules.Limits.tick)
+            let next = min(heartbeat, page?.scope.nextChange ?? heartbeat)
+            do { try await Task.sleep(for: .seconds(max(UI.minimumRefresh, next.timeIntervalSinceNow))) }
+            catch { return }
+            if !Task.isCancelled, request == current { refreshClock() }
+        }
         .task(id: page?.id) {
             guard let page else { return }
             do {
@@ -171,13 +183,13 @@ struct TaskBoardView: View {
                 } catch { reload = UUID() }
             }
         }
-        .task {
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(ActionRules.Limits.tick)) } catch { return }
-                if configuration == nil && proposal == nil { clock = Date() }
-            }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in refreshClock() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshClock() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in refreshClock() }
+        .onChange(of: configuration != nil || proposal != nil) { _, presented in
+            sheetChanged(presented)
+            if !presented { refreshClock() }
         }
-        .onChange(of: configuration != nil || proposal != nil) { _, presented in sheetChanged(presented) }
         .onDisappear { sheetChanged(false) }
         .sheet(item: $configuration) { captured in
             if captured.request == current, page?.id == captured.id {
@@ -226,6 +238,11 @@ struct TaskBoardView: View {
             choices = .init()
             tagResult = nil
         }
+    }
+
+    private func refreshClock() {
+        guard configuration == nil, proposal == nil else { return }
+        clock = .now
     }
 
     func check(_ captured: Page) throws {

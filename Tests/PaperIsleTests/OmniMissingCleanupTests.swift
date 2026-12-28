@@ -16,6 +16,7 @@ struct OmniMissingCleanupTests {
         static let project = PlanFacet(id: "shop", path: ["书店", "开业筹备"])
         static let keyword = " 筹备 ", unmatched = "已调拨"
         static let line = 1, overflow = 1
+        static let partialMinute = PlanWorkPolicy.secondsPerMinute - 1
     }
 
     private typealias S = Sample
@@ -43,6 +44,25 @@ struct OmniMissingCleanupTests {
         #expect(result.rows.first?.protection == .time)
         #expect(throws: Problem.self) { try result.preview(selection: [item.id]) }
         #expect(throws: Problem.self) { try OmniSafety.checkAmbiguousTime(item) }
+    }
+
+    @Test("不足一分钟的专注和无日期旧计时均阻止清理与重复实例误归属")
+    func protectPartialMinute() throws {
+        let seconds = S.partialMinute
+        let span = PlanWorkSpan(start: S.stamp, end: S.stamp.addingTimeInterval(TimeInterval(seconds)))
+        for session in [PlanWorkSession(kind: .focus, spans: [span]),
+                        PlanWorkSession(kind: .focus, spans: [], undatedSeconds: seconds)] {
+            var item = task()
+            try item.recordWork(session)
+            #expect(item.actualMinutes == nil && item.actualSeconds == seconds)
+            let result = try review([item])
+            #expect(result.rows.first?.protection == .time)
+            #expect(throws: Problem.self) { try result.preview(selection: [item.id]) }
+            #expect(throws: Problem.self) { try OmniSafety.checkAmbiguousTime(item) }
+            try item.removeWork(session.id)
+            try OmniSafety.checkAmbiguousTime(item)
+            #expect(try review([item]).rows.first?.protection == nil)
+        }
     }
 
     @Test("只列失联副本，同名任务按本机标识选择，预览保留底层顺序及版本")

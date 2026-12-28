@@ -8,10 +8,12 @@ enum DayReportText {
     static let hideUnavailable = "已隐藏暂不可用任务", selectedCustomer = "已限定客户"
     static let completed = "当天完成", planned = "计划内已完成", unfinished = "仍待完成"
     static let unknown = "完成时间未知", elsewhere = "其他日期完成"
-    static let estimate = "计划内估时", recorded = "完成项累计用时"
+    static let estimate = "当日计划内时长", recorded = "完成项累计用时"
+    static let effort = "当日实际投入", effortOnly = "其他有投入的任务", firstPart = "首段 "
+    static let editParts = "分段任务请在任务详情中调整时段。"
     static let noEstimate = "未估时", noRecord = "未记录", extra = "临时"
     static let unplanned = "未排期", scheduled = "排期 ", completedAt = "完成 ", due = "截止 "
-    static let timeNote = "累计用时可能跨天，仅汇总当天完成且记录了用时的任务。"
+    static let timeNote = "实际投入按记录时段归日，含未完成和未排期任务。无日期的旧用时只计入任务累计。"
 
     static func count(_ number: Int) -> String { "\(number) 项" }
     static func ratio(_ number: Int, _ total: Int) -> String {
@@ -36,10 +38,14 @@ enum DayReportText {
         let planned = data.plan.total > .zero
             ? "\(estimate) \(data.estimateText)（已估 \(ratio(data.estimatedCount, data.plan.total))）"
             : estimate + PlanReport.Format.space + PlanCalendarLayout.valueMissing
-        let actual = !data.completedToday.isEmpty
-            ? "\(recorded) \(data.recordedText)（已录 \(ratio(data.recordedCount, data.completedToday.count))）"
-            : recorded + PlanReport.Format.space + PlanCalendarLayout.valueMissing
-        return [planned, actual].joined(separator: PlanReport.Format.separator)
+        let actual = data.effortSeconds.isEmpty
+            ? effort + PlanReport.Format.space + noRecord
+            : "\(effort) \(PlanWorkFormat.duration(data.totalEffortSeconds))（\(count(data.effortSeconds.count))）"
+        return [actual, planned].joined(separator: PlanReport.Format.separator)
+    }
+    static func timingNote(_ data: DayRoutineModel.EveningSnapshot) -> String {
+        guard data.recordedCount > .zero else { return timeNote }
+        return timeNote + "\(recorded) \(data.recordedText)（可跨日，不另加）。"
     }
 }
 
@@ -51,7 +57,7 @@ extension DayRoutineModel.EveningSnapshot {
         estimatedCount == .zero ? Copy.noEstimate : PlanTimeModel.formatMinutes(totalEstimatedMinutes)
     }
     var recordedText: String {
-        recordedCount == .zero ? Copy.noRecord : PlanTimeModel.formatMinutes(totalActualMinutes)
+        recordedCount == .zero ? Copy.noRecord : PlanWorkFormat.duration(totalCompletedSeconds)
     }
     var scopeText: String {
         var labels = [filter.customer?.sources.label ?? filter.source?.label ?? Format.scope,
@@ -72,14 +78,15 @@ extension DayRoutineModel.EveningSnapshot {
                         Copy.completed + Format.space + Copy.count(completedToday.count),
                         Copy.unfinished + Format.space + Copy.count(remainingToday.count)]
         try writer.append(headline.joined(separator: Format.separator) + Format.paragraph)
-        for line in [Copy.completions(self), Copy.progress(self), Copy.times(self), Copy.timeNote] {
+        for line in [Copy.completions(self), Copy.progress(self), Copy.times(self), Copy.timingNote(self)] {
             try writer.append(MarkdownFormat.list.rawValue + line + Format.newline)
         }
 
-        // These four sections are disjoint. No notes, document paths, source IDs
+        // These sections are disjoint. No notes, document paths, source IDs
         // or change reasons are included in the personal export.
         let sections = [(Copy.completed, completedToday), (Copy.unfinished, remainingToday),
-                        (Copy.elsewhere, completedElsewhere), (Copy.unknown, unknownCompletions)]
+                        (Copy.elsewhere, completedElsewhere), (Copy.unknown, unknownCompletions),
+                        (Copy.effortOnly, effortOnly)]
         for (label, items) in sections where !items.isEmpty {
             try writer.append(Format.newline + MarkdownFormat.section.rawValue + label + Format.paragraph)
             for item in items {
@@ -87,8 +94,14 @@ extension DayRoutineModel.EveningSnapshot {
                 try item.validate()
                 var fields = [ClippingMarkdown.literal(item.title), item.origin.label]
                 if item.extra { fields.append(Copy.extra) }
-                if item.isUnfinished { fields.append(item.status.label) }
-                fields.append(item.planned.map { Copy.scheduled + Format.date($0) } ?? Copy.unplanned)
+                if item.isUnfinished {
+                    fields.append(item.displayedStatus(running: runningIDs.contains(item.id)).label)
+                }
+                let schedule = item.scheduleParts == nil ? Copy.scheduled : Copy.firstPart
+                fields.append(item.planned.map { schedule + Format.date($0) } ?? Copy.unplanned)
+                if let seconds = effortSeconds[item.id] {
+                    fields.append(Copy.effort + Format.space + PlanWorkFormat.duration(seconds))
+                }
                 if let completed = item.completed {
                     fields.append(Copy.completedAt + Format.date(completed, time: true))
                 } else if item.isUnfinished, let due = item.due {

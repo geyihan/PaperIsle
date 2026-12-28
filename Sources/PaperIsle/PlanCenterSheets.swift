@@ -40,6 +40,7 @@ enum PlanDialog: Identifiable {
     case workScope(PlanWorkScope.Input, readOnly: Bool = false)
     case report(PlanProjection, PlanRequest, PlanGroup)
     case workload(WorkloadInput)
+    case projectProgress
     case delivery(DeliveryInput, ReportJournal?)
     case period(WorkWeekInput, ReportContext, ReportJournal?)
     case resumeReview(ReviewInput)
@@ -78,6 +79,7 @@ enum PlanDialog: Identifiable {
         case .workScope(let input, _): input.id.uuidString
         case .report: "plan-report"
         case .workload(let input): input.id.uuidString
+        case .projectProgress: ProjectProgressEntry.title
         case .delivery: DeliveryUI.title
         case .period: PeriodUI.entry
         case .resumeReview(let input): input.id.uuidString
@@ -219,6 +221,10 @@ extension PlanCenter {
             OmniCustomerSheet(store: store, current: activeCustomer) { scope in
                 setCustomer(scope)
                 dialog = nil
+            }
+        case .projectProgress:
+            PlanProjectProgressView(store: store, filter: filter, omniEnabled: model.omniEnabled) {
+                inspect($0, from: active)
             }
         case .workload(let input):
             WorkloadSheet(store: store, input: input, size: size) { inspect($0, from: active) }

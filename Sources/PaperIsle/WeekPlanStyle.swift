@@ -53,7 +53,8 @@ enum WeekPlanStyle {
     static let date = tint(0x999999, 0xc0c1c6)
     static let sectionGap: CGFloat = 20
     static let radius: CGFloat = 16
-    static let dayInset: CGFloat = 12
+    static let dayInset: CGFloat = 12, narrowDayInset: CGFloat = 6
+    static let taskTitleLines = 4
     static let capacityInset: CGFloat = 39
     static let rateTrack: CGFloat = 8
     static let dayTop: CGFloat = 16

@@ -21,6 +21,48 @@ struct ProjectDeliveryTests {
                     taskIDs: tasks.filter { !$0.missing }.compactMap(\.remoteID), parents: parents)
     }
 
+    @Test("两项各 35 秒在月报与内部交付中累计 1 分钟 10 秒，对外稿不含工时")
+    func preciseEffortAcrossReports() throws {
+        enum Sample {
+            static let ids = ["first", "second"]
+            static let seconds = 35
+            static let duration = "1 分钟 10 秒", single = "35 秒"
+        }
+        var end = date
+        var tasks = [PlanItem]()
+        for id in Sample.ids {
+            var item = task(id)
+            item.status = .done
+            item.completed = date
+            let start = end.addingTimeInterval(-TimeInterval(Sample.seconds))
+            try item.recordWork(.init(kind: .focus, spans: [.init(start: start, end: end)]))
+            #expect(item.actualMinutes == nil)
+            tasks.append(item)
+            end = start
+        }
+        let directory = catalog(tasks)
+        let index = try OmniTodayIndex(catalog: directory, items: tasks)
+        let monthStart = try #require(PlanPolicy.calendar.dateInterval(of: .month, for: date)).start
+        let scope = ReportContext(kind: .month, date: monthStart, filter: .init())
+        let month = try PeriodPage(index: index, context: scope, now: date)
+        let report = try month.report(draft: .init(), layout: nil)
+        #expect(month.facts.recorded == tasks.count && month.facts.minutes == 1)
+        #expect(report.body.contains(Sample.duration + "（2/2）"))
+        let page = try ProjectDelivery(context: context, catalog: directory, items: tasks, now: date)
+        #expect(page.totals.actualSeconds == Sample.seconds * tasks.count && page.totals.actualMinutes == 1)
+        #expect(page.totals.actualCount == tasks.count)
+        #expect(page.records.allSatisfy { $0.actualSeconds == Sample.seconds })
+        var draft = DeliveryDraft()
+        draft.external.records = Set(tasks.map(\.reviewIdentity))
+        draft.team.records = draft.external.records
+        let external = try page.report(draft, asOf: date)
+        #expect(!external.body.contains(Sample.single) && !external.body.contains(Sample.duration))
+        draft.audience = .team
+        let team = try page.report(draft, asOf: date)
+        #expect(team.body.contains(DeliveryUI.actual + Sample.duration + "（覆盖 2/2）"))
+        #expect(team.body.contains(DeliveryUI.actual + Sample.single))
+    }
+
     @Test func customerBranchesDoNotDoubleCountOrExposeExcludedDetails() throws {
         let cal = PlanPolicy.calendar
         let month = try #require(cal.date(from: DateComponents(year: 2024, month: 4, day: 1)))

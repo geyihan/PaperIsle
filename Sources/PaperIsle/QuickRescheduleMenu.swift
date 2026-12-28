@@ -63,6 +63,10 @@ enum QuickRescheduleModel {
         calendar: Calendar = PlanPolicy.calendar
     ) -> [QuickRescheduleChoice] {
         QuickRescheduleOption.allCases.map { option in
+            if item.scheduleParts != nil {
+                return QuickRescheduleChoice(option: option, targetDay: nil, disabled: true,
+                                            reason: PlanArchivePolicy.editParts.message)
+            }
             if option == .clear {
                 let disabled = item.planned == nil
                 return QuickRescheduleChoice(option: option, targetDay: nil, disabled: disabled,

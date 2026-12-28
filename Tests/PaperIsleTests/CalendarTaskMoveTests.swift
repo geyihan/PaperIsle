@@ -80,6 +80,36 @@ struct CalendarTaskMoveTests {
         }
     }
 
+    @Test("日历只改首段，保留其余时段、总估时、实际记录，同一改期重复到达不重复写入")
+    func firstPartOnly() throws {
+        try isolated { store, home in
+            try store.save(PlanItem(title: S.title, status: .doing, planned: first, due: second,
+                                    plannedClock: S.morning, estimatedMinutes: S.longer,
+                                    actualMinutes: S.recorded), replacing: nil)
+            let original = try #require(store.items.first)
+            let start = PlanSchedulePart(day: first, clock: S.morning, minutes: S.regular)
+            let end = PlanSchedulePart(day: second, clock: S.afternoon, minutes: S.regular)
+            let parts = try store.saveScheduleParts([start, end], for: original, version: store.generation,
+                                                    reason: CalendarTaskMove.reason)
+            let version = store.generation
+            for invalid in [try block(second, S.afternoon), try block(first, S.afternoon, S.longer)] {
+                #expect(throws: Problem.self) { try store.applyCalendarMove(parts, interval: invalid, version: version) }
+                #expect(store.generation == version && store.items == [parts])
+            }
+            let destination = try block(second, S.morning, S.short)
+            try store.applyCalendarMove(parts, interval: destination, version: version)
+            let moved = try #require(store.items.first)
+            let expected = PlanSchedulePart(id: start.id, day: second, clock: S.morning, minutes: S.short)
+            #expect(moved.scheduleParts == [expected, end])
+            #expect(moved.planned == second && moved.estimatedMinutes == S.longer)
+            #expect(moved.actualMinutes == parts.actualMinutes && moved.workLog == parts.workLog)
+            #expect(moved.moves.last?.reason == CalendarTaskMove.reason)
+            let revision = store.generation
+            try store.applyCalendarMove(moved, interval: destination, version: revision)
+            #expect(store.generation == revision && PlanStore(home: home).items == [moved])
+        }
+    }
+
     @Test("提交前撤权、任务快照不一致、过期版本或其他窗口写入均不能覆盖现有计划")
     func stale() throws {
         try isolated { store, home in

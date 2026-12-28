@@ -1,7 +1,10 @@
 import Foundation
 import CoreGraphics
+import OSLog
 
 struct DayCapacitySummary: Equatable, Sendable, Identifiable {
+    private static let overloadRatio = 1.5
+
     var id: Date { date }
     let date: Date
     let mode: PlanCapacitySettings.Mode
@@ -26,11 +29,11 @@ struct DayCapacitySummary: Equatable, Sendable, Identifiable {
         switch mode {
         case .hours:
             guard availableMinutes > .zero else {
-                return (scheduledMinutes > .zero || scheduledCount > .zero) ? 1.5 : .zero
+                return isOverloaded ? Self.overloadRatio : .zero
             }
             return Double(scheduledMinutes) / Double(availableMinutes)
         case .count:
-            guard dailyCountLimit > .zero else { return .zero }
+            guard dailyCountLimit > .zero else { return isOverloaded ? Self.overloadRatio : .zero }
             return Double(scheduledCount) / Double(dailyCountLimit)
         }
     }
@@ -58,12 +61,12 @@ struct DayCapacitySummary: Equatable, Sendable, Identifiable {
         switch mode {
         case .hours:
             if unestimatedCount > .zero {
-                parts.append("已估时 \(PlanTimeModel.formatHours(scheduledMinutes)) + \(unestimatedCount) 项未估时")
+                parts.append("已排 \(PlanTimeModel.formatHours(scheduledMinutes)) + \(unestimatedCount) 项未估时")
             } else {
                 parts.append("已排 \(PlanTimeModel.formatHours(scheduledMinutes))")
             }
             if meetingMinutes > .zero {
-                parts.append("日容量 \(PlanTimeModel.formatHours(dailyWorkMinutes)) - 会议 \(PlanTimeModel.formatHours(meetingMinutes)) = 可用 \(PlanTimeModel.formatHours(availableMinutes))")
+                parts.append("日容量 \(PlanTimeModel.formatHours(dailyWorkMinutes))，会议 \(PlanTimeModel.formatHours(meetingMinutes))，净可用 \(PlanTimeModel.formatHours(availableMinutes))")
             } else {
                 parts.append("净可用 \(PlanTimeModel.formatHours(availableMinutes))")
             }
@@ -71,7 +74,7 @@ struct DayCapacitySummary: Equatable, Sendable, Identifiable {
         case .count:
             parts.append("已排 \(scheduledCount) / 上限 \(dailyCountLimit) 项")
             if scheduledMinutes > .zero {
-                parts.append("已估时 \(PlanTimeModel.formatHours(scheduledMinutes))")
+                parts.append("已排时长 \(PlanTimeModel.formatHours(scheduledMinutes))")
             }
             if unestimatedCount > .zero {
                 parts.append("\(unestimatedCount) 项未估时")
@@ -85,6 +88,22 @@ struct DayCapacitySummary: Equatable, Sendable, Identifiable {
 /// Shared daily capacity engine used across day view, week view, Gantt chart,
 /// and workload analysis to keep load accounting strictly consistent.
 enum DayCapacityEngine {
+    /// The first part is mirrored into planned/plannedClock for older readers.
+    /// Each date reserves its own minutes regardless of the task's total estimate.
+    static func partMinutes(_ parts: [PlanSchedulePart], days: Set<Date>, calendar: Calendar) -> [Date: Int] {
+        guard parts.count <= PlanSchedulePart.maximumCount else { return [:] }
+        var seen = Set<UUID>()
+        var minutes = [Date: Int]()
+        for part in parts {
+            guard (try? PlanPolicy.validateDate(part.day)) != nil else { continue }
+            let day = calendar.startOfDay(for: part.day)
+            guard days.contains(day), seen.insert(part.id).inserted,
+                  (try? part.interval(calendar: calendar)) != nil else { continue }
+            minutes[day, default: .zero] += part.minutes
+        }
+        return minutes
+    }
+
     static func summarize(
         days: [Date],
         items: [PlanItem],
@@ -96,7 +115,10 @@ enum DayCapacityEngine {
         busy: [CalendarBusySpan] = [],
         calendar: Calendar = PlanPolicy.calendar
     ) -> [Date: DayCapacitySummary] {
-        let normalizedDays = days.map { calendar.startOfDay(for: $0) }
+        let normalizedDays = days.compactMap { day -> Date? in
+            guard (try? PlanPolicy.validateDate(day)) != nil else { return nil }
+            return calendar.startOfDay(for: day)
+        }
         let daySet = Set(normalizedDays)
         guard !daySet.isEmpty else { return [:] }
 
@@ -109,7 +131,7 @@ enum DayCapacityEngine {
         // container + child are not double-counted in the same capacity rollup.
         var scheduledParentLocal = Set<UUID>()
         var scheduledParentRemote = Set<String>()
-        for item in universe where !item.missing && (item.status == .todo || item.status == .doing) && item.planned != nil {
+        for item in universe where item.isUnfinished && (item.planned != nil || item.scheduleParts != nil) {
             if let parentLocal = item.localParentID {
                 scheduledParentLocal.insert(parentLocal)
             }
@@ -122,15 +144,7 @@ enum DayCapacityEngine {
         var unestimatedCounts = [Date: Int]()
         var scheduledCounts = [Date: Int]()
 
-        for item in items {
-            guard !item.missing,
-                  item.status == .todo || item.status == .doing,
-                  let planned = item.planned else { continue }
-            if item.origin == .local, scheduledParentLocal.contains(item.id) { continue }
-            if item.origin == .omniFocus, let remoteID = item.remoteID,
-               scheduledParentRemote.contains(remoteID) { continue }
-            let day = calendar.startOfDay(for: planned)
-            guard daySet.contains(day) else { continue }
+        func reserve(_ item: PlanItem, on day: Date, minutes: Int?) {
             if !settings.includeUnavailableInWorkload {
                 let availability = PlanTimeModel.availability(
                     for: item,
@@ -140,31 +154,51 @@ enum DayCapacityEngine {
                     blockedByDependency: blockedByDependency,
                     calendar: calendar
                 )
-                guard availability.isAvailable else { continue }
+                guard availability.isAvailable else { return }
             }
             scheduledCounts[day, default: .zero] += 1
-            if let minutes = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
+            if let minutes, PlanCapacitySettings.estimatedRange.contains(minutes) {
                 scheduledMinutes[day, default: .zero] += minutes
             } else {
                 unestimatedCounts[day, default: .zero] += 1
             }
         }
 
+        var seen = Set<UUID>()
+        var reservedDays = Int.zero
+        for item in items where item.isUnfinished && seen.insert(item.id).inserted {
+            if item.origin == .local, scheduledParentLocal.contains(item.id) { continue }
+            if item.origin == .omniFocus, let remoteID = item.remoteID,
+               scheduledParentRemote.contains(remoteID) { continue }
+            if let parts = item.scheduleParts {
+                for (day, minutes) in partMinutes(parts, days: daySet, calendar: calendar) {
+                    reservedDays += 1
+                    reserve(item, on: day, minutes: minutes)
+                }
+            } else if let planned = item.planned, (try? PlanPolicy.validateDate(planned)) != nil {
+                let day = calendar.startOfDay(for: planned)
+                guard daySet.contains(day) else { continue }
+                reserve(item, on: day, minutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog))
+            }
+        }
+        if reservedDays > .zero || settings.availabilityWindows != nil {
+            PlanArchivePolicy.log.debug("Capacity days=\(daySet.count), split task days=\(reservedDays), windowed=\(settings.availabilityWindows != nil)")
+        }
+
         var result = [Date: DayCapacitySummary]()
         result.reserveCapacity(daySet.count)
         for day in daySet {
-            let meeting = CalendarBusyEngine.meetingMinutes(on: day, spans: busy, calendar: calendar)
-            let available = max(.zero, settings.dailyWorkMinutes - meeting)
+            let budget = DayCapacityBudget(day: day, settings: settings, busy: busy, calendar: calendar)
             result[day] = DayCapacitySummary(
                 date: day,
                 mode: settings.mode,
-                dailyWorkMinutes: settings.dailyWorkMinutes,
-                meetingMinutes: meeting,
-                availableMinutes: available,
+                dailyWorkMinutes: budget.dailyWorkMinutes,
+                meetingMinutes: budget.meetingMinutes,
+                availableMinutes: budget.availableMinutes,
                 scheduledMinutes: scheduledMinutes[day, default: .zero],
                 unestimatedCount: unestimatedCounts[day, default: .zero],
                 scheduledCount: scheduledCounts[day, default: .zero],
-                dailyCountLimit: settings.dailyCountLimit
+                dailyCountLimit: budget.dailyCountLimit
             )
         }
         return result

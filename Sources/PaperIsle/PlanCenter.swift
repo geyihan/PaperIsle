@@ -169,7 +169,10 @@ struct PlanCenter: View {
     var group: PlanGroup { store.preferences.group }
     var plain: Bool { paperStyle == .plain }
     var compact: Bool { plannerWorkWidth < Layout.workArea }
-    var compactHeader: Bool { size.width < Layout.base.width }
+    var compactHeader: Bool {
+        size.width < Layout.base.width || (viewingCalendar && (model.omniEnabled || inspector.item != nil)
+            && size.width < Layout.workArea + PlanTaskInspector.width)
+    }
     var activeCustomer: OmniCustomerScope? {
         guard model.omniEnabled, !viewingProjects else { return nil }
         if viewingToday {
@@ -313,6 +316,15 @@ struct PlanCenter: View {
         }
     }
 
+    @ViewBuilder private var plannerPane: some View {
+        if viewingCalendar && filter.scope == .week {
+            // The week has independent scrollers below the fixed filters.
+            sectionContent
+        } else {
+            PlannerWorkPane(split: split, content: sectionContent)
+        }
+    }
+
     private var plannerContent: some View {
         VStack(spacing: .zero) {
             Group {
@@ -328,24 +340,27 @@ struct PlanCenter: View {
             if model.omniEnabled {
                 AwaitRecoveryBar(model: model, store: store, sync: model.omniRefresh).disabled(inspector.dirty)
             }
-            sectionContent
-            .environment(\.requestAwait, { item in
-                guard !entering, !importing, dialog == nil, store.items.contains(item) else { return }
-                awaitItem = item
-            })
-            // Keep the editor mounted across calendar refreshes, including a permission prompt.
-            .sheet(isPresented: $capacityPopover) {
-                PlanCapacityPopover(store: store, calendarFirst: calendarFirst) { capacityPopover = false }
+            HStack(spacing: .zero) {
+                plannerPane
+                    .environment(\.requestAwait, { item in
+                        guard !entering, !importing, dialog == nil, store.items.contains(item) else { return }
+                        awaitItem = item
+                    })
+                    // Keep the editor mounted across calendar refreshes, including a permission prompt.
+                    .sheet(isPresented: $capacityPopover) {
+                        PlanCapacityPopover(store: store, calendarFirst: calendarFirst) { capacityPopover = false }
+                    }
+                    .sheet(item: $awaitItem) { item in AwaitPanel(model: model, item: item) }
+                    .environment(\.inlineTask, inlineAccess)
+                    .disabled(inlinePreparation != nil || inspector.dirty || pendingTimeCheck != nil)
+                    .environment(\.planInsertion, insertionAction)
+                    .frame(width: split.viewportWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(plain ? Ink.sheet : Ink.paper)
+                    .clipped()
+                    .overlay(alignment: .top) { timeCheckIndicator }
+                inspectorPane
             }
-            .sheet(item: $awaitItem) { item in AwaitPanel(model: model, item: item) }
-            .environment(\.inlineTask, inlineAccess)
-            .disabled(inlinePreparation != nil || inspector.dirty || pendingTimeCheck != nil)
-            .environment(\.planInsertion, insertionAction)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(plain ? Ink.sheet : Ink.paper)
-            .padding(.trailing, inspectorInset)
-            .overlay(alignment: .trailing) { inspectorPane }
-            .overlay(alignment: .top) { timeCheckIndicator }
             if let toast = quickMoveToast {
                 WeekQuickMoveToast(
                     message: toast.message,
@@ -378,7 +393,13 @@ struct PlanCenter: View {
             if active, !inspector.dirty { inspector.reset() }
         }
         .task(id: viewingCalendar ? request : nil) {
-            if viewingCalendar { await load(request) }
+            if viewingCalendar { await observeCalendar(request) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in
+            if viewingCalendar { calendarRevision = UUID() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            if viewingCalendar { calendarRevision = UUID() }
         }
         .onAppear {
             model.planner.companionEntry = nil

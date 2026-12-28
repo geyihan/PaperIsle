@@ -14,6 +14,10 @@ struct PlanInspectorScope: Equatable {
     let gantt: PlanWorkScope.GanttContext?
 }
 
+private enum SmartPartAction {
+    static let reason = "智能分段排期"
+}
+
 extension PlanCenter {
     var inspectorScope: PlanInspectorScope {
         PlanInspectorScope(filter: filter, group: group, work: store.preferences.workScope,
@@ -21,13 +25,13 @@ extension PlanCenter {
                            sources: projectSources, gantt: ganttContext)
     }
 
-    /// These two dialogs own a verified task link. A stale callback from an
+    /// These dialogs own a verified task link. A stale callback from an
     /// earlier presentation must never dismiss a newer sheet or replace its draft.
     func inspect(_ item: PlanItem, from sheet: PlanDialog) {
         guard dialog?.id == sheet.id, !entering, !importing, !writes.busy, !inspector.dirty,
               store.issue == nil, store.items.contains(item) else { return }
         switch sheet {
-        case .editor, .workload:
+        case .editor, .workload, .projectProgress:
             dialog = nil
             clearFeedback()
             inspector.open(item, model: model)
@@ -36,19 +40,17 @@ extension PlanCenter {
         }
     }
 
-    // Avoid rebuilding the planner (and losing scroll state) when the selection changes.
-    // Split the workspace only if the remaining pane can fit the standard planner.
-    var inspectorInset: CGFloat {
-        guard inspector.item != nil, size.width >= Layout.min.width + PlanTaskInspector.width else { return .zero }
-        return PlanTaskInspector.width
+    var split: PlannerSplit {
+        PlannerSplit(width: size.width, inspecting: inspector.item != nil, calendar: viewingCalendar)
     }
 
-    var plannerWorkWidth: CGFloat { size.width - inspectorInset }
+    var plannerWorkWidth: CGFloat { split.contentWidth }
+    var scrollsWeek: Bool { viewingCalendar && filter.scope == .week && split.scrolls }
 
     @ViewBuilder var inspectorPane: some View {
         if inspector.item != nil {
             PlanTaskInspector(
-                model: model, state: inspector, focus: startFocus,
+                model: model, state: inspector,
                 more: { dialog = .editor($0, $0) }, write: compose,
                 saved: { item in
                     clearFeedback()
@@ -63,7 +65,9 @@ extension PlanCenter {
             .frame(maxHeight: .infinity)
             .background(Ink.sheet)
             .contentShape(Rectangle())
-            .overlay(alignment: .leading) { Divider() }
+            .overlay(alignment: .leading) {
+                Rectangle().fill(Ink.edge).frame(width: MistLayout.separator).allowsHitTesting(false)
+            }
             .disabled(entering || importing || writes.busy || pendingTimeCheck != nil)
         }
     }
@@ -95,6 +99,21 @@ extension PlanCenter {
             guard smartSlot?.id == suggestion.id, proposal.item == suggestion.item else { return }
             smartSlot = nil
             handleTimeBlockProposal(proposal)
+        }, commitParts: { updated, lags in
+            guard smartSlot?.id == suggestion.id else { return }
+            smartSlot = nil
+            perform {
+                guard suggestion.zone == .current, suggestion.version == store.generation,
+                      updated.id == suggestion.item.id, let parts = updated.scheduleParts,
+                      !inspector.dirty, !importing, !writes.busy, !calendarSync.busy else {
+                    throw PlanArchivePolicy.stale
+                }
+                let saved = try store.saveScheduleParts(parts, for: suggestion.item, version: suggestion.version,
+                                                       reason: SmartPartAction.reason, estimate: updated.estimatedMinutes,
+                                                       checking: lags)
+                inspector.refresh(model: model)
+                createdID = saved.id
+            }
         })
     }
 }

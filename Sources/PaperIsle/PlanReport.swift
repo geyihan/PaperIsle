@@ -18,6 +18,7 @@ struct PlanReport: Sendable {
         static let customer = "客户范围"
         static let workScope = "已应用工作范围"
         static let temporary = "临时工作"
+        static let reservation = "分段排期", timeRange = "–"
         static let separator = " · ", union = "、", newline = "\n", paragraph = "\n\n"
         static let scope = "全部来源", all = "全部", heading = "# ", subheading = "### ", space = " "
         enum Section: String, CaseIterable {
@@ -71,22 +72,34 @@ struct PlanReport: Sendable {
             return lines.joined(separator: newline) + newline
         }
 
-        static func task(_ item: PlanItem, includeReasons: Bool, showOrigin: Bool = false) -> String {
-            var fields = ["- **\(item.status.label)**", ClippingMarkdown.literal(item.title)]
+        static func task(_ item: PlanItem, in span: DateInterval, includeReasons: Bool,
+                         showOrigin: Bool = false, running: Bool = false) -> String {
+            let status = item.displayedStatus(running: running)
+            var fields = ["- **\(status.label)**", ClippingMarkdown.literal(item.title)]
             if showOrigin { fields.append(item.origin.label) }
-            fields += timing(item)
+            fields += timing(item, in: span)
             if includeReasons, let move = item.moves.last(where: { $0.from != nil }) {
                 fields.append("最近改期原因 " + ClippingMarkdown.literal(move.reason))
             }
             return fields.joined(separator: separator) + newline
         }
 
-        static func timing(_ item: PlanItem) -> [String] {
+        static func parts(_ item: PlanItem, in span: DateInterval) -> [PlanSchedulePart] {
+            item.scheduleParts?.filter { $0.day >= span.start && $0.day < span.end } ?? []
+        }
+
+        static func timing(_ item: PlanItem, in span: DateInterval) -> [String] {
             var fields = [String]()
             if let original = item.original,
                item.planned.map({ PlanPolicy.calendar.isDate(original, inSameDayAs: $0) }) != true {
                 fields.append("原定 " + date(original))
                 fields.append(item.planned.map { "改至 " + date($0) } ?? "移回未排期")
+            }
+            let reservations = parts(item, in: span).map { part in
+                date(part.day) + space + part.clock.label + timeRange + part.endLabel
+            }
+            if !reservations.isEmpty {
+                fields.append(reservation + space + reservations.joined(separator: union))
             }
             if let due = item.due { fields.append("截止 " + date(due, time: true)) }
             if item.status == .done {
@@ -185,25 +198,29 @@ struct PlanReport: Sendable {
             try append(Format.paragraph + Format.summary(page.stats, scope: filter.scope))
         }
 
-        mutating func section(_ days: [PlanDay], kind: Format.Section, scheduled: Bool, includeReasons: Bool,
-                              showOrigin: Bool = false) throws {
+        mutating func section(_ days: [PlanDay], kind: Format.Section, filter: PlanFilter, includeReasons: Bool,
+                              showOrigin: Bool = false, runningIDs: Set<UUID> = []) throws {
             var wroteHeading = false
             var firstDay = true
+            var written = Set<UUID>()
+            let span = filter.interval
             for day in days {
                 var started = false
                 for item in day.items where kind.includes(item) {
                     try Task.checkCancellation()
+                    guard written.insert(item.id).inserted else { continue }
                     if !wroteHeading {
                         try append(kind.rawValue)
                         wroteHeading = true
                     }
-                    if !started && scheduled {
+                    if !started && filter.scope != .unscheduled {
                         if !firstDay { try append(Format.newline) }
                         try append(Format.subheading + Format.date(day.date) + Format.paragraph)
                         started = true
                         firstDay = false
                     }
-                    try append(Format.task(item, includeReasons: includeReasons, showOrigin: showOrigin))
+                    try append(Format.task(item, in: span, includeReasons: includeReasons, showOrigin: showOrigin,
+                                           running: runningIDs.contains(item.id)))
                 }
             }
         }
@@ -215,17 +232,30 @@ struct PlanReport: Sendable {
         guard page.customer == filter.customer, (page.customerLabel == nil) == (filter.customer == nil),
               page.includesCancelled == filter.includesCancelled,
               page.rows.count <= PlanPolicy.maxItems, page.days.map(\.date) == filter.dates,
-              page.selected == filter.selected, page.days.lazy.flatMap(\.items).elementsEqual(page.rows)
+              page.selected == filter.selected
         else { throw Format.stale }
         let span = filter.interval, scheduled = filter.scope != .unscheduled
         if let scope = filter.customer {
             try scope.validate()
             guard filter.source == nil || filter.source == scope.sources.planOrigin else { throw Format.stale }
         }
-        var ids = Set<UUID>()
+        // A task appears in rows once, in first-day order. Each subsequent
+        // appearance must match the same snapshot and consume exactly one
+        // remaining reservation day. Reviews still use the original day only.
+        var positions = [UUID: Int]()
+        var remaining = [UUID: Set<Date>]()
+        let calendar = PlanPolicy.calendar
         for day in page.days {
             for item in day.items {
                 try Task.checkCancellation()
+                if let index = positions[item.id] {
+                    guard page.rows[index] == item, remaining[item.id]?.remove(day.date) != nil
+                    else { throw Format.stale }
+                    continue
+                }
+                let index = positions.count
+                guard index < page.rows.count, page.rows[index] == item else { throw Format.stale }
+                positions[item.id] = index
                 try item.validate()
                 if let scope = filter.customer {
                     guard scope.sources.includes(item.origin), let project = item.project,
@@ -235,18 +265,25 @@ struct PlanReport: Sendable {
                     }
                 }
                 guard !item.missing, page.workScope.includes(item), item.status.countsAsWork || filter.includesCancelled,
-                      ids.insert(item.id).inserted, filter.source == nil || filter.source == item.origin else {
+                      filter.source == nil || filter.source == item.origin else {
                     throw Format.stale
+                }
+                if item.scheduleParts != nil && filter.scope != .review {
+                    var dates = Set(Format.parts(item, in: span).map { calendar.startOfDay(for: $0.day) })
+                    guard scheduled, dates.remove(day.date) != nil else { throw Format.stale }
+                    if !dates.isEmpty { remaining[item.id] = dates }
+                    continue
                 }
                 let date = filter.scope == .review ? item.original ?? item.planned : item.planned
                 if let date {
                     guard scheduled, date >= span.start, date < span.end,
-                          PlanPolicy.calendar.isDate(day.date, inSameDayAs: date) else { throw Format.stale }
+                          calendar.isDate(day.date, inSameDayAs: date) else { throw Format.stale }
                 } else if scheduled { throw Format.stale }
             }
         }
         let stats = page.stats
-        guard stats == PlanStats(page.rows) else { throw Format.stale }
+        guard positions.count == page.rows.count, remaining.values.allSatisfy(\.isEmpty),
+              stats == PlanStats(page.rows, runningIDs: page.runningIDs) else { throw Format.stale }
         guard stats.hasReportRows else { throw Format.empty }
         return try Format.name(filter)
     }
@@ -257,8 +294,8 @@ struct PlanReport: Sendable {
         var output = Writer()
         try output.header(page: page, filter: filter, group: group)
         for kind in Format.Section.allCases {
-            try output.section(page.days, kind: kind, scheduled: filter.scope != .unscheduled, includeReasons: includeReasons,
-                               showOrigin: filter.customer?.sources == .all)
+            try output.section(page.days, kind: kind, filter: filter, includeReasons: includeReasons,
+                               showOrigin: filter.customer?.sources == .all, runningIDs: page.runningIDs)
         }
         return try output.finish(title: title)
     }
@@ -270,18 +307,22 @@ struct PlanReport: Sendable {
         var result = ReportWritingMaterial()
         try result.append(validatedTitle(page: page, filter: filter))
         try result.append(Format.summary(page.stats, scope: filter.scope))
+        var written = Set<UUID>()
+        let span = filter.interval
         for day in page.days {
             var header = false
             for item in day.items where !item.missing {
+                try Task.checkCancellation()
+                guard written.insert(item.id).inserted else { continue }
                 if !header {
                     try result.append(Format.date(day.date))
                     header = true
                 }
-                var fields = [item.status.label]
+                var fields = [item.displayedStatus(running: page.runningIDs.contains(item.id)).label]
                 if item.extra { fields.append(Format.temporary) }
                 if filter.customer?.sources == .all { fields.append(item.origin.label) }
                 fields.append(item.title)
-                fields += Format.timing(item)
+                fields += Format.timing(item, in: span)
                 try result.append(fields.joined(separator: Format.separator))
             }
         }

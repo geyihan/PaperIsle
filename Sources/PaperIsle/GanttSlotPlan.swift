@@ -51,6 +51,24 @@ struct GanttSlotPlan: Sendable {
         var floating = false, guessed = false
         for task in scheduled where !task.missing && (task.status == .todo || task.status == .doing) {
             try Task.checkCancellation()
+            // The first part is mirrored to planned/plannedClock for navigation.
+            // Neither that mirror nor the remaining estimate occupies another slot.
+            if let parts = task.scheduleParts {
+                try task.validateStoredParts()
+                var counted = Set<Date>()
+                for part in parts {
+                    let day = calendar.startOfDay(for: part.day)
+                    guard day >= first, day < last else { continue }
+                    let interval = try part.interval(calendar: calendar)
+                    if counted.insert(day).inserted { counts[day, default: .zero] += 1 }
+                    loads[day, default: .zero] += part.minutes
+                    if meetingBudget == .civilDay {
+                        startDayEstimates[day, default: .zero] += part.minutes
+                    }
+                    fixed.append(.init(start: interval.start, end: interval.end, isAllDay: false))
+                }
+                continue
+            }
             guard let planned = task.planned, planned < last else { continue }
             try PlanPolicy.validateDate(planned)
             let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: task, catalog: catalog)
@@ -106,45 +124,48 @@ struct GanttSlotPlan: Sendable {
             try Task.checkCancellation()
             guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { throw PlanPolicy.invalid }
             defer { day = next }
-            guard includeWeekends || !calendar.isDateInWeekend(day),
-                  let open = settings.workdayStart.exactDate(on: day, in: calendar.timeZone),
-                  let close = settings.workdayEnd.exactDate(on: day, in: calendar.timeZone) else { continue }
-            var cursor = max(open, now, range.start)
-            let until = min(close, last)
-            guard cursor < until else { continue }
+            guard includeWeekends || !calendar.isDateInWeekend(day) else { continue }
+            let budget = DayCapacityBudget(day: day, settings: settings, busy: events, calendar: calendar)
+            guard let defaultWindow = budget.windows.first else { continue }
             let capacity: Int
             switch settings.mode {
             case .count:
-                guard counts[day, default: 0] < settings.dailyCountLimit else { continue }
-                capacity = settings.dailyWorkMinutes
+                guard counts[day, default: .zero] < budget.dailyCountLimit else { continue }
+                capacity = budget.dailyWorkMinutes
             case .hours:
-                let meetingMinutes: Int
-                switch meetingBudget {
-                case .workingHours:
+                let free: Int
+                if meetingBudget == .workingHours && settings.availabilityWindows == nil {
+                    // Legacy Gantt only budgets meetings inside the one working window.
                     let meetings = CalendarBusyEngine.clampedIntervals(on: day, spans: events, calendar: calendar)
                         .reduce(TimeInterval.zero) { sum, event in
-                            sum + max(0, min(close, event.end).timeIntervalSince(max(open, event.start)))
+                            sum + max(.zero, min(defaultWindow.end, event.end)
+                                .timeIntervalSince(max(defaultWindow.start, event.start)))
                         }
-                    meetingMinutes = Int(ceil(meetings / Self.secondsPerMinute))
-                case .civilDay:
-                    // Keep the day/week budget independent of the search window.
-                    meetingMinutes = CalendarBusyEngine.meetingMinutes(on: day, spans: events, calendar: calendar)
+                    free = settings.dailyWorkMinutes - Int(ceil(meetings / Self.secondsPerMinute))
+                } else {
+                    free = budget.availableMinutes
                 }
                 // DayCapacityEngine books estimates on the planned day, whereas
                 // Gantt distributes them across the span. Honor both ceilings
                 // without charging the same work twice.
                 let reserved = max(loads[day, default: .zero], startDayEstimates[day, default: .zero])
-                capacity = settings.dailyWorkMinutes - reserved - meetingMinutes
+                capacity = free - reserved
             }
             guard capacity > 0 else { continue }
+            let blocked = CalendarBusyEngine.clampedIntervals(on: day, spans: occupied, calendar: calendar)
             var gaps = [DateInterval]()
-            for busy in CalendarBusyEngine.clampedIntervals(on: day, spans: occupied, calendar: calendar) {
-                if busy.start >= until { break }
-                if busy.start > cursor { gaps.append(.init(start: cursor, end: busy.start)) }
-                cursor = max(cursor, busy.end)
-                if cursor >= until { break }
+            for window in budget.windows {
+                var cursor = max(window.start, now, range.start)
+                let until = min(window.end, last)
+                guard cursor < until else { continue }
+                for busy in blocked {
+                    if busy.start >= until { break }
+                    if busy.start > cursor { gaps.append(.init(start: cursor, end: busy.start)) }
+                    cursor = max(cursor, busy.end)
+                    if cursor >= until { break }
+                }
+                if cursor < until { gaps.append(.init(start: cursor, end: until)) }
             }
-            if cursor < until { gaps.append(.init(start: cursor, end: until)) }
             if !gaps.isEmpty { output.append(Day(gaps: gaps, availableMinutes: capacity)) }
         }
         days = output
@@ -152,7 +173,7 @@ struct GanttSlotPlan: Sendable {
 
     func slots(for task: PlanItem, earliest: Date? = nil) throws -> [DateInterval] {
         guard task.origin == .local, !task.missing, task.status == .todo || task.status == .doing,
-              task.planned == nil, task.plannedClock == nil, (task.durationDays ?? 1) == 1,
+              task.scheduleParts == nil, task.planned == nil, task.plannedClock == nil, (task.durationDays ?? 1) == 1,
               !GanttScheduleSpan.isMilestone(task, settings: settings),
               let minutes = task.estimatedMinutes, PlanCapacitySettings.estimatedRange.contains(minutes)
         else { return [] }
@@ -259,7 +280,7 @@ struct GanttSlotChoices: Sendable {
         for id in board.order {
             try Task.checkCancellation()
             guard let card = board.cards[id], card.action == .ready, let item = visible[card.item.id],
-                  item.origin == .local, item.planned == nil, item.plannedClock == nil,
+                  item.origin == .local, item.scheduleParts == nil, item.planned == nil, item.plannedClock == nil,
                   !GanttScheduleSpan.isMilestone(item, settings: settings),
                   let estimate = item.estimatedMinutes, PlanCapacitySettings.estimatedRange.contains(estimate),
                   estimate <= settings.dailyWorkMinutes, (item.durationDays ?? 1) == 1 else { continue }

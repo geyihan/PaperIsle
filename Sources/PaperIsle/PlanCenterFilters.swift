@@ -6,8 +6,20 @@ import OSLog
 extension PlanCenter {
     func filters(_ page: PlanProjection, backlogCount: Int, unfinishedCount: Int) -> some View {
         let spacing = plain ? Layout.Plain.filterSpacing : MistLayout.gap
+        let narrow = plannerWorkWidth < Layout.min.width
         let showTags = group == .tag && !page.chooserBuckets.isEmpty
-        return HStack(spacing: spacing) {
+        let layout = scrollsWeek
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: MistLayout.gap))
+            : AnyLayout(HStackLayout(spacing: spacing))
+        return layout {
+            filterChoices(page, unfinishedCount: unfinishedCount, showTags: showTags, spacing: spacing)
+            filterControls(page, backlogCount: backlogCount, narrow: narrow, spacing: spacing)
+        }
+    }
+
+    private func filterChoices(_ page: PlanProjection, unfinishedCount: Int, showTags: Bool,
+                               spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
             Menu {
                 ForEach(PlanGroup.allCases) { option in
                     Button {
@@ -57,7 +69,14 @@ extension PlanCenter {
             } else {
                 Spacer(minLength: .zero)
             }
-            if group == .project { projectDisplayMenu }
+        }
+        .frame(height: Layout.stripHeight)
+    }
+
+    private func filterControls(_ page: PlanProjection, backlogCount: Int, narrow: Bool,
+                                spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            if !narrow, group == .project { projectDisplayMenu }
             if filter.scope != .review && (model.omniEnabled || !store.dependencies.isEmpty) {
                 Button {
                     filter.hideUnavailable.toggle()
@@ -145,8 +164,19 @@ extension PlanCenter {
             .buttonStyle(.plain)
             .help(PlanCapacityPopover.help)
             .accessibilityLabel("每日容量设置")
-            IconButton("slider.horizontal.3", "标签显示设置") { dialog = .settings(page.tree) }
-            if filter.customer == nil { sourceMenu }
+            if narrow {
+                Menu {
+                    if filter.customer == nil { sourceMenu }
+                    if group == .project { projectDisplayMenu }
+                    Button(Layout.labelSettings) { dialog = .settings(page.tree) }
+                } label: {
+                    Image(systemName: Layout.compactChooserIcon).navigationTarget()
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .fixedSize().help(Layout.compactFilters).accessibilityLabel(Layout.compactFilters)
+            } else {
+                IconButton("slider.horizontal.3", Layout.labelSettings) { dialog = .settings(page.tree) }
+                if filter.customer == nil { sourceMenu }
+            }
         }
         .frame(height: Layout.stripHeight)
     }

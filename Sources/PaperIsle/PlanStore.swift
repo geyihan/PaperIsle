@@ -9,6 +9,11 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let outlineSchema = 5, syncedOutlineSchema = 6
     static let scheduledSchema = 7, syncedScheduledSchema = 8
     static let materialSchema = 9, syncedMaterialSchema = 10
+    static let sessionSchema = 11, syncedSessionSchema = 12
+    static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
+    static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
+    static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
+    static let editLog = Problem("此任务已记录实际用时，请在用时明细中更正。")
     static let maxProjectDocuments = PlanPolicy.maxItems
     static let maxBytes = Policy.PlanSource.maxBytes
     static let log = Logger(subsystem: Policy.subsystem, category: "plans")
@@ -33,6 +38,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanSessionUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-0.92.0.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留分段排期和用时记录升级前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanUpgradeBackup: LocalArchivePolicy {
@@ -108,9 +120,63 @@ extension GanttDateBounds.Index {
     func conflicts(_ item: PlanItem, on day: Date, zone: TimeZone = .current) -> Bool {
         (try? validateMove(item, to: day, zone: zone)) == nil
     }
+
+    /// Moving an ancestor can tighten the deadline of an unchanged leaf. Compare
+    /// final bounds once per open split task, preserving unrelated legacy conflicts.
+    fileprivate func checkTightenedPartDeadlines(previous: [PlanItem]) throws {
+        guard items.values.contains(where: { $0.scheduleParts != nil && $0.localParentID != nil }) else { return }
+        let before = try Self(timeBlocks: previous, catalog: nil)
+        for item in items.values where item.origin == .local && item.isUnfinished &&
+            item.localParentID != nil && item.scheduleParts != nil {
+            try Task.checkCancellation()
+            guard let parts = item.scheduleParts, let prior = before.items[item.id],
+                  let limit = try resolve(item).localPartDeadline() else { continue }
+            if let old = try before.resolve(prior).localPartDeadline(), old <= limit { continue }
+            for part in parts {
+                guard try part.interval().end <= limit else {
+                    PlanArchivePolicy.log.notice("Rejected inherited deadline before a reserved segment ends")
+                    throw PlanArchivePolicy.inheritedPartDeadline
+                }
+            }
+        }
+    }
+}
+
+extension PlanItem {
+    fileprivate func changesLocalBounds(_ next: PlanItem) -> Bool {
+        origin == .local && (due != next.due || localParentID != next.localParentID)
+    }
+
+    fileprivate func checkWholeTaskEdit(_ next: PlanItem) throws {
+        guard scheduleParts == next.scheduleParts, scheduleParts == nil ||
+              (planned == next.planned && plannedClock == next.plannedClock) else {
+            throw PlanArchivePolicy.editParts
+        }
+        if workLog != nil, workLog == next.workLog, actualMinutes != next.actualMinutes {
+            throw PlanArchivePolicy.editLog
+        }
+    }
 }
 
 extension GanttDateBounds {
+    fileprivate func localPartDeadline() throws -> Date? {
+        guard let due = inheritedDue else { return nil }
+        let calendar = PlanPolicy.calendar
+        guard due == calendar.startOfDay(for: due) else { return due }
+        guard let day = calendar.dateInterval(of: .day, for: due) else { throw PlanPolicy.invalid }
+        return day.end
+    }
+
+    func validateParts(for item: PlanItem) throws {
+        guard let parts = item.scheduleParts else { return }
+        try item.validateScheduleParts()
+        let deadline = try localPartDeadline()
+        for part in parts {
+            try validateTimeBlock(for: item, day: part.day, clock: part.clock)
+            if let deadline, try part.interval().end > deadline { throw PlanDeadline.exceeded }
+        }
+    }
+
     /// Drop previews and the final save must use the same task and inherited limits.
     static func timeBlock(for item: PlanItem, items: [PlanItem], catalog: OmniCatalog?) throws -> Self {
         let index = try Index(timeBlocks: items, catalog: item.origin == .omniFocus ? catalog : nil)
@@ -178,7 +244,9 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if !directories.isEmpty || items.contains(where: { $0.materials != nil }) {
+            if preferences.capacitySettings?.availabilityWindows != nil || items.contains(where: \.hasSessionFields) {
+                schema = catalog == nil ? Config.sessionSchema : Config.syncedSessionSchema
+            } else if !directories.isEmpty || items.contains(where: { $0.materials != nil }) {
                 schema = catalog == nil ? Config.materialSchema : Config.syncedMaterialSchema
             } else if hasScheduled {
                 schema = catalog == nil ? Config.scheduledSchema : Config.syncedScheduledSchema
@@ -208,7 +276,7 @@ final class PlanStore: ObservableObject {
             let documents: [String: [EntryKey]]
             if schema == Config.schema || schema == Config.reviewSchema ||
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
-                schema == Config.syncedMaterialSchema {
+                schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -222,10 +290,12 @@ final class PlanStore: ObservableObject {
                 guard !fields.contains(.weeks) else { throw Config.unavailable }
             case Config.weekly, Config.schema, Config.reviewSchema,
                  Config.outlineSchema, Config.syncedOutlineSchema,
-                 Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema:
+                 Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
+                 Config.sessionSchema, Config.syncedSessionSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
-                      schema == Config.scheduledSchema || schema == Config.materialSchema || !records.isAtEnd,
+                      schema == Config.scheduledSchema || schema == Config.materialSchema ||
+                      schema == Config.sessionSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -240,7 +310,7 @@ final class PlanStore: ObservableObject {
             var dependencies = [PlanDependency]()
             var directories = [String: [CustomerDirectory]]()
             if fields.contains(.directories) {
-                guard schema == Config.syncedMaterialSchema else { throw Config.unavailable }
+                guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -348,6 +418,7 @@ final class PlanStore: ObservableObject {
             guard catalog != nil || !items.contains(where: { $0.reviewID != nil }) else {
                 throw Config.invalidSync
             }
+            try PlanWorkLog.validate(items)
             try LocalTaskTree.check(items)
             try WeekIdentities.validate(items)
             try PlanDependencyValidator.validate(dependencies ?? [], items: items)
@@ -510,6 +581,7 @@ final class PlanStore: ObservableObject {
     @discardableResult
     func quickMove(_ item: PlanItem, to target: Date?, reason: String, version: UUID) throws -> QuickMoveUndo {
         try checkRevision(version)
+        guard item.scheduleParts == nil else { throw Config.editParts }
         if let target {
             let bounds = try GanttDateBounds.timeBlock(for: item, items: items, catalog: catalog)
             try bounds.validateTimeBlock(for: item, day: target, clock: item.plannedClock)
@@ -563,6 +635,7 @@ final class PlanStore: ObservableObject {
         checking lags: GanttLagArchive.Snapshot? = nil
     ) throws -> QuickMoveUndo {
         try checkRevision(version)
+        guard item.scheduleParts == nil else { throw Config.editParts }
         if let estimatedMinutes, !PlanCapacitySettings.estimatedRange.contains(estimatedMinutes) {
             throw PlanPolicy.invalid
         }
@@ -602,6 +675,8 @@ final class PlanStore: ObservableObject {
             guard let index = indices.removeValue(forKey: entry.before.id),
                   entry.after.id == entry.before.id, next[index] == entry.before else { throw Config.stale }
             var updated = entry.after
+            guard updated.workLog == entry.before.workLog else { throw Config.editLog }
+            try entry.before.checkWholeTaskEdit(updated)
             if entry.before.origin == .omniFocus {
                 var allowed = entry.before
                 allowed.planned = updated.planned
@@ -622,6 +697,9 @@ final class PlanStore: ObservableObject {
         // A parent deadline can itself change in the batch. Check the final
         // hierarchy before committing so the order of updates cannot bypass it.
         let limits = try GanttDateBounds.Index(timeBlocks: next, catalog: catalog)
+        if updates.contains(where: { $0.before.changesLocalBounds($0.after) }) {
+            try limits.checkTightenedPartDeadlines(previous: items)
+        }
         for entry in updates {
             guard let task = limits.items[entry.after.id] else { throw Config.stale }
             if let day = task.planned, task.status.countsAsWork {
@@ -649,6 +727,22 @@ final class PlanStore: ObservableObject {
 
     func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "",
               verifyBeforeCommit: () throws -> Void = {}) throws {
+        if let original {
+            try original.checkWholeTaskEdit(item)
+            // Focus commits the note and a single new session atomically. No general
+            // task edit may erase prior sessions or turn them back into a minute total.
+            if original.workLog != item.workLog {
+                guard let session = item.workLog?.sessions.last else { throw Config.editLog }
+                var expected = original
+                try expected.recordWork(session)
+                guard expected.workLog == item.workLog else { throw Config.editLog }
+            }
+        }
+        try persistTask(item, replacing: original, reason: reason, verifyBeforeCommit: verifyBeforeCommit)
+    }
+
+    private func persistTask(_ item: PlanItem, replacing original: PlanItem?, reason: String,
+                             verifyBeforeCommit: () throws -> Void = {}) throws {
         guard issue == nil else { throw Config.unavailable }
         try WeekSchedule.checkReason(reason)
         try PlanPolicy.validateDate(item.planned)
@@ -657,6 +751,7 @@ final class PlanStore: ObservableObject {
         if let parentID = item.localParentID, parentID != original?.localParentID {
             guard item.origin == .local, let parent = items.first(where: { $0.id == parentID }),
                   parent.origin == .local, item.id != parent.id else { throw LocalTaskTree.Rule.invalid }
+            guard parent.scheduleParts == nil else { throw Config.editParts }
             guard LocalTaskTree.open(parent.status) else { throw LocalTaskTree.Rule.inactive }
             guard parent.project?.id == item.project?.id else { throw LocalTaskTree.Rule.project }
         }
@@ -675,6 +770,7 @@ final class PlanStore: ObservableObject {
                 allowed.plannedClock = item.plannedClock
                 allowed.durationDays = item.durationDays
                 allowed.actualMinutes = item.actualMinutes
+                allowed.workLog = item.workLog
                 if allowed.materials != item.materials {
                     let addition = (item.materials ?? []).contains { !(original.materials ?? []).contains($0) }
                     guard !addition || ExistingTaskLink.canAttach(original, catalog: catalog) else { throw Config.remoteOnly }
@@ -695,6 +791,13 @@ final class PlanStore: ObservableObject {
             if updated.localParentID == nil { next.insert(updated, at: .zero) }
             else { next.append(updated) }
         }
+        if updated.scheduleParts != nil, original?.scheduleParts != updated.scheduleParts ||
+            original?.due != updated.due || original?.localParentID != updated.localParentID {
+            try GanttDateBounds.timeBlock(for: updated, items: next, catalog: catalog).validateParts(for: updated)
+        }
+        if let original, original.changesLocalBounds(updated) {
+            try GanttDateBounds.Index(timeBlocks: next, catalog: nil).checkTightenedPartDeadlines(previous: items)
+        }
         let nextDependencies = updated.status.countsAsWork
             ? dependencies
             : PlanDependencyValidator.pruning(removedIDs: [updated.id], from: dependencies)
@@ -705,6 +808,54 @@ final class PlanStore: ObservableObject {
         if item.localParentID != original?.localParentID {
             Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
         }
+    }
+
+    @discardableResult
+    func saveScheduleParts(_ parts: [PlanSchedulePart], for original: PlanItem, version: UUID,
+                           reason: String, estimate: Int? = nil,
+                           checking lags: GanttLagArchive.Snapshot? = nil) throws -> PlanItem {
+        try checkRevision(version)
+        guard original.isUnfinished, items.contains(original),
+              !items.contains(where: { $0.localParentID == original.id }) else { throw Config.stale }
+        var next = original
+        if let estimate {
+            guard PlanCapacitySettings.estimatedRange.contains(estimate) else { throw PlanPolicy.invalid }
+            next.estimatedMinutes = estimate
+        }
+        try next.setScheduleParts(parts)
+        guard next != original else { return original }
+        try persistTask(next, replacing: original, reason: reason) {
+            if let lags {
+                guard lags.version == generation else { throw GanttLagPolicy.stale }
+                try GanttLagArchive(home: home).check(lags)
+            }
+        }
+        guard let saved = items.first(where: { $0.id == original.id }) else { throw Config.stale }
+        Config.log.info("Updated task schedule, segments=\(parts.count, privacy: .public)")
+        return saved
+    }
+
+    @discardableResult
+    func recordWork(_ session: PlanWorkSession, for original: PlanItem, version: UUID) throws -> PlanItem {
+        try checkRevision(version)
+        guard !original.missing, items.contains(original) else { throw Config.stale }
+        var next = original
+        try next.recordWork(session)
+        guard next != original else { return original }
+        try save(next, replacing: original)
+        Config.log.info("Added a task time record")
+        return next
+    }
+
+    @discardableResult
+    func removeWork(_ id: UUID, for original: PlanItem, version: UUID) throws -> PlanItem {
+        try checkRevision(version)
+        guard !original.missing, items.contains(original) else { throw Config.stale }
+        var next = original
+        try next.removeWork(id)
+        try persistTask(next, replacing: original, reason: "")
+        Config.log.info("Removed a task time record")
+        return next
     }
 
     private func checkWeek(_ start: Date, version: UUID) throws {
@@ -866,6 +1017,7 @@ final class PlanStore: ObservableObject {
         var leavingSource = false
         for index in updated.indices {
             guard let target = changes[updated[index].id], let previous = updated[index].planned else { continue }
+            guard updated[index].scheduleParts == nil else { throw Config.editParts }
             if previous < nextStart { leavingSource = true }
             updated[index].planned = target
             try schedule(&updated[index], previous: previous, reason: explanation, at: timestamp)
@@ -1276,6 +1428,7 @@ final class PlanStore: ObservableObject {
                 next[index].plannedClock = nil
                 next[index].estimatedMinutes = nil
                 next[index].actualMinutes = nil
+                next[index].workLog = nil
                 next[index].original = nil
                 next[index].moves = []
             } else if catalog != nil, arrivals.contains(id) {
@@ -1303,6 +1456,7 @@ final class PlanStore: ObservableObject {
                 item.plannedClock = timeline.plannedClock
                 item.estimatedMinutes = timeline.estimatedMinutes
                 item.actualMinutes = timeline.actualMinutes
+                item.workLog = timeline.workLog
                 item.original = timeline.original
                 item.moves = timeline.moves
                 item.extra = timeline.extra
@@ -1388,6 +1542,7 @@ final class PlanStore: ObservableObject {
         let calendar = PlanPolicy.calendar
         let to = item.planned.map(calendar.startOfDay)
         if previous.map(calendar.startOfDay) == to {
+            if let first = item.scheduleParts?.first, first.day != previous { throw Config.partZone }
             item.planned = previous
             return
         }
@@ -1440,6 +1595,23 @@ final class PlanStore: ObservableObject {
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.sessionSchema, installedSchema < Config.sessionSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanSessionUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.sessionSchema else { throw PlanSessionUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanSessionUpgradeBackup.unavailable }
+                    Config.log.info("Preserved pre-session plan archive")
+                }
+            } catch {
+                Config.log.error("Plan session archive upgrade stopped before writing")
+                throw PlanSessionUpgradeBackup.unavailable
+            }
+        }
         if schema >= Config.materialSchema, installedSchema < Config.materialSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
@@ -1510,7 +1682,7 @@ extension PlanStore {
     func applyCalendarMove(_ item: PlanItem, interval: DateInterval, version: UUID,
                            verifyBeforeCommit: () throws -> Void = {}) throws {
         try Task.checkCancellation()
-        let move = try CalendarTaskMove(interval)
+        let move = try CalendarTaskMove(interval, for: item)
         try checkRevision(version)
         guard let index = items.firstIndex(where: { $0.id == item.id }), items[index] == item else {
             throw Config.stale

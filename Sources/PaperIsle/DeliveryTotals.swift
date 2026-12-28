@@ -4,7 +4,6 @@ struct DeliveryTotals: Equatable, Sendable {
     private enum Constants {
         static let initialValue = 0
         static let unitIncrement = 1
-        static let minimumMinutes = 0
     }
 
     let count: Int
@@ -12,7 +11,8 @@ struct DeliveryTotals: Equatable, Sendable {
     let undated: Int
     let pending: Int
     let overdue: Int
-    let actualMinutes: Int
+    let actualSeconds: Int
+    var actualMinutes: Int { actualSeconds / PlanWorkPolicy.secondsPerMinute }
     let actualCount: Int
     let estimatedMinutes: Int
     let estimatedCount: Int
@@ -34,7 +34,7 @@ struct DeliveryTotals: Equatable, Sendable {
         var undated = Constants.initialValue
         var pending = Constants.initialValue
         var overdue = Constants.initialValue
-        var actualMinutes = Constants.initialValue
+        var actualSeconds = Constants.initialValue
         var actualCount = Constants.initialValue
         var estimatedMinutes = Constants.initialValue
         var estimatedCount = Constants.initialValue
@@ -72,11 +72,9 @@ struct DeliveryTotals: Equatable, Sendable {
                 }
             }
 
-            if let actual = item.actualMinutes {
-                guard actual >= Constants.minimumMinutes else {
-                    throw PlanPolicy.invalid
-                }
-                actualMinutes = try Self.adding(actualMinutes, actual)
+            let actual = item.actualSeconds
+            if actual > .zero {
+                actualSeconds = try Self.adding(actualSeconds, actual)
                 actualCount = try Self.adding(actualCount, Constants.unitIncrement)
             }
 
@@ -93,12 +91,15 @@ struct DeliveryTotals: Equatable, Sendable {
             }
         }
 
+        // Duplicate appearances of one task are valid. Different tasks must
+        // never contribute the same session or overlapping work intervals.
+        try PlanWorkLog.validate(Array(seen.values))
         self.count = count
         self.completed = completed
         self.undated = undated
         self.pending = pending
         self.overdue = overdue
-        self.actualMinutes = actualMinutes
+        self.actualSeconds = actualSeconds
         self.actualCount = actualCount
         self.estimatedMinutes = estimatedMinutes
         self.estimatedCount = estimatedCount

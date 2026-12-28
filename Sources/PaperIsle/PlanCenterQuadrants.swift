@@ -144,7 +144,6 @@ extension PlanCenter {
                       dialog == nil, store.items.contains(item) else { problem = PlanArchivePolicy.stale.message; return }
                 toggleWeeklyFocus(item, weekStart: page.week)
             },
-            enterFocus: { startFocus(item) },
             quickReschedule: { handleQuickReschedule(item, to: $0, reason: $1) }, quadrant: options)
             .padding(.vertical, MistLayout.buttonInset)
             .environment(\.planInsertion, PlanInsertionAction(external: insertionAction.external) { anchor, kind in

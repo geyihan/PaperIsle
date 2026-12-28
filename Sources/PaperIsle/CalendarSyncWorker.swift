@@ -148,7 +148,7 @@ struct CalendarSyncWorker: Sendable {
         try verifyOrigin(decision)
         guard let event = decision.event, let original = decision.link?.record,
               try events.lookup(original) == event else { throw Policy.changed }
-        try CalendarTaskMove.validate(event.interval, zone: access.zone)
+        try CalendarTaskMove.validate(event.interval, zone: access.zone, for: decision.item)
         return event
     }
 

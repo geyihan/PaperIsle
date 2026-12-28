@@ -21,7 +21,8 @@ struct TaskBoardProjection: Sendable {
     private let state: TaskBoardState
 
     private static func inferred(_ card: TaskBoardScope.Card) -> TaskBoardLane {
-        card.action == .waiting ? .waiting : (card.item.status == .doing ? .doing : .queue)
+        if card.action == .waiting { return .waiting }
+        return card.execution == .doing ? .doing : .queue
     }
 
     init(scope: TaskBoardScope, state: TaskBoardState, query: String = "") throws {
