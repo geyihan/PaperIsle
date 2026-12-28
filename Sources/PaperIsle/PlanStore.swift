@@ -478,10 +478,18 @@ final class PlanStore: ObservableObject {
     private(set) var materialIndex = TaskMaterialIndex(items: [])
     @Published private(set) var issue: String?
 
-    init(home: URL = Desktop.home) {
+    private let weekRecorder: WeekBaselineRecorder?
+
+    init(home: URL = Desktop.home, weekClock: (@MainActor () -> Date)? = nil,
+         weekCatalog: @escaping @MainActor () -> Bool = { true }) {
         self.home = home
+        weekRecorder = weekClock.map { WeekBaselineRecorder(clock: $0, useCatalog: weekCatalog) }
         taskLinks = TaskLinkStore(home: home)
         reload()
+    }
+
+    func captureWeekIfNeeded() {
+        weekRecorder?.capture(self)
     }
 
     private func readArchive() throws -> (Archive, Data?) {
@@ -495,6 +503,7 @@ final class PlanStore: ObservableObject {
 
     func reload() {
         taskLinks.reload()
+        defer { captureWeekIfNeeded() }
         do {
             let bytes = try File(home: home).read()
             // Reopening a view with the exact same file must not invalidate a
@@ -506,6 +515,7 @@ final class PlanStore: ObservableObject {
             // The installed snapshot already validated identical bytes. A failed
             // read always retries decoding, even when the file is now absent.
             var snapshot = try decodeArchive(bytes)
+            weekRecorder?.invalidate()
             syncActivity.clear()
             ExistingTaskLink.project(taskLinks.items, onto: &snapshot.items)
             install(snapshot, baseline: bytes)
@@ -931,7 +941,10 @@ final class PlanStore: ObservableObject {
                                              catalog: omniEnabled ? latest.catalog : nil, constraintCatalog: latest.catalog)
                 _ = try board.preview(draft)
             }
-            if bytes != baseline { syncActivity.clear() }
+            if bytes != baseline {
+                syncActivity.clear()
+                weekRecorder?.invalidate()
+            }
             taskLinks.reload()
             ExistingTaskLink.project(taskLinks.items, onto: &latest.items)
             install(latest, baseline: bytes)
@@ -1150,6 +1163,7 @@ final class PlanStore: ObservableObject {
             // Link writers use this same directory lock. Keep their final
             // revision check and the plan compare-and-replace inseparable.
             try file.exclusively {
+                weekRecorder?.capture(self, lockedPlan: file)
                 try Task.checkCancellation()
                 guard issue == nil, generation == version else { throw Config.stale }
                 guard try lease.pending() == nil else { throw OmniWritePolicy.pending }
@@ -1231,6 +1245,15 @@ final class PlanStore: ObservableObject {
         do { try ProjectDossierHistory.clear(home: home, checking: check) }
         catch {
             Config.log.error("Remote cache cleared, dossier history cleanup failed")
+            cleared = false
+        }
+        do {
+            try WeekBaselineArchive(home: home).clearRemote(checking: check)
+            weekRecorder?.invalidate()
+            captureWeekIfNeeded()
+        }
+        catch {
+            Config.log.error("Remote cache cleared, weekly baseline cleanup failed")
             cleared = false
         }
         if cleared { Config.log.info("Verified local OmniFocus history cleanup") }
@@ -1343,6 +1366,7 @@ final class PlanStore: ObservableObject {
         try Task.checkCancellation()
         let file = try File(home: home)
         try file.exclusively {
+            weekRecorder?.capture(self, lockedPlan: file)
             guard issue == nil, generation == version else { throw Config.stale }
             try links()
             try verifyAccess()
@@ -1623,6 +1647,7 @@ final class PlanStore: ObservableObject {
             materialIndex = TaskMaterialIndex(items: snapshot.items)
             items = snapshot.items
         }
+        captureWeekIfNeeded()
     }
 
     private nonisolated static func encoded(_ snapshot: Archive) throws -> Data {
@@ -1719,6 +1744,9 @@ final class PlanStore: ObservableObject {
             let data = try Self.encoded(snapshot)
             let file = try File(home: home)
             try file.exclusively {
+                // Keep the pre-edit plan on a week change, before the final
+                // authorization, cancellation and receipt checks.
+                weekRecorder?.capture(self, lockedPlan: file)
                 if let lags {
                     guard lags.version == generation else { throw GanttLagPolicy.stale }
                     try GanttLagArchive(home: home).check(lags)

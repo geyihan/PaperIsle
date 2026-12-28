@@ -386,6 +386,7 @@ struct PlanCenter: View {
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .onReceive(CalendarBusyFeed.changes) { change in
+            store.captureWeekIfNeeded()
             if change.name == CalendarBusyFeed.refresh || includeCalendar || rendered?.zone != .current ||
                 rendered?.today != PlanPolicy.calendar.startOfDay(for: .now) { calendarRevision = UUID() }
         }
@@ -399,12 +400,15 @@ struct PlanCenter: View {
             if viewingCalendar { await observeCalendar(request) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in
+            store.captureWeekIfNeeded()
             if viewingCalendar { calendarRevision = UUID() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            store.captureWeekIfNeeded()
             if viewingCalendar { calendarRevision = UUID() }
         }
         .onAppear {
+            store.captureWeekIfNeeded()
             model.planner.companionEntry = nil
             model.editingPlan = blocksSync
             model.plannerVisible = true
@@ -499,7 +503,14 @@ struct PlanCenter: View {
             model.editingPlan = false
         }
         .sheet(isPresented: $weekReflection) {
-            WeekReflectionView(store: store, filter: filter, omniEnabled: model.omniEnabled).paperTint()
+            WeekReflectionView(store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in
+                guard weekReflection, scope == filter, !entering, !importing, !writes.busy,
+                      !inspector.dirty, inspector.pending == nil, pendingTimeCheck == nil,
+                      dialog == nil, store.issue == nil, store.items.contains(item) else { return false }
+                weekReflection = false
+                edit(item)
+                return true
+            }.paperTint()
         }
         .sheet(item: $smartSlot) { suggestion in
             smartSlotPanel(suggestion).paperTint()

@@ -59,7 +59,8 @@ extension PlanCenter {
                         createdID = item.id
                     }
                 },
-                suggest: suggestSchedule
+                suggest: suggestSchedule,
+                estimateFilter: viewingCalendar || viewingTaskBoard || viewingQuadrants ? filter : nil
             )
             .frame(width: PlanTaskInspector.width)
             .frame(maxHeight: .infinity)

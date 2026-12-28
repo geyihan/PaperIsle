@@ -1,8 +1,8 @@
 import Foundation
 import IsleCore
 
-/// Live, read-only review. A saved weekly inventory has no execution durations
-/// and therefore cannot be used as the estimate baseline for this comparison.
+/// The live inventory remains distinct from both the first observed plan
+/// and the user's editable weekly review. Neither snapshot owns work logs.
 struct WeekReflection: Sendable {
     struct Sample: Identifiable, Sendable {
         let id: UUID
@@ -84,11 +84,12 @@ struct WeekReflection: Sendable {
     let samples: [Sample]
     let eligible, estimated, actualSeconds, over: Int
     let effortSeconds, effortCount: Int
+    let analysis: WeekVariance
 
     var actual: Int { actualSeconds / PlanWorkPolicy.secondsPerMinute }
     var delta: Int { actual - estimated }
     var deltaSeconds: Int { actualSeconds - estimated * PlanWorkPolicy.secondsPerMinute }
-    var empty: Bool { planned == .zero && completed == .zero && effortSeconds == .zero }
+    var empty: Bool { analysis.empty && planned == .zero && completed == .zero && effortSeconds == .zero }
     var effortSummary: String { Copy.effort(seconds: effortSeconds, count: effortCount) }
     var planSummary: String { planned == .zero ? Copy.noPlan : Copy.planned(finished, planned) }
     var outcomeSummary: String { Copy.completed(completed, finished, crossWeek, undated, extra) }
@@ -99,7 +100,8 @@ struct WeekReflection: Sendable {
     var comparison: String { samples.isEmpty ? Copy.noSamples : Copy.timing(estimated, actualSeconds: actualSeconds) }
 
     init(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter,
-         catalog: OmniCatalog? = nil, dependencies: [PlanDependency] = [], now: Date) throws {
+         catalog: OmniCatalog? = nil, dependencies: [PlanDependency] = [], now: Date,
+         history: WeekBaselineArchive.History = .init(), constraintCatalog: OmniCatalog? = nil) throws {
         try Task.checkCancellation()
         guard filter.scope == .week, items.count <= PlanPolicy.maxItems else { throw PlanPolicy.invalid }
         guard preferences.group != .tag || preferences.hidden.isDisjoint(with: filter.selected) else {
@@ -124,9 +126,11 @@ struct WeekReflection: Sendable {
         try WeekIdentities.validate(items)
         try PlanWorkLog.validate(items)
         try LocalTaskTree.check(items)
-        try catalog?.validate(items: items)
+        let constraints = catalog ?? constraintCatalog
+        try constraints?.validate(items: items)
         try PlanDependencyValidator.validate(dependencies, items: items)
-        let remoteParents = Set(catalog?.parents.values.map { $0 } ?? [])
+        let remoteParents = Set(constraints?.parents.values.map { $0 } ?? [])
+        let groups = WeekBaseline.Groups(items: items, catalog: constraints)
         let page = try PlanProjection.make(items: items, preferences: preferences, filter: filter,
                                            catalog: catalog, dependencies: dependencies)
         let restricted = page.workScope.active || filter.customer != nil || !page.selected.isEmpty || filter.hideUnavailable
@@ -134,21 +138,15 @@ struct WeekReflection: Sendable {
         // Looking at the board alone loses completions scheduled in another week.
         // The current board still owns the denominator, including its availability filter.
         let scoped = try DayRoutineModel.inScopeItems(items, catalog: catalog, preferences: preferences, filter: filter)
-        let interval = DateInterval(start: period.start, end: min(period.end, now))
-        var spent = Int.zero, count = Int.zero
-        for item in scoped.items {
-            try Task.checkCancellation()
-            guard let seconds = item.workLog?.seconds(in: interval), seconds > .zero else { continue }
-            let day = item.planned ?? scoped.schedules[item]?.day ?? filter.focus
-            guard DayRoutineModel.visibleForReport(item, referenceDay: day, time: filter.hideUnavailable ? page.timeIndex : nil,
-                                                   catalog: catalog, calendar: period.calendar) else { continue }
-            spent += seconds
-            count += 1
-        }
-        effortSeconds = spent
-        effortCount = count
-        let facts = try ReportFacts(period: period, items: scoped.items)
-        let plannedItems = page.rows.filter { $0.status.countsAsWork && !$0.extra }
+        analysis = try WeekVariance(scoped: scoped.items, schedules: scoped.schedules,
+                                    groups: groups,
+                                    preferences: preferences, filter: filter,
+                                    page: page, parents: parents, remoteParents: remoteParents, catalog: catalog,
+                                    period: period, history: history)
+        effortSeconds = analysis.seconds
+        effortCount = analysis.recorded
+        let facts = try ReportFacts(period: period, items: scoped.items.filter(groups.includes))
+        let plannedItems = page.rows.filter { $0.status.countsAsWork && !$0.extra && groups.includes($0) }
         let plannedIDs = Set(plannedItems.map(\.reviewIdentity))
         planned = plannedItems.count
         completed = facts.completed.count

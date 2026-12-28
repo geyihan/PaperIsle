@@ -1,5 +1,6 @@
 import SwiftUI
 import IsleCore
+import OSLog
 
 private enum TaskInspectorUI {
     static let timeWidth: CGFloat = 62
@@ -22,6 +23,11 @@ private enum TaskInspectorUI {
     static let time = "开始时间", hour = "时", minute = "分", untimed = "仅安排日期"
     static let reason = "改期原因（必填）", due = "截止时间", noDue = "无截止时间"
     static let estimate = "预计时长", unestimated = "未估时", presets = "常用时长"
+    static func estimateEvidence(_ result: WeekForecast.Result) -> String {
+        "同项目同名任务近 \(result.sampleCount) 次 · 实耗中位数 " + PlanTimeModel.formatMinutes(result.medianMinutes)
+    }
+    static func adoptEstimate(_ minutes: Int) -> String { "采用 " + PlanTimeModel.formatMinutes(minutes) }
+    static let adoptHelp = "仅填入当前草稿。保存后可按新估时预览智能排期。"
     static let project = "输入或选择项目", tags = "标签，用逗号分隔", removeTag = "移除标签 "
     static let restoreProject = "恢复原项目"
     static let note = "本机备注", placeholder = "记录学习进度、下一步或其他说明"
@@ -51,6 +57,7 @@ struct PlanTaskInspector: View {
     let write: (OmniEditTarget) -> Void
     let saved: (PlanItem) -> Void
     var suggest: ((PlanItem) -> Void)? = nil
+    var estimateFilter: PlanFilter? = nil
     // SwiftUI may clear the presentation binding before invoking the alert action.
     // Keep the pending request in the state until the matching action consumes it.
     @UIState private var confirmation: PlanTaskInspectorState.Change?
@@ -58,7 +65,7 @@ struct PlanTaskInspector: View {
     var body: some View {
         if let draft = state.draft {
             InspectorFields(model: model, store: model.plans, state: state, draft: draft,
-                            more: more, write: write, saved: saved, suggest: suggest)
+                            more: more, write: write, saved: saved, suggest: suggest, estimateFilter: estimateFilter)
                 .id(draft.id)
                 .frame(width: Self.width)
                 .background(Ink.sheet)
@@ -88,6 +95,7 @@ private struct InspectorFields: View {
     let write: (OmniEditTarget) -> Void
     let saved: (PlanItem) -> Void
     let suggest: ((PlanItem) -> Void)?
+    let estimateFilter: PlanFilter?
     @UIState private var error: String?
     @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var checkedTime: InspectorTimeChange?
@@ -298,7 +306,16 @@ private struct InspectorFields: View {
             Text(PlanScope.unscheduled.rawValue).font(.callout).foregroundStyle(Ink.secondary)
         }
         if draft.needsReason { TextField(UI.reason, text: $draft.form.reason) }
-        estimate
+        VStack(alignment: .leading, spacing: .zero) {
+            estimate
+            if let estimateFilter, !blocked, store.issue == nil, WeekEstimateHistory.canOffer(item) {
+                InspectorEstimateHint(store: store, item: draft.original, filter: estimateFilter,
+                                      omniEnabled: model.omniEnabled, clock: clockRevision) { minutes in
+                    guard !blocked else { return }
+                    draft.adoptEstimate(minutes)
+                }
+            }
+        }
         row(UI.due) {
             if remote {
                 Text(item.due?.formatted(TaskPanelLayout.date) ?? UI.noDue)
@@ -511,5 +528,121 @@ private struct InspectorFields: View {
     private func perform(_ operation: () throws -> Void) {
         error = nil
         do { try operation() } catch { self.error = error.localizedDescription }
+    }
+}
+
+extension PlanTaskInspectorDraft {
+    /// Preserve both manual edits and the original estimate. Changes still
+    /// pass through the same conflict preview and explicit save as typing.
+    func adoptEstimate(_ minutes: Int) {
+        guard !dirty, WeekEstimateHistory.canOffer(original), form.estimateRange?.contains(minutes) == true,
+              minutes > (original.estimatedMinutes ?? .zero) else { return }
+        form.item.estimatedMinutes = minutes
+    }
+}
+
+/// Resolve the selected project and source on the validated plan, outside
+/// the SwiftUI update. A new filter or generation invalidates the old hint.
+private struct InspectorEstimateHint: View {
+    private typealias UI = TaskInspectorUI
+    private struct Request: Equatable, Sendable {
+        let generation: UUID
+        let filter: PlanFilter
+        let omniEnabled: Bool
+        let watchesLinks: Bool
+        let clock: UUID
+    }
+    private struct Evidence: Identifiable, Sendable {
+        let id = UUID()
+        let request: Request
+        let result: WeekForecast.Result
+        let baseline: WeekBaselineArchive.Snapshot
+    }
+
+    @ObservedObject var store: PlanStore
+    let item: PlanItem
+    let filter: PlanFilter
+    let omniEnabled: Bool
+    let clock: UUID
+    let adopt: (Int) -> Void
+    @UIState private var loaded: Evidence?
+
+    private var request: Request {
+        Request(generation: store.generation, filter: filter, omniEnabled: omniEnabled,
+                watchesLinks: store.preferences.group == .library && !filter.selected.isEmpty, clock: clock)
+    }
+
+    var body: some View {
+        let key = request
+        VStack(alignment: .leading, spacing: MistLayout.compact) {
+            if let evidence = loaded, evidence.request == key {
+                let result = evidence.result
+                Text(UI.estimateEvidence(result)).font(.caption).foregroundStyle(Ink.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, MistLayout.compact)
+                if let minutes = result.suggestedMinutes, minutes > (item.estimatedMinutes ?? .zero) {
+                    Button(UI.adoptEstimate(minutes)) {
+                        guard loaded?.id == evidence.id, request == key else { return }
+                        do {
+                            try store.checkRevision(key.generation)
+                            if key.watchesLinks { try store.taskLinks.checkRevision() }
+                            try WeekBaselineArchive(home: store.reportHome).check(evidence.baseline)
+                            adopt(minutes)
+                        } catch { loaded = nil }
+                    }.controlSize(.small).help(UI.adoptHelp)
+                }
+            }
+        }
+        .task(id: key) { await load(key) }
+        .task(id: loaded?.id) {
+            guard let evidence = loaded, evidence.request == key, key.watchesLinks else { return }
+            do { try await store.taskLinks.monitorRevision() }
+            catch { if !Task.isCancelled, loaded?.id == evidence.id { loaded = nil } }
+        }
+        .task(id: loaded?.id) {
+            guard let evidence = loaded, evidence.request == key else { return }
+            let archive = WeekBaselineArchive(home: store.reportHome)
+            do {
+                try await LocalArchiveFile<WeekBaselinePolicy>.monitor(home: archive.home,
+                                                                      allowMissing: evidence.baseline.isEmpty) {
+                    try archive.check(evidence.baseline)
+                }
+            } catch { if !Task.isCancelled, loaded?.id == evidence.id { loaded = nil } }
+        }
+    }
+
+    private func load(_ key: Request) async {
+        guard key == request else { return }
+        loaded = nil
+        let verifyPlan = store.reviewRevisionCheck()
+        let verifyLinks = key.watchesLinks ? store.taskLinks.reviewRevisionCheck() : nil
+        let worker = Task.detached(priority: .utility) {
+            [item, items = store.items, preferences = store.preferences, home = store.reportHome,
+             catalog = key.omniEnabled ? store.catalog : nil, dependencies = store.dependencies] () throws -> Evidence? in
+            try Task.checkCancellation()
+            let archive = WeekBaselineArchive(home: home)
+            let snapshot = try archive.read()
+            let now = Date.now
+            guard snapshot.weeks.allSatisfy({ $0.capturedAt <= now }) else { throw WeekBaselinePolicy.stale }
+            guard let result = try WeekEstimateHistory.suggestion(
+                for: item, items: items, preferences: preferences, filter: key.filter, catalog: catalog,
+                dependencies: dependencies, before: now, history: snapshot.history
+            ) else { return nil }
+            try Task.checkCancellation()
+            try verifyPlan()
+            try verifyLinks?()
+            try archive.check(snapshot)
+            return Evidence(request: key, result: result, baseline: snapshot)
+        }
+        do {
+            let estimate = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                 onCancel: { worker.cancel() })
+            guard let estimate, !Task.isCancelled, key == request, store.issue == nil else { return }
+            loaded = estimate
+            try await store.monitorRevision(key.generation)
+        } catch {
+            guard !Task.isCancelled, key == request else { return }
+            loaded = nil
+            PlanArchivePolicy.log.debug("Inspector estimate history unavailable or stale")
+        }
     }
 }

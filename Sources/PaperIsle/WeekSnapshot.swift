@@ -31,7 +31,9 @@ enum WeekPolicy {
     }
 
     // Store civil week keys so a time zone change cannot move a saved Monday into Sunday.
-    static func key(_ date: Date) -> String {
+    static func key(_ date: Date) -> String { key(date, calendar: calendar) }
+
+    static func key(_ date: Date, calendar: Calendar) -> String {
         String(format: dateFormat, calendar.component(.year, from: date),
                calendar.component(.month, from: date), calendar.component(.day, from: date))
     }
