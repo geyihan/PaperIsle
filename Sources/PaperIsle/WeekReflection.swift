@@ -1,6 +1,16 @@
 import Foundation
 import IsleCore
 
+extension PlanProgressPolicy {
+    static let reservationReview = "时段核对"
+}
+
+extension PlanProgress {
+    /// A skipped block uses the non-execution field in storage. It is a
+    /// historical decision, never an instruction for the next session.
+    var reviewLabel: String? { reviewedPart == nil ? nil : PlanProgressPolicy.reservationReview }
+}
+
 /// Local disclosure only. No scheduling fields, durations, task links or
 /// full logs travel with this projection or enter the clipboard summaries.
 struct WeekReflectionProgress: Identifiable, Sendable {
@@ -8,6 +18,7 @@ struct WeekReflectionProgress: Identifiable, Sendable {
         let id: UUID
         let date: Date
         let summary, next: String
+        let reviewLabel: String?
     }
 
     let id: UUID
@@ -20,7 +31,8 @@ struct WeekReflectionProgress: Identifiable, Sendable {
         // by its work session or by a task's multiple reservations.
         let visible = log.entries.reversed().compactMap { entry -> Entry? in
             guard period.contains(entry.date), entry.date <= period.now else { return nil }
-            return Entry(id: entry.id, date: entry.date, summary: entry.summary, next: entry.next)
+            return Entry(id: entry.id, date: entry.date, summary: entry.summary, next: entry.next,
+                         reviewLabel: entry.reviewLabel)
         }
         guard !visible.isEmpty else { return nil }
         id = item.reviewIdentity

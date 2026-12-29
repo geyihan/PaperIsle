@@ -33,6 +33,8 @@ struct TodayOverview: View {
     let totals: TodayOverviewTotals
     let filtered: Bool
     let closeDay: () -> Void
+    let showsToggle: Bool
+    @Binding var collapsed: Bool
     @UIState private var explaining = false
 
     var body: some View {
@@ -42,6 +44,11 @@ struct TodayOverview: View {
                 statistics(compact: true).fixedSize()
             }.help(UI.scope)
             Spacer(minLength: .zero)
+            if showsToggle {
+                Button { collapsed.toggle() } label: {
+                    Label(collapsed ? OmniTodayUI.expand : OmniTodayUI.collapse, systemImage: OmniTodayUI.agendaIcon)
+                }.fixedSize()
+            }
             Button {
                 if filtered { explaining = true } else { closeDay() }
             } label: { Label(UI.close, systemImage: UI.closeIcon) }

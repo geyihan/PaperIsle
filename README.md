@@ -2,9 +2,11 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 0.99.0](https://github.com/geyihan/PaperIsle/releases/tag/v0.99.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 1.0.0](https://github.com/geyihan/PaperIsle/releases/tag/v1.0.0) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[计划中心（1.0.0）](Documentation/Roadmap.md#100-交付范围)**　[今日任务与时间轴](Documentation/Planner.md#今日任务与时间轴)并排显示。把任务拖到空档，或直接新建本机任务。切换项目时可从上次进展继续。首次保存[项目周目标](Documentation/Planner.md#项目每周投入目标)或[未执行、部分完成的核对记录](Documentation/Planner.md#核对已过时段)会[升级本机计划格式](Documentation/Planner.md#计划升级和回退)。
 
 **[今日任务与进展（0.99.0）](Documentation/Planner.md#今日重点空档和收尾)**　工作和学习共用今日重点。点击空档直接排期，从上次记录接着做，收尾时只补剩余缺口。首次保存文字进展会[升级本机计划格式](Documentation/Planner.md#计划升级和回退)。
 

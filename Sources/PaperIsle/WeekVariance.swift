@@ -68,6 +68,7 @@ struct WeekVariance: Sendable {
     private(set) var progress = [WeekReflectionProgress]()
     private(set) var estimates = [Row]()
     private(set) var projects = [Project]()
+    private(set) var weeklyGoals = [ProjectWeeklyGoals.Row]()
     private(set) var trend = [Point]()
     private(set) var planned = Int.zero, finished = Int.zero, cancelled = Int.zero
     private(set) var added = Int.zero, removed = Int.zero, adjusted = Int.zero
@@ -200,6 +201,24 @@ struct WeekVariance: Sendable {
             }
         }
         progress.sort(by: WeekReflectionProgress.recentFirst)
+        if let targets = preferences.weeklyProjectGoals {
+            // A zero-activity project still has a goal. Only the unrestricted
+            // review may add empty projects from the authorized directory.
+            let full = filter.customer == nil && filter.source == nil && page.selected.isEmpty && !filter.hideUnavailable
+            let directory = full ? try ProjectWeeklyGoals.directory(catalog: catalog, scope: page.workScope,
+                                                                     matching: targets) : []
+            var tasks = visible.filter { item in item.project.map { targets[$0.id] != nil } == true }
+            // A local project may exist only through a cancelled task. Keep
+            // its goal in an unfiltered review without counting the task.
+            if full {
+                tasks += scoped.filter { item in
+                    item.origin != .omniFocus && !item.status.countsAsWork &&
+                    item.project.map { targets[$0.id] != nil } == true
+                }
+            }
+            weeklyGoals = try ProjectWeeklyGoals(items: tasks, preferences: preferences, catalog: catalog,
+                groups: reservations, start: start, now: now, directory: directory).rows
+        }
         projects = groups.values.sorted {
             if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
             return $0.id < $1.id

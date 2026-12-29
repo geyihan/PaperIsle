@@ -3,7 +3,7 @@ import SwiftUI
 struct PlanNextStepView: View {
     private enum UI {
         static let indicator = "累计实际用时占整项估时的比例，不代表任务完成度"
-        static let next = "下次 ", waiting = "尚未排期", active = "当前时段进行中"
+        static let next = "下次 ", waiting = "尚未排期", active = PlanExecution.Phase.current.label
         static let arrange = "安排下次", supplement = "待补 "
         static let review = "需核对原排期"
         static let reviewHint = "请核对已排时段和估时，未执行的时段可在任务详情中改期。"

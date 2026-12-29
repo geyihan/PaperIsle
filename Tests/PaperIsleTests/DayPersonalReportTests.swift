@@ -173,7 +173,7 @@ struct DayPersonalReportTests {
         #expect(try !snapshot([task], on: day).hasTasks)
     }
 
-    @Test("当日排期和实际投入显示进行中，历史日报不借用后一天的状态")
+    @Test("当日仅到点仍未开始，实际投入后才显示进行中，历史日报不借用后一天的状态")
     func inferredProgress() throws {
         let clock = PlanClock(hour: Sample.morning, minute: .zero)
         let start = try #require(clock.exactDate(on: next))
@@ -186,9 +186,9 @@ struct DayPersonalReportTests {
                                                 filter: .init(scope: .day, focus: date), now: now)
         }
         let active = try report(next, at: start)
-        #expect(active.plan.running == Sample.single && active.totalEffortSeconds == .zero)
+        #expect(active.plan.running == .zero && active.totalEffortSeconds == .zero)
         #expect(active.remainingToday == [task] && task.status == .todo)
-        #expect(try active.personalReport().markdown.contains(PlanStatus.doing.label))
+        #expect(try active.personalReport().markdown.contains(PlanStatus.todo.label))
         #expect(try report(next, at: finish).plan.running == .zero)
         try task.recordWork(.init(kind: .manual, spans: [.init(start: start, end: finish)]))
         let recorded = try report(next, at: finish)

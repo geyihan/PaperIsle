@@ -7,8 +7,11 @@ import OSLog
 struct TodaySlotPanel: View {
     private enum UI {
         static let width: CGFloat = 396, listHeight: CGFloat = 226, fieldWidth: CGFloat = 68
+        static let moving = "移动原时段", replaces = "确认后替换原时段，保留估时和实际用时。"
         static let heading = "安排到空档", back = "返回", close = "关闭", confirm = "确认排期"
-        static let checking = "正在核对任务和空档…", minutes = "本次分钟数"
+        static let checking = "正在核对任务和空档…", minutes = "本次安排（分钟）"
+        static let unavailable = "该任务无法安排到此空档，请核对时长、已有排期和依赖。"
+        static let inputLimit = String(PlanClock.minutesPerDay).count + 1
         static let actual = "实际用时和总估时保持不变。"
         static let local = "只调整本机排期，不写回 OmniFocus。"
         static let excluded = "未计入 Apple 日历", included = "已核对 Apple 日历"
@@ -57,6 +60,7 @@ struct TodaySlotPanel: View {
     let opening: DateInterval
     let isCurrent: () -> Bool
     let finish: (UUID?) -> Void
+    var preferredTask: UUID? = nil
 
     @UIState private var options: [TodaySlotPlan.Candidate]?
     @UIState private var selected: TodaySlotPlan.Candidate?
@@ -102,7 +106,8 @@ struct TodaySlotPanel: View {
 
     private func entry(_ choice: TodaySlotPlan.Candidate) -> TodaySlotList.Entry {
         let context = choice.priority?.title ?? choice.idleDays.map(UI.idle)
-        let kind = choice.unreserved == nil ? UI.defaulted : (choice.partial ? UI.partial : UI.fits)
+        let kind = choice.originalSlot != nil ? UI.moving :
+            (choice.unreserved == nil ? UI.defaulted : (choice.partial ? UI.partial : UI.fits))
         let reason = [context, kind].compactMap { $0 }.joined(separator: OmniTodayUI.separator)
         return .init(id: choice.id, title: choice.item.title, project: choice.item.project?.fullName,
                      reason: reason, duration: PlanTimeModel.formatMinutes(choice.minutes))
@@ -111,10 +116,16 @@ struct TodaySlotPanel: View {
     @ViewBuilder private func detail(_ choice: TodaySlotPlan.Candidate, token: Request) -> some View {
         Text(verbatim: choice.item.title).font(.headline).lineLimit(UI.titleLines)
         Text(verbatim: choice.item.project?.fullName ?? choice.item.origin.label).foregroundStyle(Ink.secondary)
+        if let remainder = choice.remainder { PlanRemainderSummary(remainder: remainder) }
+        if let old = choice.originalSlot {
+            LabeledContent(UI.moving, value: UI.range(old)).monospacedDigit()
+            Text(UI.replaces).font(.caption).foregroundStyle(Ink.secondary)
+        }
         if choice.canShorten {
             HStack {
                 Text(UI.minutes)
-                TextField(UI.minutes, text: $amount).labelsHidden().frame(width: UI.fieldWidth)
+                TextField(UI.minutes, text: Binding(get: { amount }, set: { amount = String($0.prefix(UI.inputLimit)) }))
+                    .labelsHidden().frame(width: UI.fieldWidth)
             }
         }
         if let preview, preview.request == token, let slot = preview.plan.rows.first?.slots.first,
@@ -171,7 +182,7 @@ struct TodaySlotPanel: View {
             let items = store.items, catalog = store.catalog, preferences = store.preferences
             let dependencies = store.dependencies, archive = GanttLagArchive(home: store.reportHome)
             let previous = prior?.plan
-            let worker = Task.detached(priority: .userInitiated) { [scope, opening] in
+            let worker = Task.detached(priority: .userInitiated) { [scope, opening, preferredTask] in
                 try Task.checkCancellation()
                 try check()
                 let range = PlanFilter(scope: .day, focus: opening.start).interval
@@ -179,7 +190,7 @@ struct TodaySlotPanel: View {
                 let snapshot = TodaySlotPlan.Snapshot(items: items, catalog: catalog, preferences: preferences,
                     dependencies: dependencies, feed: feed, includeCalendar: calendar.settings.enabled, readable: calendar.readable)
                 let now = Date.now
-                let result = try TodaySlotPlan(opening: opening, scope: scope, snapshot: snapshot, now: now)
+                let result = try TodaySlotPlan(opening: opening, scope: scope, snapshot: snapshot, now: now, moving: preferredTask)
                 var plan: SmartBatchPlan?
                 if let choice, let minutes {
                     plan = try result.preview(choice, minutes: minutes, snapshot: snapshot,
@@ -191,7 +202,18 @@ struct TodaySlotPanel: View {
             let (rows, plan) = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                                     onCancel: { worker.cancel() })
             try validate(token, calendar: calendar, revision: revision)
+            let initial = options == nil
             options = rows
+            if initial, choice == nil, let preferredTask {
+                guard let match = rows.first(where: { $0.item.id == preferredTask }) else {
+                    issue = UI.unavailable
+                    PlanArchivePolicy.log.notice("Dropped task unavailable for selected opening")
+                    return
+                }
+                selected = match
+                amount = String(match.minutes)
+                return
+            }
             guard let choice, let plan else { return }
             if plan.usedCalendar { try model.calendarSync.checkBatchReceipts(plan.receipts) }
             if let previous {

@@ -47,6 +47,22 @@ struct PersonalTodayTests {
         return item
     }
 
+    @Test("已开始任务的状态保持不变，第一段结束后仍自动定位下一段")
+    func advanceSegment() throws {
+        let early = PlanSchedulePart(day: start, clock: F.clock, minutes: F.half)
+        let later = PlanSchedulePart(day: start, clock: F.second, minutes: F.half)
+        var item = PlanItem(title: F.study, status: .doing, estimatedMinutes: F.estimate)
+        try item.setScheduleParts([early, later])
+        let index = try personal([item])
+        let initial = try index.page(now: nine)
+        #expect(try initial.nextRefresh == early.interval().end)
+        let updated = try index.page(now: initial.nextRefresh)
+        let agenda = try TodayAgendaProjection(page: updated, now: initial.nextRefresh,
+                                              version: UUID(), catalog: nil, settings: .init())
+        #expect(agenda.destinations[item.id]?.partID == later.id)
+        #expect(updated.nextRefresh == tomorrow)
+    }
+
     @Test("没有外部目录时一起查看本机和 Markdown，开启可查看外部任务，客户报表保持原范围")
     func sources() throws {
         let local = PlanItem(title: F.work, planned: start)
@@ -112,8 +128,10 @@ struct PersonalTodayTests {
         #expect(early.nextRefresh == nine && early.pending == F.one)
         #expect(early.rows(in: .planned).first?.plannedTime == nine)
         let active = try directory.page(now: nine)
-        #expect(active.rows(in: .running).map(\.item) == [item])
-        #expect(active.rows(in: .running).first?.todaySeconds == .zero)
+        #expect(active.rows(in: .running).isEmpty)
+        #expect(active.rows(in: .planned).map(\.item) == [item])
+        #expect(active.rows(in: .planned).first?.phase == .current)
+        #expect(active.rows(in: .planned).first?.todaySeconds == .zero)
         #expect(try directory.page(now: active.nextRefresh).nextRefresh == eleven)
         let session = PlanWorkSession(kind: .manual, spans: [
             .init(start: start.addingTimeInterval(-F.shortSpan), end: start.addingTimeInterval(F.shortSpan))])
@@ -121,6 +139,7 @@ struct PersonalTodayTests {
         try item.recordWork(session)
         let page = try personal([item]).page(now: eleven)
         #expect(page.pending == F.one && item.actualSeconds == F.halfSeconds)
+        #expect(page.rows(in: .running).first?.phase == .doing)
         #expect(page.rows(in: .running).first?.todaySeconds == F.short * F.unit)
         try item.setScheduleParts([.init(day: prior, clock: F.clock, minutes: F.half),
                                    .init(day: tomorrow, clock: F.second, minutes: F.half)])

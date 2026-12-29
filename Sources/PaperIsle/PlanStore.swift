@@ -12,6 +12,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let sessionSchema = 11, syncedSessionSchema = 12
     static let pinSchema = 13, syncedPinSchema = 14
     static let progressSchema = 15, syncedProgressSchema = 16
+    static let goalSchema = 17, syncedGoalSchema = 18
     static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
     static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
     static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
@@ -40,6 +41,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanGoalUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-1.0.0.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留设置每周目标或核对时段前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanProgressUpgradeBackup: LocalArchivePolicy {
@@ -262,7 +270,10 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if items.contains(where: { $0.progressLog != nil }) {
+            if preferences.weeklyProjectGoals != nil ||
+                items.contains(where: { $0.progressLog?.containsPartReview == true }) {
+                schema = catalog == nil ? Config.goalSchema : Config.syncedGoalSchema
+            } else if items.contains(where: { $0.progressLog != nil }) {
                 schema = catalog == nil ? Config.progressSchema : Config.syncedProgressSchema
             } else if items.contains(where: \.hasSchedulePin) {
                 schema = catalog == nil ? Config.pinSchema : Config.syncedPinSchema
@@ -299,7 +310,8 @@ final class PlanStore: ObservableObject {
             if schema == Config.schema || schema == Config.reviewSchema ||
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
                 schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
-                schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema {
+                schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
+                schema == Config.syncedGoalSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -315,12 +327,12 @@ final class PlanStore: ObservableObject {
                  Config.outlineSchema, Config.syncedOutlineSchema,
                  Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
                  Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema,
-                 Config.progressSchema, Config.syncedProgressSchema:
+                 Config.progressSchema, Config.syncedProgressSchema, Config.goalSchema, Config.syncedGoalSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
                       schema == Config.scheduledSchema || schema == Config.materialSchema ||
                       schema == Config.sessionSchema || schema == Config.pinSchema ||
-                      schema == Config.progressSchema || !records.isAtEnd,
+                      schema == Config.progressSchema || schema == Config.goalSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -336,7 +348,8 @@ final class PlanStore: ObservableObject {
             var directories = [String: [CustomerDirectory]]()
             if fields.contains(.directories) {
                 guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
-                      schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema else { throw Config.unavailable }
+                      schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
+                      schema == Config.syncedGoalSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -567,7 +580,11 @@ final class PlanStore: ObservableObject {
                           weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
                           dependencies: [PlanDependency]? = nil, directories: [String: [CustomerDirectory]]? = nil) -> Archive {
         let next = items ?? self.items
-        return Archive(items: next, preferences: (preferences ?? self.preferences).retainingFocus(in: next), lastSync: lastSync,
+        var retained = (preferences ?? self.preferences).retainingFocus(in: next)
+        if items != nil, let goals = retained.weeklyProjectGoals {
+            retained.weeklyProjectGoals = ProjectWeeklyGoals.retaining(goals, from: self.items, in: next, catalog: catalog)
+        }
+        return Archive(items: next, preferences: retained, lastSync: lastSync,
                 weeks: weeks ?? self.weeks, catalog: catalog, projectDocuments: documents ?? projectDocuments,
                 dependencies: dependencies ?? self.dependencies, directories: directories ?? self.directories)
     }
@@ -904,6 +921,53 @@ final class PlanStore: ObservableObject {
         }
         guard let saved = items.first(where: { $0.id == original.id }) else { throw Config.stale }
         Config.log.info("Updated task schedule, segments=\(parts.count, privacy: .public)")
+        return saved
+    }
+
+    private enum PartReviewPolicy {
+        static let reason = "收尾核对已过时段"
+        static let linked = Problem("首段与 Apple 日历仍有关联或待核对。请先在日历同步中核对并解除关联，原时段和用时未变。")
+    }
+
+    /// Archive the original interval, release just that reservation and record
+    /// any actual work together. A new reservation always has its own preview.
+    @discardableResult
+    func resolveMissedPart(_ request: MissedPartReview, choice: MissedPartReview.Choice,
+                           omniEnabled: Bool, now: Date = .now) throws -> PlanItem {
+        try checkRevision(request.version)
+        let original = request.item
+        let visibleCatalog = omniEnabled ? catalog : nil
+        let scope = try preferences.workScope.resolve(catalog: visibleCatalog)
+        guard !scope.unavailable else { throw PlanWorkScope.unavailable }
+        guard scope.includes(original) else { throw PlanWorkScope.outside }
+        guard items.contains(original), original.origin != .omniFocus,
+              GanttMove.Access(catalog: visibleCatalog, items: items).canSchedule(original)
+        else { throw Config.stale }
+        let updated = try request.applying(choice, now: now)
+        guard updated != original else { return original }
+        let changedFirst = original.scheduleParts?.first != updated.scheduleParts?.first
+        if changedFirst {
+            // Calendar receipts identify an execution, not a segment. Never
+            // let a subsequent sync retarget the old event to the new first row.
+            let calendar = CalendarSyncStore(home: home)
+            try calendar.withExclusiveSync {
+                let receipts = try calendar.read()
+                if let link = receipts.value.links[original.reviewIdentity], link.status != .detached {
+                    Config.log.notice("Rejected first reservation change with existing calendar link")
+                    throw PartReviewPolicy.linked
+                }
+                try persistTask(updated, replacing: original, reason: PartReviewPolicy.reason) {
+                    try calendar.check(receipts)
+                    guard request.part.uses(.current) else { throw Config.partZone }
+                }
+            }
+        } else {
+            try persistTask(updated, replacing: original, reason: PartReviewPolicy.reason) {
+                guard request.part.uses(.current) else { throw Config.partZone }
+            }
+        }
+        guard let saved = items.first(where: { $0.id == original.id }) else { throw Config.stale }
+        Config.log.info("Reviewed elapsed reservation, first=\(changedFirst), completed=\(saved.status == .done)")
         return saved
     }
 
@@ -1275,6 +1339,7 @@ final class PlanStore: ObservableObject {
         let nextDependencies = PlanDependencyValidator.pruning(removedIDs: removedIDs, from: dependencies)
         var retained = preferences
         retained.savedCustomers = nil
+        retained.weeklyProjectGoals = ProjectWeeklyGoals.localOnly(retained.weeklyProjectGoals, items: next)
         if var focus = retained.weeklyFocus {
             for (key, ids) in focus {
                 let filtered = ids.filter { !removedIDs.contains($0) }
@@ -1724,6 +1789,23 @@ final class PlanStore: ObservableObject {
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.goalSchema, installedSchema < Config.goalSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanGoalUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.goalSchema else { throw PlanGoalUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanGoalUpgradeBackup.unavailable }
+                    Config.log.info("Preserved plan archive before first weekly goal or reservation review")
+                }
+            } catch {
+                Config.log.error("Goal or reservation review archive upgrade stopped before writing")
+                throw PlanGoalUpgradeBackup.unavailable
+            }
+        }
         if schema >= Config.progressSchema, installedSchema < Config.progressSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
@@ -1886,10 +1968,11 @@ extension PlanStore {
     /// A fully recomputed preview is required. Only scheduling fields may differ
     /// from the exact occurrence in the store, even for OmniFocus and Markdown.
     func commitSmartBatch(_ plan: SmartBatchPlan, refreshed: SmartBatchPlan,
-                          calendarRevision: UUID, now: Date = .now,
+                          calendarRevision: UUID, now fixedTime: Date? = nil,
                           validateSource: () throws -> Void = {}) throws -> Int {
         let version = plan.request.version
         try checkRevision(version)
+        let now = fixedTime ?? Date.now
         let updates = try plan.updates(refreshed: refreshed, now: now)
         guard !updates.isEmpty, updates.count <= SmartBatchRequest.maximumCount,
               updates.count <= items.count, plan.lags.version == version else { throw Config.stale }
@@ -1950,6 +2033,7 @@ extension PlanStore {
                 else if plan.usedCalendar { throw BatchPolicy.calendarChanged }
                 // A different window can confirm a week without changing plans.json.
                 try validateSource()
+                try refreshed.checkCommitTime(at: fixedTime ?? Date.now)
             }
         }
         if plan.usedCalendar { try calendar.withExclusiveSync(commit) }

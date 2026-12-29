@@ -128,25 +128,35 @@ struct PlanProgressSheet: View {
                 PlanNextStepView(step: step, showProgress: false, showReminder: true, perform: nil)
             }
         }
-        if let latest = item.latestProgress {
+        if let log = item.progressLog {
             VStack(alignment: .leading, spacing: MistLayout.gap) {
-                if !latest.summary.isEmpty { line(UI.latest, latest.summary) }
-                if !latest.next.isEmpty { line(PlanProgressPolicy.next, latest.next) }
+                if let latest = item.latestProgress {
+                    if !latest.summary.isEmpty { line(latest.reviewLabel ?? UI.latest, latest.summary) }
+                    if !latest.next.isEmpty { line(latest.reviewLabel ?? PlanProgressPolicy.next, latest.next) }
+                } else if !item.note.isEmpty {
+                    line(UI.note, item.note)
+                }
                 DisclosureGroup(UI.history, isExpanded: $history) {
                     if history {
-                        ForEach((item.progressLog?.entries ?? []).reversed()) { row in
+                        ForEach(log.entries.reversed()) { row in
                             VStack(alignment: .leading, spacing: MistLayout.gap) {
                                 HStack {
                                     Text(row.date.formatted(UI.stamp)).monospacedDigit()
                                     Spacer()
-                                    Button(UI.change) {
-                                        draft.select(row)
-                                        history = false
-                                        error = nil
-                                    }.disabled(draft.changed)
+                                    if row.reviewedPart == nil {
+                                        Button(UI.change) {
+                                            draft.select(row)
+                                            history = false
+                                            error = nil
+                                        }.disabled(draft.changed)
+                                    }
                                 }
-                                if !row.summary.isEmpty { line(PlanProgressPolicy.summary, row.summary, compact: false) }
-                                if !row.next.isEmpty { line(PlanProgressPolicy.next, row.next, compact: false) }
+                                if !row.summary.isEmpty {
+                                    line(row.reviewLabel ?? PlanProgressPolicy.summary, row.summary, compact: false)
+                                }
+                                if !row.next.isEmpty {
+                                    line(row.reviewLabel ?? PlanProgressPolicy.next, row.next, compact: false)
+                                }
                                 Divider()
                             }
                         }

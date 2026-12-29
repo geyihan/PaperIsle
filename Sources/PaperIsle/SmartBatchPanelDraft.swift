@@ -60,14 +60,16 @@ struct SmartBatchInput: Identifiable, Sendable {
         static let fixed = "整项排期已固定"
         static let remainingLimit = Problem("本次安排不能超过扣除实际用时后的剩余估时。")
         static let existing = "已安排到下周或更晚，保留原排期"
-        static let started = "此段进行中，结束后再核对"
+        static let started = "当前时段尚未结束，结束后再核对"
         static let preserved = "未来时段已覆盖剩余估时"
         static let invalid = "请先核对任务的估时或排期"
+        static let exhausted = "实际投入已达到估时，请先核对估时"
         static let unavailable = "此任务不能通过当前入口改期"
         static let expired = Problem("目标周已结束，无法向过去补排。")
         static let elapsed = Problem("原有时段已开始或结束，请返回重新核对剩余时长。")
         static let needsMinutes = Problem("请填写仍需投入的分钟数，包含未来已排时长。")
         static let noGap = Problem("已有后续安排，仍需时长超过未来已排时长时才可补排。")
+        static let reservationLimit = Problem("本次安排须为正整数分钟，不能超过需补排的时长。")
         static let closingChanged = Problem("收尾日期、计划或时区已变化，请返回收尾重新核对。")
     }
 
@@ -91,6 +93,9 @@ struct SmartBatchInput: Identifiable, Sendable {
                 return Note.unavailable
             }
         }
+        if source == .nextWeek, item.origin != .omniFocus, item.actualSeconds > .zero,
+           let work = try? PlanRemainder(item: item, now: reference, settings: settings),
+           work.remainingMinutes == .zero { return Note.exhausted }
         if item.scheduleParts != nil {
             guard usesRemainder, item.origin != .omniFocus else { return Note.unavailable }
             if let first = item.scheduleParts?.first, !first.uses(zone) { return Note.otherZone }
@@ -153,6 +158,9 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
     private(set) var selected: Set<UUID>
     // Missing means use the saved estimate/default. Empty means an incomplete edit.
     var durations = [UUID: String]()
+    // Only estimated split tasks accept net reservation minutes. A missing
+    // estimate instead requires an explicit total, including retained parts.
+    var reservations = [UUID: String]()
     var weekends = false
 
     init(items: [PlanItem]) {
@@ -170,6 +178,7 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
         if !checked {
             selected.remove(id)
             durations.removeValue(forKey: id)
+            reservations.removeValue(forKey: id)
         } else if selected.count < SmartBatchRequest.maximumCount {
             selected.insert(id)
         }
@@ -195,7 +204,10 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
 
     func request(for input: SmartBatchInput) throws -> SmartBatchRequest {
         guard input.zone == .current, !selected.isEmpty, selected.count <= SmartBatchRequest.maximumCount,
-              input.items.count <= PlanPolicy.maxItems, durations.keys.allSatisfy(selected.contains) else {
+              input.items.count <= PlanPolicy.maxItems,
+              durations.count <= selected.count, reservations.count <= selected.count,
+              durations.keys.allSatisfy(selected.contains),
+              reservations.keys.allSatisfy({ selected.contains($0) && durations[$0] == nil }) else {
             throw PlanArchivePolicy.stale
         }
         try PlanPolicy.validateDate(input.day)
@@ -210,21 +222,28 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
             guard remaining.remove(item.id) != nil, input.exclusion(item) == nil else { throw PlanArchivePolicy.stale }
             let needsRemaining = input.usesRemainder && item.origin != .omniFocus &&
                 (item.scheduleParts != nil || item.actualSeconds > .zero || input.confirmsRemaining)
-            let work = needsRemaining ? try PlanRemainder(item: item, now: input.reference) : nil
+            let work = needsRemaining ? try PlanRemainder(item: item, now: input.reference,
+                                                          settings: input.settings) : nil
             var value: Int?
-            if let text = durations[item.id] {
+            if let text = reservations[item.id] {
+                guard let work, item.scheduleParts != nil,
+                      let amount = Self.minutes(text, for: item, allowingParts: true),
+                      let total = try? work.confirmedRemaining(forReservation: amount)
+                else { throw SmartBatchInput.Note.reservationLimit }
+                value = total
+            } else if let text = durations[item.id] {
                 guard let parsed = Self.minutes(text, for: item, allowingParts: input.usesRemainder) else { throw Self.invalid }
                 value = parsed
             } else if let work {
                 guard let amount = work.remainingMinutes, amount > .zero else { throw SmartBatchInput.Note.needsMinutes }
                 value = amount
             }
-            if input.source == .nextSession || input.confirmsRemaining, let value,
+            if input.usesRemainder, let value,
                let remaining = work?.remainingMinutes,
                value > remaining { throw SmartBatchInput.Note.remainingLimit }
             if item.scheduleParts != nil {
                 guard let work, let value else { throw SmartBatchInput.Note.needsMinutes }
-                if input.confirmsRemaining, value <= work.futureMinutes { throw SmartBatchInput.Note.noGap }
+                guard value > work.futureMinutes else { throw SmartBatchInput.Note.noGap }
                 // The scheduler deducts future reservations. Pass the entire remaining amount.
                 confirmations[item.id] = value
             } else {

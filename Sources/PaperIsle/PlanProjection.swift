@@ -298,6 +298,7 @@ struct PlanProjection: Sendable {
     let workScope: PlanWorkScope.Resolution
     let workNeedsCatalog: Bool
     let runningIDs: Set<UUID>
+    let executionPhases: [UUID: PlanExecution.Phase]
     let nextExecutionChange: Date?
 
     /// The Gantt chart and the calendar's post-save reveal must respect the
@@ -503,6 +504,7 @@ struct PlanProjection: Sendable {
         var byDay = [Date: [PlanItem]]()
         var availabilities = [UUID: PlanAvailability]()
         var runningIDs = Set<UUID>()
+        var executionPhases = [UUID: PlanExecution.Phase]()
         var nextExecutionChange: Date?
         let settings = preferences.effectiveCapacity
         // Determine execution once per assignment before expanding its reservations.
@@ -510,6 +512,7 @@ struct PlanProjection: Sendable {
         func trackExecution(_ item: PlanItem) {
             guard filter.scope != .review, item.isUnfinished else { return }
             let execution = PlanExecution(item, at: now, catalog: catalog, settings: settings)
+            executionPhases[item.id] = execution.phase
             if execution.status == .doing { runningIDs.insert(item.id) }
             if let change = execution.nextChange,
                change > now, change < (nextExecutionChange ?? .distantFuture) {
@@ -584,7 +587,7 @@ struct PlanProjection: Sendable {
                     needsOmniMetaRefresh: needsOmniMetaRefresh,
                     customer: filter.customer, customerLabel: customer?.label, workScope: work,
                     workNeedsCatalog: preferences.workScope.requiresCatalog,
-                    runningIDs: runningIDs, nextExecutionChange: nextExecutionChange)
+                    runningIDs: runningIDs, executionPhases: executionPhases, nextExecutionChange: nextExecutionChange)
     }
 
     private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {

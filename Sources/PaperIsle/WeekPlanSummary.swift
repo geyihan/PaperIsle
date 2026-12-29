@@ -13,6 +13,7 @@ struct WeekPlanSummary: View {
     var selection: WeekPlanBreakdown?
     var onSelect: ((WeekPlanBreakdown?) -> Void)?
     var reflect: (() -> Void)?
+    var showGoals: (() -> Void)?
     var confirmation: WeekConfirmationContext?
 
     private typealias Style = WeekPlanStyle
@@ -34,6 +35,8 @@ struct WeekPlanSummary: View {
         static let trackSpace = Style.trackHeight + trackInset * 2
         static let unit = "项", times = "次", emptyOverdue = "暂无超期任务"
         static let extraHint = "不计入完成率", overview = "复盘", reflectHelp = "查看所选周的计划与实际用时"
+        static let goals = "周目标", goalHelp = "查看各项目的每周投入目标、达成率和排期缺口"
+        static let loadTitleLines = 1
         static let rateHelp = "仅统计计划内任务，临时完成单列。"
         static let delayHelp = "改到更晚日期才计延期，同一任务多次延期只显示一行。"
         static let runningHelp = "查看计划内正在进行的任务。", waitingHelp = "查看计划内还未开始的任务。"
@@ -201,12 +204,17 @@ struct WeekPlanSummary: View {
         VStack(alignment: .leading, spacing: .zero) {
             HStack(spacing: Style.gap) {
                 Button { select(.load) } label: { heading(.load) }.buttonStyle(.plain).help(Layout.loadHelp)
+                if let showGoals {
+                    Button(Layout.goals, action: showGoals)
+                        .buttonStyle(.plain).foregroundStyle(Style.running)
+                        .frame(height: Layout.titleHeight).help(Layout.goalHelp)
+                }
                 if let reflect {
                     Button(Layout.overview, action: reflect)
                         .buttonStyle(.plain).foregroundStyle(Style.running)
                         .frame(height: Layout.titleHeight).help(Layout.reflectHelp)
                 }
-            }
+            }.lineLimit(Layout.loadTitleLines).minimumScaleFactor(Layout.minimumScale)
             control(.load, help: Layout.loadHelp) {
                 VStack(alignment: .leading, spacing: .zero) {
                     value(load.amount, suffix: load.capacityLabel, rate: load.rate)

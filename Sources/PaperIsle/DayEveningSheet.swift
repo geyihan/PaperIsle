@@ -18,6 +18,8 @@ struct DayEveningSheet: View {
         static let batch = "仅本机批量调整", next = "移至次日…", monday = "移至下周一…", remove = "移回未排期"
         static let movableOnly = "批量调整保留已分段和已固定的排期。"
         static let smart = "智能顺延…"
+        static let reviewed = "已保存核对。补排另行确认，其他时段保留。"
+        static let savedPrefix = "已保存核对。"
         static let restrict = "上级或受限任务，请在详情核对"
         static let changed = Problem("日期、来源或计划已变，请重新打开收尾。")
         static let scope = "按工作范围收尾，包含全部已启用来源和项目，不受清单筛选影响。"
@@ -76,6 +78,7 @@ struct DayEveningSheet: View {
     @UIState private var report: DayPersonalReportPreview.Input?
     @UIState private var pending: MoveDraft?
     @UIState private var smartBatch: SmartBatchInput?
+    @UIState private var missed: MissedPartReview?
 
     // Do not authorize a stored OmniFocus copy simply because a local task is
     // visible. The personal report and every closing action use the same input.
@@ -113,7 +116,11 @@ struct DayEveningSheet: View {
 
     var body: some View {
         Group {
-            if let smartBatch {
+            if let missed {
+                MissedPartPanel(request: missed, current: missed.version == store.generation,
+                                submit: { try resolve(missed, choice: $0) }, cancel: { self.missed = nil })
+                    .id(missed.id)
+            } else if let smartBatch {
                 SmartBatchPanel(model: model, store: store, input: smartBatch,
                                 validateSource: validateDay,
                                 cancel: { self.smartBatch = nil }, finish: finish)
@@ -140,6 +147,7 @@ struct DayEveningSheet: View {
         .mistSheet().foregroundStyle(Ink.primary)
         .disabled(saving).interactiveDismissDisabled(saving)
         .onChange(of: model.omniEnabled) { _, _ in
+            missed = nil
             guard personal else { return }
             smartBatch = nil
             report = nil
@@ -262,7 +270,11 @@ struct DayEveningSheet: View {
                                     }
                                 }
                                 Spacer()
-                                if SmartBatchInput.movable(item) {
+                                if item.scheduleParts != nil, access.canSchedule(item) {
+                                    MissedPartButton(item: item, day: today) { part in
+                                        openReview(item, part: part, version: version)
+                                    }
+                                } else if SmartBatchInput.movable(item) {
                                     Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
                                         .disabled(tomorrowConflict)
                                     Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
@@ -309,6 +321,55 @@ struct DayEveningSheet: View {
             .padding(.horizontal, PlannerLayout.margin)
             .frame(height: Layout.footer)
         }
+    }
+
+    private func checkReview(_ item: PlanItem, version: UUID) throws {
+        try validateDay()
+        guard !saving, !model.inProgress, !model.omniWrites.busy, !model.calendarSync.busy,
+              store.issue == nil, version == store.generation,
+              try summary.get().remainingToday.contains(item)
+        else { throw Layout.changed }
+    }
+
+    private func openReview(_ item: PlanItem, part: PlanSchedulePart, version: UUID) {
+        do {
+            try checkReview(item, version: version)
+            error = nil
+            message = nil
+            missed = try MissedPartReview(item: item, partID: part.id, day: today, version: version, now: .now)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func resolve(_ review: MissedPartReview, choice: MissedPartReview.Choice) throws {
+        try checkReview(review.item, version: review.version)
+        guard missed?.id == review.id else { throw Layout.changed }
+        if case .later = choice { missed = nil; return }
+        if let focus = model.focusSession {
+            let span = PlanWorkSpan(start: review.interval.start, end: review.interval.end)
+            if focus.taskID == review.item.id, focus.conflicts(with: .init(kind: .manual, spans: [span])) {
+                throw WorkLogUI.unfinished
+            }
+            if case .partial(let added?) = choice, focus.conflicts(with: .init(kind: .manual, spans: [added])) {
+                throw WorkLogUI.unfinished
+            }
+        }
+        let now = Date.now
+        let updated = try store.resolveMissedPart(review, choice: choice, omniEnabled: model.omniEnabled, now: now)
+        missed = nil
+        guard updated.isUnfinished else {
+            message = Layout.completed(updated)
+            return
+        }
+        let decision = DayClosingDecision(item: updated, now: now, settings: store.preferences.effectiveCapacity,
+                                          catalog: catalog)
+        if let reason = decision.exclusion {
+            message = Layout.savedPrefix + reason
+            return
+        }
+        message = Layout.reviewed
+        smartBatch = SmartBatchInput(source: .evening, day: max(tomorrow, PlanPolicy.calendar.startOfDay(for: now)),
+                                     version: store.generation, omniEnabled: model.omniEnabled, items: [updated],
+                                     now: now, settings: store.preferences.effectiveCapacity, catalog: catalog)
     }
 
     private func openClosing(_ candidates: [PlanItem], version: UUID) {

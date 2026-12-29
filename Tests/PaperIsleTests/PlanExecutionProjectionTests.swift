@@ -10,9 +10,10 @@ struct PlanExecutionProjectionTests {
         static let start = PlanClock(hour: 11, minute: .zero)
         static let minutes = 90, offset = TimeInterval(17)
         static let next = PlanClock(hour: 15, minute: .zero)
+        static let reportStatus = "**" + PlanStatus.todo.label + "**"
     }
 
-    @Test("远端任务到达精确开始时间后，周筛选、日报标记和报告一致，原任务保持可写回")
+    @Test("远端任务到达精确开始时间后仅标记当前时段，周筛选、日报标记和报告保留未开始")
     func syncedStart() throws {
         let day = try WeekPolicy.decode(Example.monday)
         let start = try #require(Example.start.exactDate(on: day)).addingTimeInterval(Example.offset)
@@ -34,23 +35,27 @@ struct PlanExecutionProjectionTests {
         }
         let before = try snapshot(day, .running)
         #expect(before.visibleRows.isEmpty && before.projection.nextExecutionChange == start)
+        #expect(before.projection.executionPhases[item.id] == .upcoming)
         let active = try snapshot(start, .running)
         let page = active.projection
-        #expect(active.visibleRows == [item] && active.visibleRows.first?.status == .todo)
-        #expect(page.nextExecutionChange == end && page.runningIDs == [item.id])
-        #expect(page.stats.running == 1 && page.stats.waiting == 1)
+        #expect(active.visibleRows.isEmpty && page.rows.contains(item))
+        #expect(page.nextExecutionChange == end && page.runningIDs.isEmpty)
+        #expect(page.executionPhases[item.id] == .current && page.executionPhases[plain.id] == .unscheduled)
+        #expect(page.stats.running == .zero && page.stats.waiting == page.rows.count)
         #expect(page.days.first?.stats == page.stats)
         let waiting = try snapshot(start, .waiting)
-        #expect(waiting.visibleRows == [plain])
-        let mark = PlanCalendarMark(item: item, today: start, running: page.runningIDs.contains(item.id))
-        #expect(mark.displayedStatus == .doing && mark.stateLabel == PlanStatus.doing.label)
+        #expect(Set(waiting.visibleRows.map(\.id)) == [plain.id, item.id])
+        let mark = PlanCalendarMark(item: item, today: start, running: page.runningIDs.contains(item.id),
+                                    phase: page.executionPhases[item.id])
+        #expect(mark.displayedStatus == .todo && mark.stateLabel == PlanExecution.Phase.current.label)
         #expect(mark.item.plannedClock == nil && mark.item.actualMinutes == nil)
         let report = try PlanReport.make(page: page, filter: filter, group: .tag)
-        #expect(report.body.contains("**进行中** · " + Example.title))
+        #expect(report.body.contains(Example.reportStatus + PlanReport.Format.separator + Example.title))
         let material = try PlanReport.writingMaterial(page: page, filter: filter)
-        #expect(material.contains("进行中 · " + Example.title))
+        #expect(material.contains(PlanStatus.todo.label + PlanReport.Format.separator + Example.title))
         let after = try snapshot(end, .running)
         #expect(after.visibleRows.isEmpty && after.projection.nextExecutionChange == nil)
+        #expect(after.projection.executionPhases[item.id] == .missed)
     }
 
     @Test("本周重点改期后仍按实际排期刷新，不影响原周统计")
@@ -72,7 +77,7 @@ struct PlanExecutionProjectionTests {
         let before = try snapshot(later)
         #expect(before.nextExecutionChange == start && before.focusRunningIDs.isEmpty)
         let active = try snapshot(start)
-        #expect(active.focusRunningIDs == [item.id] && active.focus == [item])
+        #expect(active.focusRunningIDs.isEmpty && active.focus == [item])
         #expect(active.projection.rows.isEmpty && active.projection.stats.running == .zero)
         let end = try #require(active.nextExecutionChange)
         let stopped = try snapshot(end)
@@ -95,9 +100,12 @@ struct PlanExecutionProjectionTests {
         }
         let gap = try page(finish, .week)
         #expect(gap.stats.waiting == 1 && gap.nextExecutionChange == next)
+        #expect(gap.executionPhases[item.id] == .missed)
         let active = try page(next, .day)
-        #expect(active.rows == [item] && active.stats.running == 1)
+        #expect(active.rows == [item] && active.stats.running == .zero)
+        #expect(active.executionPhases[item.id] == .current)
         let review = try page(next, .review)
+        #expect(review.executionPhases.isEmpty)
         #expect(review.stats.waiting == 1 && review.nextExecutionChange == nil)
         #expect(throws: Problem.self) { try page(Date(timeIntervalSinceReferenceDate: .nan), .day) }
     }

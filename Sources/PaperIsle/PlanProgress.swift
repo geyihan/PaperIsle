@@ -15,8 +15,8 @@ enum PlanProgressPolicy {
     static let changedTime = Problem("只能补录已经结束的一次实际用时。")
 }
 
-/// A note belongs to one execution. It can point at an existing work session
-/// but never stores minutes or participates in calendar occupancy.
+/// A note belongs to one execution. Historical reservations retain their
+/// original metadata, but never add work seconds or calendar occupancy.
 struct PlanProgress: Codable, Equatable, Identifiable, Sendable {
     private typealias P = PlanProgressPolicy
     let id: UUID
@@ -24,6 +24,11 @@ struct PlanProgress: Codable, Equatable, Identifiable, Sendable {
     let summary: String
     let next: String
     let sessionID: UUID?
+    var reviewedPart: PlanSchedulePart? = nil
+
+    /// Only the explicit non-execution disposition has no summary. These
+    /// entries stay visible in history without taking over "continue".
+    var isMissedReservationNote: Bool { reviewedPart != nil && summary.isEmpty }
 
     static func checkText(_ summary: String, _ next: String) throws {
         try PlanPolicy.check(summary, P.summary, limit: P.textLimit, lines: true, empty: true)
@@ -35,6 +40,11 @@ struct PlanProgress: Codable, Equatable, Identifiable, Sendable {
         try Self.checkText(summary, next)
         guard summary == summary.clean, next == next.clean,
               !summary.isEmpty || !next.isEmpty else { throw P.invalid }
+        if let reviewedPart {
+            let slot = try reviewedPart.reviewedInterval()
+            guard date >= slot.start, date <= slot.end,
+                  !isMissedReservationNote || sessionID == nil else { throw P.invalid }
+        }
     }
 
     /// The note appears once on the last day worked, even if the interval
@@ -54,6 +64,7 @@ struct PlanProgress: Codable, Equatable, Identifiable, Sendable {
 struct PlanProgressLog: Codable, Equatable, Sendable {
     private typealias P = PlanProgressPolicy
     private(set) var entries: [PlanProgress]
+    var containsPartReview: Bool { entries.contains { $0.reviewedPart != nil } }
 
     init(entries: [PlanProgress]) { self.entries = entries }
 
@@ -71,28 +82,40 @@ struct PlanProgressLog: Codable, Equatable, Sendable {
         guard !entries.isEmpty else { throw P.invalid }
     }
 
-    func validate(workLog: PlanWorkLog?) throws {
+    func validate(workLog: PlanWorkLog?, item: PlanItem? = nil) throws {
         guard !entries.isEmpty, entries.count <= P.entryLimit else { throw P.invalid }
-        var ids = Set<UUID>(), links = [UUID:Date]()
+        var ids = Set<UUID>(), links = [UUID:PlanProgress]()
+        var reviewed = Set<UUID>()
         var previous = Date.distantPast
         for entry in entries {
             try entry.validate()
             guard entry.date >= previous else { throw P.invalid }
             previous = entry.date
             guard ids.insert(entry.id).inserted else { throw P.invalid }
+            if let original = entry.reviewedPart {
+                guard item?.origin != .omniFocus, reviewed.insert(original.id).inserted else { throw P.invalid }
+            }
             if let session = entry.sessionID {
-                guard links.updateValue(entry.date, forKey: session) == nil else { throw P.invalid }
+                guard links.updateValue(entry, forKey: session) == nil else { throw P.invalid }
             }
         }
+        if !reviewed.isEmpty, let live = item?.scheduleParts,
+           live.contains(where: { reviewed.contains($0.id) }) { throw P.invalid }
         if !links.isEmpty {
             for session in workLog?.sessions ?? [] {
-                if let date = links.removeValue(forKey: session.id) {
+                if let linked = links.removeValue(forKey: session.id) {
                     // A move to another time zone must not make an earlier
                     // midnight allocation invalid or shift the recorded day.
                     guard session.kind == .manual, session.spans.count == P.single,
-                          let end = session.spans.last?.end,
-                          date == end || date == PlanProgress.lastInstant(before: end)
+                          let span = session.spans.last,
+                          linked.date == span.end || linked.date == PlanProgress.lastInstant(before: span.end)
                     else { throw P.invalid }
+                    if let original = linked.reviewedPart {
+                        let slot = try original.reviewedInterval()
+                        guard slot.start <= span.start, span.end <= slot.end,
+                              span.seconds < original.minutes * PlanWorkPolicy.secondsPerMinute
+                        else { throw P.invalid }
+                    }
                 }
             }
             guard links.isEmpty else { throw P.invalid }
@@ -103,12 +126,12 @@ struct PlanProgressLog: Codable, Equatable, Sendable {
         guard let index = entries.firstIndex(where: { $0.sessionID == sessionID }) else { return }
         let entry = entries[index]
         entries[index] = PlanProgress(id: entry.id, date: entry.date, summary: entry.summary,
-                                      next: entry.next, sessionID: nil)
+                                      next: entry.next, sessionID: nil, reviewedPart: entry.reviewedPart)
     }
 }
 
 extension PlanItem {
-    var latestProgress: PlanProgress? { progressLog?.entries.last }
+    var latestProgress: PlanProgress? { progressLog?.entries.last { !$0.isMissedReservationNote } }
 }
 
 struct PlanProgressRequest: Identifiable, Sendable {
@@ -140,7 +163,8 @@ struct PlanProgressRequest: Identifiable, Sendable {
         return acceptsProgress(record)
     }
 
-    func applying(summary: String, next: String, session: PlanWorkSession?, editing: UUID?, now: Date) throws -> PlanItem {
+    func applying(summary: String, next: String, session: PlanWorkSession?, editing: UUID?, now: Date,
+                  reviewedPart: PlanSchedulePart? = nil) throws -> PlanItem {
         try PlanPolicy.validateDate(now)
         try PlanProgress.checkText(summary, next)
         let summary = summary.clean, next = next.clean
@@ -150,10 +174,16 @@ struct PlanProgressRequest: Identifiable, Sendable {
             guard session == nil, let index = rows.firstIndex(where: { $0.id == editing }) else { throw P.invalid }
             guard !summary.isEmpty || !next.isEmpty else { throw P.empty }
             let original = rows[index]
+            guard reviewedPart == nil, original.reviewedPart == nil else { throw P.immutable }
             rows[index] = .init(id: original.id, date: original.date, summary: summary,
                                 next: next, sessionID: original.sessionID)
         } else {
             var date = now
+            if let reviewedPart {
+                let slot = try reviewedPart.reviewedInterval()
+                guard item.origin != .omniFocus, slot.end <= now else { throw P.invalid }
+                date = PlanProgress.lastInstant(before: slot.end)
+            }
             if let session {
                 try session.validate()
                 guard let span = session.spans.last, span.end <= now else { throw P.changedTime }
@@ -169,7 +199,8 @@ struct PlanProgressRequest: Identifiable, Sendable {
             }
             guard rows.count < P.entryLimit else { throw P.full }
             guard !rows.contains(where: { $0.id == id }) else { throw P.invalid }
-            let entry = PlanProgress(id: id, date: date, summary: summary, next: next, sessionID: session?.id)
+            let entry = PlanProgress(id: id, date: date, summary: summary, next: next, sessionID: session?.id,
+                                     reviewedPart: reviewedPart)
             // Backfilling an old interval must not displace newer progress.
             let index = rows.firstIndex(where: { $0.date > date }) ?? rows.endIndex
             rows.insert(entry, at: index)

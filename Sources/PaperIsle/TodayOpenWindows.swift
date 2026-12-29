@@ -11,9 +11,13 @@ struct TodayOpenWindows: Sendable {
         let minute: Double
     }
 
+    enum Scope {
+        case suggestions, timeline
+        var limit: Int { self == .suggestions ? GanttSlotPlan.resultLimit : PlanClock.minutesPerDay }
+    }
     let windows: [DateInterval]
 
-    init(days: [GanttSlotPlan.Day], now: Date) throws {
+    init(days: [GanttSlotPlan.Day], now: Date, scope: Scope = .suggestions) throws {
         try PlanPolicy.validateDate(now)
         guard days.count <= Policy.dayLimit else {
             throw PlanPolicy.invalid
@@ -47,7 +51,7 @@ struct TodayOpenWindows: Sendable {
             previousEnd = gap.end
 
             guard remaining > .zero,
-                  result.count < GanttSlotPlan.resultLimit,
+                  result.count < scope.limit,
                   gap.end > now else {
                 continue
             }

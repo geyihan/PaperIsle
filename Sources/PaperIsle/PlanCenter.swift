@@ -89,6 +89,7 @@ struct PlanCenter: View {
     @UIState var onlyUnfinished = false
     @UIState var weekBreakdown: WeekPlanBreakdown?
     @UIState var weekReflection = false
+    @UIState var weeklyGoals = false
     @UIState var smartSlot: SmartSlotRequest?
     @UIState var pendingTimeCheck: PlannerTimeCheck?
     @StateObject var inspector = PlanTaskInspectorState()
@@ -209,7 +210,7 @@ struct PlanCenter: View {
         return rendered == request
     }
     private var busyOutsideDialog: Bool {
-        if calendarSyncTarget != nil || smartSlot != nil || weekReflection || inspector.protectsInput ||
+        if calendarSyncTarget != nil || smartSlot != nil || weekReflection || weeklyGoals || inspector.protectsInput ||
             pendingTimeCheck != nil || meetingConfirmation != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
         if viewingGantt && ganttSheetPresented { return true }
@@ -227,7 +228,7 @@ struct PlanCenter: View {
     // Some sheets intentionally allow sync, but no sheet should be replaced
     // by an unrelated navigation command or incoming URL.
     private var hasHomeDialog: Bool {
-        dialog != nil || capacityPopover || awaitItem != nil || quickRescheduleTarget != nil ||
+        dialog != nil || weeklyGoals || capacityPopover || awaitItem != nil || quickRescheduleTarget != nil ||
             confirmSync || associationFailed || inspector.pending != nil || reportDraft?.automatic == true
     }
 
@@ -503,6 +504,7 @@ struct PlanCenter: View {
         .onChange(of: model.omniEnabled) { _, enabled in
             // Never widen a report or reschedule against a different directory after a toggle.
             weekReflection = false
+            weeklyGoals = false
             smartSlot = nil
             pendingTimeCheck = nil
             meetingConfirmation = nil
@@ -554,6 +556,11 @@ struct PlanCenter: View {
 
     private var plannerContent: some View {
         plannerLifecycle
+        // Keep the editor mounted while a successful save rebuilds the underlying week.
+        .sheet(isPresented: $weeklyGoals) {
+            ProjectWeeklyGoalPanel(store: store, start: filter.interval.start, omniEnabled: model.omniEnabled)
+                .paperTint()
+        }
         .sheet(isPresented: $weekReflection) {
             WeekReflectionView(model: model, store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in
                 guard weekReflection, scope == filter, !entering, !importing, !writes.busy,
@@ -593,7 +600,7 @@ struct PlanCenter: View {
             CalendarSyncPanel(model: model, taskID: target.taskID, initialFilter: target.filter).paperTint()
         }
         .onKeyPress(phases: .down) { press in
-            guard calendarSyncTarget == nil, !weekReflection, smartSlot == nil, inspector.item == nil,
+            guard calendarSyncTarget == nil, !weekReflection, !weeklyGoals, smartSlot == nil, inspector.item == nil,
                   pendingTimeCheck == nil, meetingConfirmation == nil else { return .ignored }
             return handlePlannerKeyPress(press)
         }

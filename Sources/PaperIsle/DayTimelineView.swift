@@ -7,6 +7,36 @@ enum TimelineCalendarLabel {
     static let allDay = "全天日程", allDayDisplayOnly = allDay + PlanCalendarLayout.separator + displayOnly
 }
 
+extension DayTimelineBlock {
+    /// The projection owns execution evidence and precise synced times.
+    /// Only split reservations have a separate clock for each grid block.
+    func reservationPhase(_ phase: PlanExecution.Phase?, at now: Date) -> PlanExecution.Phase? {
+        guard let phase, phase.hasReservationLabel, let part else { return phase }
+        guard let parts = item.scheduleParts, parts.count <= PlanSchedulePart.maximumCount,
+              let segment = parts.first(where: { $0.id == part.id }),
+              segment.uses(PlanPolicy.calendar.timeZone), let interval = try? segment.interval()
+        else { return .unscheduled }
+        return phase.inReservation(interval, now: now)
+    }
+}
+
+/// Keep the original duration or clock readable even in narrow, overlapping blocks.
+struct TimelineReservationLabel: View {
+    let text: String
+    let phase: PlanExecution.Phase?
+
+    var body: some View {
+        if let phase, phase.hasReservationLabel {
+            ViewThatFits(in: .horizontal) {
+                Text(verbatim: text + PlanCalendarLayout.separator + phase.label).fixedSize()
+                Text(verbatim: text)
+            }
+        } else {
+            Text(verbatim: text)
+        }
+    }
+}
+
 struct DayTimelineTimeProposal: Identifiable, Equatable, Sendable {
     let id = UUID()
     let item: PlanItem
@@ -43,6 +73,7 @@ struct DayTimelineView: View {
     var keyboardFocus: UUID? = nil
     var completion: OmniCompletionAccess = .disabled
     var runningIDs: Set<UUID> = []
+    var executionPhases: [UUID: PlanExecution.Phase] = [:]
     var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
     var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
@@ -320,7 +351,8 @@ struct DayTimelineView: View {
     }
 
     private func statusButton(_ item: PlanItem) -> some View {
-        let mark = PlanCalendarMark(item: item, today: today, completion: completion, running: runningIDs.contains(item.id))
+        let mark = PlanCalendarMark(item: item, today: today, completion: completion,
+                                    running: runningIDs.contains(item.id), phase: executionPhases[item.id])
         return PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggle(item) })
     }
 
@@ -500,6 +532,9 @@ struct DayTimelineView: View {
         height: CGFloat
     ) -> some View {
         let item = block.item
+        let phase = block.reservationPhase(executionPhases[item.id], at: fixedNow ?? today)
+        let mark = PlanCalendarMark(item: item, today: today, completion: completion,
+                                    running: runningIDs.contains(item.id), phase: phase)
         let canEdit = dragAccess.canSchedule(item)
         let compact = height < Marker.compactHeight
         let previewing = movingID == block.gridID || resizingID == block.gridID
@@ -519,7 +554,8 @@ struct DayTimelineView: View {
                 }
                 if height >= 42 {
                     HStack(spacing: MistLayout.gap) {
-                        Text(PlanTimeModel.formatMinutes(durationMinutes))
+                        TimelineReservationLabel(text: PlanTimeModel.formatMinutes(durationMinutes),
+                                                 phase: previewing ? nil : phase)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Ink.accent)
                         if !block.isEstimated {
@@ -569,9 +605,9 @@ struct DayTimelineView: View {
                     }
                 }
             }
-            .help(blockTooltip(block))
+            .help(blockTooltip(block, stateLabel: mark.stateLabel))
             .modifier(TimelineBlockControls(
-                block: block, stateLabel: item.displayedStatus(running: runningIDs.contains(item.id)).label,
+                block: block, stateLabel: mark.stateLabel,
                 day: date, version: storeGeneration, editable: canEdit && block.part == nil, edit: edit, commit: commitBlock
             ))
             .gesture(
@@ -678,9 +714,8 @@ struct DayTimelineView: View {
         }
     }
 
-    private func blockTooltip(_ block: DayTimelineBlock) -> String {
-        let status = block.item.displayedStatus(running: runningIDs.contains(block.item.id))
-        var parts = [block.item.title, status.label, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
+    private func blockTooltip(_ block: DayTimelineBlock, stateLabel: String) -> String {
+        var parts = [block.item.title, stateLabel, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
         if block.pinnedOnGrid { parts.append(GridPartLabel.pinned) }
         if block.overlapsVisibleTask { parts.append(GridPartLabel.overlap) }
         if let part = block.part { parts.append(part.label) }

@@ -23,6 +23,8 @@ struct WeekVariancePanel: View {
         static let back = "上一页", next = "下一页"
         static let metricHeight: CGFloat = 42, columnWidth: CGFloat = 105, spanWidth: CGFloat = 128
         static let projects = "项目投入", trend = "每周对照"
+        static let goals = "项目每周投入目标"
+        static let goalScope = "按当前目标和筛选范围重算，达成率只计实际投入。"
         static let week = "周一", project = "项目", completion = "完成"
         static let recorded = "记录投入", saved = "原排时长", unknown = "不可比"
         static let archived = "整项估时优先用首次留存值。带 * 的任务使用当前估时。"
@@ -195,6 +197,12 @@ struct WeekVariancePanel: View {
 
     @ViewBuilder private var trends: some View {
         let start = offset < value.projects.count ? offset : .zero
+        if !value.weeklyGoals.isEmpty {
+            Text(UI.goals).font(.headline)
+            hint(UI.goalScope)
+            ProjectWeeklyGoalRows(rows: value.weeklyGoals)
+            Divider()
+        }
         Text(UI.projects).font(.headline)
         line(UI.project, value.basis, UI.recorded, UI.completion).foregroundStyle(Ink.secondary)
         ForEach(value.projects.dropFirst(start).prefix(UI.pageSize)) { project in

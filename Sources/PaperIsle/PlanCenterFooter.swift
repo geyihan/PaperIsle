@@ -29,15 +29,21 @@ extension PlanCenter {
             .disabled(importing || writes.busy || store.issue != nil || inspector.dirty)
     }
 
+    private var recentTasks: some View {
+        PlanResumeButton(store: store, filter: progressFilter, omniEnabled: model.omniEnabled,
+                         edit: edit, model: model, continueTask: resumeTask, record: openTaskProgress,
+                         arrange: arrangeRecentTask, pending: sync.requiresRefresh,
+                         today: viewingToday ? todayFilter : nil)
+            .disabled(importing || writes.busy || entering || inspector.protectsInput ||
+                      inspector.pending != nil || store.issue != nil || preparingProgress != nil)
+    }
+
     @ViewBuilder private var sessionControls: some View {
-        let resume = PlanResumeButton(store: store, filter: filter, omniEnabled: model.omniEnabled,
-                                      edit: edit, model: model, continueTask: openTaskProgress)
-            .disabled(importing || writes.busy || entering || inspector.dirty || store.issue != nil)
         if compact || compactHeader {
-            resume.labelStyle(.iconOnly)
+            recentTasks.labelStyle(.iconOnly)
             progressButton.labelStyle(.iconOnly)
         } else {
-            resume
+            recentTasks
             progressButton
         }
     }
@@ -230,6 +236,10 @@ extension PlanCenter {
                 }
                 .accessibilityLabel(Layout.Work.undo).help(Layout.Work.undo)
                 .disabled(importing || writes.busy || store.issue != nil)
+            }
+            if viewingToday, todayScope != .completed {
+                if (compact || compactHeader) && model.omniEnabled { recentTasks.labelStyle(.iconOnly) }
+                else { recentTasks }
             }
             if viewingToday, model.omniEnabled, activeCustomer != nil || filter.source == .omniFocus {
                 workReportButtons

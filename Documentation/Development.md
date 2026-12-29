@@ -2,7 +2,26 @@
 
 2026-12-29 · Apple Silicon · 最低 macOS 14
 
-尚未交付的功能见[开发计划与历史待办](Roadmap.md)，包括[钉钉与飞书直连](Roadmap.md#钉钉与飞书日历)。下表记录各版本实际交付的范围和验证结果。
+尚未交付的功能见[开发计划与历史待办](Roadmap.md)，包括[钉钉与飞书直连](Roadmap.md#钉钉与飞书日历)。下文记录各版本的交付范围和验证结果。
+
+## 1.0.0 计划中心（113）
+
+基线为 0.99.0（112）。[七项计划与验收条件](Roadmap.md#100-交付范围) · [今日任务与时间轴](Planner.md#今日任务与时间轴) · [计划升级和回退](Planner.md#计划升级和回退) · [发布复审](Checks.md#100-发布复审)
+
+- **展示与排期**　今日清单按执行实例去重，时间轴按任务和分段标识定位。可见任务取当前筛选，空档按完整占用计算。拖放只预选任务和空档，沿用[空档排期](../Sources/PaperIsle/TodaySlotPlan.swift)的候选校验和确认流程。快速新建使用本机任务，提交前复核计划版本、时区、日历和容量。
+- **核对与补排**　[收尾](../Sources/PaperIsle/DayEveningSheet.swift)将原时段和结论留在进展记录中。核对、释放对应时段和可选补录一次保存，后续补排单独确认。[剩余工作量](../Sources/PaperIsle/PlanRemainder.swift)取整项估时减累计投入的整分钟数。按本次分钟数补排时，传给[排期器](../Sources/PaperIsle/RemainingReservation.swift)的量包含未来预留，排期器扣除一次。
+- **进展与状态**　[最近推进](../Sources/PaperIsle/PlanResume.swift)先限定可见任务，再按项目标识分组。[执行状态](../Sources/PaperIsle/PlanExecution.swift)区分时钟位置和执行依据。到达排期时刻只更新显示，不写任务、用时或外部日历。
+- **周目标**　[计划偏好](../Sources/PaperIsle/PlanModels.swift)按项目标识保存每周目标分钟数。[周目标缺口](../Sources/PaperIsle/ProjectWeeklyGoals.swift)按当周实际投入和未来安排计算，达成率只计实际投入。
+- **存储兼容性**　周目标或带原分段的[核对记录](../Sources/PaperIsle/PlanProgress.swift)需要格式 17 或 18。首次升级前由[计划存储](../Sources/PaperIsle/PlanStore.swift)核验已有归档并保留副本。未执行的核对记录不作为执行证据，也不参与最近推进排序。
+
+**回归验证重点**
+
+| 场景 | 检查方式 |
+| --- | --- |
+| 时间轴与空档 | [快建和定位测试](../Tests/PaperIsleTests/TodayQuickTaskTests.swift)覆盖多段、筛选外占用、无效输入、日历变化和满载。[拖放与定位](../Tests/PaperIsleTests/TodayAgendaTests.swift)覆盖跨窗口拖入、过期版本、非法分钟和分段定位。窄窗口收起时间轴并保留空档入口。 |
+| 收尾与补排 | [核对与存储测试](../Tests/PaperIsleTests/MissedPartStoreTests.swift)从两段各 60 分钟的任务开始。第一段补录 20 分钟后，第二段保留，预览只补 40 分钟。撤销补排应保留原核对，日历关联或用时冲突应阻止不安全的修改。 |
+| 项目切换与执行 | [候选筛选](../Tests/PaperIsleTests/PlanResumeTests.swift)和[执行判断](../Tests/PaperIsleTests/ExecutionPhaseIntegrationTests.swift)核对失效项目、跨日时段、文字进展与手动归列。用两个项目交替记录，检查展开后均可继续，切换后沿用可见范围。 |
+| 周目标 | [目标与排序测试](../Tests/PaperIsleTests/ProjectWeeklyGoalsTests.swift)区分按周实耗、未来预留和超额达成。[归档测试](../Tests/PaperIsleTests/ProjectWeeklyGoalArchiveTests.swift)覆盖重复设置、旧版备份、工作范围和并发修改。 |
 
 ## 0.99.0 今日任务、进展与收尾（112）
 

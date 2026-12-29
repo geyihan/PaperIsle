@@ -127,11 +127,11 @@ struct WeekReflectionProgressList: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !entry.summary.isEmpty {
-                detailField(label: PlanProgressPolicy.summary, content: entry.summary)
+                detailField(label: entry.reviewLabel ?? PlanProgressPolicy.summary, content: entry.summary)
             }
 
             if !entry.next.isEmpty {
-                detailField(label: PlanProgressPolicy.next, content: entry.next)
+                detailField(label: entry.reviewLabel ?? PlanProgressPolicy.next, content: entry.next)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

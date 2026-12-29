@@ -50,20 +50,57 @@ extension PlanCenter {
         dialog = .todayClosing(PlanPolicy.calendar.startOfDay(for: .now))
     }
 
-    func openTaskProgress(_ item: PlanItem) {
+    /// Today has its own project, tag and search filter. Do not apply a
+    /// calendar-only selection to it, or drop a selected customer on handoff.
+    var progressFilter: PlanFilter {
+        viewingToday ? PlanFilter(scope: .day, source: filter.source, customer: activeCustomer) : filter
+    }
+
+    private func checkProgress(_ item: PlanItem) throws {
         guard progressAvailable, store.items.contains(item),
               item.origin != .omniFocus || !sync.requiresRefresh,
-              PlanProgressRequest.eligible(item, omniEnabled: model.omniEnabled, catalog: store.catalog) else {
-            problem = PlanArchivePolicy.stale.message
-            return
-        }
+              PlanProgressRequest.eligible(item, omniEnabled: model.omniEnabled, catalog: store.catalog)
+        else { throw PlanArchivePolicy.stale }
+        let catalog = model.omniEnabled ? store.catalog : nil
+        let scope = try store.preferences.workScope.resolve(catalog: catalog)
+        guard !scope.unavailable, scope.includes(item) else { throw PlanWorkScope.unavailable }
+        try store.checkRevision(store.generation)
+    }
+
+    func openTaskProgress(_ item: PlanItem) {
         do {
-            let scope = try store.preferences.workScope.resolve(catalog: model.omniEnabled ? store.catalog : nil)
-            guard !scope.unavailable, scope.includes(item) else { throw PlanWorkScope.unavailable }
-            try store.checkRevision(store.generation)
+            try checkProgress(item)
             clearFeedback()
             afterProgress = nil
             dialog = .taskProgress(PlanProgressRequest(item: item, version: store.generation))
+        } catch { problem = error.localizedDescription }
+    }
+
+    /// The focus rail owns any existing unsaved time. Where today's local
+    /// filters cannot travel with focus, keep the task in its current view.
+    func resumeTask(_ item: PlanItem) {
+        do {
+            guard item.isUnfinished, afterProgress == nil else { throw PlanArchivePolicy.stale }
+            guard let scope = PlanResume.focusFilter(progressFilter, today: viewingToday ? todayFilter : nil,
+                                                     preferences: store.preferences) else {
+                openTaskProgress(item)
+                return
+            }
+            try checkProgress(item)
+            clearFeedback()
+            model.startFocusSession(item, returnFilter: scope)
+            PlanWorkflow.log.debug("Requested focus for a recent task")
+        } catch { problem = error.localizedDescription }
+    }
+
+    func arrangeRecentTask(_ item: PlanItem) {
+        do {
+            guard item.isUnfinished, afterProgress == nil else { throw PlanArchivePolicy.stale }
+            try checkProgress(item)
+            clearFeedback()
+            let request = ProgressFollowUp(destination: .schedule, item: item,
+                                           version: store.generation, section: section)
+            prepareNextReservation(request, afterSaving: false)
         } catch { problem = error.localizedDescription }
     }
 
@@ -103,15 +140,18 @@ extension PlanCenter {
                 try model.revealPlan(target)
             } catch { problem = error.localizedDescription }
             return
-        case .schedule: break
+        case .schedule:
+            prepareNextReservation(next, afterSaving: true)
         }
+    }
 
+    private func prepareNextReservation(_ next: ProgressFollowUp, afterSaving: Bool) {
         let token = UUID(), now = Date.now
         let items = store.items, settings = store.preferences, enabled = model.omniEnabled
         let catalog = enabled ? store.catalog : nil
         let dependencies = store.dependencies, rules = model.planner.actions.values.rules
         let source = inspectorScope
-        let scope = viewingToday ? PlanFilter(scope: .day, focus: now, source: filter.source) : filter
+        let scope = progressFilter
         preparingProgress = token
         Task { @MainActor in
             defer { if preparingProgress == token { preparingProgress = nil } }
@@ -127,6 +167,7 @@ extension PlanCenter {
                 guard canPresentProgress, section == next.section, source == inspectorScope,
                       next.version == store.generation, enabled == model.omniEnabled,
                       rules == model.planner.actions.values.rules, !calendarSync.busy,
+                      next.item.origin != .omniFocus || !sync.requiresRefresh,
                       PlanPolicy.calendar.isDate(now, inSameDayAs: .now) else {
                     problem = ProgressEntryUI.stale
                     return
@@ -138,7 +179,7 @@ extension PlanCenter {
                     return
                 }
                 // A date by itself protects the day in board shortcuts, but
-                // has no time interval. After an explicit save-and-arrange,
+                // has no time interval. After an explicit scheduling request,
                 // replace this one local reservation instead of duplicating it.
                 if card.allowsNextStep, !step.active, !step.nextHasTime, step.nextStart != nil,
                    card.schedule?.inherited != true,
@@ -158,11 +199,12 @@ extension PlanCenter {
                     feedback = reason
                     return
                 }
-                openNextReservation(card, action, next.version, afterSaving: true)
+                openNextReservation(card, action, next.version, afterSaving: afterSaving)
             } catch {
                 guard preparingProgress == token else { return }
-                PlanWorkflow.log.error("Progress saved, next reservation snapshot unavailable")
-                problem = ProgressEntryUI.saved + ProgressEntryUI.separator + error.localizedDescription
+                PlanWorkflow.log.error("Next reservation snapshot unavailable")
+                let prefix = afterSaving ? ProgressEntryUI.saved + ProgressEntryUI.separator : ""
+                problem = prefix + error.localizedDescription
             }
         }
     }

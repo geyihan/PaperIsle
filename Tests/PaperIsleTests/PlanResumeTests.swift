@@ -172,4 +172,201 @@ struct PlanResumeTests {
                                   omniEnabled: false, now: monday)
         }
     }
+
+    @Test("按项目标识各取最近一项，文字和用时按发生时间倒序，未归组只出现一次")
+    func recentProjects() throws {
+        let study = try PlanFacet.local(Fixture.project), work = try PlanFacet.local(Fixture.folderTitle)
+        var old = try logged(Fixture.earlier)
+        old.project = study
+        var recent = try logged(Fixture.recent)
+        recent.project = study
+        let written = try PlanProgressRequest(item: .init(title: Fixture.example, project: work), version: UUID())
+            .applying(summary: Fixture.note, next: Fixture.tag, session: nil, editing: nil, now: monday)
+        let inbox = try logged(Fixture.middle), later = try logged(Fixture.last)
+        let tasks = [old, inbox, recent, later, written]
+        let result = try PlanResume.byProject(in: tasks, preferences: .init(), filter: filter,
+                                              omniEnabled: false, now: monday)
+        #expect(result.map(\.item) == [written, later, recent])
+        #expect(result.map(\.projectLabel) == [work.fullName, PlanGroup.project.unassigned, study.fullName])
+        #expect(result.first?.progress?.next == Fixture.tag)
+        #expect(result.first?.totalSeconds == .zero)
+        #expect(result.last?.lastSeconds == Fixture.units)
+        let subset = try PlanResume.byProject(in: tasks, preferences: .init(), filter: filter,
+                                              omniEnabled: false, now: monday, allowedIDs: [old.id])
+        #expect(subset.map(\.item) == [old])
+        let empty = try PlanResume.byProject(in: tasks, preferences: .init(), filter: filter,
+                                             omniEnabled: false, now: monday, allowedIDs: [])
+        #expect(empty.isEmpty)
+    }
+
+    @Test("同一时刻保留原顺序，不显示时钟回拨后位于未来的进展")
+    func tieAndClockRollback() throws {
+        func entry(_ task: PlanItem, text: String, date: Date) throws -> PlanItem {
+            try PlanProgressRequest(item: task, version: UUID()).applying(
+                summary: text, next: "", session: nil, editing: nil, now: date)
+        }
+        let original = try entry(.init(title: Fixture.project), text: Fixture.note, date: previous)
+        let future = try entry(original, text: Fixture.tag, date: span(Fixture.future, on: monday).end)
+        let other = try entry(.init(title: Fixture.tag, project: try .local(Fixture.project)),
+                              text: Fixture.example, date: previous)
+        let tie = try entry(.init(title: Fixture.example), text: Fixture.example, date: previous)
+        let result = try PlanResume.byProject(in: [future, other, tie], preferences: .init(), filter: filter,
+                                              omniEnabled: false, now: monday)
+        #expect(result.map(\.item) == [future, other])
+        #expect(result.first?.progress?.summary == Fixture.note)
+        #expect(result.first?.endedAt == previous)
+    }
+
+    @Test("待同步的跨来源项目回退本机进展，已消失的外部任务不恢复")
+    func pendingRefresh() throws {
+        let project = OmniCatalog.Project(id: Fixture.projectID, name: Fixture.project, folderID: nil)
+        let facet = PlanFacet(id: project.id, path: [project.name])
+        var local = try logged(Fixture.earlier)
+        local.project = facet
+        var remote = try logged(Fixture.recent)
+        remote.origin = .omniFocus
+        remote.project = facet
+        remote.remoteID = Fixture.remote
+        func result(_ taskIDs: [String], pending: Bool) throws -> [PlanItem] {
+            let catalog = OmniCatalog(folders: [], projects: [project], taskIDs: taskIDs, parents: [:])
+            return try PlanResume.byProject(in: [local, remote], preferences: .init(), filter: filter,
+                                            catalog: catalog, omniEnabled: true, now: monday, pending: pending).map(\.item)
+        }
+        #expect(try result([Fixture.remote], pending: false) == [remote])
+        #expect(try result([Fixture.remote], pending: true) == [local])
+        #expect(try result([], pending: false) == [local])
+    }
+
+    @Test("今日项目与标签筛选保留昨日未排期任务，当前搜索无匹配不能回退全部")
+    func personalResumeScope() throws {
+        let project = try PlanFacet.local(Fixture.project)
+        let tag = try PlanFacet.local(Fixture.tag)
+        var selected = try logged(Fixture.earlier)
+        selected.project = project
+        selected.tags = [tag]
+        var newer = try logged(Fixture.middle)
+        newer.project = project
+        let inbox = try logged(Fixture.last)
+        let rows = [inbox, newer, selected]
+        let preferences = PlanPreferences()
+        let query = PlanFilter(scope: .day, focus: monday, source: .local)
+        func result(_ filter: OmniTodayIndex.Filter) throws -> [PlanItem] {
+            let ids = try PlanResume.matchingToday(filter, items: rows, preferences: preferences,
+                                                   filter: query, catalog: nil, enabled: false)
+            return try PlanResume.byProject(in: rows, preferences: preferences, filter: query,
+                                            omniEnabled: false, now: monday, allowedIDs: ids).map(\.item)
+        }
+        #expect(try result(.init(project: .project(project.id), tag: .tag(tag.id))) == [selected])
+        #expect(try result(.init(query: Fixture.tag)) == [selected])
+        #expect(try result(.init(query: Fixture.project)) == [newer])
+        #expect(try result(.init(project: .inbox)) == [inbox])
+        #expect(try result(.init(query: Fixture.folderTitle)).isEmpty)
+        #expect(throws: Problem.self) { try result(.init(tag: .tag(Fixture.folder))) }
+        #expect(throws: Problem.self) { try result(.init(folderID: Fixture.folder)) }
+    }
+
+    @Test("客户最近推进按真实目录和来源判断，工作范围失效或切换来源时不复用旧结果")
+    func customerResumeScope() throws {
+        let folder = OmniCatalog.Folder(id: Fixture.folder, name: Fixture.folderTitle, parentID: nil)
+        let project = OmniCatalog.Project(id: Fixture.projectID, name: Fixture.project, folderID: folder.id)
+        let catalog = OmniCatalog(folders: [folder], projects: [project], taskIDs: [Fixture.remote], parents: [:])
+        let facet = PlanFacet(id: project.id, path: [folder.name, project.name])
+        var local = try logged(Fixture.middle)
+        local.project = facet
+        var remote = try logged(Fixture.earlier)
+        remote.origin = .omniFocus
+        remote.remoteID = Fixture.remote
+        remote.project = facet
+        let unrelated = try logged(Fixture.last)
+        let rows = [local, remote, unrelated]
+        func ids(_ source: CustomerSources, active: CustomerSources, enabled: Bool = true) throws -> Set<UUID> {
+            let scope = OmniCustomerScope(folderID: folder.id, projectID: project.id, sources: active)
+            let filter = PlanFilter(scope: .day, focus: monday, source: active.planOrigin, customer: scope)
+            let today = OmniTodayIndex.Filter(project: .project(project.id), folderID: folder.id, sources: source)
+            return try PlanResume.matchingToday(today, items: rows, preferences: .init(), filter: filter,
+                                                catalog: catalog, enabled: enabled)
+        }
+        #expect(try ids(.omni, active: .omni) == [remote.id])
+        #expect(try ids(.all, active: .all) == [remote.id, local.id])
+        #expect(throws: Problem.self) { try ids(.all, active: .omni) }
+        #expect(throws: Problem.self) { try ids(.omni, active: .omni, enabled: false) }
+    }
+
+    @Test("接着做保留来源与精确分组，组合筛选无法带入专注时沿用任务进展页")
+    func focusScope() throws {
+        let project = try PlanFacet.local(Fixture.project), tag = try PlanFacet.local(Fixture.tag)
+        let base = PlanFilter(scope: .day, focus: monday, source: .local)
+        let group = PlanPreferences(group: .project)
+        var today = OmniTodayIndex.Filter(project: .project(project.id))
+        let result = try #require(PlanResume.focusFilter(base, today: today, preferences: group))
+        #expect(result.selected == [project.id] && result.source == base.source)
+        today.tag = .tag(tag.id)
+        #expect(PlanResume.focusFilter(base, today: today, preferences: group) == nil)
+        let tags = PlanPreferences(group: .tag)
+        today.project = .all
+        #expect(PlanResume.focusFilter(base, today: today, preferences: tags) == nil)
+        today.tag = .untagged
+        #expect(PlanResume.focusFilter(base, today: today, preferences: tags) == nil)
+        today.tag = .all
+        today.query = Fixture.example
+        #expect(PlanResume.focusFilter(base, today: today, preferences: tags) == nil)
+        #expect(PlanResume.focusFilter(result, today: nil, preferences: group) == result)
+    }
+
+    @Test("个人标签筛选只保留父任务时，接着做不能从专注栏显示未匹配的子任务")
+    func personalTagDoesNotExpandChildren() throws {
+        let tag = try PlanFacet.local(Fixture.tag)
+        var parent = try logged(Fixture.earlier)
+        parent.tags = [tag]
+        var child = try logged(Fixture.recent)
+        child.localParentID = parent.id
+        let preferences = PlanPreferences(group: .tag)
+        let base = PlanFilter(scope: .day, focus: monday, source: .local)
+        let today = OmniTodayIndex.Filter(tag: .tag(tag.id))
+        let ids = try PlanResume.matchingToday(today, items: [parent, child], preferences: preferences,
+                                               filter: base, catalog: nil, enabled: false)
+        #expect(ids == [parent.id])
+        #expect(PlanResume.focusFilter(base, today: today, preferences: preferences) == nil)
+    }
+
+    @Test("日历按标签、知识库或可用性收窄时留在进展页，客户的精确标签可进入专注")
+    func focusChildrenScope() throws {
+        let tag = try PlanFacet.local(Fixture.tag)
+        let tags = PlanPreferences(group: .tag)
+        var choice = filter
+        choice.selected = [tag.id]
+        #expect(PlanResume.focusFilter(choice, today: nil, preferences: tags) == nil)
+        choice.selected = [UUID().uuidString]
+        #expect(PlanResume.focusFilter(choice, today: nil, preferences: .init(group: .library)) == nil)
+        choice.selected.removeAll()
+        choice.hideUnavailable = true
+        #expect(PlanResume.focusFilter(choice, today: nil, preferences: tags) == nil)
+        let customer = OmniCustomerScope(folderID: Fixture.folder, tagID: tag.id, sources: .all)
+        let scoped = PlanFilter(scope: .day, focus: monday, customer: customer)
+        let today = OmniTodayIndex.Filter(customer: customer)
+        #expect(PlanResume.focusFilter(scoped, today: today, preferences: tags) == scoped)
+        #expect(PlanResume.focusFilter(scoped, today: nil, preferences: tags) == scoped)
+    }
+
+    @Test("确认未执行的系统记录不挤掉用户的下一步，未开始任务不会凭空进入最近推进")
+    func skippedReservation() throws {
+        let part = PlanSchedulePart(day: previous, clock: .init(hour: Fixture.future, minute: .zero),
+                                    minutes: Fixture.estimate)
+        func skip(_ task: PlanItem) throws -> PlanItem {
+            try PlanProgressRequest(item: task, version: UUID()).applying(
+                summary: "", next: Fixture.example, session: nil, editing: nil, now: monday, reviewedPart: part)
+        }
+        let task = PlanItem(title: Fixture.example, estimatedMinutes: Fixture.estimate)
+        let empty = try skip(task)
+        let list = try PlanResume.byProject(in: [empty], preferences: .init(), filter: filter,
+                                            omniEnabled: false, now: monday)
+        #expect(list.isEmpty)
+        let earlier = try PlanProgressRequest(item: task, version: UUID()).applying(
+            summary: "", next: Fixture.note, session: nil, editing: nil, now: previous)
+        let updated = try skip(earlier)
+        let result = try #require(try PlanResume.latest(in: [updated], preferences: .init(), filter: filter,
+                                                       omniEnabled: false, now: monday))
+        #expect(result.endedAt == previous && result.totalSeconds == .zero)
+        #expect(result.item.latestProgress?.next == Fixture.note)
+    }
 }

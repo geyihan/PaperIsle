@@ -22,15 +22,19 @@ struct PlannerHomeRenderTests {
         ]
         static let timeout = Duration.seconds(10), step = Duration.milliseconds(10)
         static let export = ProcessInfo.processInfo.environment["PAPERISLE_HOME_PREVIEW"] == "1"
-        static let settle = Duration.milliseconds(600), folder = ".build/review099"
+        static let settle = Duration.milliseconds(600), folder = ".build/review100"
         static let board = "task-board.png", narrow = "task-board-minimum.png"
         static let quadrants = "quadrants.png", calendar = "calendar.png", today = "today.png"
         static let compactToday = "today-minimum.png", progress = "progress.png"
+        static let targets = "weekly-goals.png", reviewPanel = "missed-part.png"
+        static let evening = PlanClock(hour: PlanClock.maxHour, minute: PlanClock.maxMinute)
+        static let panelSize = CGSize(width: 716, height: 496)
         static let summary = "完成基础练习", next = "继续部署实验"
     }
 
     @Test("从主页直达看板、缩放窗口并切换四象限与日历，保留同一计划会话，返回时卸载")
     func navigation() async throws {
+        try #require(!CalendarBusyFeed.enabled)
         try await WorkspaceTestStartup.run { files in
             var state = LocalState(examples: false)
             state.appearance = .firstRun
@@ -42,6 +46,13 @@ struct PlannerHomeRenderTests {
                                                        catalog: nil, filter: PlanFilter())
             try store.configure(directory.binding(directory.defaults, to: store.preferences))
             let day = PlanPolicy.calendar.startOfDay(for: .now)
+            if Sample.export {
+                var preferences = store.preferences
+                preferences.capacitySettings = PlanCapacitySettings(workdayEnd: Sample.evening)
+                preferences.weeklyProjectGoals = [try PlanFacet.local(Sample.learning).id: Sample.estimate,
+                                                  try PlanFacet.local(Sample.project).id: Sample.minutes]
+                try store.configure(preferences)
+            }
             for (title, project, quadrant, status) in Sample.tasks {
                 var task = PlanItem(title: title, status: status, planned: day,
                                     completed: status == .done ? day : nil,
@@ -138,6 +149,25 @@ struct PlannerHomeRenderTests {
                 try await Task.sleep(for: Sample.settle)
                 editor.layoutSubtreeIfNeeded()
                 try capture(editor, name: Sample.progress)
+                let week = PlanFilter(scope: .week, focus: day).interval.start
+                let targets = NSHostingView(rootView: ProjectWeeklyGoalPanel(store: store, start: week, omniEnabled: false)
+                    .defaultAppStorage(defaults).environment(\.colorScheme, .light))
+                window.setContentSize(targets.fittingSize)
+                window.contentView = targets
+                try await Task.sleep(for: Sample.settle)
+                targets.layoutSubtreeIfNeeded()
+                try capture(targets, name: Sample.targets)
+                let part = try #require(learning.scheduleParts?.first)
+                let review = try MissedPartReview(item: sample, partID: part.id, day: day, version: store.generation,
+                                                  now: try part.interval().end)
+                let panel = NSHostingView(rootView: MissedPartPanel(request: review, current: true,
+                    submit: { _ in }, cancel: {}).background(Ink.sheet).foregroundStyle(Ink.primary)
+                    .environment(\.colorScheme, .light))
+                window.setContentSize(Sample.panelSize)
+                window.contentView = panel
+                try await Task.sleep(for: Sample.settle)
+                panel.layoutSubtreeIfNeeded()
+                try capture(panel, name: Sample.reviewPanel)
             }
             #expect(!model.editingPlan && store.items == items && store.preferences == preferences)
         }

@@ -62,7 +62,7 @@ struct TaskBoardProjectionTests {
         #expect(try total(true, preferences: prefs) == .zero)
     }
 
-    @Test("OmniFocus 计划从精确开始时刻进入进行中，结束后不自动结算")
+    @Test("OmniFocus 计划从精确开始时刻标记当前时段，结束后不自动结算")
     func remoteExecutionInterval() throws {
         let start = try #require(Shift.start.exactDate(on: Shift.day))
         let end = start.addingTimeInterval(TimeInterval(Shift.minutes * PlanWorkPolicy.secondsPerMinute))
@@ -79,6 +79,7 @@ struct TaskBoardProjectionTests {
         }
         let before = try scope(start.addingTimeInterval(-Shift.margin))
         #expect(before.nextChange == start)
+        #expect(before.cards[remote.id]?.phase == .upcoming)
         #expect(try TaskBoardProjection(scope: before, state: .init()).location[remote.id] == .queue)
         let active = try scope(start)
         #expect(active.nextChange == end)
@@ -88,8 +89,10 @@ struct TaskBoardProjectionTests {
         let detail = TaskBoardCardDetail(row, metrics: cursor.metrics(for: row, now: start), period: cursor)
         #expect(detail.schedule?.contains(Shift.start.label) == true)
         #expect(detail.time?.contains(PlanTimeModel.formatMinutes(Shift.minutes)) == true)
-        #expect(try TaskBoardProjection(scope: active, state: .init()).location[remote.id] == .doing)
+        #expect(row.phase == .current && row.execution == .todo)
+        #expect(try TaskBoardProjection(scope: active, state: .init()).location[remote.id] == .queue)
         let after = try scope(end)
+        #expect(after.cards[remote.id]?.phase == .missed)
         #expect(try TaskBoardProjection(scope: after, state: .init()).location[remote.id] == .queue)
         #expect(after.cards[remote.id]?.item.actualSeconds == .zero)
         let off = try TaskBoardScope(items: [remote], catalog: catalog, version: version, enabled: false, now: start)
@@ -115,12 +118,15 @@ struct TaskBoardProjectionTests {
         sorted.columns[0].positions = [task.id]
         sorted.columns[0].followsStatus = [task.id]
         let active = try projection(at: first.start, state: sorted)
-        #expect(active.location[task.id] == .doing && active.location[unspecific.id] == .queue)
+        #expect(active.location[task.id] == .queue && active.location[unspecific.id] == .queue)
         #expect(try projection(at: first.end, state: sorted).location[task.id] == .queue)
+        #expect(try projection(at: second.start, state: sorted).location[task.id] == .queue)
+        task.status = .doing
         #expect(try projection(at: second.start, state: sorted).location[task.id] == .doing)
-        let pinned = try active.moving(task.id, to: .queue, before: nil)
+        let started = try projection(at: second.start, state: sorted)
+        let pinned = try started.moving(task.id, to: .queue, before: nil)
         #expect(try projection(at: second.start, state: pinned).location[task.id] == .queue)
-        let review = try active.moving(task.id, to: .review, before: nil)
+        let review = try started.moving(task.id, to: .review, before: nil)
         #expect(try projection(at: second.start, state: review).location[task.id] == .review)
     }
 

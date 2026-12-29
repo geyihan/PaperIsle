@@ -21,8 +21,8 @@ struct SmartBatchPanel: View {
         static let pause: Duration = .milliseconds(250)
         static let noteLines = 2
         static let selectAvailable = "选择可预排项"
-        static let gapHelp = "仍需包含未来已排，只补差额。未估时或已超时可勾选后填写。"
-        static let closingHelp = "仍需包含未来已排，仅补缺口。未估时请勾选后填写，已有分段保留。"
+        static let gapHelp = "本次安排只填新增分钟。未估时的分段任务填写含未来已排的剩余总量。"
+        static let closingHelp = "保留已有分段，本次只补缺口。未估时的分段任务填写含未来已排的剩余总量。"
         static let selectAll = "全选", clear = "取消全选"
         static let firstGroup = "选择前 \(SmartBatchRequest.maximumCount) 项"
         static let limited = "每批最多 \(SmartBatchRequest.maximumCount) 项"
@@ -170,7 +170,7 @@ struct SmartBatchPanel: View {
                 LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
                     if let plan = shown?.plan {
                         SmartBatchCapacity(days: plan.days, includeWeekends: draft.weekends)
-                    } else if !previousDays.isEmpty && !draft.durations.isEmpty {
+                    } else if !previousDays.isEmpty && (!draft.durations.isEmpty || !draft.reservations.isEmpty) {
                         // Do not shift the edited text field under the pointer
                         // or present obsolete figures while recomputing.
                         SmartBatchCapacity(days: previousDays, includeWeekends: draft.weekends).hidden()

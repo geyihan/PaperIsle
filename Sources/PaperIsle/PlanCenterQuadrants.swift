@@ -151,8 +151,10 @@ extension PlanCenter {
                 }
                 openTaskProgress(item)
             })
+        let boardCard = index?.card(for: item)
         let task = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
-            review: false, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+            review: false, running: boardCard?.execution == .doing, phase: boardCard?.phase,
+            edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
             omniEnabled: model.omniEnabled, completion: page.completion, justCreated: item.id == createdID,
             availability: row.availability, isWeeklyFocus: page.focus.contains(item.id),
             toggleWeeklyFocus: {
@@ -172,13 +174,16 @@ extension PlanCenter {
             .disabled(entering)
         let content = VStack(alignment: .leading, spacing: MistLayout.compact) {
             task
-            if let index, let card = index.card(for: item), let title = index.title(for: card) {
+            if let index, let card = boardCard, let title = index.title(for: card) {
                 HStack(alignment: .firstTextBaseline, spacing: MistLayout.interval) {
                     Button { locateBoard(page, card: card, index: index) } label: {
                         Label(title, systemImage: TaskBoardUI.icon).lineLimit(TaskBoardUI.single)
                     }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(Ink.accent)
                     .help(PlannerCardUI.locateBoard).disabled(entering)
+                    if title != card.phase.label, card.phase.hasReservationLabel || card.phase == .doing {
+                        Text(card.phase.label).font(.caption).foregroundStyle(card.phase.color)
+                    }
                     if source == .q2, let step = card.nextStep(now: index.scope.now,
                         catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity) {
                         let allowed = card.allowsNextStep && index.access.canSchedule(item) &&

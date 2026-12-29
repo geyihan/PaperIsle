@@ -129,6 +129,8 @@ struct TodayOpenWindowsTests {
 
         let result = try TodayOpenWindows(days: [day], now: Self.date(minutes: .zero))
         #expect(result.windows == Array(gaps.prefix(GanttSlotPlan.resultLimit)))
+        let timeline = try TodayOpenWindows(days: [day], now: Self.date(minutes: .zero), scope: .timeline)
+        #expect(timeline.windows == gaps)
     }
 
     @Test func acceptsTouchingHalfOpenGaps() throws {

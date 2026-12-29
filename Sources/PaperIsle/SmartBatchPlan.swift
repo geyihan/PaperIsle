@@ -106,6 +106,7 @@ struct SmartBatchPlan: Sendable {
 
     private let changes: [PlanItem]
     private let reference: Date
+    private let firstReplacedStart: Date?
     private let usesOmni: Bool
     private let includesWeekends: Bool
     private let preferences: PlanPreferences
@@ -137,6 +138,7 @@ struct SmartBatchPlan: Sendable {
         let calendarStore = CalendarSyncStore(home: archive.home)
         let receipts = enabled ? try calendarStore.read() : try? calendarStore.read()
         var projected = items, changes = [PlanItem](), rows = [Row]()
+        var firstReplacedStart: Date?
         for candidate in selected {
             try Task.checkCancellation()
             let item = items[candidate.index]
@@ -157,8 +159,8 @@ struct SmartBatchPlan: Sendable {
                     continue
                 }
                 guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
-                if let block = try MeetingSchedule.interval(for: item, catalog: catalog, settings: preferences.effectiveCapacity),
-                   block.start <= now, now < block.end { throw Rule.active }
+                let original = try MeetingSchedule.interval(for: item, catalog: catalog, settings: preferences.effectiveCapacity)
+                if let original, original.start <= now, now < original.end { throw Rule.active }
                 var single = SmartSlotRequest(item: item, day: request.day, version: request.version,
                                               minutes: minutes, endExclusive: range.end)
                 if let start = request.exactStart {
@@ -178,6 +180,10 @@ struct SmartBatchPlan: Sendable {
                     options: options, checkedLags: lags, exactReservation: exact, excludingStored: excluded)
                 let (row, updated) = try Self.reservation(plan, item: item, exact: exact, now: now)
                 if let start = request.exactStart, row.slots.first?.start != start { throw Rule.stale }
+                // Only a successful move can displace the original reservation.
+                if let start = original?.start, start > now {
+                    firstReplacedStart = min(firstReplacedStart ?? start, start)
+                }
                 projected[candidate.index] = updated
                 changes.append(updated)
                 rows.append(row)
@@ -197,6 +203,7 @@ struct SmartBatchPlan: Sendable {
         self.rows = rows
         self.changes = changes
         self.reference = now
+        self.firstReplacedStart = firstReplacedStart
         self.usedCalendar = enabled
         self.usesOmni = catalog != nil
         self.includesWeekends = includeWeekends
@@ -207,19 +214,29 @@ struct SmartBatchPlan: Sendable {
         PlanArchivePolicy.log.debug("Batch schedule preview selected=\(rows.count), available=\(changes.count)")
     }
 
+    /// The old reservation may start while the replacement is being confirmed.
+    /// Check both clocks again under the archive lock, including after wake.
+    func checkCommitTime(at now: Date) throws {
+        try PlanPolicy.validateDate(now)
+        guard reference <= now, firstReplacedStart.map({ now < $0 }) ?? true,
+              rows.allSatisfy({ $0.slots.allSatisfy { $0.start >= now } }) else {
+            PlanArchivePolicy.log.notice("Batch schedule crossed a reservation boundary")
+            throw Rule.stale
+        }
+    }
+
     /// Rebuild the same selection on confirmation. A different selection must
     /// be previewed from scratch because removing a row restores its old slot.
     func updates(refreshed: Self, now: Date) throws -> [PlanItem] {
         try Task.checkCancellation()
-        try PlanPolicy.validateDate(now)
+        try refreshed.checkCommitTime(at: now)
         guard !changes.isEmpty, request == refreshed.request, request.zone == .current,
-              reference <= refreshed.reference, refreshed.reference <= now, range == refreshed.range,
+              reference <= refreshed.reference, firstReplacedStart == refreshed.firstReplacedStart, range == refreshed.range,
               usedCalendar == refreshed.usedCalendar, usesOmni == refreshed.usesOmni,
               includesWeekends == refreshed.includesWeekends, preferences == refreshed.preferences,
               projectOptions == refreshed.projectOptions,
               lags == refreshed.lags, receipts == refreshed.receipts,
-              rows == refreshed.rows, days == refreshed.days,
-              rows.allSatisfy({ $0.slots.allSatisfy { $0.start >= now } }) else {
+              rows == refreshed.rows, days == refreshed.days else {
             PlanArchivePolicy.log.notice("Batch schedule recheck rejected")
             throw Rule.stale
         }
@@ -234,6 +251,7 @@ private extension SmartBatchPlan {
         let deadline: Date?
         let priority: Int
         let flagged: Bool
+        let weeklyGoal: Bool
         let minutes: Int
         let remainder: RemainingReservation?
         let id: UUID
@@ -242,6 +260,7 @@ private extension SmartBatchPlan {
             if lhs.deadline != rhs.deadline { return (lhs.deadline ?? .distantFuture) < (rhs.deadline ?? .distantFuture) }
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
             if lhs.flagged != rhs.flagged { return lhs.flagged }
+            if lhs.weeklyGoal != rhs.weeklyGoal { return lhs.weeklyGoal }
             // Long blocks have fewer valid placements. Stable identity breaks
             // ties independently of table order or Set iteration order.
             if lhs.minutes != rhs.minutes { return lhs.minutes > rhs.minutes }
@@ -261,6 +280,8 @@ private extension SmartBatchPlan {
         try catalog?.validate(items: items)
         let bounds = GanttDateBounds.Index(items: records, catalog: catalog)
         let calendar = PlanPolicy.calendar
+        let goals = try ProjectWeeklyGoals.boosted(items: items, selected: request.selected,
+            preferences: preferences, catalog: catalog, focus: request.day, now: now)
         var candidates = [Candidate]()
         for (index, item) in items.enumerated() where request.selected.contains(item.id) {
             try Task.checkCancellation()
@@ -284,7 +305,9 @@ private extension SmartBatchPlan {
             let minutes = remainder?.minutes ?? override ?? PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
                 ?? preferences.effectiveCapacity.defaultBlockMinutes
             candidates.append(Candidate(index: index, deadline: deadlines.min(), priority: rank,
-                flagged: PlanTimeModel.isFlagged(item, catalog: catalog), minutes: minutes, remainder: remainder, id: item.id))
+                flagged: PlanTimeModel.isFlagged(item, catalog: catalog),
+                weeklyGoal: item.project.map { goals.contains($0.id) } ?? false,
+                minutes: minutes, remainder: remainder, id: item.id))
         }
         guard candidates.count == request.selected.count else { throw PlanArchivePolicy.stale }
         return candidates.sorted(by: Candidate.precedes)

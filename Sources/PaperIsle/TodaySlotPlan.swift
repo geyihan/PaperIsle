@@ -27,8 +27,10 @@ struct TodaySlotPlan: Sendable {
         let due: Date?
         let priority: PlanQuadrant?
         let idleDays: Int?
+        var remainder: PlanRemainder? = nil
 
-        var canShorten: Bool { item.origin != .omniFocus && unreserved != nil }
+        var originalSlot: DateInterval? = nil
+        var canShorten: Bool { originalSlot == nil && item.origin != .omniFocus && unreserved != nil }
         var partial: Bool { unreserved.map { $0 > minutes } == true }
         func duration(_ text: String) -> Int? {
             guard text.utf8.count <= String(PlanClock.minutesPerDay).count,
@@ -69,7 +71,7 @@ struct TodaySlotPlan: Sendable {
     private let reference: Date
     private let day: DateInterval
 
-    init(opening: DateInterval, scope: Scope, snapshot: Snapshot, now: Date) throws {
+    init(opening: DateInterval, scope: Scope, snapshot: Snapshot, now: Date, moving: UUID? = nil) throws {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(opening.start)
@@ -108,6 +110,23 @@ struct TodaySlotPlan: Sendable {
                   limits.start <= opening.start, limits.end > opening.start,
                   let free = Int(exactly: floor(min(opening.end, limits.end).timeIntervalSince(opening.start)
                                                 / GanttSlotPlan.secondsPerMinute)) else { continue }
+            // Only an explicit drag may replace a single timed reservation.
+            // A move reuses its own capacity. The batch preview excludes that
+            // exact task, recomputes the full day and refuses any different slot.
+            if item.id == moving, item.scheduleParts == nil,
+               let old = try MeetingSchedule.interval(for: item, catalog: catalog, settings: settings) {
+                let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+                let minutes = max(DayTimelineLayout.minBlockMinutes, estimate ?? settings.defaultBlockMinutes)
+                guard old.start >= availability.range.start, old.end <= availability.range.end,
+                      !GanttScheduleSpan.isMilestone(item, settings: settings),
+                      (item.durationDays ?? SmartSlotPlan.Rule.singleDay) == SmartSlotPlan.Rule.singleDay,
+                      minutes <= free else { continue }
+                let effort = try PlanRemainder(item: item, now: now, catalog: catalog, settings: settings)
+                rows.append(Candidate(item: item, minutes: minutes, unreserved: nil, future: effort.futureMinutes,
+                    due: card.deadline, priority: snapshot.preferences.quadrantConfig?.classify(item.tags).quadrant,
+                    idleDays: step.idleDays, remainder: effort, originalSlot: old))
+                continue
+            }
             let available = min(free, availability.allowedMinutes(for: item.id))
             guard available > .zero else { continue }
 
@@ -139,9 +158,11 @@ struct TodaySlotPlan: Sendable {
             } else {
                 minutes = min(needed, available)
             }
+            let effort = try PlanRemainder(item: item, now: now, catalog: catalog, settings: settings)
+            guard effort.gapMinutes == unreserved, effort.futureMinutes == future else { continue }
             rows.append(Candidate(item: item, minutes: minutes, unreserved: unreserved, future: future,
                 due: card.deadline, priority: snapshot.preferences.quadrantConfig?.classify(item.tags).quadrant,
-                idleDays: step.idleDays))
+                idleDays: step.idleDays, remainder: effort))
         }
         self.scope = scope
         self.day = availability.range
@@ -162,7 +183,8 @@ struct TodaySlotPlan: Sendable {
         guard request.selected == [item.id], request.version == scope.version else { throw Rule.changed }
         if item.scheduleParts != nil {
             // RemainingReservation subtracts future bookings exactly once.
-            request.remaining[item.id] = candidate.future + minutes
+            guard let effort = candidate.remainder else { throw Rule.changed }
+            request.remaining[item.id] = try effort.confirmedRemaining(forReservation: minutes)
             request.placement = opening.start
         } else {
             if candidate.canShorten { request.minutes[item.id] = minutes }

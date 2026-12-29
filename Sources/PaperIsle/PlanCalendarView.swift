@@ -101,6 +101,7 @@ struct PlanCalendarView: View {
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var availabilities: [UUID: PlanAvailability] = [:]
     var runningIDs: Set<UUID> = []
+    var executionPhases: [UUID: PlanExecution.Phase] = [:]
     var catalog: OmniCatalog? = nil
     var dragAccess: GanttMove.Access? = nil
     var dragSession = UUID()
@@ -605,6 +606,7 @@ struct PlanCalendarView: View {
         return VStack(alignment: .leading, spacing: Layout.secondaryInset) {
             PlanCalendarTaskRow(item: item, today: today, group: group, projectLabels: projectLabels, compact: compact, review: scope == .review,
                                 weekly: scope == .week, running: runningIDs.contains(item.id),
+                                phase: executionPhases[item.id]?.onReservationDay(day, item: item, now: today),
                                 reservations: scope == .review ? nil : PlanCalendarReservations(item, on: day),
                                 edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
                                 omniEnabled: omniEnabled, completion: completion,

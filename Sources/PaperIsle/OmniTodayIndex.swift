@@ -52,6 +52,7 @@ struct OmniTodayIndex: Sendable {
         let schedule: OmniPlanSchedule?
         var canInspect = true
         var running = false
+        var phase: PlanExecution.Phase?
         var todaySeconds = Int.zero
         var plannedTime: Date? { schedule?.time }
         var planned: Date? { plannedTime ?? schedule?.day }
@@ -364,6 +365,28 @@ struct OmniTodayIndex: Sendable {
                              includeInbox: Policy.inbox.localizedCaseInsensitiveContains(term))
     }
 
+    /// The last work can predate today. Use the exact list selection before
+    /// day grouping, including its directory, source and parent-title checks.
+    private static func resumableIDs(in rows: [Entry], selection: Selection,
+                                     customer: Bool) throws -> Set<UUID> {
+        guard !selection.unavailable else { throw OmniFolderIndex.unavailable }
+        var result = Set<UUID>()
+        for row in rows {
+            try Task.checkCancellation()
+            guard row.canInspect, row.item.isUnfinished, !row.item.missing,
+                  !customer || selection.includesSource(row.item),
+                  selection.matches(row.item, parentTitle: row.parentTitle) else { continue }
+            result.insert(row.item.id)
+        }
+        return result
+    }
+
+    func resumableIDs(filter: Filter) throws -> Set<UUID> {
+        guard filter.folderID != nil else { throw OmniFolderIndex.unavailable }
+        return try Self.resumableIDs(in: entries, selection: selection(for: filter, reportFolders: nil),
+                                     customer: true)
+    }
+
     /// The weekly report needs completed, scheduled and overdue records from
     /// the same snapshot. No day grouping or inherited plan becomes an input.
     func visitReportItems(filter: Filter, reportFolders: Set<String>? = nil,
@@ -495,6 +518,11 @@ extension OmniTodayIndex {
                                                      workScoped: workScoped, allowsInbox: allowsInbox)
         }
 
+        func resumableIDs(filter: Filter) throws -> Set<UUID> {
+            // Personal rows already apply the active source in the initializer.
+            try OmniTodayIndex.resumableIDs(in: rows, selection: selection(for: filter), customer: false)
+        }
+
         /// Search the same authorized snapshot before grouping by date so a task
         /// without a plan can be picked. The scheduler still checks the complete
         /// graph, available minutes and write access for the selected interval.
@@ -537,6 +565,19 @@ extension OmniTodayIndex {
                 }
                 var row = entry.row(in: group, day: day)
                 row.running = execution.status == .doing
+                row.phase = execution.phase
+                // A task can stay in progress or completed all day while the
+                // time link must advance to its next visible reservation.
+                if execution.phase == .doing || execution.phase == .done, let parts = item.scheduleParts {
+                    var currentEnd: Date?
+                    for part in parts where part.day == day.start && part.uses(.current) {
+                        if let currentEnd {
+                            next = min(next, currentEnd)
+                            break
+                        }
+                        if let interval = try? part.interval(), interval.end > now { currentEnd = interval.end }
+                    }
+                }
                 row.todaySeconds = todaySeconds
                 groups[group, default: []].append(row)
             }

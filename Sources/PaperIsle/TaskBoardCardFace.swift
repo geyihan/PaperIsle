@@ -120,6 +120,9 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
         return VStack(alignment: .leading, spacing: MistLayout.compact) {
             HStack(spacing: MistLayout.gap) {
                 Text(verbatim: status).foregroundStyle(row.finished ? Ink.completion : Ink.accent)
+                if !row.finished, row.phase != .unscheduled {
+                    Text(row.phase.label).foregroundStyle(row.phase.color)
+                }
                 Spacer(minLength: .zero)
                 if pinned, let restore, row.readOnlyHint == nil {
                     Button(action: restore) {

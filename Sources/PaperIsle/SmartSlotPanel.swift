@@ -29,7 +29,7 @@ struct SmartSlotPanel: View {
         static let calendar = "已避开所选日历的忙碌时段", calendarOff = "未计入 Apple 日历"
         static let missingOmni = "未读取 OmniFocus 任务", floating = "未定时任务仅占每日容量"
         static let retained = "可选保留 OmniFocus 原估时，按较长时长预留"
-        static let defaultTime = "默认 ", reservedTime = "预留 "
+        static let defaultTime = "默认 ", reservedTime = "整项安排 "
         static let stale = "计划或日历状态已变化，请重新查找空档。"
         static let empty = "没有能放下完整时长的空档。请核对截止日、可用时段和每日容量。"
         static let unavailable = "无法核对当前计划、依赖或日历，未执行排期。"
@@ -42,9 +42,10 @@ struct SmartSlotPanel: View {
         }
     }
 
-    private struct Preview {
+    private struct Preview: Sendable {
         let plan: SmartSlotPlan
         let configuration: CalendarBusyFeed.Settings
+        let remainder: PlanRemainder
     }
 
     private enum Choice: Equatable {
@@ -103,6 +104,7 @@ struct SmartSlotPanel: View {
                 if let issue {
                     Label(issue, systemImage: CalendarBusyFeed.warningIcon).foregroundStyle(.secondary)
                 } else if let preview {
+                    PlanRemainderSummary(remainder: preview.remainder)
                     results(preview.plan)
                 } else {
                     ProgressView(Layout.loading).controlSize(.small)
@@ -357,7 +359,9 @@ struct SmartSlotPanel: View {
             try Task.checkCancellation()
             try archive.check(next.lags)
             try check()
-            return next
+            let remainder = try PlanRemainder(item: request.item, now: now, catalog: catalog,
+                                              settings: preferences.effectiveCapacity)
+            return Preview(plan: next, configuration: configuration, remainder: remainder)
         }
         let next = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                          onCancel: { worker.cancel() })
@@ -365,7 +369,7 @@ struct SmartSlotPanel: View {
         guard live, revision == calendarRevision, generation == refresh, selectedOptions == effectiveOptions,
               configuration == CalendarBusyFeed.settings(),
               !configuration.enabled || CalendarBusyFeed.readable else { throw Problem(Layout.stale) }
-        return Preview(plan: next, configuration: configuration)
+        return next
     }
 
     private func confirm() async {

@@ -175,6 +175,8 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var workRules: PlanWorkScope?
     var capacitySettings: PlanCapacitySettings? = nil
     var weeklyFocus: [String: [UUID]]? = nil
+    // Recurring local targets in minutes, keyed by stable project ID. No titles or task contents.
+    var weeklyProjectGoals: [String: Int]? = nil
     var collapseDaySummary: Bool? = nil
     // IDs only. A missing preference leaves every existing task untouched.
     var quadrantConfig: PlanQuadrantConfig? = nil
@@ -205,6 +207,7 @@ struct PlanPreferences: Codable, Equatable, Sendable {
         try OmniSavedCustomer.validate(savedCustomers ?? [])
         try workRules?.validate()
         try capacitySettings?.validate()
+        try ProjectWeeklyGoals.validate(weeklyProjectGoals)
         try quadrantConfig?.validate()
         if let quadrantLocalTags {
             guard let quadrantConfig, quadrantLocalTags.count <= PlanQuadrant.allCases.count,
@@ -301,7 +304,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
         try validateMaterials()
         try validateStoredParts()
         try validateWorkLog()
-        try progressLog?.validate(workLog: workLog)
+        try progressLog?.validate(workLog: workLog, item: self)
         // A split task owns pins on individual reservations only. Keeping one
         // representation prevents a hidden whole-task pin after editing parts.
         if schedulePinned == true {

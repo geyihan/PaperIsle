@@ -111,6 +111,7 @@ struct WeekTimeGridView: View {
     var onDropFinished: () -> Void = {}
     var onDropProblem: (String) -> Void = { _ in }
     var runningIDs: Set<UUID> = []
+    var executionPhases: [UUID: PlanExecution.Phase] = [:]
     var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
     var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
@@ -570,7 +571,8 @@ struct WeekTimeGridView: View {
     private func gridBlock(_ block: DayTimelineBlock, day: Date, width: CGFloat, height: CGFloat) -> some View {
         let item = block.item
         let canEdit = dragAccess.canSchedule(item)
-        let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id))
+        let phase = block.reservationPhase(executionPhases[item.id], at: fixedNow ?? today)
+        let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id), phase: phase)
         let compact = width < WeekCalendarUI.compactWidth
         let lines = height >= WeekCalendarUI.multilineHeight ? WeekCalendarUI.multilineCount : Layout.secondaryLines
         let label = [day.formatted(Desktop.dateFormat), block.part?.label, block.timeRangeLabel, mark.stateLabel,
@@ -595,8 +597,9 @@ struct WeekTimeGridView: View {
                 }.font(.caption.weight(.medium))
             }
             if !compact && height >= WeekCalendarUI.clockHeight {
-                Text(overlap > .zero ? GridPartLabel.warning(overlap)
-                    : preview.map(PlanTimeModel.formatMinutes) ?? block.startClock.label)
+                let clock = overlap > .zero ? GridPartLabel.warning(overlap)
+                    : preview.map(PlanTimeModel.formatMinutes) ?? block.startClock.label
+                TimelineReservationLabel(text: clock, phase: preview == nil ? phase : nil)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Ink.secondary)
                     .lineLimit(Layout.secondaryLines)

@@ -27,6 +27,18 @@ struct PlanSchedulePart: Codable, Equatable, Identifiable, Sendable {
 
     func uses(_ zone: TimeZone) -> Bool { sourceZone == zone.identifier }
 
+    /// A reviewed reservation is historical. Validate its original civil
+    /// clock regardless of the device's current time zone or the new deadline.
+    func reviewedInterval() throws -> DateInterval {
+        try PlanPolicy.validateDate(day)
+        guard schedulePinned != true, sourceZone.utf8.count <= PlanPolicy.maxFacet,
+              let zone = TimeZone(identifier: sourceZone) else { throw PlanPolicy.invalid }
+        var saved = PlanPolicy.calendar
+        saved.timeZone = zone
+        guard day == saved.startOfDay(for: day) else { throw PlanPolicy.invalid }
+        return try interval(calendar: saved)
+    }
+
     /// Keep a floating reservation on its saved civil date when travelling.
     /// Only display this date. A clock from another zone needs review before use.
     func displayDay(in calendar: Calendar) -> Date? {

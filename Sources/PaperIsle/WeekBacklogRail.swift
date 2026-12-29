@@ -157,37 +157,6 @@ enum WeekBacklogModel {
     }
 }
 
-struct WeekRemainderLabel: Equatable {
-    enum Copy {
-        static let actualPrefix = "实际投入 "
-        static let futurePrefix = "未来已排 "
-        static let gapPrefix = "待补时长 "
-        static let noRecord = "未记录"
-        static let unestimated = "未估时，预览时填写剩余分钟数"
-        static let active = "当前分段尚未结束，结束后再核对"
-    }
-
-    let actual: String
-    let future: String
-    let gap: String
-    let isUnestimated: Bool
-    let activeNotice: String?
-
-    init(actualSeconds: Int, futureMinutes: Int, gapMinutes: Int?, active: Bool) {
-        actual = Copy.actualPrefix + (actualSeconds > .zero ? PlanWorkFormat.duration(actualSeconds) : Copy.noRecord)
-        future = Copy.futurePrefix + PlanTimeModel.formatMinutes(max(.zero, futureMinutes))
-        if let gapMinutes {
-            gap = Copy.gapPrefix + PlanTimeModel.formatMinutes(max(.zero, gapMinutes))
-            isUnestimated = false
-        } else {
-            gap = Copy.unestimated
-            isUnestimated = true
-        }
-        activeNotice = active ? Copy.active : nil
-    }
-
-}
-
 struct WeekBacklogRail: View {
     private typealias Layout = PlanCalendarLayout
     private enum FilterGrid {
@@ -198,7 +167,6 @@ struct WeekBacklogRail: View {
         static let append = "智能补排"
         static let supplementHint = "只补排缺少的时长，原有时段和实际用时保持不变。"
         static let placementHint = "拖到空档预览补排，原有时段保持不变"
-        static let estimate = "预计 "
         static let noRoom = "原有时段已排满估时，请改期未执行的分段或核对总估时。"
         static let exhausted = "分段数量已达上限，请先调整现有时段。"
         static let blocked = "请在详情中核对任务状态和上级限制。"
@@ -353,38 +321,6 @@ struct WeekBacklogRail: View {
         selected.removeAll()
     }
 
-    private func remainderSummary(_ remainder: PlanRemainder) -> some View {
-        let label = WeekRemainderLabel(
-            actualSeconds: remainder.actualSeconds,
-            futureMinutes: remainder.futureMinutes,
-            gapMinutes: remainder.gapMinutes,
-            active: remainder.active
-        )
-        return VStack(alignment: .leading, spacing: MistLayout.compact) {
-            ViewThatFits(in: .horizontal) {
-                Text(label.actual + Layout.separator + label.future)
-                VStack(alignment: .leading, spacing: MistLayout.compact) {
-                    Text(label.actual)
-                    Text(label.future)
-                }
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(Ink.secondary)
-            if let notice = label.activeNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(Ink.secondary)
-            } else {
-                Text(label.gap)
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(label.isUnestimated ? Layout.amber : Ink.accent)
-            }
-        }
-        .multilineTextAlignment(.leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     @ViewBuilder
     private func backlogRow(
         _ item: PlanItem,
@@ -424,7 +360,7 @@ struct WeekBacklogRail: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let remainder {
-                    remainderSummary(remainder)
+                    PlanRemainderSummary(remainder: remainder)
                 } else if filter == .partial {
                     Text(SmartBatchInput.Note.otherZone).font(.caption).foregroundStyle(Layout.amber)
                 }
@@ -437,8 +373,8 @@ struct WeekBacklogRail: View {
                         .font(.caption).foregroundStyle(Ink.secondary)
                 }
                 HStack(spacing: MistLayout.gap) {
-                    if let duration = filter == .partial ? minutes : (minutes ?? gridDefaultMinutes) {
-                        let prefix = filter == .partial ? Batch.estimate : (minutes == nil ? WeekBacklogModel.defaultDuration : "")
+                    if filter != .partial, let duration = minutes ?? gridDefaultMinutes {
+                        let prefix = minutes == nil ? WeekBacklogModel.defaultDuration : ""
                         Text(prefix + PlanTimeModel.formatMinutes(duration))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Ink.accent)

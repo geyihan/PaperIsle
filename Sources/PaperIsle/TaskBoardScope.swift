@@ -10,6 +10,7 @@ struct TaskBoardScope: Sendable {
         let action: ActionState?
         let deadline: Date?
         let execution: PlanStatus
+        var phase: PlanExecution.Phase = .unscheduled
         var schedule: OmniPlanSchedule? = nil
         var explicitEnd: Date? = nil
         var estimatedMinutes: Int? = nil
@@ -104,14 +105,14 @@ struct TaskBoardScope: Sendable {
             // external writes use the unchanged task from the authorized scope.
             let execution = PlanExecution(item, at: now, catalog: directory, settings: settings)
             // A hidden card also occupies a place in the lane's work limit.
-            if action?.state != .waiting, let change = execution.nextChange, change > now {
+            if let change = execution.nextChange, change > now {
                 nextChange = min(nextChange ?? change, change)
             }
             let schedule = schedules[item]
             let explicitEnd = TaskBoardPeriod.explicitEnd(for: item, schedule: schedule, catalog: directory,
                                                           settings: settings)
             let card = Card(item: item, parent: parent, action: action?.state,
-                            deadline: action?.due ?? item.due, execution: execution.status,
+                            deadline: action?.due ?? item.due, execution: execution.status, phase: execution.phase,
                             schedule: schedule, explicitEnd: explicitEnd,
                             estimatedMinutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: directory),
                             isHistorical: historical, closedProject: closedProject)

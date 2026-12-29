@@ -75,14 +75,24 @@ struct SmartBatchCapacity: View {
     }
 }
 
+extension SmartBatchPanelDraft {
+    /// A whole-task move replaces the original slot. Only an append keeps
+    /// future reservations, so only an append deducts them from the limit.
+    static func entryLimit(for item: PlanItem, remainder: PlanRemainder) -> Int? {
+        item.scheduleParts == nil ? remainder.remainingMinutes : remainder.gapMinutes
+    }
+}
+
 struct SmartBatchTaskRow: View {
     private enum UI {
-        static let remaining = "仍需", gap = "补排 ", future = "未来已排 "
+        static let remaining = "仍需投入", gap = "本次补排 ", leftover = "安排后待补 "
         static let remote = "已有投入。勾选后按整项估时改期，保留实际用时。"
-        static let explicit = "勾选后填写仍需分钟数"
+        static let explicit = "勾选后核对本次安排"
+        static let replace = "改到下周会替换原时段。"
         static let existing = "保留原有分段及实际用时"
         static let minuteHelp = "含未来已排，系统只安排差额"
-        static let edit = "本次时长", restore = "恢复", unit = "分钟"
+        static let edit = "本次安排", restore = "恢复", unit = "分钟"
+        static let netHelp = "只填本次新增分钟，不含未来已排。"
         static let noDate = "未排期", estimate = "估时 ", spent = "已用 ", defaultTime = "默认 "
         static let hint = "只设本次排期时长。可按估时减去已用整分钟预填，确认后不修改原估时。"
         static let details = "打开详情，调整估时、暂缓或取消任务"
@@ -93,7 +103,7 @@ struct SmartBatchTaskRow: View {
         static let arrow = "arrow.right"
         static let endOfDay = "24:00"
         static func checked(_ title: String) -> String { "安排「\(title)」" }
-        static func minutes(_ title: String) -> String { "「\(title)」本次时长，单位分钟" }
+        static func minutes(_ title: String, _ field: String) -> String { "「\(title)」\(field)，单位分钟" }
     }
 
     let input: SmartBatchInput
@@ -107,13 +117,14 @@ struct SmartBatchTaskRow: View {
     private var selected: Bool { draft.selected.contains(item.id) }
     private var available: Bool { selected || draft.selected.count < SmartBatchRequest.maximumCount }
     private var projection: PlanRemainder? {
-        guard input.usesRemainder, item.origin != .omniFocus else { return nil }
-        return try? PlanRemainder(item: item, now: input.reference)
+        if let first = item.scheduleParts?.first, !first.uses(input.zone) { return nil }
+        return try? PlanRemainder(item: item, now: input.reference, catalog: catalog, settings: settings)
     }
 
     var body: some View {
         let exclusion = input.exclusion(item)
-        let detail = detail
+        let effort = projection
+        let detail = detail(showTime: effort == nil)
         HStack(alignment: .top, spacing: MistLayout.interval) {
             Toggle(isOn: Binding(get: { selected }, set: { draft.select(item.id, checked: $0) })) {
                 Text(verbatim: UI.checked(item.title))
@@ -128,12 +139,17 @@ struct SmartBatchTaskRow: View {
                 }
                 Text(verbatim: detail).foregroundStyle(Ink.secondary)
                     .lineLimit(PlanCalendarLayout.projectLines).help(detail)
+                if let effort { PlanRemainderSummary(remainder: effort) }
+                if exclusion == nil, input.source == .nextWeek, item.scheduleParts == nil,
+                   let effort, effort.futureMinutes > .zero {
+                    Text(UI.replace).foregroundStyle(Ink.secondary)
+                }
                 if let exclusion {
                     Text(exclusion).foregroundStyle(Ink.secondary)
                 } else if input.usesRemainder, item.origin == .omniFocus, item.actualSeconds > .zero {
                     Text(UI.remote).foregroundStyle(PlanCalendarLayout.amber)
                 } else if selected, item.origin != .omniFocus {
-                    editor
+                    editor(effort)
                 } else if !selected, input.usesRemainder, !input.initialSelection(item) {
                     Text(UI.explicit).foregroundStyle(Ink.secondary)
                 }
@@ -167,58 +183,84 @@ struct SmartBatchTaskRow: View {
             .lineLimit(PlanCalendarLayout.projectLines)
     }
 
-    private var detail: String {
+    private func detail(showTime: Bool) -> String {
         var notes = [item.origin.label]
         if let date = item.planned {
             let clock = DayTimelineLayout.resolvedClock(for: item, on: date, catalog: catalog)
             notes.append(date.formatted(.dateTime.month().day()) + (clock.map { " " + $0.label } ?? ""))
         } else { notes.append(UI.noDate) }
-        if let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
+        if showTime, let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) {
             notes.append(UI.estimate + PlanTimeModel.formatMinutes(estimate))
         } else if row?.usedDefault == true {
             notes.append(UI.defaultTime + PlanTimeModel.formatMinutes(settings.defaultBlockMinutes))
         }
-        if item.actualSeconds > .zero { notes.append(UI.spent + PlanWorkFormat.duration(item.actualSeconds)) }
-        if let projection, item.scheduleParts != nil {
-            notes.append(UI.future + PlanTimeModel.formatMinutes(projection.futureMinutes))
-        }
+        if showTime, item.actualSeconds > .zero { notes.append(UI.spent + PlanWorkFormat.duration(item.actualSeconds)) }
         return notes.joined(separator: UI.separator)
     }
 
-    @ViewBuilder private var editor: some View {
-        let remainder = projection
-        let needsConfirmation = remainder != nil &&
+    @ViewBuilder private func editor(_ remainder: PlanRemainder?) -> some View {
+        let needsConfirmation = input.usesRemainder && remainder != nil &&
             (item.scheduleParts != nil || item.actualSeconds > .zero || input.confirmsRemaining)
-        let suggested = remainder?.remainingMinutes.flatMap { $0 > .zero ? String($0) : nil } ?? ""
-        if draft.durations[item.id] != nil || needsConfirmation {
-            let text = draft.durations[item.id] ?? suggested
+        let split = item.scheduleParts != nil
+        let net = split && remainder?.gapMinutes != nil
+        let field = split && !net ? UI.remaining : UI.edit
+        let custom = net ? draft.reservations[item.id] : draft.durations[item.id]
+        let limit = remainder.flatMap { SmartBatchPanelDraft.entryLimit(for: item, remainder: $0) }
+        let suggested = limit.flatMap { $0 > .zero ? String($0) : nil } ?? ""
+        if custom != nil || needsConfirmation {
+            let text = custom ?? suggested
             let value = SmartBatchPanelDraft.minutes(text, for: item, allowingParts: input.usesRemainder)
             HStack(spacing: MistLayout.gap) {
-                Text(needsConfirmation ? UI.remaining : UI.edit).help(needsConfirmation ? UI.minuteHelp : UI.hint)
+                Text(field).help(net ? UI.netHelp : (split ? UI.minuteHelp : UI.hint))
                 TextField(UI.unit, text: Binding(
-                    get: { draft.durations[item.id] ?? suggested },
-                    set: { draft.durations[item.id] = String($0.prefix(UI.inputLimit)) }
+                    get: { (net ? draft.reservations[item.id] : draft.durations[item.id]) ?? suggested },
+                    set: { newValue in
+                        let bounded = String(newValue.prefix(UI.inputLimit))
+                        if net { draft.reservations[item.id] = bounded }
+                        else { draft.durations[item.id] = bounded }
+                    }
                 ))
-                .accessibilityLabel(UI.minutes(item.title))
+                .accessibilityLabel(UI.minutes(item.title, field))
                 .frame(width: PlannerLayout.fieldWidth)
                 Text(UI.unit)
-                if draft.durations[item.id] != nil {
-                    Button(UI.restore) { draft.durations.removeValue(forKey: item.id) }
+                if custom != nil {
+                    Button(UI.restore) {
+                        draft.reservations.removeValue(forKey: item.id)
+                        draft.durations.removeValue(forKey: item.id)
+                    }
                         .buttonStyle(.plain).foregroundStyle(Ink.accent)
                 }
-                if value == nil {
-                    Text(UI.invalid).foregroundStyle(PlanCalendarLayout.amber)
-                } else if let value, let remainder, item.scheduleParts != nil {
-                    Text(UI.gap + PlanTimeModel.formatMinutes(max(.zero, value - remainder.futureMinutes)))
-                        .monospacedDigit().foregroundStyle(Ink.accent).help(UI.existing)
-                }
+                feedback(value: value, limit: limit, retained: split && !net ? remainder?.futureMinutes : nil)
             }
+            if split && !net { Text(UI.minuteHelp).foregroundStyle(Ink.secondary) }
         } else {
             Button(UI.edit) {
                 let suggestion = SmartBatchPanelDraft.suggestion(for: item, fallback: settings.defaultBlockMinutes)
                 draft.durations[item.id] = String(suggestion)
             }
             .buttonStyle(.plain).foregroundStyle(Ink.accent).help(UI.hint)
+        }
+    }
+
+    @ViewBuilder private func feedback(value: Int?, limit: Int?, retained: Int?) -> some View {
+        if let value {
+            if let retained {
+                if value > retained {
+                    Text(UI.gap + PlanTimeModel.formatMinutes(value - retained))
+                        .monospacedDigit().foregroundStyle(Ink.accent).help(UI.existing)
+                } else {
+                    Text(UI.invalid).foregroundStyle(PlanCalendarLayout.amber)
+                }
+            } else if input.usesRemainder, let limit {
+                if value > limit {
+                    Text(UI.invalid).foregroundStyle(PlanCalendarLayout.amber)
+                } else if value < limit {
+                    Text(UI.leftover + PlanTimeModel.formatMinutes(limit - value))
+                        .monospacedDigit().foregroundStyle(Ink.accent)
+                }
+            }
+        } else {
+            Text(UI.invalid).foregroundStyle(PlanCalendarLayout.amber)
         }
     }
 

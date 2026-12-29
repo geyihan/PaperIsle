@@ -109,6 +109,7 @@ extension PlanCenter {
                     commitBlock: { handleTimeBlockProposal($0) },
                     showBacklog: dayBacklogOpen && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold, meetingWorkspace: meetingWorkspace,
                     keyboardFocus: focusedTaskID, completion: completion, runningIDs: page.runningIDs,
+                    executionPhases: page.executionPhases,
                     togglePin: toggleGridPin, suggestBlock: suggestAlternative
                 )
             } else if filter.scope == .week {
@@ -146,6 +147,7 @@ extension PlanCenter {
                             conflicts: snapshot.weekConflicts,
                             selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
                             reflect: { weekReflection = true },
+                            showGoals: { weeklyGoals = true },
                             confirmation: WeekConfirmationContext(store: store, omniEnabled: model.omniEnabled))
                 .disabled(entering || rendered != request)
                 .padding(.bottom, compact ? .zero : max(.zero, WeekPlanStyle.sectionGap - Layout.gap))
@@ -248,6 +250,7 @@ extension PlanCenter {
                 activeBacklogItem: activeDraggedItem,
                 onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 },
                 runningIDs: snapshot.projection.runningIDs,
+                executionPhases: snapshot.projection.executionPhases,
                 togglePin: toggleGridPin, suggestBlock: suggestAlternative
             )
         } else {
@@ -266,6 +269,7 @@ extension PlanCenter {
             onlyUnfinished: request.onlyUnfinished,
             mixedCustomer: filter.customer?.sources == .all,
             dayCapacities: page.dayCapacities, availabilities: page.availabilities, runningIDs: page.runningIDs,
+            executionPhases: page.executionPhases,
             catalog: catalog, dragAccess: dragAccess, dragSession: dragSession,
             storeGeneration: store.generation, activeDraggedItem: activeDraggedItem,
             weeklyFocusIDs: Set(snapshot.focus.map(\.id)),

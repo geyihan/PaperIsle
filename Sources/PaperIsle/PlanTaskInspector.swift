@@ -18,8 +18,9 @@ private enum TaskInspectorUI {
     }
     static let when = "排期", date = "计划日", today = "今天", tomorrow = "明天", clear = "清除排期"
     static let fromOmni = "来自 OmniFocus", adjust = "本机调整"
-    static let scheduled = "按排期或实际用时显示，不修改任务状态。"
-    static let automatic = "自动", inSlot = "进行中 · 当前处于排期时段", logged = "进行中 · 已记录实际用时"
+    static let scheduled = "排期只标记时段。手动开始、记录本次完成内容或实际用时后才显示进行中。"
+    static let automatic = "自动", progressed = "进行中 · 已记录完成内容", logged = "进行中 · 已记录实际用时"
+    static let missed = "已错过 · 执行情况待核对"
     static let time = "开始时间", hour = "时", minute = "分", untimed = "仅安排日期"
     static let reason = "改期原因（必填）", due = "截止时间", noDue = "无截止时间"
     static let estimate = "预计时长", unestimated = "未估时", presets = "常用时长"
@@ -199,7 +200,7 @@ private struct InspectorFields: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: PlannerLayout.gap) {
-                    identity(progress.status)
+                    identity(progress)
                     Divider()
                     schedule
                     Divider()
@@ -264,13 +265,15 @@ private struct InspectorFields: View {
 
     private var catalog: OmniCatalog? { model.omniEnabled ? store.catalog : nil }
 
-    @ViewBuilder private func identity(_ status: PlanStatus) -> some View {
+    @ViewBuilder private func identity(_ progress: PlanExecution) -> some View {
+        let phase = progress.phase
+        let label = phase == .missed ? UI.missed : phase.label
         if remote {
             Text(verbatim: item.title).font(.title3.weight(.semibold)).textSelection(.enabled)
             HStack {
-                Text(item.missing ? UI.missing : status.label)
-                    .foregroundStyle(status == .doing ? Ink.accent : Ink.secondary)
-                    .help(status == item.status ? status.label : UI.scheduled)
+                Text(item.missing ? UI.missing : label)
+                    .foregroundStyle(item.missing ? Ink.secondary : phase.color)
+                    .help(UI.scheduled)
                 Spacer()
                 if model.omniEnabled && !item.missing {
                     Button(UI.openOmni) {
@@ -293,7 +296,7 @@ private struct InspectorFields: View {
             TextField(UI.name, text: $draft.form.item.title, axis: .vertical)
                 .font(.title3.weight(.semibold)).lineLimit(UI.titleLines)
             // Keep automatic progress separate from the editable, stored state.
-            let automatic = status != item.status
+            let automatic = progress.status != item.status
             Picker(UI.state, selection: Binding(get: { item.status }, set: { value in
                 perform { draft.form.item = try PlanWorkflow.updating(item, status: value) }
             })) {
@@ -302,8 +305,10 @@ private struct InspectorFields: View {
                 }
             }.pickerStyle(.segmented).labelsHidden()
             if automatic {
-                Text(item.actualSeconds > .zero ? UI.logged : UI.inSlot)
+                Text(item.actualSeconds > .zero ? UI.logged : UI.progressed)
                     .font(.caption).foregroundStyle(Ink.accent).help(UI.scheduled)
+            } else if phase.hasReservationLabel {
+                Text(label).font(.caption).foregroundStyle(phase.color).help(UI.scheduled)
             }
             if item.origin == .markdown {
                 Text(UI.markdown).font(.caption).foregroundStyle(Ink.secondary)

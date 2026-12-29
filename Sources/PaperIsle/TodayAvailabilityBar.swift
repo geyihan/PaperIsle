@@ -7,6 +7,7 @@ import OSLog
 struct TodayAvailability: Sendable {
     let range: DateInterval
     let days: [GanttSlotPlan.Day]
+    let meetings: [DateInterval]
     let usesCalendar: Bool
     let floating: Bool
     let hasDefaults: Bool
@@ -35,6 +36,7 @@ struct TodayAvailability: Sendable {
         self.held = plan.firstDayCredits
         self.range = range
         days = plan.days
+        meetings = plan.usedCalendar ? CalendarBusyEngine.clampedIntervals(on: now, spans: feed.spans) : []
         usesCalendar = plan.usedCalendar
         floating = plan.hasFloatingWork
         hasDefaults = plan.hasDefaultBlocks
@@ -46,19 +48,26 @@ struct TodayAvailability: Sendable {
     }
 
     /// These are alternative clock windows, not additive promises of capacity.
-    func openings(at now: Date) throws -> [DateInterval] {
+    func openings(at now: Date, scope: TodayOpenWindows.Scope = .timeline) throws -> [DateInterval] {
         guard range.start <= now, now < range.end,
               let minutes = Int(exactly: range.duration / GanttSlotPlan.secondsPerMinute) else {
             throw PlanArchivePolicy.stale
         }
         return try TodayOpenWindows(days: days.map { .init(gaps: $0.gaps, availableMinutes: minutes) },
-                                    now: now).windows
+                                    now: now, scope: scope).windows
     }
 
     var availableForNew: Int {
         switch capacity.mode {
         case .hours: max(.zero, capacity.availableMinutes - capacity.scheduledMinutes)
         case .count: max(.zero, capacity.dailyCountLimit - capacity.scheduledCount)
+        }
+    }
+
+    var newTaskMinutes: Int {
+        switch capacity.mode {
+        case .hours: availableForNew
+        case .count: availableForNew > .zero ? capacity.dailyWorkMinutes : .zero
         }
     }
 
@@ -75,6 +84,9 @@ struct TodayAvailability: Sendable {
 
 struct TodayAvailabilityBar: View {
     private enum UI {
+        static let agenda = "今日时间轴", add = "在空档新建本地任务", full = "今天的容量已满"
+        static let fullDay = "打开完整日历", smallPlus = "plus.circle", hint = "点空档新建，或拖入左侧任务排期"
+        static let choose = "text.badge.plus", calendar = "arrow.up.forward.square", stale = "拖动来源或空档已变化，请重新选择。"
         static let heading = "空闲时段", timeline = "日时间轴", loading = "核对今天的安排…"
         static let timelineIcon = "calendar.day.timeline.left", icon = "clock"
         static let none = "今日无剩余空档", unavailable = "计划或日历占用未核实，暂不显示空档"
@@ -108,6 +120,9 @@ struct TodayAvailabilityBar: View {
     var pending = false
     var workspace: Workspace?
     var scheduled: ((UUID) -> Void)?
+    var agenda: TodayAgendaProjection?
+    var listScope: OmniTodayScope = .all
+    var focused: TodayAgenda.Focus?
     @UIState private var opening: Opening?
     @UIState private var revision = UUID()
     @UIState private var loaded: Input?
@@ -121,6 +136,8 @@ struct TodayAvailabilityBar: View {
         let id = UUID()
         let interval: DateInterval
         let scope: TodaySlotPlan.Scope
+        var preferred: UUID?
+        var creationLimit: Int?
     }
     private var scope: TodaySlotPlan.Scope {
         .init(version: store.generation, enabled: enabled, pending: pending, filter: filter, origin: origin)
@@ -128,13 +145,47 @@ struct TodayAvailabilityBar: View {
 
     var body: some View {
         let request = input
+        Group {
+            if let agenda {
+                sidebar(agenda, request: request)
+            } else {
+                horizontal(request)
+            }
+        }
+        .popover(item: $opening) { selection in
+            if let workspace {
+                let finish: (UUID?) -> Void = { id in
+                    guard opening?.id == selection.id else { return }
+                    opening = nil
+                    if let id { scheduled?(id) }
+                }
+                if let maximum = selection.creationLimit {
+                    TodayQuickTaskPanel(model: workspace, store: store, scope: selection.scope, opening: selection.interval,
+                        maximum: maximum, isCurrent: { opening?.id == selection.id }, finish: finish)
+                } else {
+                    TodaySlotPanel(model: workspace, store: store, scope: selection.scope, opening: selection.interval,
+                        isCurrent: { opening?.id == selection.id }, finish: finish, preferredTask: selection.preferred)
+                }
+            }
+        }
+        .onChange(of: listScope) { _, _ in opening = nil }
+        .onChange(of: scope) { _, _ in opening = nil }
+        .onChange(of: revision) { _, _ in opening = nil }
+        .task(id: request) { await load(request) }
+        .onReceive(CalendarBusyFeed.changes) { _ in revision = UUID() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in revision = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in revision = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in revision = UUID() }
+    }
+
+    private func horizontal(_ request: Input) -> some View {
         HStack(spacing: MistLayout.interval) {
             Label(UI.heading, systemImage: UI.icon).fontWeight(.medium).fixedSize().help(UI.tip)
             if loaded != request {
                 Text(UI.loading).foregroundStyle(Ink.secondary)
             } else if let availability {
                 TimelineView(.everyMinute) { context in
-                    if let spans = try? availability.openings(at: max(context.date, .now)) {
+                    if let spans = try? availability.openings(at: max(context.date, .now), scope: .suggestions) {
                         intervals(spans, source: availability)
                     } else { Text(UI.unavailable).foregroundStyle(Ink.secondary) }
                 }
@@ -145,24 +196,62 @@ struct TodayAvailabilityBar: View {
         }
         .font(.callout).lineLimit(OmniTodayUI.line)
         .padding(.horizontal, PlannerLayout.margin).padding(.bottom, MistLayout.interval)
-        .popover(item: $opening) { selection in
-            if let workspace {
-                TodaySlotPanel(model: workspace, store: store, scope: selection.scope, opening: selection.interval,
-                    isCurrent: { opening?.id == selection.id },
-                    finish: { id in
-                        guard opening?.id == selection.id else { return }
-                        opening = nil
-                        if let id { scheduled?(id) }
+    }
+
+    private func sidebar(_ agenda: TodayAgendaProjection, request: Input) -> some View {
+        let source = loaded == request ? availability : nil
+        let rows = agenda.blocks(in: listScope)
+        return VStack(alignment: .leading, spacing: MistLayout.gap) {
+            HStack(spacing: MistLayout.gap) {
+                Label(UI.agenda, systemImage: UI.timelineIcon).font(.headline)
+                Spacer()
+                if let source {
+                    Text(UI.additional(source)).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
+                        .help(source.capacity.tooltip + OmniTodayUI.separator + UI.tip)
+                }
+                IconButton(UI.calendar, UI.fullDay, action: showTimeline)
+            }
+            .padding(.horizontal, MistLayout.interval).padding(.top, MistLayout.gap)
+            TimelineView(.everyMinute) { context in
+                let now = max(context.date, Date.now)
+                let free = try? source?.openings(at: now)
+                let windows = listScope == .completed ? [] : (free ?? [])
+                TodayAgendaView(blocks: rows, meetings: source?.meetings ?? [], windows: windows,
+                    now: now, focused: focused, locate: { scheduled?($0) },
+                    create: { slot in if let source { create(slot, source: source) } },
+                    arrange: { slot in opening = Opening(interval: slot, scope: scope) },
+                    drop: { payload, slot in
+                        guard store.issue == nil, loaded == input, opening == nil,
+                              TodayAgenda.accepts(payload, session: agenda.session, version: store.generation,
+                                  visible: agenda.draggable, opening: slot, windows: windows, now: .now),
+                              let task = payload.first?.taskID else {
+                            workspace?.notify(UI.stale)
+                            return false
+                        }
+                        opening = Opening(interval: slot, scope: scope, preferred: task)
+                        return true
                     })
+                if listScope != .completed {
+                    Text(loaded != request ? UI.loading : (free == nil ? UI.unavailable : (windows.isEmpty ? UI.none : UI.hint)))
+                        .font(.caption).foregroundStyle(Ink.secondary).padding(.horizontal, MistLayout.interval)
+                }
+            }
+            if let source {
+                let info = [source.usesCalendar ? UI.included : UI.local, source.floating ? UI.floating : nil,
+                            source.hasDefaults ? UI.defaults : nil].compactMap { $0 }.joined(separator: OmniTodayUI.separator)
+                Text(info).foregroundStyle(Ink.secondary).font(.caption).help(info)
+                    .padding(.horizontal, MistLayout.interval)
             }
         }
-        .onChange(of: scope) { _, _ in opening = nil }
-        .onChange(of: revision) { _, _ in opening = nil }
-        .task(id: request) { await load(request) }
-        .onReceive(CalendarBusyFeed.changes) { _ in revision = UUID() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in revision = UUID() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in revision = UUID() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in revision = UUID() }
+        .padding(.bottom, MistLayout.interval).background(Ink.paper)
+    }
+
+    private func create(_ interval: DateInterval, source: TodayAvailability) {
+        guard workspace != nil, loaded == input, store.issue == nil,
+              let room = Int(exactly: interval.duration / GanttSlotPlan.secondsPerMinute) else { return }
+        let limit = min(room, source.newTaskMinutes)
+        guard limit > .zero else { workspace?.notify(UI.full); return }
+        opening = Opening(interval: interval, scope: scope, creationLimit: limit)
     }
 
     private func intervals(_ spans: [DateInterval], source: TodayAvailability) -> some View {
@@ -176,7 +265,7 @@ struct TodayAvailabilityBar: View {
                     opening = Opening(interval: interval, scope: scope)
                 } label: {
                     HStack(spacing: MistLayout.gap) {
-                        Image(systemName: OmniTodayUI.add).font(.caption.weight(.medium))
+                        Image(systemName: UI.choose).font(.caption.weight(.medium))
                         Text(UI.label(interval)).monospacedDigit()
                     }
                     .foregroundStyle(Ink.accent)
@@ -187,6 +276,10 @@ struct TodayAvailabilityBar: View {
                 .fixedSize().buttonStyle(.plain).help(UI.arrange)
                 .accessibilityLabel(UI.arrange + OmniTodayUI.separator + UI.label(interval))
                 .disabled(workspace == nil || store.issue != nil)
+                Button { create(interval, source: source) } label: {
+                    Image(systemName: UI.smallPlus)
+                }.buttonStyle(.plain).help(UI.add).accessibilityLabel(UI.add + OmniTodayUI.separator + UI.label(interval))
+                    .disabled(workspace == nil || store.issue != nil)
             }
             if !spans.isEmpty {
                 Text(UI.additional(source)).font(.caption).fixedSize().foregroundStyle(Ink.secondary)

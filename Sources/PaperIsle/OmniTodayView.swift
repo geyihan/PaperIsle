@@ -4,6 +4,10 @@ import IsleCore
 import OSLog
 
 enum OmniTodayUI {
+    static let agendaWidth: CGFloat = 302, splitMinimum: CGFloat = 790, splitHeight: CGFloat = 438, compactStamp: CGFloat = 82
+    static let locateTime = "在右侧时间轴定位", dragHelp = "拖到右侧空档，核对后排期"
+    static let following = "随上级", milestone = "里程碑"
+    static let collapse = "收起时间轴", expand = "展开时间轴", agendaIcon = "sidebar.right"
     static let shortTitle = "今日任务", title = "OmniFocus 今日任务"
     static let icon = "calendar.day.timeline.left", add = "plus", newTask = "新建今日任务"
     static let newOther = "新建 OmniFocus 任务…", highlightDuration = Duration.seconds(3)
@@ -168,13 +172,15 @@ struct OmniTodayView: View {
         let index: Snapshot
         let page: Index.Page
         let totals: TodayOverviewTotals?
+        let agenda: TodayAgendaProjection?
         let date: Date
     }
     @UIState private var clock = UUID()
     @UIState private var display: Display?
     @UIState private var issue: String?
     @UIState private var folded = Set<Index.Group>()
-    @UIState private var highlighted: UUID?
+    @UIState private var highlighted: TodayAgenda.Focus?
+    @UIState private var collapsed = false
     @Environment(\.inlineTask) private var inline
 
     private var request: Request {
@@ -200,34 +206,26 @@ struct OmniTodayView: View {
                 Spacer()
             } else {
                 toolbar.disabled(inline != nil)
-                if inline == nil { overview(input) }
-                Divider()
-                if let inline, inline.entry.anchor == nil {
-                    InlineTaskRow(inline).id(inline.entry.id)
-                        .padding(.horizontal, PlannerLayout.margin)
-                    Divider()
-                }
-                ScrollViewReader { proxy in
-                    results(input).frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .task(id: display?.request == input ? inline?.entry.id : nil) {
-                            guard let entry = inline?.entry else { return }
-                            await Task.yield()
-                            if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
-                        }
-                        .task(id: display?.request == input ? created : nil) {
-                            guard let id = created, let display, display.request == input else { return }
-                            guard let group = display.page.group(containing: id), scope.includes(group) else {
-                                created = nil
-                                createdOutside?()
-                                return
+                GeometryReader { geometry in
+                    let canSplit = geometry.size.width >= UI.splitMinimum && geometry.size.height >= UI.splitHeight &&
+                        filter.folderID == nil &&
+                        workspace != nil && showTimeline != nil && inline == nil && issue == nil
+                    let split = canSplit && !collapsed && scopedDisplay?.page.unavailable == false
+                    VStack(spacing: .zero) {
+                        if inline == nil { overview(input, canSplit: canSplit, split: split) }
+                        Divider()
+                        HStack(spacing: .zero) {
+                            taskList(input, compact: split)
+                            if split, let projection = scopedDisplay?.agenda, let showTimeline {
+                                Divider()
+                                TodayAvailabilityBar(store: store, enabled: input.enabled, showTimeline: showTimeline,
+                                    filter: filter, origin: origin,
+                                    pending: workspace?.omniRefresh.requiresRefresh ?? false, workspace: workspace,
+                                    scheduled: { created = $0 }, agenda: projection, listScope: scope, focused: highlighted)
+                                    .frame(width: UI.agendaWidth)
                             }
-                            folded.remove(group)
-                            await Task.yield()
-                            guard !Task.isCancelled, request == input, created == id else { return }
-                            proxy.scrollTo(id, anchor: .center)
-                            highlighted = id
-                            created = nil
                         }
+                    }
                 }
             }
         }
@@ -246,7 +244,39 @@ struct OmniTodayView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in clock = UUID() }
     }
 
-    @ViewBuilder private func overview(_ input: Request) -> some View {
+    private func taskList(_ input: Request, compact: Bool) -> some View {
+        VStack(spacing: .zero) {
+            if let inline, inline.entry.anchor == nil {
+                InlineTaskRow(inline).id(inline.entry.id)
+                    .padding(.horizontal, PlannerLayout.margin)
+                Divider()
+            }
+            ScrollViewReader { proxy in
+                results(input, compact: compact).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: display?.request == input ? inline?.entry.id : nil) {
+                        guard let entry = inline?.entry else { return }
+                        await Task.yield()
+                        if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
+                    }
+                    .task(id: display?.request == input ? created : nil) {
+                        guard let id = created, let display, display.request == input else { return }
+                        guard let group = display.page.group(containing: id), scope.includes(group) else {
+                            created = nil
+                            createdOutside?()
+                            return
+                        }
+                        folded.remove(group)
+                        await Task.yield()
+                        guard !Task.isCancelled, request == input, created == id else { return }
+                        proxy.scrollTo(id, anchor: .center)
+                        highlighted = .init(row: id)
+                        created = nil
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private func overview(_ input: Request, canSplit: Bool, split: Bool) -> some View {
         if filter.folderID != nil {
             if scope != .completed, let workspace, input.enabled, store.catalog != nil {
                 DailyFocusPanel(model: workspace, store: store, scope: .today(filter), edit: edit)
@@ -255,7 +285,7 @@ struct OmniTodayView: View {
             if let display = scopedDisplay, !display.page.unavailable {
                 if let totals = display.totals, let closeDay {
                     TodayOverview(totals: totals, filtered: hasLocalFilters || origin != nil || scope != .all,
-                                  closeDay: closeDay)
+                                  closeDay: closeDay, showsToggle: canSplit, collapsed: $collapsed)
                 }
                 if display.request == input, scope != .completed, let workspace, let continueTask, display.page.pending > .zero {
                     TodayPriorityPanel(model: workspace, store: store, page: display.page,
@@ -263,7 +293,7 @@ struct OmniTodayView: View {
                                        pending: workspace.omniRefresh.requiresRefresh, resume: continueTask)
                 }
             }
-            if scope != .completed, let showTimeline {
+            if !split, scope != .completed, let showTimeline {
                 TodayAvailabilityBar(store: store, enabled: input.enabled, showTimeline: showTimeline,
                                      filter: filter, origin: origin,
                                      pending: workspace?.omniRefresh.requiresRefresh ?? false, workspace: workspace,
@@ -290,16 +320,19 @@ struct OmniTodayView: View {
             let now = Date.now
             let page = try index.page(at: now, filter: input.filter)
             let totals = input.filter.folderID == nil ? TodayOverviewTotals(page: page) : nil
-            return (index, page, totals, now)
+            let agenda = input.filter.folderID == nil && !page.unavailable
+                ? try TodayAgendaProjection(page: page, now: now, version: input.version, catalog: catalog,
+                                            settings: preferences.effectiveCapacity) : nil
+            return (index, page, totals, agenda, now)
         }
         do {
-            let (index, page, totals, now) = try await withTaskCancellationHandler(operation: { try await job.value },
+            let (index, page, totals, agenda, now) = try await withTaskCancellationHandler(operation: { try await job.value },
                                                                            onCancel: { job.cancel() })
             guard !Task.isCancelled, input == request else { return }
             if cached == nil || display?.request.filter.sources != input.filter.sources {
                 Desktop.log.info("Today snapshot loaded, scoped=\(input.filter.folderID != nil), remote=\(input.enabled), tasks \(page.pending + page.completed, privacy: .public)")
             }
-            display = Display(request: input, index: index, page: page, totals: totals, date: now)
+            display = Display(request: input, index: index, page: page, totals: totals, agenda: agenda, date: now)
             // Advance at the next deadline or local midnight, even in manual mode.
             // The task is cancelled when leaving the view or replacing the snapshot.
             try await Task.sleep(for: .seconds(max(UI.minRefresh, page.nextRefresh.timeIntervalSinceNow)))
@@ -351,7 +384,7 @@ struct OmniTodayView: View {
         .padding(.horizontal, PlannerLayout.margin).padding(.vertical, MistLayout.interval)
     }
 
-    @ViewBuilder private func results(_ input: Request) -> some View {
+    @ViewBuilder private func results(_ input: Request, compact: Bool) -> some View {
         if let issue {
             VStack {
                 BlankState(symbol: OmniSyncUI.warning, title: UI.issue, detail: issue)
@@ -383,7 +416,10 @@ struct OmniTodayView: View {
                                         if !folded.contains(group) {
                                             ForEach(entries) { row in
                                                 VStack(alignment: .leading, spacing: .zero) {
-                                                    task(row, at: display.date).disabled(inline != nil)
+                                                    task(row, at: display.date, compact: compact)
+                                                        .modifier(TodayDragSource(projection: compact ? display.agenda : nil,
+                                                                                  id: row.id))
+                                                        .disabled(inline != nil)
                                                     if let inline, inline.entry.anchor == row.id {
                                                         InlineTaskRow(inline)
                                                     }
@@ -438,12 +474,13 @@ struct OmniTodayView: View {
         }.buttonStyle(.plain)
     }
 
-    private func task(_ row: Index.Row, at date: Date) -> some View {
+    private func task(_ row: Index.Row, at date: Date, compact: Bool) -> some View {
         let item = row.item
-        let mark = PlanCalendarMark(item: item, today: date, completion: completion, running: row.running)
+        let mark = PlanCalendarMark(item: item, today: date, completion: completion, running: row.running, phase: row.phase)
         let canEdit = row.canInspect && mark.marker != .past
         let project = row.project?.fullName ?? (item.origin == .omniFocus ? OmniSyncUI.inbox : PlanGroup.project.unassigned)
-        let metadata = context(row, marker: mark.marker)
+        let metadata = [compact ? project : nil, context(row, marker: mark.marker)]
+            .compactMap { $0 }.joined(separator: UI.separator)
         return HStack(spacing: PlannerLayout.gap) {
             PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggle(item) })
                 .disabled(!canEdit)
@@ -465,28 +502,38 @@ struct OmniTodayView: View {
             .buttonStyle(.plain).disabled(!canEdit)
             .help([item.title, metadata].filter { !$0.isEmpty }.joined(separator: UI.separator))
             let count = item.documentKeys.count
-            if canEdit && count > 1 {
+            if !compact && canEdit && count > 1 {
                 Button("资料 \(count)", systemImage: "doc.on.doc") { edit(item) }
                     .fixedSize().help("查看全部关联资料")
-            } else if canEdit && count > .zero {
+            } else if !compact && canEdit && count > .zero {
                 IconButton(UI.documentIcon, UI.openDocument) { reveal(item) }
             }
             let label = Text(verbatim: project).lineLimit(UI.line).truncationMode(.middle)
                 .font(.callout).foregroundStyle(Ink.secondary)
                 .frame(width: UI.projectWidth, alignment: .leading).contentShape(Rectangle())
-            if canEdit && row.canOpenOmniFocus {
+            if !compact && canEdit && row.canOpenOmniFocus {
                 Button { locate(item.id) } label: { label }
                     .buttonStyle(.plain).help(OmniSyncUI.locate + UI.separator + project)
-            } else {
+            } else if !compact {
                 label.help(project)
             }
-            if let parts = item.scheduleParts?.filter({ $0.displayDay(in: PlanPolicy.calendar) == PlanPolicy.calendar.startOfDay(for: date) }),
+            if compact, let block = scopedDisplay?.agenda?.destinations[row.id] {
+                VStack(alignment: .trailing, spacing: MistLayout.compact) {
+                    Button { highlighted = .init(block: block) } label: {
+                        Label(block.interval.start.formatted(UI.time), systemImage: UI.planned)
+                            .font(.callout.monospacedDigit()).lineLimit(UI.line)
+                    }.buttonStyle(.plain).foregroundStyle(Ink.accent).help(UI.locateTime + UI.separator + block.detail)
+                    if row.group == .dueToday || row.group == .overdue || row.group == .completed {
+                        timestamp(row, at: date, compact: true)
+                    }
+                }.frame(width: UI.compactStamp, alignment: .trailing)
+            } else if let parts = item.scheduleParts?.filter({ $0.displayDay(in: PlanPolicy.calendar) == PlanPolicy.calendar.startOfDay(for: date) }),
                parts.count >= UI.minimumParts {
                 TodaySegments(parts: parts, due: row.group == .dueToday || row.group == .overdue ? item.due : nil,
                               dateOnly: PlanDeadline.isDateOnly(item),
                               completed: row.group == .completed ? item.completed : nil)
             } else {
-                timestamp(row, at: date)
+                timestamp(row, at: date, compact: compact)
             }
             HStack(spacing: MistLayout.gap) {
                 if canEdit {
@@ -504,7 +551,7 @@ struct OmniTodayView: View {
             }
             .frame(width: filter.folderID == nil ? UI.actionWidth : UI.customerActionWidth, alignment: .trailing)
         }
-        .background(highlighted == row.id ? Ink.selected : Color.clear,
+        .background(highlighted?.taskID == row.id ? Ink.selected : Color.clear,
                     in: RoundedRectangle(cornerRadius: ControlLayout.radius))
         .contextMenu { if canEdit { actions(row, mark: mark) } }
     }
@@ -512,6 +559,10 @@ struct OmniTodayView: View {
     private func context(_ row: Index.Row, marker: OmniCompletionAccess.Marker?) -> String {
         var parts = [String]()
         if !row.canInspect || marker == .past { parts.append(UI.readOnly) }
+        if row.schedule?.inherited == true { parts.append(UI.following) }
+        if let phase = row.phase, phase != .unscheduled, phase != .done, row.group != .running {
+            parts.append(phase.label)
+        }
         if row.todaySeconds > .zero { parts.append(UI.effort(row.todaySeconds)) }
         if filter.folderID == nil || filter.sources == .all { parts.append(row.item.origin.label) }
         if let marker { parts.append(marker.rawValue) }
@@ -526,13 +577,14 @@ struct OmniTodayView: View {
             parts.append(UI.dueLabel + UI.separator + (PlanDeadline.isDateOnly(row.item) ?
                 due.formatted(Desktop.dateFormat) : due.formatted(UI.dateTime)))
         }
-        if row.group == .dueToday || row.group == .overdue, let schedule = row.schedule {
+        if row.group == .dueToday || row.group == .overdue, let schedule = row.schedule,
+           row.item.scheduleParts == nil {
             parts.append(UI.plannedLabel + UI.separator + schedule.label)
         }
         return parts.joined(separator: UI.separator)
     }
 
-    private func timestamp(_ row: Index.Row, at date: Date) -> some View {
+    private func timestamp(_ row: Index.Row, at date: Date, compact: Bool) -> some View {
         let instant: Date?
         let label: String
         switch row.group {
@@ -550,7 +602,7 @@ struct OmniTodayView: View {
             instant?.formatted(dateOnly ? Desktop.dateFormat : UI.full)
         return Text(verbatim: text ?? PlanCalendarLayout.valueMissing).monospacedDigit().font(.callout)
             .foregroundStyle(row.group.tint).lineLimit(UI.line)
-            .frame(width: UI.timestampWidth, alignment: .trailing)
+            .frame(width: compact ? UI.compactStamp : UI.timestampWidth, alignment: .trailing)
             .help(label + UI.separator + (detail ?? date.formatted(Desktop.dateFormat)))
     }
 
@@ -668,5 +720,18 @@ struct TodayChoice: View {
                                  source: filter.folderID != nil ? .directory : (project ? .todayProjects : .todayTags))
             }
         }
+    }
+}
+
+private struct TodayDragSource: ViewModifier {
+    let projection: TodayAgendaProjection?
+    let id: UUID
+
+    func body(content: Content) -> some View {
+        if let projection, projection.draggable.contains(id) {
+            content.draggable(PlanDragPayload(sessionID: projection.session, storeGeneration: projection.version,
+                                              taskID: id, fromBacklog: true))
+                .help(OmniTodayUI.dragHelp)
+        } else { content }
     }
 }

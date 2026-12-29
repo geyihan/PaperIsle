@@ -120,6 +120,54 @@ struct TodaySlotPlanTests {
         }
     }
 
+    @Test("今日空档、补排、顺延、下周及进展后安排对本次分钟采用相同口径")
+    func sharedReservationContract() throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        var item = PlanItem(title: F.study, estimatedMinutes: F.total, actualMinutes: F.part)
+        try item.setScheduleParts([
+            .init(day: day, clock: F.earlier, minutes: F.part),
+            .init(day: day, clock: F.later, minutes: F.part, schedulePinned: true)
+        ])
+        let source = snapshot([item])
+        let listing = try TodaySlotPlan(opening: opening, scope: scope, snapshot: source, now: now)
+        let candidate = try #require(listing.candidates.first)
+        let effort = try PlanRemainder(item: item, now: now)
+        #expect(candidate.remainder == effort && candidate.unreserved == effort.gapMinutes)
+        let plan = try listing.preview(candidate, minutes: F.gap, snapshot: source, now: now, archive: .init(home: home))
+        let next = try #require(WeekPolicy.shift(day, by: WeekPolicy.next))
+        let entrances: [SmartBatchInput.Source] = [.evening, .remainder, .afterProgress, .nextWeek]
+        for entrance in entrances {
+            let input = SmartBatchInput(source: entrance, day: next, version: scope.version,
+                                        omniEnabled: false, items: [item], now: now)
+            var draft = SmartBatchPanelDraft(input: input)
+            draft.reservations[item.id] = String(F.gap)
+            let request = try draft.request(for: input)
+            #expect(request.minutes.isEmpty && request.remaining == plan.request.remaining)
+            let requestMinutes = try #require(request.remaining[item.id])
+            let reservation = try RemainingReservation(item: item, remaining: requestMinutes, now: now)
+            #expect(reservation.minutes == F.gap)
+        }
+    }
+
+    @Test("整项改期可见原有定时预留，日期占位不充当未来工时")
+    func existingReservationDisplay() throws {
+        let item = PlanItem(title: F.study, planned: day, plannedClock: F.target,
+                            estimatedMinutes: F.hour, actualMinutes: F.part)
+        let future = try PlanRemainder(item: item, now: now, catalog: nil, settings: .init())
+        #expect(future.futureMinutes == F.hour && future.gapMinutes == .zero)
+        #expect(future.firstBoundary == opening.start && !future.active)
+        let current = try PlanRemainder(item: item, now: opening.start, catalog: nil, settings: .init())
+        #expect(current.active && current.futureMinutes == .zero)
+        let past = try PlanRemainder(item: item, now: #require(current.firstBoundary),
+                                     catalog: nil, settings: .init())
+        #expect(!past.active && past.gapMinutes == F.hour - F.part)
+        var floating = item
+        floating.plannedClock = nil
+        let display = try PlanRemainder(item: floating, now: now, catalog: nil, settings: .init())
+        #expect(display == past)
+    }
+
     @Test("按小时满载仍能把今天的日期任务定时，只有新任务消耗净余量")
     func replaceDateReservation() throws {
         let home = try CompleteAwaitTests.home()

@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension PlanExecution.Phase {
+    var color: Color {
+        switch self {
+        case .current, .doing: Ink.accent
+        case .missed: PlanCalendarLayout.amber
+        case .done: Ink.completion
+        case .upcoming, .unscheduled, .cancelled: Ink.secondary
+        }
+    }
+}
+
 /// Keep day differences in the same local calendar as the summary, including
 /// across daylight-saving transitions. A due time is distinct from a work day.
 struct PlanCalendarMark {
@@ -8,6 +19,7 @@ struct PlanCalendarMark {
     let today: Date
     var completion: OmniCompletionAccess = .disabled
     var running = false
+    var phase: PlanExecution.Phase?
     var displayedStatus: PlanStatus { item.displayedStatus(running: running) }
 
     private var calendar: Calendar { PlanPolicy.calendar }
@@ -43,7 +55,11 @@ struct PlanCalendarMark {
         }
     }
 
-    var stateLabel: String { item.missing ? "来源未找到" : displayedStatus.label }
+    var stateLabel: String {
+        if item.missing { return "来源未找到" }
+        if displayedStatus == .todo, let phase { return phase.label }
+        return displayedStatus.label
+    }
     var toggleLabel: String {
         if item.origin == .omniFocus { return completion.hint(item) }
         if !canToggle { return Layout.details }
@@ -262,6 +278,7 @@ struct PlanCalendarTaskRow: View {
     let review: Bool
     var weekly = false
     var running = false
+    var phase: PlanExecution.Phase?
     var reservations: PlanCalendarReservations? = nil
     let edit: () -> Void
     let toggle: () -> Void
@@ -284,7 +301,8 @@ struct PlanCalendarTaskRow: View {
     @UIState private var hovered = false
     private var plain: Bool { paperStyle == .plain }
     private var mark: PlanCalendarMark {
-        PlanCalendarMark(item: item, today: today, completion: omniEnabled ? completion : .disabled, running: running)
+        PlanCalendarMark(item: item, today: today, completion: omniEnabled ? completion : .disabled,
+                         running: running, phase: phase)
     }
 
     var body: some View {
@@ -410,6 +428,8 @@ struct PlanCalendarTaskRow: View {
         if mark.displayedStatus == .doing && !item.missing {
             if weekly { weekBadge(mark.stateLabel, color: WeekPlanStyle.running) }
             else { Text(mark.stateLabel).foregroundStyle(Layout.running) }
+        } else if let phase, phase.hasReservationLabel, !item.missing {
+            Text(phase.label).foregroundStyle(phase.color)
         } else if item.status == .cancelled && !item.missing {
             Text(item.status.label).foregroundStyle(Ink.secondary)
         }
