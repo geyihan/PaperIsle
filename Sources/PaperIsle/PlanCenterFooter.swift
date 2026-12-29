@@ -31,7 +31,7 @@ extension PlanCenter {
 
     @ViewBuilder private var sessionControls: some View {
         let resume = PlanResumeButton(store: store, filter: filter, omniEnabled: model.omniEnabled,
-                                      edit: edit, model: model)
+                                      edit: edit, model: model, continueTask: openTaskProgress)
             .disabled(importing || writes.busy || entering || inspector.dirty || store.issue != nil)
         if compact || compactHeader {
             resume.labelStyle(.iconOnly)

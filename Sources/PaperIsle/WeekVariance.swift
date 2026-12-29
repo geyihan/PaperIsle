@@ -65,6 +65,7 @@ struct WeekVariance: Sendable {
     let cutoff: Date
     let ongoing: Bool
     private(set) var rows = [Row]()
+    private(set) var progress = [WeekReflectionProgress]()
     private(set) var estimates = [Row]()
     private(set) var projects = [Project]()
     private(set) var trend = [Point]()
@@ -104,6 +105,7 @@ struct WeekVariance: Sendable {
 
         var groups = [String: Project](), visible = [PlanItem](), seen = Set<UUID>()
         let now = period.now
+        let eligibleProjects = PlanProgressRequest.eligibleProjectIDs(in: catalog)
         for item in scoped {
             try Task.checkCancellation()
             let id = item.reviewIdentity
@@ -121,6 +123,15 @@ struct WeekVariance: Sendable {
                         time: filter.hideUnavailable ? page.timeIndex : nil, catalog: catalog, calendar: period.calendar)
             else { continue }
             visible.append(item)
+            // A text-only update may have no reservation or time entry. Keep
+            // it separate from the statistical rows and never use an offline
+            // directory to grant access to remote task details.
+            if item.progressLog != nil, reservations.canInspect(item),
+               PlanProgressRequest.eligible(item, omniEnabled: catalog != nil, catalog: catalog,
+                                            eligibleProjects: eligibleProjects),
+               let group = WeekReflectionProgress(item: item, period: period) {
+                progress.append(group)
+            }
             let parent = parents.contains(item.id) || remote.map(remoteParents.contains) == true
             let current = try WeekBaseline.Entry.reservation(item, in: period, catalog: catalog,
                                                              settings: settings, container: reservations.suppressesMinutes(item))
@@ -188,6 +199,7 @@ struct WeekVariance: Sendable {
                 underSeconds += max(.zero, -delta)
             }
         }
+        progress.sort(by: WeekReflectionProgress.recentFirst)
         projects = groups.values.sorted {
             if $0.seconds != $1.seconds { return $0.seconds > $1.seconds }
             return $0.id < $1.id

@@ -58,9 +58,46 @@ struct PlanTaskInspector: View {
     let saved: (PlanItem) -> Void
     var suggest: ((PlanItem) -> Void)? = nil
     var estimateFilter: PlanFilter? = nil
+    var progressArrange: ((PlanItem) -> Void)? = nil
+    private enum Follow {
+        case reserve(PlanItem, UUID)
+        case material(PlanProgressRequest, PlanItem)
+    }
+    @UIState private var follow: Follow?
     // SwiftUI may clear the presentation binding before invoking the alert action.
     // Keep the pending request in the state until the matching action consumes it.
     @UIState private var confirmation: PlanTaskInspectorState.Change?
+
+    private func resumeAfterProgress() {
+        guard let action = follow else { return }
+        follow = nil
+        let store = model.plans
+        do {
+            guard !state.protectsInput, !model.inProgress else { throw PlanArchivePolicy.stale }
+            switch action {
+            case .reserve(let task, let version):
+                try store.checkRevision(version)
+                guard store.items.contains(task) else { throw PlanArchivePolicy.stale }
+                progressArrange?(task)
+            case .material(let request, let target):
+                try store.checkRevision(request.version)
+                guard store.items.contains(request.item), let key = target.key,
+                      request.item.documentKeys.contains(key), let source = model.materialEntry(key),
+                      model.isTaskSourceCurrent(source) else { throw ExistingTaskLink.staleDocument }
+                try model.revealPlan(target)
+            }
+        } catch { model.notify(error.localizedDescription) }
+    }
+
+    private func progressSheet(_ request: PlanProgressRequest) -> some View {
+        let schedule: (PlanItem) -> Void = { task in
+            follow = .reserve(task, model.plans.generation)
+        }
+        return PlanProgressSheet(model: model, request: request, saved: saved,
+                                 arrange: progressArrange == nil ? nil : schedule,
+                                 reveal: { follow = .material(request, $0) })
+            .id(request.id)
+    }
 
     private var childEditor: Binding<PlanTaskInspectorState.ChildEditor?> {
         let id = state.child?.id
@@ -76,8 +113,10 @@ struct PlanTaskInspector: View {
                 .id(draft.id)
                 .frame(width: Self.width)
                 .background(Ink.sheet)
-                .sheet(item: childEditor) { editor in
+                .sheet(item: childEditor, onDismiss: resumeAfterProgress) { editor in
                     switch editor {
+                    case .progress(let request):
+                        progressSheet(request)
                     case .workLog(let request):
                         WorkLogSheet(store: model.plans, request: request, saved: saved, active: { model.focusSession })
                     case .parts(let draft, let target):
@@ -275,6 +314,19 @@ private struct InspectorFields: View {
         }
         Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp).font(.callout)
         PlanWorkLogView(store: store, item: draft.original, present: state.present).disabled(blocked)
+        if PlanProgressRequest.eligible(draft.original, omniEnabled: model.omniEnabled, catalog: store.catalog) {
+            HStack(spacing: MistLayout.gap) {
+                if let hint = ProgressEntryUI.hint(draft.original) {
+                    Text(verbatim: hint).font(.callout).foregroundStyle(Ink.secondary)
+                        .lineLimit(UI.titleLines).help(hint)
+                }
+                Spacer(minLength: .zero)
+                Button(ProgressEntryUI.label(draft.original)) {
+                    state.present(.progress(.init(item: draft.original, version: store.generation)))
+                }.controlSize(.small).disabled(blocked || store.issue != nil ||
+                                              (remote && model.omniRefresh.requiresRefresh))
+            }
+        }
         if item.isUnfinished, item.scheduleParts == nil {
             HStack(spacing: MistLayout.interval) {
                 if draft.original.isUnfinished, let suggest {

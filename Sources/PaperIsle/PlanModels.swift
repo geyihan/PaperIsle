@@ -279,6 +279,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var materials: [TaskMaterial]? = nil
     var scheduleParts: [PlanSchedulePart]? = nil
     var workLog: PlanWorkLog? = nil
+    var progressLog: PlanProgressLog? = nil
     var schedulePinned: Bool? = nil
 
     var hasSchedulePin: Bool {
@@ -300,6 +301,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
         try validateMaterials()
         try validateStoredParts()
         try validateWorkLog()
+        try progressLog?.validate(workLog: workLog)
         // A split task owns pins on individual reservations only. Keeping one
         // representation prevents a hidden whole-task pin after editing parts.
         if schedulePinned == true {

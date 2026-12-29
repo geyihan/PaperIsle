@@ -22,9 +22,11 @@ struct PlannerHomeRenderTests {
         ]
         static let timeout = Duration.seconds(10), step = Duration.milliseconds(10)
         static let export = ProcessInfo.processInfo.environment["PAPERISLE_HOME_PREVIEW"] == "1"
-        static let settle = Duration.milliseconds(600), folder = ".build/review098"
+        static let settle = Duration.milliseconds(600), folder = ".build/review099"
         static let board = "task-board.png", narrow = "task-board-minimum.png"
         static let quadrants = "quadrants.png", calendar = "calendar.png", today = "today.png"
+        static let compactToday = "today-minimum.png", progress = "progress.png"
+        static let summary = "完成基础练习", next = "继续部署实验"
     }
 
     @Test("从主页直达看板、缩放窗口并切换四象限与日历，保留同一计划会话，返回时卸载")
@@ -61,6 +63,9 @@ struct PlannerHomeRenderTests {
                                   tags: [try .local(PlanQuadrant.q2.title)])
             future.estimatedMinutes = Sample.minutes
             try store.save(future, replacing: nil)
+            let learning = try #require(store.items.first { $0.status == .doing })
+            _ = try store.recordProgress(.init(item: learning, version: store.generation),
+                                         summary: Sample.summary, next: Sample.next, omniEnabled: false, now: .now)
             let items = store.items, preferences = store.preferences
             let suite = UUID().uuidString
             let defaults = try #require(UserDefaults(suiteName: suite))
@@ -117,10 +122,23 @@ struct PlannerHomeRenderTests {
             try await check(.calendar, size: Desktop.launchSize, preview: Sample.calendar)
             model.openPlannerHome(.today)
             try await check(.today, size: Desktop.launchSize, preview: Sample.today)
+            try await check(.today, size: Desktop.minSize, preview: Sample.compactToday)
+            try await check(.today, size: Desktop.launchSize)
             #expect(!interrupted.withLock { $0 })
             try #require(model.closePlannerHome())
             try await check(nil, size: Desktop.launchSize)
             #expect(interrupted.withLock { $0 })
+            if Sample.export {
+                let sample = try #require(items.first { $0.latestProgress != nil })
+                let editor = NSHostingView(rootView: PlanProgressSheet(
+                    model: model, request: .init(item: sample, version: store.generation),
+                    arrange: { _ in }, detail: { _ in }).defaultAppStorage(defaults).environment(\.colorScheme, .light))
+                window.setContentSize(editor.fittingSize)
+                window.contentView = editor
+                try await Task.sleep(for: Sample.settle)
+                editor.layoutSubtreeIfNeeded()
+                try capture(editor, name: Sample.progress)
+            }
             #expect(!model.editingPlan && store.items == items && store.preferences == preferences)
         }
     }

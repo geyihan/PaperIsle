@@ -16,8 +16,12 @@ struct GanttSlotPlan: Sendable {
         let availableMinutes: Int
     }
     let days: [Day]
-    /// Populated only for a capacity preview, instead of the available gaps.
+    /// A capacity preview returns only summaries. Today's picker also needs
+    /// them alongside gaps to credit an existing reservation for the same task.
     let capacitySummaries: [DayCapacitySummary]
+    /// For today's picker only. A key also means this execution already
+    /// occupies one place. Keeping its segments frees no minutes.
+    let firstDayCredits: [UUID: Int]
     private let calendar: Calendar
     private let settings: PlanCapacitySettings
     let usedCalendar: Bool
@@ -28,7 +32,7 @@ struct GanttSlotPlan: Sendable {
          feed: CalendarBusyFeed.Result, enabled: Bool, readable: Bool,
          scheduled: [PlanItem], catalog: OmniCatalog?, calendar: Calendar = PlanPolicy.calendar,
          includeWeekends: Bool = false, meetingBudget: MeetingBudget = .workingHours,
-         capacityOnly: Bool = false, extendingTaskID: UUID? = nil) throws {
+         capacityOnly: Bool = false, extendingTaskID: UUID? = nil, includeFullDays: Bool = false) throws {
         try settings.validate()
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(range.start)
@@ -51,6 +55,8 @@ struct GanttSlotPlan: Sendable {
         guard let stop = calendar.date(byAdding: .day, value: Self.horizon, to: first) else { throw PlanPolicy.invalid }
         let last = min(stop, range.end)
         var counts = [Date: Int](), loads = [Date: Int](), fixed = [CalendarBusySpan]()
+        var unverifiedDays = Set<Date>()
+        var replacements = [UUID: (distributed: Int, booked: Int)]()
         var startDayEstimates = [Date: Int](), defaults = [Date: Int]()
         var floating = false, guessed = false
         for task in scheduled where !task.missing && (task.status == .todo || task.status == .doing) {
@@ -61,18 +67,25 @@ struct GanttSlotPlan: Sendable {
                 try task.validateStoredParts()
                 var counted = Set<Date>()
                 for part in parts {
-                    let day = calendar.startOfDay(for: part.day)
+                    guard let day = part.displayDay(in: calendar) else { throw PlanPolicy.invalid }
                     guard day >= first, day < last else { continue }
-                    let interval = try part.interval(calendar: calendar)
                     // Adding a segment to an already occupied day does not need
                     // a second task place. Always retain its minutes and clock.
                     if task.id != extendingTaskID, counted.insert(day).inserted {
                         counts[day, default: .zero] += 1
                     }
+                    if includeFullDays, day == first { replacements[task.id] = (.zero, .zero) }
                     loads[day, default: .zero] += part.minutes
                     if meetingBudget == .civilDay {
                         startDayEstimates[day, default: .zero] += part.minutes
                     }
+                    // An archived civil date survives travel. Its clock cannot
+                    // safely establish free time in a different time zone.
+                    guard part.uses(calendar.timeZone) else {
+                        unverifiedDays.insert(day)
+                        continue
+                    }
+                    let interval = try part.interval(calendar: calendar)
                     if !capacityOnly { fixed.append(.init(start: interval.start, end: interval.end, isAllDay: false)) }
                 }
                 continue
@@ -95,6 +108,9 @@ struct GanttSlotPlan: Sendable {
             let load = (minutes + span.durationDays - 1) / span.durationDays
             let resolved = DayTimelineLayout.resolvedClock(for: task, on: span.startDay, catalog: catalog,
                                                            calendar: calendar)
+            if includeFullDays, resolved == nil, span.startDay == first {
+                replacements[task.id] = (load, meetingBudget == .civilDay ? estimate ?? .zero : .zero)
+            }
             if let clock = resolved {
                 let held = max(DayTimelineLayout.minBlockMinutes, minutes)
                 guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: span.startDay) else {
@@ -117,12 +133,20 @@ struct GanttSlotPlan: Sendable {
                 counts[day, default: 0] += 1
                 let startsHere = resolved != nil && day == span.startDay
                 loads[day, default: 0] += startsHere ? max(load, DayTimelineLayout.minBlockMinutes) : load
-                if capacityOnly && estimate == nil { defaults[day, default: .zero] += 1 }
+                if (capacityOnly || includeFullDays) && estimate == nil { defaults[day, default: .zero] += 1 }
                 floating = floating || !startsHere
                 guessed = guessed || estimate == nil
                 guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { throw PlanPolicy.invalid }
                 day = next
             }
+        }
+        // Recompute both budgets without the proposed date-only reservation.
+        // Subtracting the entire estimate from their maximum could also
+        // release minutes belonging to yesterday's multi-day work.
+        let distributed = loads[first, default: .zero]
+        let booked = startDayEstimates[first, default: .zero]
+        firstDayCredits = replacements.mapValues {
+            max(distributed, booked) - max(distributed - $0.distributed, booked - $0.booked)
         }
         hasFloatingWork = floating
         hasDefaultBlocks = guessed
@@ -138,20 +162,19 @@ struct GanttSlotPlan: Sendable {
             // Honor the higher of the start day's booked estimates and the
             // distributed loads without charging the same work twice.
             let reserved = max(loads[day, default: .zero], startDayEstimates[day, default: .zero])
-            if capacityOnly {
+            if capacityOnly || includeFullDays {
                 summaries.append(DayCapacitySummary(date: day, mode: settings.mode,
                     dailyWorkMinutes: budget.dailyWorkMinutes, meetingMinutes: budget.meetingMinutes,
                     availableMinutes: budget.availableMinutes, scheduledMinutes: reserved,
                     unestimatedCount: defaults[day, default: .zero], scheduledCount: counts[day, default: .zero],
                     dailyCountLimit: budget.dailyCountLimit))
-                continue
+                if capacityOnly { continue }
             }
-            guard let defaultWindow = budget.windows.first else { continue }
+            guard !unverifiedDays.contains(day), let defaultWindow = budget.windows.first else { continue }
             let capacity: Int
             switch settings.mode {
             case .count:
-                guard counts[day, default: .zero] < budget.dailyCountLimit else { continue }
-                capacity = budget.dailyWorkMinutes
+                capacity = counts[day, default: .zero] < budget.dailyCountLimit ? budget.dailyWorkMinutes : .zero
             case .hours:
                 let free: Int
                 if meetingBudget == .workingHours && settings.availabilityWindows == nil {
@@ -167,7 +190,7 @@ struct GanttSlotPlan: Sendable {
                 }
                 capacity = free - reserved
             }
-            guard capacity > 0 else { continue }
+            guard capacity > .zero || includeFullDays else { continue }
             let blocked = CalendarBusyEngine.clampedIntervals(on: day, spans: occupied, calendar: calendar)
             var gaps = [DateInterval]()
             for window in budget.windows {
@@ -182,7 +205,7 @@ struct GanttSlotPlan: Sendable {
                 }
                 if cursor < until { gaps.append(.init(start: cursor, end: until)) }
             }
-            if !gaps.isEmpty { output.append(Day(gaps: gaps, availableMinutes: capacity)) }
+            if !gaps.isEmpty { output.append(Day(gaps: gaps, availableMinutes: max(.zero, capacity))) }
         }
         days = output
         capacitySummaries = summaries

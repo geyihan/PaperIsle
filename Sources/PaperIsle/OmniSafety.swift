@@ -3,7 +3,7 @@ import IsleCore
 import OSLog
 
 enum OmniSafety {
-    static let uncertainTime = Problem("重复任务的历史实例与本机工时无法唯一匹配。已保留上次同步，请先核对历史实例和累计工时。")
+    static let uncertainTime = Problem("重复任务的历史实例与本机工时或进展无法唯一匹配。已保留上次同步，请先核对历史实例和记录。")
     static let stale = Problem("项目、权限或任务状态已变化，请同步后重新核对。")
     static let unknown = Problem("外部操作尚未核实，请先手动同步并核对结果，避免重复操作。")
     // Compare every ancestor, including the root. Checking only the immediate
@@ -42,8 +42,8 @@ enum OmniSafety {
     }
 
     static func checkAmbiguousTime(_ item: PlanItem) throws {
-        guard !hasRecordedTime(item) else {
-            OmniWritePolicy.log.error("Ambiguous occurrence with recorded time, merge stopped")
+        guard !hasRecordedTime(item), item.progressLog == nil else {
+            OmniWritePolicy.log.error("Ambiguous occurrence with time or progress, merge stopped")
             throw uncertainTime
         }
     }

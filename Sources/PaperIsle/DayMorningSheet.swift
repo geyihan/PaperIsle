@@ -114,6 +114,23 @@ enum DayRoutineModel {
         var existing = [PlanItem]()
     }
 
+    /// A split's planned date is a mirror of its first part. Use only the
+    /// archived civil dates for these summaries, even after a time zone change.
+    private static func splitSchedule(_ item: PlanItem, during range: Range<Date>,
+                                      calendar: Calendar) throws -> (minutes: Int, last: Date)? {
+        guard let parts = item.scheduleParts else { return nil }
+        try item.validateStoredParts()
+        var minutes = Int.zero
+        var last: Date?
+        for part in parts {
+            guard let day = part.displayDay(in: calendar) else { throw PlanPolicy.invalid }
+            if range.contains(day) { minutes += part.minutes }
+            last = day
+        }
+        guard let last else { throw PlanPolicy.invalid }
+        return (minutes, last)
+    }
+
     /// Build the work scope and inherited calendar only once for the whole sheet.
     static func morning(in snapshot: [PlanItem], today: Date, catalog: OmniCatalog?,
                         preferences: PlanPreferences, filter: PlanFilter,
@@ -124,12 +141,12 @@ enum DayRoutineModel {
         let horizon = calendar.date(byAdding: .hour, value: 48, to: start) ?? start
         var result = MorningSnapshot()
         for item in scoped where item.status == .todo || item.status == .doing {
-            if let parts = item.scheduleParts {
+            if let split = try splitSchedule(item, during: start..<end, calendar: calendar) {
                 // A past first part does not make the whole task overdue.
                 // Keep the remaining reservations out of whole-task scheduling.
-                if parts.contains(where: { start <= $0.day && $0.day < end }) {
+                if split.minutes > .zero {
                     result.existing.append(item)
-                } else if let last = parts.last, last.day < start {
+                } else if split.last < start {
                     result.carryover.append(item)
                 }
                 continue
@@ -218,11 +235,8 @@ enum DayRoutineModel {
         for item in scoped {
             guard visibleForReport(item, referenceDay: day.start, time: time, catalog: catalog, calendar: calendar)
             else { continue }
-            try item.validateStoredParts()
-            let partMinutes = item.scheduleParts?.reduce(Int.zero) {
-                range.contains($1.day) ? $0 + $1.minutes : $0
-            } ?? .zero
-            let scheduled = partMinutes > .zero || item.planned.map(range.contains) == true
+            let split = try splitSchedule(item, during: range, calendar: calendar)
+            let scheduled = split.map { $0.minutes > .zero } ?? (item.planned.map(range.contains) == true)
             let finished = item.status == .done && item.completed.map(range.contains) == true
             // Attribute execution independently of scheduling and completion.
             // A task with work only must still produce a personal report.
@@ -241,7 +255,7 @@ enum DayRoutineModel {
             guard scheduled || finished else { continue }
             if scheduled {
                 planned.append(item)
-                let estimate = partMinutes > .zero ? partMinutes : PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+                let estimate = split?.minutes ?? PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
                 if !item.extra, let minutes = estimate {
                     guard PlanCapacitySettings.estimatedRange.contains(minutes) else { throw PlanPolicy.invalid }
                     estimated += minutes
@@ -251,7 +265,7 @@ enum DayRoutineModel {
             if finished {
                 completed.append(item)
                 if !scheduled {
-                    if let date = item.lastScheduledDay {
+                    if let date = split?.last ?? item.planned {
                         if date < day.start { catchUp += 1 }
                         if date >= day.end { early += 1 }
                     } else { unscheduled += 1 }
@@ -417,7 +431,7 @@ struct DayMorningSheet: View {
                     HStack {
                         Text(verbatim: item.title).font(.headline).lineLimit(1)
                         Spacer()
-                        if let planned = item.lastScheduledDay {
+                        if let planned = item.scheduleParts?.last?.displayDay(in: PlanPolicy.calendar) ?? item.planned {
                             Text("原定 \(planned.formatted(Desktop.dateFormat))")
                                 .font(.caption).foregroundStyle(Ink.secondary)
                         }

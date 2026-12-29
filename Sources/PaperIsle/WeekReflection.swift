@@ -1,6 +1,40 @@
 import Foundation
 import IsleCore
 
+/// Local disclosure only. No scheduling fields, durations, task links or
+/// full logs travel with this projection or enter the clipboard summaries.
+struct WeekReflectionProgress: Identifiable, Sendable {
+    struct Entry: Identifiable, Sendable {
+        let id: UUID
+        let date: Date
+        let summary, next: String
+    }
+
+    let id: UUID
+    let title: String
+    let entries: [Entry]
+
+    init?(item: PlanItem, period: ReportPeriod) {
+        guard let log = item.progressLog else { return nil }
+        // Progress is owned by its own instant, never by each week touched
+        // by its work session or by a task's multiple reservations.
+        let visible = log.entries.reversed().compactMap { entry -> Entry? in
+            guard period.contains(entry.date), entry.date <= period.now else { return nil }
+            return Entry(id: entry.id, date: entry.date, summary: entry.summary, next: entry.next)
+        }
+        guard !visible.isEmpty else { return nil }
+        id = item.reviewIdentity
+        title = item.title
+        entries = visible
+    }
+
+    static func recentFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        let a = lhs.entries.first?.date ?? .distantPast
+        let b = rhs.entries.first?.date ?? .distantPast
+        return a == b ? lhs.id.uuidString < rhs.id.uuidString : a > b
+    }
+}
+
 /// The live inventory remains distinct from both the first observed plan
 /// and the user's editable weekly review. Neither snapshot owns work logs.
 struct WeekReflection: Sendable {

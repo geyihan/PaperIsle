@@ -22,6 +22,7 @@ struct SmartBatchPanel: View {
         static let noteLines = 2
         static let selectAvailable = "选择可预排项"
         static let gapHelp = "仍需包含未来已排，只补差额。未估时或已超时可勾选后填写。"
+        static let closingHelp = "仍需包含未来已排，仅补缺口。未估时请勾选后填写，已有分段保留。"
         static let selectAll = "全选", clear = "取消全选"
         static let firstGroup = "选择前 \(SmartBatchRequest.maximumCount) 项"
         static let limited = "每批最多 \(SmartBatchRequest.maximumCount) 项"
@@ -192,7 +193,7 @@ struct SmartBatchPanel: View {
                 Text(UI.checking)
             } else {
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
-                    Text(input.usesRemainder ? UI.gapHelp : UI.project)
+                    Text(input.source == .evening ? UI.closingHelp : (input.usesRemainder ? UI.gapHelp : UI.project))
                     Text(UI.local)
                     Text(UI.automatic)
                 }

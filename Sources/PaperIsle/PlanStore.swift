@@ -11,6 +11,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let materialSchema = 9, syncedMaterialSchema = 10
     static let sessionSchema = 11, syncedSessionSchema = 12
     static let pinSchema = 13, syncedPinSchema = 14
+    static let progressSchema = 15, syncedProgressSchema = 16
     static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
     static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
     static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
@@ -39,6 +40,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanProgressUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-0.99.0.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留记录进展前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanPinUpgradeBackup: LocalArchivePolicy {
@@ -157,6 +165,7 @@ extension PlanItem {
     }
 
     fileprivate func checkWholeTaskEdit(_ next: PlanItem) throws {
+        guard next.progressLog == progressLog else { throw PlanProgressPolicy.immutable }
         guard scheduleParts == next.scheduleParts, scheduleParts == nil ||
               (planned == next.planned && plannedClock == next.plannedClock) else {
             throw PlanArchivePolicy.editParts
@@ -253,7 +262,9 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if items.contains(where: \.hasSchedulePin) {
+            if items.contains(where: { $0.progressLog != nil }) {
+                schema = catalog == nil ? Config.progressSchema : Config.syncedProgressSchema
+            } else if items.contains(where: \.hasSchedulePin) {
                 schema = catalog == nil ? Config.pinSchema : Config.syncedPinSchema
             } else if preferences.capacitySettings?.availabilityWindows != nil || items.contains(where: \.hasSessionFields) {
                 schema = catalog == nil ? Config.sessionSchema : Config.syncedSessionSchema
@@ -288,7 +299,7 @@ final class PlanStore: ObservableObject {
             if schema == Config.schema || schema == Config.reviewSchema ||
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
                 schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
-                schema == Config.syncedPinSchema {
+                schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -303,11 +314,13 @@ final class PlanStore: ObservableObject {
             case Config.weekly, Config.schema, Config.reviewSchema,
                  Config.outlineSchema, Config.syncedOutlineSchema,
                  Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
-                 Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema:
+                 Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema,
+                 Config.progressSchema, Config.syncedProgressSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
                       schema == Config.scheduledSchema || schema == Config.materialSchema ||
-                      schema == Config.sessionSchema || schema == Config.pinSchema || !records.isAtEnd,
+                      schema == Config.sessionSchema || schema == Config.pinSchema ||
+                      schema == Config.progressSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -323,7 +336,7 @@ final class PlanStore: ObservableObject {
             var directories = [String: [CustomerDirectory]]()
             if fields.contains(.directories) {
                 guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
-                      schema == Config.syncedPinSchema else { throw Config.unavailable }
+                      schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -408,8 +421,13 @@ final class PlanStore: ObservableObject {
             }
             guard items.reduce(0, { $0 + ($1.materials?.count ?? .zero) }) <= MaterialPolicy.total else { throw MaterialPolicy.limit }
             var ids = Set<UUID>(), remote = Set<String>(), sources = Set<MarkdownSource>()
+            var progress = Set<UUID>()
             for item in items {
                 try item.validate()
+                for record in item.progressLog?.entries ?? [] {
+                    guard progress.count < PlanProgressPolicy.totalLimit else { throw PlanProgressPolicy.full }
+                    guard progress.insert(record.id).inserted else { throw PlanProgressPolicy.invalid }
+                }
                 guard ids.insert(item.id).inserted else { throw Config.stale }
                 var target = item.original
                 for move in item.moves {
@@ -814,7 +832,7 @@ final class PlanStore: ObservableObject {
             next[index] = updated
         } else {
             guard item.origin != .omniFocus else { throw Config.remoteOnly }
-            guard item.original == nil, item.moves.isEmpty else { throw Config.stale }
+            guard item.original == nil, item.moves.isEmpty, item.progressLog == nil else { throw Config.stale }
             checkCapacity = try checkCreationCapacity(remote: false)
             if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: nil, reason: reason.clean, at: Date())
@@ -889,6 +907,37 @@ final class PlanStore: ObservableObject {
         return saved
     }
 
+    /// Progress, an optional actual interval and explicit local completion
+    /// share one revision. Neither planning nor external task fields are edited.
+    @discardableResult
+    func recordProgress(_ request: PlanProgressRequest, summary: String, next: String,
+                        session: PlanWorkSession? = nil, editing: UUID? = nil, complete: Bool = false,
+                        omniEnabled: Bool, now: Date = .now) throws -> PlanItem {
+        try checkRevision(request.version)
+        let original = request.item
+        guard let index = items.firstIndex(where: { $0.id == original.id }),
+              items[index] == original,
+              PlanProgressRequest.eligible(original, omniEnabled: omniEnabled, catalog: catalog)
+        else { throw PlanProgressPolicy.stale }
+        let work = try preferences.workScope.resolve(catalog: omniEnabled ? catalog : nil)
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
+        guard work.includes(original) else { throw PlanWorkScope.outside }
+        var updated = try request.applying(summary: summary, next: next, session: session,
+                                           editing: editing, now: now)
+        if complete {
+            guard editing == nil, original.origin != .omniFocus,
+                  PlanCalendarMark(item: original, today: now).toggleTarget == .done
+            else { throw PlanProgressPolicy.stale }
+            updated = try PlanWorkflow.updating(updated, status: .done, now: now)
+        }
+        guard updated != original else { return original }
+        var revised = items
+        revised[index] = updated
+        try publish(snapshot(items: revised), operation: .save)
+        Config.log.info("Saved local progress, time=\(session != nil), edit=\(editing != nil)")
+        return updated
+    }
+
     @discardableResult
     func recordWork(_ session: PlanWorkSession, for original: PlanItem, version: UUID) throws -> PlanItem {
         try checkRevision(version)
@@ -904,10 +953,14 @@ final class PlanStore: ObservableObject {
     @discardableResult
     func removeWork(_ id: UUID, for original: PlanItem, version: UUID) throws -> PlanItem {
         try checkRevision(version)
-        guard !original.missing, items.contains(original) else { throw Config.stale }
+        guard !original.missing, let index = items.firstIndex(of: original) else { throw Config.stale }
         var next = original
         try next.removeWork(id)
-        try persistTask(next, replacing: original, reason: "")
+        // Derive any detached progress link here, never accept a replacement
+        // progress log through the general external-task editor.
+        var revised = items
+        revised[index] = next
+        try publish(snapshot(items: revised), operation: .save)
         Config.log.info("Removed a task time record")
         return next
     }
@@ -1498,6 +1551,7 @@ final class PlanStore: ObservableObject {
                 next[index].estimatedMinutes = nil
                 next[index].actualMinutes = nil
                 next[index].workLog = nil
+                next[index].progressLog = nil
                 next[index].original = nil
                 next[index].moves = []
             } else if catalog != nil, arrivals.contains(id) {
@@ -1527,6 +1581,7 @@ final class PlanStore: ObservableObject {
                 item.estimatedMinutes = timeline.estimatedMinutes
                 item.actualMinutes = timeline.actualMinutes
                 item.workLog = timeline.workLog
+                item.progressLog = timeline.progressLog
                 item.original = timeline.original
                 item.moves = timeline.moves
                 item.extra = timeline.extra
@@ -1669,6 +1724,23 @@ final class PlanStore: ObservableObject {
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
+        if schema >= Config.progressSchema, installedSchema < Config.progressSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanProgressUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.progressSchema else { throw PlanProgressUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanProgressUpgradeBackup.unavailable }
+                    Config.log.info("Preserved plan archive before first progress note")
+                }
+            } catch {
+                Config.log.error("Progress archive upgrade stopped before writing")
+                throw PlanProgressUpgradeBackup.unavailable
+            }
+        }
         if schema >= Config.pinSchema, installedSchema < Config.pinSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {

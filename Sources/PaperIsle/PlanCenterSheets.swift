@@ -31,6 +31,8 @@ enum PlanDialog: Identifiable {
     case inbox(OmniInboxQueue)
     case dayMorning
     case dayEvening
+    case todayClosing(Date)
+    case taskProgress(PlanProgressRequest)
     case smartBatch(SmartBatchInput)
     case creation(PlanCreationRequest)
     case editor(PlanItem, PlanItem?)
@@ -70,7 +72,8 @@ enum PlanDialog: Identifiable {
         case .quadrantMove(let move, _): "quadrant-move-" + move.item.id.uuidString
         case .inbox(let queue): queue.id.uuidString
         case .dayMorning: "day-morning"
-        case .dayEvening: "day-evening"
+        case .dayEvening, .todayClosing: "day-evening"
+        case .taskProgress(let request): request.id.uuidString
         case .smartBatch(let input): input.id.uuidString
         case .creation(let request): request.id.uuidString
         case .editor(let item, _): "plan-editor-" + item.id.uuidString
@@ -154,6 +157,15 @@ extension PlanCenter {
                 dialog = nil
                 feedback = message
             }.id(input.id)
+        case .taskProgress(let progress):
+            progressEditor(progress, dialogID: active.id)
+        case .todayClosing(let today):
+            DayEveningSheet(model: model, store: store, today: today,
+                            filter: PlanFilter(scope: .day, focus: today), personal: true,
+                            canOpenWorkDay: false, openWorkDayReport: {}) { msg in
+                dialog = nil
+                feedback = msg
+            }
         case .dayEvening:
             let canReport = model.omniEnabled && store.catalog != nil && store.lastSync != nil && !sync.requiresRefresh
             DayEveningSheet(model: model, store: store, today: filter.focus, filter: filter,

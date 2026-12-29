@@ -23,7 +23,8 @@ struct SmartBatchPanelDraftTests {
     init() throws { day = try WeekPolicy.decode(Sample.date) }
 
     private func input(_ items: [PlanItem]) -> SmartBatchInput {
-        SmartBatchInput(source: .evening, day: day, version: UUID(), omniEnabled: false, items: items)
+        // The backlog keeps whole-task behavior. Evening now uses the remaining-work policy.
+        SmartBatchInput(source: .backlog, day: day, version: UUID(), omniEnabled: false, items: items)
     }
 
     @Test("已投入时间只作提示，不默认减少排期，取消选择清除对应时长")

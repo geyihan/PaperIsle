@@ -60,7 +60,12 @@ extension PlanCenter {
                     }
                 },
                 suggest: suggestSchedule,
-                estimateFilter: viewingCalendar || viewingTaskBoard || viewingQuadrants ? filter : nil
+                estimateFilter: viewingCalendar || viewingTaskBoard || viewingQuadrants ? filter : nil,
+                progressArrange: { item in
+                    afterProgress = ProgressFollowUp(destination: .schedule, item: item,
+                                                     version: store.generation, section: section)
+                    followProgress()
+                }
             )
             .frame(width: PlanTaskInspector.width)
             .frame(maxHeight: .infinity)

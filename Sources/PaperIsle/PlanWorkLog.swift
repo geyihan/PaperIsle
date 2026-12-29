@@ -266,6 +266,7 @@ extension PlanItem {
         else { throw PlanWorkPolicy.missing }
         log.sessions.remove(at: index)
         try applyWorkLog(log)
+        progressLog?.detach(id)
     }
 
     /// A failure must leave both the precise log and its legacy projection unchanged.

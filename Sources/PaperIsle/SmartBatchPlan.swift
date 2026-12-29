@@ -18,6 +18,9 @@ struct SmartBatchRequest: Identifiable, Equatable, Sendable {
     var remaining: [UUID: Int] = [:]
     /// A drop is an exact single-task reservation, not a hint for another time.
     var placement: Date? = nil
+    /// A selected opening fixes the start of a single unsplit task. Never
+    /// fall through to another opening or change its estimate to make it fit.
+    var exactStart: Date? = nil
     private static let dropCount = 1
     private static let invalidDrop = Problem("仅可将一项分段任务补排到当前范围内尚未开始的整分钟时刻。")
 
@@ -48,6 +51,14 @@ struct SmartBatchRequest: Identifiable, Equatable, Sendable {
                   placement >= max(first, now), placement < end,
                   PlanClock(date: placement, in: zone)?.exactDate(on: placement, in: zone) == placement
             else { throw Self.invalidDrop }
+        }
+        if let exactStart {
+            try PlanPolicy.validateDate(exactStart)
+            guard placement == nil, remaining.isEmpty, selected.count == Self.dropCount,
+                  calendar.isDate(exactStart, inSameDayAs: day),
+                  exactStart >= max(first, now), exactStart < end,
+                  PlanClock(date: exactStart, in: zone)?.exactDate(on: day, in: zone) == exactStart
+            else { throw PlanArchivePolicy.stale }
         }
         return DateInterval(start: first, end: end)
     }
@@ -148,8 +159,13 @@ struct SmartBatchPlan: Sendable {
                 guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
                 if let block = try MeetingSchedule.interval(for: item, catalog: catalog, settings: preferences.effectiveCapacity),
                    block.start <= now, now < block.end { throw Rule.active }
-                let single = SmartSlotRequest(item: item, day: request.day, version: request.version,
+                var single = SmartSlotRequest(item: item, day: request.day, version: request.version,
                                               minutes: minutes, endExclusive: range.end)
+                if let start = request.exactStart {
+                    single.after = PlanClock(date: start, in: request.zone)
+                    options.mode = .continuous
+                    options.period = .any
+                }
                 // Project preferences cannot enable splitting for a remote task
                 // or invent a duration for a task with no explicit estimate.
                 if options.mode == .split && (item.origin == .omniFocus || (minutes ?? item.estimatedMinutes) == nil) {
@@ -161,6 +177,7 @@ struct SmartBatchPlan: Sendable {
                     dependencies: dependencies, archive: archive, includeWeekends: includeWeekends,
                     options: options, checkedLags: lags, exactReservation: exact, excludingStored: excluded)
                 let (row, updated) = try Self.reservation(plan, item: item, exact: exact, now: now)
+                if let start = request.exactStart, row.slots.first?.start != start { throw Rule.stale }
                 projected[candidate.index] = updated
                 changes.append(updated)
                 rows.append(row)

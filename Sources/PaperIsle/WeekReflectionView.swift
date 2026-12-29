@@ -97,7 +97,8 @@ struct WeekReflectionView: View {
                 if loaded != query {
                     ProgressView().controlSize(.small)
                 } else if let report {
-                    if report.analysis.empty && !report.analysis.trend.contains(where: { $0.minutes != nil || $0.seconds > .zero }) {
+                    if report.analysis.empty && report.analysis.progress.isEmpty &&
+                        !report.analysis.trend.contains(where: { $0.minutes != nil || $0.seconds > .zero }) {
                         BlankState(symbol: UI.emptySymbol, title: UI.empty, detail: warning ?? Copy.noData)
                     } else {
                         WeekVariancePanel(report: report, warning: warning, open: open).id(previewID)

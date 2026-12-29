@@ -97,8 +97,11 @@ struct WeekVariancePanel: View {
                     switch section {
                     case .effort:
                         if let gap = value.gapText { hint(gap) }
-                        table(value.rows, estimates: false)
-                        hint(Copy.effortNote)
+                        if !value.rows.isEmpty || value.progress.isEmpty {
+                            table(value.rows, estimates: false)
+                            hint(Copy.effortNote)
+                        }
+                        WeekReflectionProgressList(groups: value.progress)
                     case .estimates:
                         HStack {
                             Text(value.differenceText).fontWeight(.medium)

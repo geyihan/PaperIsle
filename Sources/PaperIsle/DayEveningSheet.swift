@@ -17,7 +17,10 @@ struct DayEveningSheet: View {
         static let conflicts = "剩余任务均有时间冲突，请核对开始时刻、截止时间和上级任务限制。"
         static let batch = "仅本机批量调整", next = "移至次日…", monday = "移至下周一…", remove = "移回未排期"
         static let movableOnly = "批量调整保留已分段和已固定的排期。"
-        static let smart = "智能顺延…", pinned = "排期已固定"
+        static let smart = "智能顺延…"
+        static let restrict = "上级或受限任务，请在详情核对"
+        static let changed = Problem("日期、来源或计划已变，请重新打开收尾。")
+        static let scope = "按工作范围收尾，包含全部已启用来源和项目，不受清单筛选影响。"
         static let write = "写回 OmniFocus…", remoteNext = "移至次日…", remoteMonday = "移至下周一…"
         static let localNext = "本机移至次日…", localRemove = "本机未排期", single = "仅本机顺延"
         static let deadline = "次日原时刻不可用，请核对截止时间和上级任务限制"
@@ -53,10 +56,11 @@ struct DayEveningSheet: View {
         var single = false
     }
 
-    let model: Workspace
+    @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
     let today: Date
     let filter: PlanFilter
+    var personal = false
     private var catalog: OmniCatalog? { model.omniEnabled ? store.catalog : nil }
     @UIState private var batch: OmniBatch?
     let canOpenWorkDay: Bool
@@ -73,11 +77,27 @@ struct DayEveningSheet: View {
     @UIState private var pending: MoveDraft?
     @UIState private var smartBatch: SmartBatchInput?
 
+    // Do not authorize a stored OmniFocus copy simply because a local task is
+    // visible. The personal report and every closing action use the same input.
+    static func personalItems(_ items: [PlanItem], catalog: OmniCatalog?) throws -> [PlanItem] {
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard let catalog else { return items.filter { $0.origin != .omniFocus } }
+        try catalog.validate(items: items)
+        let groups = WeekBaseline.Groups(items: items, catalog: catalog)
+        return items.filter(groups.includes)
+    }
+
+    private func validateDay() throws {
+        if personal && !PlanPolicy.calendar.isDateInToday(today) { throw Layout.changed }
+    }
+
     private var summary: Result<DayRoutineModel.EveningSnapshot, Error> {
         Result {
             if let issue = store.issue { throw Problem(issue) }
+            try validateDay()
+            let items = personal ? try Self.personalItems(store.items, catalog: catalog) : store.items
             return try DayRoutineModel.eveningSummary(
-                in: store.items, today: today, catalog: catalog,
+                in: items, today: today, catalog: catalog,
                 preferences: store.preferences, filter: filter, dependencies: store.dependencies
             )
         }
@@ -95,6 +115,7 @@ struct DayEveningSheet: View {
         Group {
             if let smartBatch {
                 SmartBatchPanel(model: model, store: store, input: smartBatch,
+                                validateSource: validateDay,
                                 cancel: { self.smartBatch = nil }, finish: finish)
                     .id(smartBatch.id)
             } else if let report {
@@ -118,6 +139,16 @@ struct DayEveningSheet: View {
         .frame(width: Layout.size.width, height: Layout.size.height)
         .mistSheet().foregroundStyle(Ink.primary)
         .disabled(saving).interactiveDismissDisabled(saving)
+        .onChange(of: model.omniEnabled) { _, _ in
+            guard personal else { return }
+            smartBatch = nil
+            report = nil
+            pending = nil
+            batch = nil
+            completion = nil
+            message = nil
+            error = Layout.changed.message
+        }
         .sheet(item: $batch) { draft in
             OmniBatchPreview(model: model, batch: draft) { result in
                 message = Layout.externalMoves(result.verified)
@@ -137,7 +168,10 @@ struct DayEveningSheet: View {
         let version = store.generation
         let movable = data.movable
         let limits = try? GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
-        let needsCatalog = store.preferences.workScope.requiresCatalog || filter.customer != nil
+        let needsCatalog = store.preferences.workScope.requiresCatalog || filter.customer != nil ||
+            (personal && catalog != nil)
+        let access = GanttMove.Access(catalog: catalog, items: store.items)
+        let candidates = data.remainingToday.filter(access.canSchedule)
         return VStack(spacing: .zero) {
             HStack {
                 Label(Layout.title, systemImage: Layout.icon).font(.title3.weight(.semibold))
@@ -150,6 +184,9 @@ struct DayEveningSheet: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
+                    if personal {
+                        Text(Layout.scope).font(.caption).foregroundStyle(Ink.secondary)
+                    }
                     VStack(alignment: .leading, spacing: MistLayout.gap) {
                         HStack(spacing: PlannerLayout.gap) {
                             statBlock(DayReportText.planned, DayReportText.ratio(data.plan.finished, data.plan.total),
@@ -174,11 +211,8 @@ struct DayEveningSheet: View {
                             Text(Layout.remaining).font(.headline)
                             Spacer()
                             Button(Layout.smart) {
-                                error = nil
-                                message = nil
-                                smartBatch = SmartBatchInput(source: .evening, day: tomorrow, version: version,
-                                                            omniEnabled: model.omniEnabled, items: movable)
-                            }.disabled(movable.isEmpty)
+                                openClosing(candidates, version: version)
+                            }.disabled(candidates.isEmpty)
                             Menu(Layout.batch) {
                                 Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
                                 Button(Layout.monday) { moveAllRemaining(to: nextMonday, reason: Layout.mondayReason) }
@@ -212,11 +246,17 @@ struct DayEveningSheet: View {
                                 }
                                 VStack(alignment: .leading, spacing: Layout.itemGap) {
                                     Text(verbatim: item.title).font(.callout.weight(.medium))
-                                    if item.scheduleParts != nil {
-                                        Text(DayReportText.editParts).font(.caption2).foregroundStyle(Ink.secondary)
-                                    } else if item.hasSchedulePin {
-                                        Text(Layout.pinned).font(.caption2).foregroundStyle(Ink.secondary)
-                                    } else if tomorrowConflict {
+                                    if access.canSchedule(item) {
+                                        TimelineView(.everyMinute) { _ in
+                                            let decision = DayClosingDecision(item: item, now: .now,
+                                                settings: store.preferences.effectiveCapacity, catalog: catalog)
+                                            Text(decision.label).font(.caption2)
+                                                .foregroundStyle(decision.selected ? Ink.accent : Ink.secondary)
+                                        }
+                                    } else {
+                                        Text(Layout.restrict).font(.caption2).foregroundStyle(Ink.secondary)
+                                    }
+                                    if tomorrowConflict && SmartBatchInput.movable(item) {
                                         Text(Layout.deadline)
                                             .font(.caption2).foregroundStyle(PlanCalendarLayout.amber)
                                     }
@@ -251,7 +291,7 @@ struct DayEveningSheet: View {
                 }
                 Spacer()
                 Button(Layout.close) { dismiss() }.keyboardShortcut(.cancelAction)
-                if model.omniEnabled {
+                if model.omniEnabled && !personal {
                     Button(Layout.work) {
                         dismiss()
                         openWorkDayReport()
@@ -271,9 +311,24 @@ struct DayEveningSheet: View {
         }
     }
 
+    private func openClosing(_ candidates: [PlanItem], version: UUID) {
+        do {
+            try validateDay()
+            guard version == store.generation, !candidates.isEmpty, tomorrow > today,
+                  candidates.count <= PlanPolicy.maxItems else { throw Layout.changed }
+            error = nil
+            message = nil
+            smartBatch = SmartBatchInput(source: .evening, day: tomorrow, version: version,
+                                         omniEnabled: model.omniEnabled, items: candidates,
+                                         settings: store.preferences.effectiveCapacity, catalog: catalog)
+            Desktop.log.info("Day closing reservation preview requested, candidates=\(candidates.count)")
+        } catch { self.error = error.localizedDescription }
+    }
+
     private func preview(_ items: [PlanItem], to day: Date) {
         error = nil
         do {
+            try validateDay()
             let choices = items.filter { $0.origin == .omniFocus }.map { ($0, day) }
             batch = try OmniBatch(choices: choices, filter: filter, store: store)
         } catch { self.error = error.localizedDescription }
@@ -286,6 +341,7 @@ struct DayEveningSheet: View {
         Task { @MainActor in
             defer { saving = false }
             do {
+                try validateDay()
                 let form = try request.draft(store: store)
                 let result = try await model.omniWrites.apply(form, store: store, sync: model.omniRefresh,
                     preferences: { model.extensions }, writer: .init(), reader: .init(), links: model.verifiedOmniLinks)
@@ -308,6 +364,7 @@ struct DayEveningSheet: View {
     private func markDone(_ item: PlanItem) {
         error = nil
         do {
+            try validateDay()
             let next = try PlanWorkflow.updating(item, status: .done)
             try store.save(next, replacing: item)
             message = Layout.completed(item)
@@ -320,6 +377,7 @@ struct DayEveningSheet: View {
         error = nil
         message = nil
         do {
+            try validateDay()
             guard SmartBatchInput.movable(item), store.items.contains(item) else { throw PlanArchivePolicy.stale }
             if let target {
                 try PlanPolicy.validateDate(target)
@@ -420,6 +478,7 @@ struct DayEveningSheet: View {
     private func commit(_ draft: MoveDraft) {
         error = nil
         do {
+            try validateDay()
             guard draft.zone == .current, draft.filter == filter else { throw PlanArchivePolicy.stale }
             if draft.single {
                 guard let target = draft.target, let entry = draft.updates.first,

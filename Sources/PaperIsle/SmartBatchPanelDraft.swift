@@ -6,9 +6,11 @@ import IsleCore
 struct SmartBatchInput: Identifiable, Sendable {
     enum Source: String, Sendable {
         case backlog = "批量智能排期"
-        case evening = "智能顺延"
+        case evening = "智能顺延 · 仅补缺口"
         case remainder = "补排剩余时长"
         case nextSession = "安排下次"
+        case todaySession = "给今天的任务安排时间"
+        case afterProgress = "按剩余进度补排"
         case nextWeek = "安排到下周"
     }
 
@@ -24,10 +26,20 @@ struct SmartBatchInput: Identifiable, Sendable {
     let placement: Date?
     let reference: Date
     let settings: PlanCapacitySettings
-    var usesRemainder: Bool { source == .remainder || source == .nextWeek || source == .nextSession }
+    private let closingCatalog: OmniCatalog?
+    var usesRemainder: Bool {
+        switch source {
+        case .backlog: false
+        case .evening, .remainder, .nextWeek, .nextSession, .todaySession, .afterProgress: true
+        }
+    }
+
+    var confirmsRemaining: Bool { source == .evening || source == .todaySession || source == .afterProgress }
 
     init(source: Source, day: Date, version: UUID, omniEnabled: Bool, items: [PlanItem],
-         placement: Date? = nil, now: Date = .now, settings: PlanCapacitySettings = .init()) {
+         placement: Date? = nil, now: Date = .now, settings: PlanCapacitySettings = .init(),
+         catalog: OmniCatalog? = nil) {
+        self.closingCatalog = source == .evening && omniEnabled ? catalog : nil
         self.settings = settings
         self.placement = placement
         self.reference = now
@@ -37,6 +49,10 @@ struct SmartBatchInput: Identifiable, Sendable {
         self.omniEnabled = omniEnabled
         self.items = items
         self.remoteIDs = Set(items.lazy.filter { $0.origin == .omniFocus }.map(\.id))
+    }
+
+    private func closingDecision(_ item: PlanItem) -> DayClosingDecision {
+        DayClosingDecision(item: item, now: reference, settings: settings, catalog: closingCatalog)
     }
 
     enum Note {
@@ -51,6 +67,8 @@ struct SmartBatchInput: Identifiable, Sendable {
         static let expired = Problem("目标周已结束，无法向过去补排。")
         static let elapsed = Problem("原有时段已开始或结束，请返回重新核对剩余时长。")
         static let needsMinutes = Problem("请填写仍需投入的分钟数，包含未来已排时长。")
+        static let noGap = Problem("已有后续安排，仍需时长超过未来已排时长时才可补排。")
+        static let closingChanged = Problem("收尾日期、计划或时区已变化，请返回收尾重新核对。")
     }
 
     /// Disabled rows remain visible so a following-week reservation does not
@@ -58,6 +76,15 @@ struct SmartBatchInput: Identifiable, Sendable {
     func exclusion(_ item: PlanItem) -> String? {
         guard item.isUnfinished, item.origin != .omniFocus || omniEnabled else { return Note.unavailable }
         if item.schedulePinned == true { return Note.fixed }
+        if source == .afterProgress {
+            guard item.origin != .omniFocus, item.scheduleParts != nil else { return Note.unavailable }
+        }
+        if source == .todaySession {
+            guard item.origin != .omniFocus, item.scheduleParts == nil, item.plannedClock == nil,
+                  item.planned == PlanPolicy.calendar.startOfDay(for: reference),
+                  PlanPolicy.calendar.isDate(day, inSameDayAs: reference) else { return Note.unavailable }
+        }
+        if confirmsRemaining { return closingDecision(item).exclusion }
         if source == .nextSession {
             guard item.origin != .omniFocus, item.scheduleParts == nil, item.actualSeconds > .zero,
                   let step = PlanNextStep(item: item, now: reference, settings: settings), step.action == .schedule else {
@@ -78,6 +105,10 @@ struct SmartBatchInput: Identifiable, Sendable {
     }
 
     func initialSelection(_ item: PlanItem) -> Bool {
+        if confirmsRemaining {
+            guard exclusion(item) == nil else { return false }
+            return (item.origin != .omniFocus || omniEnabled) && closingDecision(item).selected
+        }
         guard exclusion(item) == nil else { return false }
         guard usesRemainder else { return true }
         if item.origin == .omniFocus { return item.actualSeconds == .zero }
@@ -92,7 +123,9 @@ struct SmartBatchInput: Identifiable, Sendable {
         guard usesRemainder else { return }
         try PlanPolicy.validateDate(now)
         guard now >= reference, zone == .current, request.version == version,
-              PlanPolicy.calendar.isDate(reference, inSameDayAs: now) else { throw WeekContinuation.changed }
+              PlanPolicy.calendar.isDate(reference, inSameDayAs: now) else {
+            throw source == .evening ? Note.closingChanged : WeekContinuation.changed
+        }
         for item in items where request.remaining[item.id] != nil {
             try Task.checkCancellation()
             let previous = try PlanRemainder(item: item, now: reference)
@@ -175,21 +208,24 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
             try Task.checkCancellation()
             try item.validate()
             guard remaining.remove(item.id) != nil, input.exclusion(item) == nil else { throw PlanArchivePolicy.stale }
+            let needsRemaining = input.usesRemainder && item.origin != .omniFocus &&
+                (item.scheduleParts != nil || item.actualSeconds > .zero || input.confirmsRemaining)
+            let work = needsRemaining ? try PlanRemainder(item: item, now: input.reference) : nil
             var value: Int?
             if let text = durations[item.id] {
                 guard let parsed = Self.minutes(text, for: item, allowingParts: input.usesRemainder) else { throw Self.invalid }
                 value = parsed
-            } else if input.usesRemainder, item.origin != .omniFocus,
-                      item.scheduleParts != nil || item.actualSeconds > .zero {
-                let task = try PlanRemainder(item: item, now: input.reference)
-                guard let amount = task.remainingMinutes, amount > .zero else { throw SmartBatchInput.Note.needsMinutes }
+            } else if let work {
+                guard let amount = work.remainingMinutes, amount > .zero else { throw SmartBatchInput.Note.needsMinutes }
                 value = amount
             }
-            if input.source == .nextSession, let value,
-               let remaining = try PlanRemainder(item: item, now: input.reference).remainingMinutes,
+            if input.source == .nextSession || input.confirmsRemaining, let value,
+               let remaining = work?.remainingMinutes,
                value > remaining { throw SmartBatchInput.Note.remainingLimit }
             if item.scheduleParts != nil {
-                guard let value else { throw SmartBatchInput.Note.needsMinutes }
+                guard let work, let value else { throw SmartBatchInput.Note.needsMinutes }
+                if input.confirmsRemaining, value <= work.futureMinutes { throw SmartBatchInput.Note.noGap }
+                // The scheduler deducts future reservations. Pass the entire remaining amount.
                 confirmations[item.id] = value
             } else {
                 minutes[item.id] = value

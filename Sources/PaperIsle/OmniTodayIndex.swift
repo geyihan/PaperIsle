@@ -126,6 +126,9 @@ struct OmniTodayIndex: Sendable {
         fileprivate let groups: [Group: [Row]]
         let selection: Selection
         let nextRefresh: Date
+        // The personal index verifies unique execution IDs before matching.
+        // Effort belongs to the day worked, even for tasks completed elsewhere.
+        fileprivate(set) var personalSeconds = Int.zero
         var folderLabel: String? { selection.folderLabel }
         var folderUnavailable: Bool { selection.folderUnavailable }
         var projectUnavailable: Bool { selection.projectUnavailable }
@@ -205,9 +208,14 @@ struct OmniTodayIndex: Sendable {
 
         func row(in group: Group, day: DateInterval) -> Row {
             var displayed = schedule
-            if let part = item.scheduleParts?.first(where: { day.start <= $0.day && $0.day < day.end }) {
-                displayed = .own(day: part.day, external: part.day,
-                                 instant: try? part.interval().start)
+            if let parts = item.scheduleParts {
+                let calendar = PlanPolicy.calendar
+                let part = parts.first { $0.displayDay(in: calendar) == day.start } ?? parts.first
+                displayed = part.flatMap { segment in
+                    guard let date = segment.displayDay(in: calendar) else { return nil }
+                    let instant = segment.uses(calendar.timeZone) ? try? segment.interval(calendar: calendar).start : nil
+                    return .own(day: date, external: date, instant: instant)
+                }
             }
             return Row(item: item, project: project, group: group, parentTitle: parentTitle,
                        hasChildren: hasChildren, schedule: displayed, canInspect: canInspect)
@@ -226,7 +234,7 @@ struct OmniTodayIndex: Sendable {
             if due < day.end { return .dueToday }
         }
         if let parts = item.scheduleParts {
-            return parts.contains(where: { day.start <= $0.day && $0.day < day.end }) ? .planned : nil
+            return parts.contains(where: { $0.displayDay(in: PlanPolicy.calendar) == day.start }) ? .planned : nil
         }
         let planned = item.origin == .omniFocus ? schedule?.day : item.planned
         guard let local = planned, local >= day.start, local < day.end else { return nil }
@@ -479,28 +487,49 @@ extension OmniTodayIndex {
             }
         }
 
-        func page(now: Date, filter: Filter = .init()) throws -> Page {
+        private func selection(for filter: Filter) throws -> Selection {
             try Task.checkCancellation()
-            try PlanPolicy.validateDate(now)
             try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
             guard filter.folderID == nil, filter.sources == .omni else { throw OmniFolderIndex.unavailable }
-            let selection = try OmniTodayIndex.makeSelection(filter: filter, scoped: projects, tags: tags,
-                                                              workScoped: workScoped, allowsInbox: allowsInbox)
+            return try OmniTodayIndex.makeSelection(filter: filter, scoped: projects, tags: tags,
+                                                     workScoped: workScoped, allowsInbox: allowsInbox)
+        }
+
+        /// Search the same authorized snapshot before grouping by date so a task
+        /// without a plan can be picked. The scheduler still checks the complete
+        /// graph, available minutes and write access for the selected interval.
+        func schedulingItems(filter: Filter = .init()) throws -> [PlanItem] {
+            let selection = try selection(for: filter)
+            guard !selection.unavailable else { throw OmniFolderIndex.unavailable }
+            return try rows.compactMap { entry in
+                try Task.checkCancellation()
+                guard entry.canInspect, !entry.hasChildren, entry.item.isUnfinished,
+                      entry.schedule?.inherited != true, entry.item.schedulePinned != true,
+                      selection.matches(entry.item, parentTitle: entry.parentTitle) else { return nil }
+                return entry.item
+            }
+        }
+
+        func page(now: Date, filter: Filter = .init()) throws -> Page {
+            try PlanPolicy.validateDate(now)
+            let selection = try selection(for: filter)
             let period = TaskBoardPeriod(focus: now)
             try period.validate()
             let day = period.interval
             var groups = [Group: [Row]](), next = day.end
+            var seconds = Int.zero
             for entry in rows {
                 try Task.checkCancellation()
                 let item = entry.item
                 guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
                 let execution = PlanExecution(item, at: now, catalog: catalog, settings: capacity)
                 if let change = execution.nextChange, change > now { next = min(next, change) }
+                let todaySeconds = period.actualSeconds(for: item, now: now)
+                seconds += todaySeconds
                 if let completed = item.completed, completed > now {
                     next = min(next, completed)
                     continue
                 }
-                let todaySeconds = period.actualSeconds(for: item, now: now)
                 guard let group = group(entry, execution: execution.status, workedToday: todaySeconds > .zero,
                                         now: now, day: day) else { continue }
                 if group == .dueToday, let due = item.due, !PlanDeadline.isDateOnly(item) {
@@ -515,7 +544,7 @@ extension OmniTodayIndex {
                 try Task.checkCancellation()
                 groups[group]?.sort(by: Row.earlier)
             }
-            return Page(groups: groups, selection: selection, nextRefresh: next)
+            return Page(groups: groups, selection: selection, nextRefresh: next, personalSeconds: seconds)
         }
 
         private func group(_ entry: Entry, execution: PlanStatus, workedToday: Bool,
@@ -527,7 +556,8 @@ extension OmniTodayIndex {
             if PlanDeadline.hasPassed(item, at: now) { return .overdue }
             if let due = item.due, due < day.end { return .dueToday }
             var planned = OmniTodayIndex.group(for: item, schedule: entry.schedule, at: now, day: day) == .planned
-            var last = item.lastScheduledDay ?? entry.schedule?.day
+            var last = item.scheduleParts == nil ? item.lastScheduledDay ?? entry.schedule?.day
+                : item.scheduleParts?.last?.displayDay(in: PlanPolicy.calendar)
             // An explicit civil-day duration occupies every covered day. An
             // estimate alone must not extend the reservation into tomorrow.
             if item.scheduleParts == nil, let duration = item.durationDays,

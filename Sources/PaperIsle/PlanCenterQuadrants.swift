@@ -30,6 +30,7 @@ struct PlanQuadrantRowActions {
     let page: PlanQuadrantPage
     let unavailable: String?
     let move: (PlanQuadrant?) -> Void
+    var continueTask: (() -> Void)? = nil
 
     var details: some View {
         let tags = item.tags.filter { !page.config.managed.contains($0.id) }.map(\.name).joined(separator: "、")
@@ -75,9 +76,19 @@ struct PlanQuadrantRowActions {
                 .disabled(!item.tags.contains { page.config.managed.contains($0.id) })
         }
     }
-    var context: some View { Menu("移至象限") { choices } }
+    @ViewBuilder private var progress: some View {
+        if let continueTask, item.isUnfinished {
+            Button(ProgressEntryUI.label(item), action: continueTask)
+            Divider()
+        }
+    }
+    @ViewBuilder var context: some View {
+        progress
+        Menu("移至象限") { choices }
+    }
     var menu: some View {
         Menu {
+            progress
             choices
             Divider()
             PlanInsertionButtons(item: item)
@@ -132,7 +143,14 @@ extension PlanCenter {
                                       taskID: item.id, fromBacklog: source == nil)
         let reason = quadrantRestriction(item, page)
         let options = PlanQuadrantRowActions(item: item, row: row, source: source, conflict: row.conflict, page: page,
-            unavailable: reason, move: { _ = moveQuadrant(page, payload, $0) })
+            unavailable: reason, move: { _ = moveQuadrant(page, payload, $0) },
+            continueTask: item.origin == .omniFocus && sync.requiresRefresh ? nil : {
+                guard viewingQuadrants, request == page.input.request, page.rows[item.id] == item else {
+                    problem = PlanArchivePolicy.stale.message
+                    return
+                }
+                openTaskProgress(item)
+            })
         let task = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
             review: false, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
             omniEnabled: model.omniEnabled, completion: page.completion, justCreated: item.id == createdID,

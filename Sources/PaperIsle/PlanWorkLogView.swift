@@ -2,7 +2,7 @@ import IsleCore
 import OSLog
 import SwiftUI
 
-private enum WorkLogUI {
+enum WorkLogUI {
     static let width: CGFloat = 520
     static let height: CGFloat = 456
     static let single = 1

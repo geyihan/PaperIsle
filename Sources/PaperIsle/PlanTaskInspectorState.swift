@@ -135,11 +135,13 @@ final class PlanTaskInspectorState: ObservableObject {
     // invalidate its presenter while the user is still checking a change.
     enum ChildEditor: Identifiable {
         case workLog(WorkLogRequest)
+        case progress(PlanProgressRequest)
         case parts(PlanPartsEditorDraft, UUID?)
 
         var id: UUID {
             switch self {
             case .workLog(let request): request.id
+            case .progress(let request): request.id
             case .parts(let draft, _): draft.id
             }
         }
@@ -147,6 +149,7 @@ final class PlanTaskInspectorState: ObservableObject {
         var original: PlanItem {
             switch self {
             case .workLog(let request): request.original
+            case .progress(let request): request.item
             case .parts(let draft, _): draft.original
             }
         }

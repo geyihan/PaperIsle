@@ -117,6 +117,32 @@ struct PlanResumeTests {
         #expect(latest?.item.id == task.id)
     }
 
+    @Test("最近进展所属项目关闭或消失后，继续上次回退到当前范围内仍可记录的任务")
+    func closedProjectFallback() throws {
+        let project = OmniCatalog.Project(id: Fixture.projectID, name: Fixture.project, folderID: nil)
+        var remote = PlanItem(title: Fixture.example)
+        remote.origin = .omniFocus
+        remote.remoteID = Fixture.remote
+        remote.project = PlanFacet(id: project.id, path: [project.name])
+        let latest = try PlanProgressRequest(item: remote, version: UUID()).applying(
+            summary: Fixture.note, next: "", session: nil, editing: nil, now: monday)
+        let local = try logged(Fixture.middle)
+        func resume(_ projects: [OmniCatalog.Project], rows: [PlanItem]) throws -> PlanItem? {
+            let catalog = OmniCatalog(folders: [], projects: projects, taskIDs: [Fixture.remote], parents: [:])
+            return try PlanResume.latest(in: rows, preferences: .init(), filter: filter,
+                                         catalog: catalog, omniEnabled: true, now: monday)?.item
+        }
+        let rows = [local, latest]
+        #expect(try resume([project], rows: rows) == latest)
+        for status in [OmniCatalog.ProjectStatus.done, .dropped] {
+            var closed = project
+            closed.status = status
+            #expect(try resume([closed], rows: rows) == local)
+            #expect(try resume([closed], rows: [latest]) == nil)
+        }
+        #expect(try resume([], rows: rows) == local)
+    }
+
     @Test("禁用扩展排除远端任务，所选客户目录失效不回退到全部")
     func customerScope() throws {
         let folder = OmniCatalog.Folder(id: Fixture.folder, name: Fixture.folderTitle, parentID: nil)

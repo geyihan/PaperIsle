@@ -10,6 +10,7 @@ struct PlannerBoardActions {
     let request: PlanRequest
     let pending: Bool
     let toggle: (PlanItem) -> Void
+    let continueTask: (PlanItem) -> Void
     let reschedule: (PlanItem) -> Void
     let create: (Date, Bool, PlannerBoardSession.Creation) -> Void
     let continueAfter: (PlanItem, PlannerBoardSession.Creation) -> Void
@@ -26,7 +27,7 @@ extension PlanCenter {
 
     var linkedTaskBoard: some View {
         let actions = PlannerBoardActions(session: boardSession, request: request,
-            pending: sync.requiresRefresh, toggle: toggle,
+            pending: sync.requiresRefresh, toggle: toggle, continueTask: openTaskProgress,
             reschedule: { item in
                 guard viewingTaskBoard, !inspector.protectsInput, store.items.contains(item) else { return }
                 if item.scheduleParts != nil || item.schedulePinned == true {
@@ -104,9 +105,15 @@ extension PlanCenter {
     }
 
     func advance(_ card: TaskBoardScope.Card, _ action: PlanNextStep.Action, _ version: UUID) {
+        guard viewingTaskBoard || viewingQuadrants else { return }
+        openNextReservation(card, action, version)
+    }
+
+    func openNextReservation(_ card: TaskBoardScope.Card, _ action: PlanNextStep.Action, _ version: UUID,
+                             afterSaving: Bool = false) {
         let now = Date(), item = card.item
         let catalog = model.omniEnabled ? store.catalog : nil
-        guard viewingTaskBoard || viewingQuadrants, !inspector.protectsInput, inspector.pending == nil,
+        guard !inspector.protectsInput, inspector.pending == nil,
               !entering, !importing, !writes.busy, !calendarSync.busy, !model.inProgress, store.issue == nil,
               dialog == nil, smartSlot == nil, pendingTimeCheck == nil, version == store.generation,
               store.items.contains(item), item.origin != .omniFocus || (model.omniEnabled && !sync.requiresRefresh),
@@ -126,8 +133,10 @@ extension PlanCenter {
                       let gap = current.gapMinutes, gap > .zero else { throw PlanArchivePolicy.stale }
                 // The preview subtracts future parts once from the total remaining
                 // work. Never pass the already discounted gap as a second estimate.
-                dialog = .smartBatch(.init(source: .remainder, day: now, version: version,
-                                           omniEnabled: model.omniEnabled, items: [item], now: now))
+                let source: SmartBatchInput.Source = afterSaving ? .afterProgress : .remainder
+                dialog = .smartBatch(.init(source: source, day: now, version: version,
+                                           omniEnabled: model.omniEnabled, items: [item], now: now,
+                                           settings: store.preferences.effectiveCapacity))
             case .schedule:
                 guard item.scheduleParts == nil, step.nextStart == nil else { throw PlanArchivePolicy.stale }
                 if item.actualSeconds > .zero {

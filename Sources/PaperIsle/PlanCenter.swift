@@ -17,6 +17,8 @@ struct PlanCenter: View {
     var result: PlanProjection? { calendarPage?.projection }
     @UIState var rendered: PlanRequest?
     @UIState var dialog: PlanDialog?
+    @UIState var afterProgress: ProgressFollowUp?
+    @UIState var preparingProgress: UUID?
     @UIState var materialHint: (stamp: MaterialReviewStamp, count: Int)?
     @UIState var inlineEntry: InlineTaskEntry?
     @UIState var inlinePreparation: UUID?
@@ -315,8 +317,9 @@ struct PlanCenter: View {
                           edit: edit, toggle: toggle, write: compose, locate: locate,
                           read: { confirmSync = true }, open: openInOmni, reveal: reveal,
                           workspace: model, createdOutside: { creationOutside() },
-                          origin: filter.source, showTimeline: showTodayTimeline)
-                .disabled(importing)
+                          origin: filter.source, showTimeline: showTodayTimeline,
+                          closeDay: openTodayClosing, continueTask: openTaskProgress)
+                .disabled(importing || writes.busy)
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
                              reveal: $revealTask, completion: completion, toggleTask: toggle,
@@ -471,6 +474,7 @@ struct PlanCenter: View {
             quickMoveToast = nil
         }
         .onChange(of: section) { _, current in
+            preparingProgress = nil
             if embedded { clearFeedback() }
             if !inspector.dirty { inspector.reset() }
             pendingTimeCheck = nil
@@ -539,6 +543,8 @@ struct PlanCenter: View {
             model.editingPlan = blocked
         }
         .onDisappear {
+            preparingProgress = nil
+            afterProgress = nil
             inlinePreparation = nil
             model.plannerVisible = false
             sync.plannerClosed()
@@ -591,7 +597,10 @@ struct PlanCenter: View {
                   pendingTimeCheck == nil, meetingConfirmation == nil else { return .ignored }
             return handlePlannerKeyPress(press)
         }
-        .sheet(item: $dialog, onDismiss: { if reportDraft?.automatic == true { openReportDraft() } }) { active in
+        .sheet(item: $dialog, onDismiss: {
+            if afterProgress != nil { followProgress() }
+            else if reportDraft?.automatic == true { openReportDraft() }
+        }) { active in
             sheet(active).paperTint()
         }
     }

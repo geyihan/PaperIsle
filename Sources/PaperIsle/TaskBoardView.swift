@@ -537,6 +537,12 @@ struct TaskBoardView: View {
 
     @ViewBuilder private func operations(_ id: UUID, page: Page, lane: TaskBoardProjection.Lane) -> some View {
         let token = TaskBoardTransfer(boardSession: page.id, instance: id)
+        if let links, let card = page.scope.cards[id], !card.isHistorical, !card.closedProject, !card.finished {
+            Button(ProgressEntryUI.label(card.item)) {
+                checked(page) { links.continueTask(card.item) }
+            }.disabled(card.item.origin == .omniFocus && links.pending)
+            Divider()
+        }
         if let index = page.projection.ordinal[id] {
             let previous = index - UI.single, next = index + UI.single
             Button("上移") {

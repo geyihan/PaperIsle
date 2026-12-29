@@ -187,7 +187,8 @@ struct SmartBatchTaskRow: View {
 
     @ViewBuilder private var editor: some View {
         let remainder = projection
-        let needsConfirmation = remainder != nil && (item.scheduleParts != nil || item.actualSeconds > .zero)
+        let needsConfirmation = remainder != nil &&
+            (item.scheduleParts != nil || item.actualSeconds > .zero || input.confirmsRemaining)
         let suggested = remainder?.remainingMinutes.flatMap { $0 > .zero ? String($0) : nil } ?? ""
         if draft.durations[item.id] != nil || needsConfirmation {
             let text = draft.durations[item.id] ?? suggested
