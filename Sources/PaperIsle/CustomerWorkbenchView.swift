@@ -14,8 +14,8 @@ private enum DeskUI {
     static let noMatch = "没有匹配项", unscheduled = "未排期"
     static let missing = "知识库未挂载或文档已移除", more = "查看全部"
     static let projectHelp = "进度按非临时末级任务计算，排除取消项。含子文件夹和空项目。"
-    static let pendingHelp = "包含所有未完成任务。今日待办含逾期、今日截止和今日计划，按任务去重。"
-    static let deliveryHelp = "按实际完成时间从新到旧排列，含父任务和临时工作。本周从本地周一零点算起。"
+    static let pendingHelp = "统计所有未完成任务，补充的上级标题不计数。今日待办含逾期、今日截止和今日计划，按任务去重。"
+    static let deliveryHelp = "各组按最近完成时间从新到旧排列。含已交付的父任务和临时工作，补充的上级标题不计数。本周从本地周一零点算起。"
     static let documentHelp = "按知识库和文档标识合并项目关联与任务来源，优先显示可以打开的文档。"
     static let row: CGFloat = 44, previewRow: CGFloat = 38, heading: CGFloat = 36
     static let maxPreview = 4, minPreview = 1, bands: CGFloat = 2
@@ -118,7 +118,9 @@ struct CustomerWorkbenchView: View {
         tile(UI.pending, symbol: UI.pendingIcon, count: board.pending.count, pane: .pending,
              detail: UI.focus(board), help: UI.pendingHelp) {
             if board.pending.isEmpty { empty(UI.emptyPending) }
-            ForEach(board.pending.prefix(count)) { row in taskLine(row) }
+            PlannerTaskRows(Array(board.pending.prefix(count)), hierarchy: board.hierarchy, item: \.item) { row in
+                taskLine(row)
+            }
         }
     }
 
@@ -126,7 +128,9 @@ struct CustomerWorkbenchView: View {
         tile(UI.deliveries, symbol: UI.deliveriesIcon, count: board.deliveries.count, pane: .deliveries,
              detail: UI.recent(board.thisWeek), help: UI.deliveryHelp) {
             if board.deliveries.isEmpty { empty(UI.emptyDeliveries) }
-            ForEach(board.deliveries.prefix(count)) { row in taskLine(row) }
+            PlannerTaskRows(Array(board.deliveries.prefix(count)), hierarchy: board.hierarchy, item: \.item) { row in
+                taskLine(row)
+            }
         }
     }
 
@@ -344,7 +348,12 @@ private struct CustomerWorkbenchList<ProjectLine: View, TaskLine: View>: View {
                             case .projects(let rows):
                                 ForEach(rows) { row in project(row); Divider() }
                             case .tasks(let rows):
-                                ForEach(rows) { row in task(row); Divider() }
+                                PlannerTaskRows(rows, hierarchy: board.hierarchy, item: \.item) { row in
+                                    VStack(alignment: .leading, spacing: .zero) {
+                                        task(row)
+                                        Divider()
+                                    }
+                                }
                             }
                         }
                     }

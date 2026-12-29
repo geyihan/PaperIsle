@@ -79,7 +79,10 @@ struct OmniProjectIndex: Sendable {
     struct Page: Sendable {
         let sources: CustomerSources
         let projectFolderID: String?
+        /// Only real matches participate in actions, triage, and counters.
         let rows: [Row]
+        /// The authorized outline also supports filtered lists in the workbench.
+        let hierarchy: PlannerListHierarchy
         let projectIDs: [String]
         let total: Int
         let finished: Int
@@ -89,6 +92,16 @@ struct OmniProjectIndex: Sendable {
         fileprivate let folderDepth: Int?
 
         var hasCancelled: Bool { counts[.cancelled, default: .zero] > .zero }
+
+        /// Tab in an empty top-level draft follows the last displayed branch.
+        /// An auxiliary heading cannot become a write target.
+        func insertionPredecessor(in scope: Scope) -> PlanItem? {
+            if scope == .all || hierarchy.isEmpty { return rows.last { $0.depth == .zero }?.item }
+            guard let tree = try? hierarchy.outline(for: rows.map(\.item)),
+                  let root = tree.rows.last(where: { $0.depth == .zero }), root.title == nil
+            else { return nil }
+            return rows.first { $0.id == root.id }?.item
+        }
 
         /// Restrict only the displayed breadcrumb. Names can contain the
         /// printed separator, so remove the customer's actual ancestor levels.
@@ -124,6 +137,7 @@ struct OmniProjectIndex: Sendable {
     private let spans: [Key: Span]
     private let allProjects: Span
     private let sources: CustomerSources
+    private let catalog: OmniCatalog
 
     init(catalog: OmniCatalog, items: [PlanItem], sources: CustomerSources = .omni,
          workScope: PlanWorkScope = .init()) throws {
@@ -133,6 +147,7 @@ struct OmniProjectIndex: Sendable {
         let work = try workScope.resolve(catalog: catalog)
         guard !work.unavailable else { throw PlanWorkScope.unavailable }
         self.sources = sources
+        self.catalog = catalog
         var offsets = [String: Int](), ids = Set<UUID>()
         var local = [String: [Int]]()
         var descendants = [UUID: [Int]]()
@@ -355,6 +370,8 @@ struct OmniProjectIndex: Sendable {
         let folder: Bool
         if case .folder = selection { folder = true } else { folder = false }
         let activeSources: CustomerSources = folder || projectFolderID != nil ? sources : .omni
+        var hierarchyItems = [PlanItem]()
+        let includeWork = scope != .cancelled
         var counts = Dictionary(uniqueKeysWithValues: Scope.standard.map { ($0, Int.zero) })
         if folder {
             counts[.pending] = .zero
@@ -373,6 +390,9 @@ struct OmniProjectIndex: Sendable {
             try Task.checkCancellation()
             let item = row.item
             guard activeSources.includes(item.origin) else { continue }
+            // Capture only this directory and source partition before applying
+            // dates. Never recover a cancelled parent in work or vice versa.
+            if item.status.countsAsWork == includeWork { hierarchyItems.append(item) }
             guard item.status.countsAsWork else {
                 counts[.cancelled, default: .zero] += 1
                 if scope == .cancelled { appendFlat(row) }
@@ -410,7 +430,7 @@ struct OmniProjectIndex: Sendable {
                 appendFlat(row)
             }
         }
-        // Only the flat plan scopes are chronological. Equal times retain outline order.
+        // The first chronological match orders each branch in filtered lists.
         switch scope {
         case .today, .week: rows.sort(by: Row.earlier)
         case .pending, .overdue: rows.sort(by: Row.pendingOrder)
@@ -420,7 +440,9 @@ struct OmniProjectIndex: Sendable {
         }
         try Task.checkCancellation()
         let selected = projects[span.projects]
-        return Page(sources: activeSources, projectFolderID: projectFolderID, rows: rows, projectIDs: selected.map(\.id),
+        let hierarchy = try PlannerListHierarchy(items: hierarchyItems, catalog: catalog)
+        return Page(sources: activeSources, projectFolderID: projectFolderID, rows: rows, hierarchy: hierarchy,
+                    projectIDs: selected.map(\.id),
                     total: total, finished: finished, counts: counts,
                     progress: folder ? selected : nil, nextRefresh: nextRefresh, folderDepth: span.folderDepth)
     }

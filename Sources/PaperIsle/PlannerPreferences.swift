@@ -7,9 +7,18 @@ enum PlannerSettingsRoute: String, CaseIterable, Identifiable, Sendable {
     case quadrants = "四象限"
     var id: Self { self }
     static let title = "日程与视图"
+    static let actions = "聚焦与检查"
     static let edit = "设置…"
     static let groupHint = "在此配置本机绑定。新建 OmniFocus 标签组请前往计划中心的四象限视图。"
     static let preparing = "正在核对计划范围…"
+
+    var hint: String {
+        switch self {
+        case .capacity: "设置每日工作时段和任务上限，可按星期调整。"
+        case .tags: "选择要置顶、隐藏或折叠的标签。"
+        case .quadrants: "选择各象限对应的标签和任务显示方式。"
+        }
+    }
 
     /// Work from the same validated, scoped input as the planner. No automation
     /// or calendar requests are triggered by browsing the settings directory.
@@ -81,23 +90,21 @@ struct PlannerPreferences: View {
 
     var body: some View {
         PreferencesBlock(Route.title) {
-            VStack(alignment: .leading, spacing: MistLayout.gap) {
-                Text(PlannerHomeLink.settingsTitle).font(.headline)
-                Text(PlannerHomeLink.settingsHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: PlannerLayout.gap) { PlannerHomeOptions() }.toggleStyle(.checkbox)
+            PreferencesRow(PlannerHomeLink.settingsTitle, hint: PlannerHomeLink.settingsHint) {
+                HStack(spacing: PlannerLayout.gap) { PlannerHomeOptions() }
+                    .toggleStyle(.checkbox).fixedSize()
             }
-            Divider()
-            Picker(PlanProjectDisplay.label, selection: $model.appearance.projectDisplay) {
-                ForEach(PlanProjectDisplay.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.fixedSize()
+            PreferencesDivider()
+            PreferencesRow(PlanProjectDisplay.label) {
+                Picker(PlanProjectDisplay.label, selection: $model.appearance.projectDisplay) {
+                    ForEach(PlanProjectDisplay.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().fixedSize().accessibilityLabel(PlanProjectDisplay.label)
+            }
             ForEach(Route.allCases) { route in
-                Divider()
-                HStack {
-                    Text(route.rawValue)
-                    Spacer()
-                    Button(Route.edit) { pending = route }.accessibilityLabel(route.rawValue)
+                PreferencesDivider()
+                PreferencesRow(route.rawValue, hint: route.hint) {
+                    Button(Route.edit) { pending = route }
+                        .buttonStyle(PreferencesActionStyle()).accessibilityLabel(route.rawValue)
                 }
             }
             if pending != nil { ProgressView(Route.preparing).controlSize(.small) }
@@ -115,9 +122,15 @@ struct PlannerPreferences: View {
         .sheet(item: $ready) { snapshot in
             editor(snapshot).paperPanel(model.appearance.style)
         }
-        ActionSettings(model: model, waiting: false)
-        Button(PreferencesPage.open) { model.openPlannerHome(.calendar) }
-            .disabled(pending != nil)
+        PreferencesBlock(Route.actions) {
+            HStack(spacing: PlannerLayout.gap) {
+                ActionSettings(model: model, waiting: false)
+                Spacer()
+                Button(PreferencesPage.open) { model.openPlannerHome(.calendar) }
+                    .disabled(pending != nil)
+            }
+            .buttonStyle(PreferencesActionStyle())
+        }
     }
 
     @ViewBuilder private func editor(_ snapshot: Route.Snapshot) -> some View {

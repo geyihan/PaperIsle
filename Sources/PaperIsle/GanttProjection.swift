@@ -113,13 +113,8 @@ struct GanttProjection: Sendable {
         fileprivate mutating func visit(_ item: PlanItem, depth: Int, context: Context) throws {
             try Task.checkCancellation()
             guard depth < PlanPolicy.maxDepth else { throw PlanArchivePolicy.invalidSync }
+            guard context.includes(item) else { return }
             let children = context.tree.children(of: item)
-            guard context.includes(item) else {
-                // Hidden ancestors may supply dates, but their identity,
-                // nesting depth and project statistics must stay hidden.
-                for child in children { try visit(child, depth: depth, context: context) }
-                return
-            }
             inScope = true
             // A full progress bar only covers regular leaves. Keep projects
             // with open parents, extra work or work beyond the visible period.
@@ -212,8 +207,9 @@ struct GanttProjection: Sendable {
         func appendRoot(_ item: PlanItem) throws {
             // The validated hierarchy requires every descendant to have
             // its root's project. Drop the branch before progress or titles.
-            guard !item.missing, item.status.countsAsWork, work.includes(item),
-                  tree.parent(of: item) == nil else { return }
+            guard !item.missing, item.status.countsAsWork, work.includes(item) else { return }
+            // Filtered ancestors stop in visit, so their included descendants enter as roots.
+            if let parent = tree.parent(of: item), context.includes(parent) { return }
             let external = item.origin == .omniFocus
             let key = projectKey(for: item)
             let project = directory[key] ?? item.project

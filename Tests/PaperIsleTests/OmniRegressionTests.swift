@@ -19,7 +19,9 @@ struct OmniRegressionTests {
         let batch = try OmniBatch(choices: store.items.map { ($0, day) }, filter: .init(), store: store)
         let version = store.generation
         for mode in [ColorScheme.light, .dark] {
-            let preview = OmniBatchPreview(model: model, batch: batch) { _ in Issue.record("意外写入") }
+            let preview = OmniBatchPreview(model: model, batch: batch, hierarchy: .empty) { _ in
+                Issue.record("意外写入")
+            }
             let morning = DayMorningSheet(model: model, store: store, today: day, filter: .init(), busy: []) { _ in }
             let evening = DayEveningSheet(model: model, store: store, today: F.start, filter: .init(),
                                            canOpenWorkDay: false, openWorkDayReport: {}) { _ in }

@@ -45,12 +45,12 @@ struct DocumentThemeSetting: View {
     @ObservedObject var model: Workspace
 
     var body: some View {
-        HStack(spacing: MistLayout.interval) {
-            Text(DocumentTheme.label).frame(width: PaperLayout.optionLabel, alignment: .leading)
-            DocumentThemeOptions(model: model)
-                .labelsHidden().pickerStyle(.menu).frame(width: PaperLayout.styleWidth)
-                .help(Layout.description)
-            Spacer()
+        VStack(alignment: .leading, spacing: MistLayout.interval) {
+            PreferencesRow(DocumentTheme.label, hint: Layout.description) {
+                DocumentThemeOptions(model: model)
+                    .labelsHidden().pickerStyle(.menu).frame(width: PaperLayout.styleWidth)
+                    .accessibilityLabel(DocumentTheme.label)
+            }
             HStack(spacing: DocumentMetrics.gap) {
                 ForEach(DocumentTheme.allCases, id: \.self) { theme in
                     let palette = theme.palette

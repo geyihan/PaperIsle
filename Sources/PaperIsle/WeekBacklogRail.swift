@@ -193,6 +193,7 @@ struct WeekBacklogRail: View {
     let edit: (PlanItem) -> Void
     let close: () -> Void
     var gridDefaultMinutes: Int? = nil
+    var hierarchy: PlannerListHierarchy = .empty
     @UIState private var picking = false
     @UIState private var selected = Set<UUID>()
 
@@ -270,7 +271,8 @@ struct WeekBacklogRail: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
-                        ForEach(items) { item in
+                        PlannerTaskRows(items, hierarchy: hierarchy, item: \.self,
+                                        locked: picking || !query.clean.isEmpty) { item in
                             backlogRow(item, projectStatuses: statuses, blockedByDep: blocked)
                         }
                     }

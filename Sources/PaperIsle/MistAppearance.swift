@@ -118,7 +118,6 @@ enum MistLayout {
     static let back = "返回知识库目录 ⌘1"
     static let title = "外观"
     static let glass = "雾青玻璃"
-    static let systemSolid = "系统实色"
     static let help = "为工具栏和侧栏启用玻璃效果，在专注阅读时显示雾岭。"
     static let reduced = "系统已减少透明度或提高对比度，暂时使用实色。"
     static let sunlight = "sun.max"
@@ -238,30 +237,28 @@ struct AppearanceSettings: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        HStack(spacing: MistLayout.interval) {
-            Text(PaperStyle.label).frame(width: PaperLayout.optionLabel, alignment: .leading)
+        PreferencesRow(PaperStyle.label, hint: PaperStyle.explanation) {
             Picker(PaperStyle.label, selection: $model.appearance.style) {
                 ForEach(PaperStyle.allCases, id: \.self) { style in
                     Text(style.title).tag(style)
                 }
             }.navigationSegments().frame(width: PaperLayout.styleWidth)
-                .help(PaperStyle.explanation)
-            Spacer()
-            if model.appearance.style == .mist {
-                Toggle(MistLayout.glass, isOn: $model.appearance.glass)
-                    .help(reduced || contrast == .increased ? MistLayout.reduced : MistLayout.help)
-            }
+                .accessibilityLabel(PaperStyle.label)
         }
-        HStack(spacing: MistLayout.interval) {
-            Text(MistLayout.title).frame(width: PaperLayout.optionLabel, alignment: .leading)
+        PreferencesDivider()
+        PreferencesRow(MistLayout.title) {
             Picker(MistLayout.title, selection: $model.appearance.tone) {
                 ForEach(MistAppearance.Tone.allCases, id: \.self) { tone in
                     Text(tone.title).tag(tone)
                 }
-            }.navigationSegments().fixedSize()
-            Spacer()
-            if model.appearance.style == .mist, reduced || contrast == .increased {
-                Text(MistLayout.systemSolid).font(.caption).foregroundStyle(Ink.secondary).help(MistLayout.reduced)
+            }.navigationSegments().fixedSize().accessibilityLabel(MistLayout.title)
+        }
+        if model.appearance.style == .mist {
+            PreferencesDivider()
+            let solid = reduced || contrast == .increased
+            PreferencesRow(MistLayout.glass, hint: solid ? MistLayout.reduced : MistLayout.help) {
+                Toggle(MistLayout.glass, isOn: $model.appearance.glass)
+                    .toggleStyle(.switch).labelsHidden().accessibilityLabel(MistLayout.glass)
             }
         }
     }

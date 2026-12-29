@@ -53,7 +53,7 @@ enum OmniTodayUI {
     static let full = dateTime.year().second()
     static let dueLabel = "截止", plannedLabel = "计划", completedLabel = "完成"
     static let separator = PlanCalendarLayout.separator
-    static let parent = "上级 ", tag = "#", tagsSeparator = "  ", tagsPreview = 2
+    static let tag = "#", tagsSeparator = "  ", tagsPreview = 2
     static let minRefresh: TimeInterval = 0.25
     static func count(_ label: String, _ n: Int) -> String { "\(label) \(n)" }
     static func more(_ n: Int) -> String { "+\(n)" }
@@ -254,9 +254,14 @@ struct OmniTodayView: View {
             ScrollViewReader { proxy in
                 results(input, compact: compact).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .task(id: display?.request == input ? inline?.entry.id : nil) {
-                        guard let entry = inline?.entry else { return }
+                        guard let entry = inline?.entry, let display, display.request == input else { return }
+                        if let anchor = entry.anchor, let group = display.page.group(containing: anchor),
+                           scope.includes(group) {
+                            folded.remove(group)
+                        }
                         await Task.yield()
-                        if !Task.isCancelled { proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center) }
+                        guard !Task.isCancelled, request == input, inline?.entry.id == entry.id else { return }
+                        proxy.scrollTo(entry.anchor ?? entry.id, anchor: .center)
                     }
                     .task(id: display?.request == input ? created : nil) {
                         guard let id = created, let display, display.request == input else { return }
@@ -393,6 +398,8 @@ struct OmniTodayView: View {
             }
         } else if let display = scopedDisplay {
             let page = display.page
+            let target = inline?.entry.anchor ?? created
+            let targetGroup = target.flatMap { page.group(containing: $0) }
             Group {
                 if page.folderUnavailable {
                     BlankState(symbol: OmniSyncUI.warning, title: UI.missingFolder,
@@ -414,7 +421,9 @@ struct OmniTodayView: View {
                                 if scope.includes(group), !entries.isEmpty {
                                     Section {
                                         if !folded.contains(group) {
-                                            ForEach(entries) { row in
+                                            PlannerTaskRows(entries, hierarchy: page.hierarchy, item: \.item,
+                                                            reveal: group == targetGroup ? target : nil,
+                                                            locked: inline != nil) { row in
                                                 VStack(alignment: .leading, spacing: .zero) {
                                                     task(row, at: display.date, compact: compact)
                                                         .modifier(TodayDragSource(projection: compact ? display.agenda : nil,
@@ -424,7 +433,7 @@ struct OmniTodayView: View {
                                                         InlineTaskRow(inline)
                                                     }
                                                     Divider()
-                                                }.id(row.id)
+                                                }
                                             }
                                         }
                                     } header: { heading(group, entries.count).disabled(inline != nil) }
@@ -566,7 +575,6 @@ struct OmniTodayView: View {
         if row.todaySeconds > .zero { parts.append(UI.effort(row.todaySeconds)) }
         if filter.folderID == nil || filter.sources == .all { parts.append(row.item.origin.label) }
         if let marker { parts.append(marker.rawValue) }
-        if let parent = row.parentTitle { parts.append(UI.parent + parent) }
         let tags = row.item.tags
         if !tags.isEmpty {
             var names = tags.prefix(UI.tagsPreview).map { UI.tag + $0.name }

@@ -175,7 +175,7 @@ struct SmartBatchPanel: View {
                         // or present obsolete figures while recomputing.
                         SmartBatchCapacity(days: previousDays, includeWeekends: draft.weekends).hidden()
                     }
-                    ForEach(input.items) { item in
+                    PlannerTaskRows(input.items, hierarchy: input.hierarchy, item: \.self, locked: true) { item in
                         SmartBatchTaskRow(input: input, inspect: inspect, item: item, row: shown?.rows[item.id], draft: $draft,
                                           catalog: input.omniEnabled ? store.catalog : nil,
                                           settings: store.preferences.effectiveCapacity)

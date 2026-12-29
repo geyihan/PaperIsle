@@ -2,9 +2,11 @@
 
 纸屿是 Apple Silicon Mac 上的本地 Markdown 知识库。把笔记、原件和摘录放在一起检索，在多标签页中写作，也可以让本机 MCP 客户端只读指定文件夹，或把文中的待办关联到 OmniFocus。
 
-[下载 1.0.1](https://github.com/geyihan/PaperIsle/releases/tag/v1.0.1) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
+[下载 1.0.2](https://github.com/geyihan/PaperIsle/releases/tag/v1.0.2) · [使用指南](Documentation/Home.md) · [开发计划](Documentation/Roadmap.md) · [更新日志](CHANGELOG.md)
 
 ![在左侧切换笔记，在正文编辑 Go 代码，在右侧查看文档信息](Documentation/Images/Writing-Panels-Light.png)
+
+**[父子任务与设置中心（1.0.2）](Documentation/Planner.md#在清单里查看父子任务)**　今日任务、项目、日周清单和统计明细按父任务组织子项。跨日期和分组的任务保留原位置。[新版设置中心](Documentation/Appearance.md#设置中心)在主窗口内打开，支持搜索十个分类。
 
 **[任务看板（1.0.1）](Documentation/Planner.md#任务看板)**　子任务按父任务分组。点击上级标题，可在当前列展开或收起多级子任务。移动子任务时保留原来的上级和排期。[查看示例](Documentation/Images/Planner-task-board-hierarchy.png)
 
@@ -52,7 +54,7 @@
 
 **[四象限](Documentation/Planner.md#四象限)**　按 ⌥⌘4 查看任务和子任务。按标签分级，拖动换标时保留原来的排期。[工作报告](Documentation/Planner.md#选择报告模板)支持自定义模板、月报、季报、客户趋势和智能周复盘。
 
-**[设置中心](Documentation/Appearance.md)**　按 ⌘, 打开独立设置窗口，搜索设置名称。侧栏移除了文档待办清单与底部工具栏，Markdown 勾选和旧计划原文定位保留。可从「扩展 → OmniFocus」按需打开[客户工时插件](Documentation/Planner.md#可选计时插件)安装流程。
+**[设置中心](Documentation/Appearance.md)**　按 ⌘, 在主窗口中打开设置。左侧搜索或选择分类，右侧按组调整选项。可从「OmniFocus → 可选插件」按需打开[客户工时插件](Documentation/Planner.md#可选计时插件)安装流程。
 
 ## 安装与第一次使用
 

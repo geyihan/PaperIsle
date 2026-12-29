@@ -107,6 +107,13 @@ struct PlanCalendarOutline: Sendable {
         return path
     }
 
+    /// Collapsing the row itself leaves it actionable, but a highlighted
+    /// descendant must stop receiving completion and scheduling commands.
+    func hides(_ highlighted: UUID?, collapsing parent: UUID) -> Bool {
+        guard let highlighted, highlighted != parent else { return false }
+        return path(to: highlighted).contains(parent)
+    }
+
     /// Retain the preview limit and original ordering even if a newly saved
     /// item is beyond the first page. Reserve seats for its ancestor chain.
     func weekPreview(_ visible: [Row], revealing id: UUID?) -> ArraySlice<Row> {

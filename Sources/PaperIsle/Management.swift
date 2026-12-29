@@ -157,6 +157,34 @@ struct FolderSheet: View {
     }
 }
 
+extension PreferencesPage {
+    var summary: String {
+        switch self {
+        case .general: "选择下次启动纸屿时要恢复的内容。"
+        case .appearance: "选择界面风格和明暗模式。文档主题可在「阅读与编辑」中单独设置。"
+        case .reading: "调整正文的显示方式，以及打开文档时的阅读布局。"
+        case .libraries: "管理本机知识库和挂载的文件夹。点按路径可在访达中查看位置。"
+        case .planner: "配置计划中心的常用入口、项目显示和日程安排。"
+        case .backup: "从已有的备份中找回知识库。恢复前可以核对内容和保存位置。"
+        case .omniFocus: "在计划中心同步项目、标签与任务，支持多级子任务。"
+        case .appleCalendar: "在时间轴和周视图中查看日历安排，按需同步任务。"
+        case .appleIntelligence: "润色选区、总结文档，或在日报和周报中使用系统写作工具。"
+        case .mcp: "按客户端管理知识库和资料的访问范围。"
+        }
+    }
+}
+
+private enum PreferencesCopy {
+    static let add = "plus"
+    static let defaultLibrary = "本机默认库", remove = "移除", grant = "允许编辑", readOnly = "设为只读"
+    static let mountNote = "共享文件夹默认只读。刷新后读取更新，移除挂载会保留磁盘上的所有文档。"
+    static let backup = "选择要恢复的知识库备份。"
+    static let permissions = "查看连接状态、调整授权或撤销访问。"
+    static let pathIcon = "folder", defaultIcon = "internaldrive"
+    static let iconSide: CGFloat = 32
+    static func size(_ value: Int) -> String { "\(value) pt" }
+}
+
 struct Preferences: View {
     @ObservedObject var workspace: Workspace
     @ObservedObject var navigation: PreferencesNavigation
@@ -167,34 +195,52 @@ struct Preferences: View {
     private typealias UI = PreferencesLayout
     private var page: PreferencesPage { navigation.page }
 
+    private typealias Style = PreferencesSurface
+    private typealias Copy = PreferencesCopy
+
     var body: some View {
         GeometryReader { geometry in
+            let width = geometry.size.width
+            let inset = width < UI.compactWidth ? Style.compactPadding : Style.padding
             HStack(spacing: .zero) {
-                PreferencesSidebar(navigation: navigation)
-                    .frame(width: geometry.size.width < UI.compactWidth ? UI.compactSidebar : UI.sidebar)
-                Divider()
-                VStack(alignment: .leading, spacing: UI.gap) {
-                    HStack {
-                        Text(page.info.group.rawValue).foregroundStyle(.secondary)
-                        Image(systemName: PreferencesLabel.separator).font(.caption).foregroundStyle(.secondary)
-                        Text(page.info.title).fontWeight(.semibold)
-                        Spacer()
-                        Button(UI.done) { workspace.preferencesWindow.close() }.keyboardShortcut(.cancelAction)
+                PreferencesSidebar(navigation: navigation, close: workspace.preferencesWindow.requestClose)
+                    .frame(width: UI.sidebarWidth(for: width))
+                Rectangle().fill(Style.line).frame(width: MistLayout.separator)
+                VStack(spacing: .zero) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Style.sectionGap) {
+                            VStack(alignment: .leading, spacing: Style.titleGap) {
+                                Text(page.info.title).font(.system(size: Style.titleFont, weight: .bold))
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(page.summary).font(.system(size: Style.detailFont))
+                                    .foregroundStyle(Style.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            detail
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(inset)
                     }
-                    Divider()
-                    detail
-                    if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                    .id(page)
+                    if !error.isEmpty {
+                        Text(verbatim: error).foregroundStyle(.red).padding(UI.gap)
+                    }
                 }
-                .padding(UI.inset)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .disabled(!workspace.canShowPreferences)
+            .overlay(alignment: .topTrailing) {
+                PreferencesCloseButton(close: workspace.preferencesWindow.requestClose)
+                    .padding(Style.closeInset)
             }
         }
         .frame(minWidth: UI.minimum.width, idealWidth: UI.ideal.width,
                minHeight: UI.minimum.height, idealHeight: UI.ideal.height)
+        .foregroundStyle(Ink.primary)
+        .background(Style.canvas)
         .paperPanel(workspace.appearance.style)
         .preferredColorScheme(workspace.appearance.tone.scheme)
         .environmentObject(workspace)
-        .disabled(!workspace.canShowPreferences)
+        .onExitCommand { navigation.cancel(close: workspace.preferencesWindow.requestClose) }
         .onChange(of: page) { old, _ in
             if old == .omniFocus { workspace.preferencesWindow.cancelPluginRequests() }
             error = ""
@@ -218,122 +264,141 @@ struct Preferences: View {
 
     @ViewBuilder private var detail: some View {
         switch page {
-        case .appleCalendar:
-            ScrollView { AppleCalendarSettings() }
-            HStack {
-                Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
-                Spacer()
-                Button(PreferencesPage.open) { workspace.openPlannerHome(.calendar) }
+        case .general:
+            PreferencesBlock(PreferencesLabel.startup) {
+                PreferencesRow(EditorRestorePolicy.label, hint: EditorRestorePolicy.help) {
+                    Toggle(EditorRestorePolicy.label, isOn: Binding(get: { workspace.local.restoresEditors },
+                                                                    set: { workspace.setRestoreEditors($0) }))
+                        .toggleStyle(.switch).labelsHidden().accessibilityLabel(EditorRestorePolicy.label)
+                }
             }
+        case .appearance:
+            PreferencesBlock(PreferencesLabel.colors) { AppearanceSettings(model: workspace) }
+        case .reading: reading
+        case .libraries: libraries
+        case .planner: PlannerPreferences(model: workspace)
+        case .backup:
+            PreferencesBlock(PreferencesLabel.backup) {
+                PreferencesRow(PreferencesLabel.restoreLibrary, hint: Copy.backup) {
+                    Button(PreferencesLabel.restore) { workspace.panel = .backup(nil) }
+                        .buttonStyle(PreferencesActionStyle())
+                }
+            }
+        case .mcp:
+            PreferencesBlock(PreferencesLabel.access) {
+                PreferencesRow(PreferencesLabel.permissions, hint: Copy.permissions) {
+                    Button(MCPPanel.menu) { workspace.panel = .mcp }.buttonStyle(PreferencesActionStyle())
+                }
+            }
+        case .appleCalendar:
+            AppleCalendarSettings()
+            extensionFooter
         case .omniFocus, .appleIntelligence:
             ExtensionSettings(model: workspace, item: page == .omniFocus ? .omniFocus : .appleIntelligence)
-                .id(page)
-            HStack {
-                Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
-                Spacer()
-                if page == .omniFocus && workspace.omniEnabled { Button(PreferencesPage.open) { workspace.openPlannerHome(.calendar) } }
+            extensionFooter
+        }
+    }
+
+    private var extensionFooter: some View {
+        HStack {
+            Text(PreferencesPage.local).font(.callout).foregroundStyle(Style.secondary)
+            Spacer()
+            if page == .appleCalendar || (page == .omniFocus && workspace.omniEnabled) {
+                Button(PreferencesPage.open) { workspace.openPlannerHome(.calendar) }
+                    .buttonStyle(PreferencesActionStyle())
             }
-        case .libraries: libraries
-        default:
-            ScrollView {
-                VStack(alignment: .leading, spacing: UI.inset) {
-                    switch page {
-                    case .general:
-                        PreferencesBlock(PreferencesLabel.startup) {
-                            Toggle(EditorRestorePolicy.label, isOn: Binding(get: { workspace.local.restoresEditors },
-                                                                            set: { workspace.setRestoreEditors($0) }))
-                            Text(EditorRestorePolicy.help).font(.callout).foregroundStyle(.secondary)
-                        }
-                    case .appearance:
-                        PreferencesBlock(PreferencesLabel.colors) { AppearanceSettings(model: workspace) }
-                    case .reading:
-                        PreferencesBlock(PreferencesLabel.document) {
-                            Picker(PreferencesLabel.size, selection: Binding(get: { workspace.local.size },
-                                                             set: { value in workspace.update { $0.size = value } })) {
-                                ForEach(ReadingSize.allCases, id: \.self) { size in Text("\(size.rawValue) pt").tag(size) }
-                            }.fixedSize()
-                            DocumentThemeSetting(model: workspace)
-                            Divider()
-                            Toggle(PreferencesLabel.focus, isOn: Binding(get: { workspace.local.prefersFocus },
-                                                                        set: { workspace.preferFocus($0) }))
-                                .help(PreferencesLabel.focusHint)
-                            if workspace.appearance.style == .plain {
-                                Toggle(PaperStyle.outline, isOn: $workspace.appearance.outline)
-                            }
-                        }
-                    case .planner: PlannerPreferences(model: workspace)
-                    case .backup:
-                        PreferencesBlock(PreferencesLabel.backup) {
-                            Text(PreferencesLabel.backupHint).foregroundStyle(.secondary)
-                            Button(PreferencesLabel.restore) { workspace.panel = .backup(nil) }
-                        }
-                    case .mcp:
-                        PreferencesBlock(PreferencesLabel.permissions) {
-                            Text(PreferencesLabel.accessHint)
-                                .foregroundStyle(.secondary)
-                            Button(MCPPanel.menu) { workspace.panel = .mcp }
-                        }
-                    case .omniFocus, .appleCalendar, .appleIntelligence, .libraries: EmptyView()
-                    }
+        }
+    }
+
+    @ViewBuilder private var reading: some View {
+        PreferencesBlock(PreferencesLabel.document) {
+            PreferencesRow(PreferencesLabel.size) {
+                Picker(PreferencesLabel.size, selection: Binding(get: { workspace.local.size },
+                                                set: { value in workspace.update { $0.size = value } })) {
+                    ForEach(ReadingSize.allCases, id: \.self) { size in Text(Copy.size(size.rawValue)).tag(size) }
+                }.labelsHidden().fixedSize().accessibilityLabel(PreferencesLabel.size)
+            }
+            PreferencesDivider()
+            DocumentThemeSetting(model: workspace)
+        }
+        PreferencesBlock(PreferencesLabel.layout) {
+            PreferencesRow(PreferencesLabel.focus, hint: PreferencesLabel.focusHint) {
+                Toggle(PreferencesLabel.focus, isOn: Binding(get: { workspace.local.prefersFocus },
+                                                            set: { workspace.preferFocus($0) }))
+                    .toggleStyle(.switch).labelsHidden().accessibilityLabel(PreferencesLabel.focus)
+            }
+            if workspace.appearance.style == .plain {
+                PreferencesDivider()
+                PreferencesRow(PaperStyle.outline) {
+                    Toggle(PaperStyle.outline, isOn: $workspace.appearance.outline)
+                        .toggleStyle(.switch).labelsHidden().accessibilityLabel(PaperStyle.outline)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
     @ViewBuilder private var libraries: some View {
-        Toggle(Desktop.showSample, isOn: Binding(get: { workspace.local.examples }, set: { _ in workspace.toggleExamples() }))
-        HStack {
-            Text(PreferencesLabel.mounts).font(.headline)
-            Spacer()
-            Button(PreferencesLabel.mount, action: mountFolder)
+        PreferencesBlock(PreferencesLabel.example) {
+            PreferencesRow(Desktop.showSample) {
+                Toggle(Desktop.showSample, isOn: Binding(get: { workspace.local.examples }, set: { _ in workspace.toggleExamples() }))
+                    .toggleStyle(.switch).labelsHidden().accessibilityLabel(Desktop.showSample)
+            }
         }
-        ScrollView {
-            VStack(alignment: .leading, spacing: UI.gap) {
+        PreferencesBlock(PreferencesLabel.mounts) {
+            HStack {
                 if let local = workspace.shelves.first(where: { $0.mode == .local }) {
-                    HStack {
-                        folder(local.library.name, path: local.library.root, detail: "本机默认库")
-                        Button(PreferencesLabel.verify) { workspace.panel = .audit(local) }
-                    }
+                    folder(local.library.name, path: local.library.root, detail: Copy.defaultLibrary, icon: Copy.defaultIcon)
+                    Button(PreferencesLabel.verify) { workspace.panel = .audit(local) }
+                        .buttonStyle(PreferencesActionStyle())
                 } else {
-                    HStack {
-                        folder(Desktop.myName, path: workspace.files.myLibrary, detail: PreferencesLabel.offline)
-                        Button(PreferencesLabel.verify) { workspace.panel = .auditFolder(workspace.files.myLibrary, nil) }
-                    }
+                    folder(Desktop.myName, path: workspace.files.myLibrary, detail: PreferencesLabel.offline, icon: Copy.defaultIcon)
+                    Button(PreferencesLabel.verify) { workspace.panel = .auditFolder(workspace.files.myLibrary, nil) }
+                        .buttonStyle(PreferencesActionStyle())
                 }
-                ForEach(workspace.local.mounts) { mount in
-                    let loaded = workspace.shelves.first { $0.id == mount.id }
-                    Divider()
-                    HStack {
-                        folder(loaded?.displayName ?? mount.url.lastPathComponent,
-                               path: mount.url, detail: loaded == nil ? PreferencesLabel.offline : mount.mode.label)
-                        Button(PreferencesLabel.verify) {
-                            if let loaded { workspace.panel = .audit(loaded) }
-                            else { workspace.panel = .auditFolder(mount.url, mount.id) }
-                        }
-                        if loaded != nil {
-                            Button(mount.mode == .readOnly ? "允许编辑" : "设为只读") {
-                                if mount.mode == .readOnly { grant = mount } else { setMode(mount) }
-                            }
-                        }
-                        Button("移除") { removal = mount }
+            }
+            ForEach(workspace.local.mounts) { mount in
+                let loaded = workspace.shelves.first { $0.id == mount.id }
+                PreferencesDivider()
+                HStack {
+                    folder(loaded?.displayName ?? mount.url.lastPathComponent,
+                           path: mount.url, detail: loaded == nil ? PreferencesLabel.offline : mount.mode.label)
+                    Button(PreferencesLabel.verify) {
+                        if let loaded { workspace.panel = .audit(loaded) }
+                        else { workspace.panel = .auditFolder(mount.url, mount.id) }
+                    }.buttonStyle(PreferencesActionStyle())
+                    if loaded != nil {
+                        Button(mount.mode == .readOnly ? Copy.grant : Copy.readOnly) {
+                            if mount.mode == .readOnly { grant = mount } else { setMode(mount) }
+                        }.buttonStyle(PreferencesActionStyle())
                     }
+                    Button(Copy.remove) { removal = mount }.buttonStyle(PreferencesActionStyle())
                 }
-            }.padding(.trailing, 6)
+            }
+            PreferencesDivider()
+            Button(action: mountFolder) {
+                Label(PreferencesLabel.mount, systemImage: Copy.add)
+                    .font(.system(size: Style.rowFont)).foregroundStyle(Ink.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
-        Text("共享文件夹默认只读。刷新后读取更新。移除挂载会保留磁盘上的所有文档。")
-            .foregroundStyle(.secondary).font(.callout)
+        Text(Copy.mountNote).foregroundStyle(Style.secondary).font(.callout)
     }
 
-    private func folder(_ name: String, path: URL, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(name).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize()
+    private func folder(_ name: String, path: URL, detail: String, icon: String = Copy.pathIcon) -> some View {
+        HStack(spacing: UI.gap) {
+            Image(systemName: icon).foregroundStyle(Ink.secondary)
+                .frame(width: Copy.iconSide, height: Copy.iconSide).background(Ink.wash, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
+                HStack {
+                    Text(verbatim: name).lineLimit(UI.singleLine).help(name)
+                    Text(detail).font(.caption).foregroundStyle(Style.secondary).fixedSize()
+                }
+                Button { NSWorkspace.shared.activateFileViewerSelecting([path]) } label: {
+                    Text(verbatim: path.path).font(.system(size: Style.detailFont, design: .monospaced))
+                        .foregroundStyle(Style.secondary).lineLimit(UI.singleLine).truncationMode(.middle)
+                }.buttonStyle(.plain).help(path.path)
             }
-            Button { NSWorkspace.shared.activateFileViewerSelecting([path]) } label: {
-                Text(path.path).font(.caption).lineLimit(1).truncationMode(.middle)
-            }.buttonStyle(.link).help(path.path)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 

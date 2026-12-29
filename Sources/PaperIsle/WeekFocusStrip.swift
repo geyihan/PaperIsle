@@ -3,6 +3,7 @@ import SwiftUI
 enum WeekFocusModel {
     static let maxItems = PlanCapacitySettings.maxWeeklyFocus
     static let stripHeight: CGFloat = 32
+    static let candidateLimit = 30
 
     static func trimmed(_ ids: [UUID], limit: Int = maxItems) -> [UUID] {
         var result = [UUID]()
@@ -29,6 +30,7 @@ struct WeekFocusStrip: View {
     let focusItems: [PlanItem]
     let runningIDs: Set<UUID>
     let candidates: [PlanItem]
+    let hierarchy: PlannerListHierarchy
     let edit: (PlanItem) -> Void
     let toggleFocus: (PlanItem) -> Void
     @UIState private var picking = false
@@ -75,6 +77,7 @@ struct WeekFocusStrip: View {
 
     private func focusPill(_ item: PlanItem) -> some View {
         let status = item.displayedStatus(running: runningIDs.contains(item.id))
+        let label = hierarchy.timelineLabel(item.title, for: item.id)
         return HStack(spacing: MistLayout.verticalInset) {
             Image(systemName: item.status == .done ? "checkmark.circle.fill" : (status == .doing ? "circle.lefthalf.filled" : "circle"))
                 .font(.caption)
@@ -88,7 +91,8 @@ struct WeekFocusStrip: View {
                     .frame(maxWidth: 200, alignment: .leading)
             }
             .buttonStyle(.plain)
-            .help("\(item.title) · \(status.label)")
+            .help(label + PlanCalendarLayout.separator + status.label)
+            .accessibilityLabel(label)
             .accessibilityValue(status.label)
             Button { toggleFocus(item) } label: {
                 Image(systemName: "xmark")
@@ -96,7 +100,7 @@ struct WeekFocusStrip: View {
                     .foregroundStyle(Ink.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("移除本周重点 \(item.title)")
+            .accessibilityLabel("移除本周重点 \(label)")
             .help("取消本周重点")
         }
         .padding(.horizontal, MistLayout.gap)
@@ -122,7 +126,8 @@ struct WeekFocusStrip: View {
                 Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: MistLayout.compact) {
-                        ForEach(availableCandidates.prefix(30)) { item in
+                        PlannerTaskRows(Array(availableCandidates.prefix(WeekFocusModel.candidateLimit)),
+                                        hierarchy: hierarchy, item: \.self) { item in
                             Button {
                                 toggleFocus(item)
                                 if focusItems.count + 1 >= WeekFocusModel.maxItems { picking = false }

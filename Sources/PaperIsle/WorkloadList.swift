@@ -10,12 +10,17 @@ struct WorkloadList: View {
         let snapshot: UUID
         let selection: WorkloadSelection
     }
+    private struct Matches: Sendable {
+        let request: Search
+        let count: Int
+        let sections: [WorkloadAnalysis.Section]
+    }
 
     let page: WorkloadAnalysis
     @Binding var selection: WorkloadSelection
     @Binding var clearedDay: Bool
     let edit: (WorkloadAnalysis.Row) -> Void
-    @UIState private var rendered: (request: Search, rows: [Row])?
+    @UIState private var rendered: Matches?
     @UIState private var failure: (request: Search, message: String)?
 
     private var request: Search { Search(snapshot: page.id, selection: selection) }
@@ -25,25 +30,27 @@ struct WorkloadList: View {
 
     var body: some View {
         let input = request
-        let rows = rendered?.request == input ? rendered?.rows : nil
+        let matches = rendered?.request == input ? rendered : nil
         HStack(spacing: .zero) {
             sidebar
             Divider()
             VStack(alignment: .leading, spacing: MistLayout.gap) {
-                search(rows?.count)
+                search(matches?.count)
                 if clearedDay { Text(UI.expiredDay).font(.callout).foregroundStyle(Ink.secondary) }
                 if let failure, failure.request == input {
                     Text(failure.message).foregroundStyle(.red)
                     Spacer()
-                } else if let rows {
-                    if rows.isEmpty {
+                } else if let matches {
+                    if matches.sections.isEmpty {
                         empty
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: .zero) {
-                                ForEach(rows) { task in
-                                    line(task, input: input)
-                                    Divider()
+                                ForEach(matches.sections) { section in
+                                    PlannerTaskRows(section.rows, hierarchy: page.hierarchy, item: \.task.item) { task in
+                                        line(task, input: input)
+                                        Divider()
+                                    }
                                 }
                             }
                         }
@@ -174,14 +181,15 @@ struct WorkloadList: View {
         let job = Task.detached(priority: .userInitiated) { [page] in
             guard PlanChoiceLayout.valid(input.selection.query) else { throw Problem(PlanChoiceLayout.invalidSearch) }
             if !input.selection.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
-            return try input.selection.results(in: page)
+            let rows = try input.selection.results(in: page)
+            return Matches(request: input, count: rows.count, sections: page.sections(for: rows))
         }
         do {
-            let rows = try await withTaskCancellationHandler(operation: { try await job.value },
-                                                              onCancel: { job.cancel() })
+            let matches = try await withTaskCancellationHandler(operation: { try await job.value },
+                                                                onCancel: { job.cancel() })
             guard !Task.isCancelled, request == input else { return }
             failure = nil
-            rendered = (input, rows)
+            rendered = matches
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, request == input else { return }
             failure = (input, error.localizedDescription)

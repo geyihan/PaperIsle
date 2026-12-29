@@ -62,6 +62,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
     let measured: Date
     let zone = TimeZone.current
     let rows: [Row]
+    let hierarchy: PlannerListHierarchy
     let days: [Day]
     let nextRefresh: Date
     let capacity: Int
@@ -186,6 +187,7 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         self.inputID = scope.inputID
         self.measured = now
         self.rows = rows
+        self.hierarchy = scope.hierarchy
         self.days = days
         self.nextRefresh = refresh
         self.capacity = settings.dailyCountLimit
@@ -219,6 +221,22 @@ struct WorkloadAnalysis: Sendable, Identifiable {
         if left != right { return left < right }
         // Stable sorting preserves the scope's original order for ties.
         return (lhs.plannedTime ?? .distantFuture) < (rhs.plannedTime ?? .distantFuture)
+    }
+
+    struct Section: Identifiable, Sendable {
+        let id: Risk?
+        let rows: [Row]
+    }
+
+    /// Filtering preserves earlier(_:_:)'s priority order. A less urgent
+    /// sibling must not jump ahead of another task's overdue warning.
+    func sections(for matches: [Row]) -> [Section] {
+        guard !matches.isEmpty else { return [] }
+        guard !hierarchy.isEmpty else { return [Section(id: nil, rows: matches)] }
+        let grouped = Dictionary(grouping: matches) { $0.risks.first }
+        return (Self.order.map(Optional.some) + [nil]).compactMap { risk in
+            grouped[risk].map { Section(id: risk, rows: $0) }
+        }
     }
 
     func results(risk: Risk? = nil, onlyRisk: Bool = false, day: Date? = nil, basis: Basis = .planned,

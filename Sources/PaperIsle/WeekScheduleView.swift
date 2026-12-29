@@ -85,7 +85,7 @@ struct WeekScheduleView: View {
                         }
                     } else {
                         HStack(spacing: .zero) {
-                            waiting(page)
+                            waiting(page, hierarchy: schedule.hierarchy)
                                 .frame(width: Layout.sidebar)
                             Divider()
                             nextWeek(schedule, page)
@@ -116,7 +116,7 @@ struct WeekScheduleView: View {
             items = store.items, scope = store.preferences.workScope, constraints = store.catalog
         ] in
             try WeekSchedule(items: items, start: request.start, workScope: scope, catalog: catalog,
-                             constraintCatalog: constraints)
+                             constraintCatalog: constraints, includeHierarchy: true)
         }
         do {
             let value = try await withTaskCancellationHandler(operation: { try await work.value },
@@ -136,7 +136,7 @@ struct WeekScheduleView: View {
         loaded = request
     }
 
-    private func waiting(_ page: WeekSchedule.Preview) -> some View {
+    private func waiting(_ page: WeekSchedule.Preview, hierarchy: PlannerListHierarchy) -> some View {
         VStack(spacing: .zero) {
             HStack {
                 Text("本周未完成 · \(page.waiting.count)").font(.headline)
@@ -156,7 +156,8 @@ struct WeekScheduleView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: MistLayout.compact) {
-                        ForEach(page.waiting) { row in
+                        PlannerTaskRows(page.waiting, hierarchy: hierarchy, item: \.item,
+                                        locked: !draft.selected.isEmpty) { row in
                             let selected = draft.selected.contains(row.id)
                             Toggle(isOn: Binding(get: { draft.selected.contains(row.id) }, set: { checked in
                                 clear()
@@ -207,13 +208,27 @@ struct WeekScheduleView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: MistLayout.compact) {
-                        ForEach(rows) { row in planned(row, index) }
+                        if reviewing {
+                            // Keep the target day order when a child and its
+                            // parent were assigned to different dates.
+                            ForEach(index.days, id: \.self) { date in
+                                if let changes = page.changedByDay[date] { plannedRows(changes, index) }
+                            }
+                        } else {
+                            plannedRows(rows, index)
+                        }
                     }
                 }.id(reviewing ? nil : day)
             }
         }
         .padding(.horizontal, PlannerLayout.gap).padding(.vertical, MistLayout.verticalInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func plannedRows(_ rows: [WeekSchedule.Row], _ index: WeekSchedule) -> some View {
+        PlannerTaskRows(rows, hierarchy: index.hierarchy, item: \.item) { row in
+            planned(row, index)
+        }
     }
 
     private func dayButton(_ date: Date, count: Int, active: Bool, index: WeekSchedule) -> some View {

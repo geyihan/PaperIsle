@@ -36,9 +36,13 @@ struct PlanCalendarSnapshot: Sendable {
     let projection: PlanProjection
     let visibleDays: [PlanDay]
     let visibleRows: [PlanItem]
+    let hierarchy: PlannerListHierarchy
+    let weekDetailHierarchy: PlannerListHierarchy
+    let backlogHierarchy: PlannerListHierarchy
+    private let navigationRows: [PlanItem]
 
     func keyboardRows(timelineIDs: Set<UUID>) -> [PlanItem] {
-        timeline.isEmpty ? visibleRows : visibleRows.filter { timelineIDs.contains($0.id) }
+        timeline.isEmpty ? navigationRows : navigationRows.filter { timelineIDs.contains($0.id) }
     }
     let unfinishedCount: Int
     let weekConflicts: WeekConflictSummary
@@ -98,6 +102,30 @@ struct PlanCalendarSnapshot: Sendable {
         }
         let narrowed = request.activeBreakdown != nil || (request.onlyUnfinished && filter.scope != .review)
         visibleRows = narrowed ? PlanDay.uniqueItems(in: visibleDays) : page.rows
+        // Keep parent labels inside the same source, work, customer and grouping
+        // boundaries. A temporary calendar filter must not change the backlog.
+        let base = filter.scope == .month ? PlannerListHierarchy.empty :
+            try PlannerListHierarchy.scoped(items: items, catalog: request.omniEnabled ? catalog : nil,
+                                            preferences: preferences, filter: filter)
+        // The summary covers every independent assignment in the selected
+        // week even while the calendar is displaying a different breakdown.
+        weekDetailHierarchy = filter.scope == .week && !base.isEmpty
+            ? base.restricting(to: Set(page.rows.map(\.id))) : .empty
+        if !base.isEmpty && request.activeBreakdown != nil {
+            hierarchy = base.restricting(to: Set(visibleRows.map(\.id)))
+        } else if !base.isEmpty && filter.scope != .review && (request.onlyUnfinished || filter.hideUnavailable) {
+            let reference = filter.scope == .unscheduled ? request.today : filter.focus
+            let allowed = items.lazy.filter { item in
+                if request.onlyUnfinished && !item.isUnfinished { return false }
+                guard filter.hideUnavailable && item.isUnfinished else { return true }
+                if let availability = page.availabilities[item.id] { return availability.isAvailable }
+                // Earlier carryover and urgent items can be outside this day's assignments.
+                return DayRoutineModel.visibleForReport(item, referenceDay: reference, time: page.timeIndex, catalog: catalog)
+            }
+            hierarchy = base.restricting(to: Set(allowed.map(\.id)))
+        } else {
+            hierarchy = base
+        }
         access = GanttMove.Access(catalog: catalog, items: items)
         if request.calendarEnabled && !request.calendarSyncOrigins.isEmpty && filter.scope != .review {
             let useOmni = request.omniEnabled && request.calendarSyncOrigins.contains(.omniFocus)
@@ -107,14 +135,22 @@ struct PlanCalendarSnapshot: Sendable {
             calendarEligibility = nil
         }
         var layouts = [Date: DayTimelineSnapshot]()
-        if request.timeline && (filter.scope == .day || filter.scope == .week) {
-            for day in visibleDays {
-                try Task.checkCancellation()
-                layouts[day.date] = DayTimelineLayout.build(date: day.date, items: day.items,
+        var ordered = [PlanItem](), visited = Set<UUID>()
+        let grid = request.timeline && (filter.scope == .day || filter.scope == .week)
+        for day in visibleDays where grid || !base.isEmpty {
+            try Task.checkCancellation()
+            // A follower supplies context only. The keyboard and compact band
+            // must agree on actual assignments before applying preview limits.
+            let assignments = base.isEmpty ? day.items : day.outline.rows.compactMap { $0.isContext ? nil : $0.item }
+            if !base.isEmpty { ordered.append(contentsOf: assignments.filter { visited.insert($0.id).inserted }) }
+            if grid {
+                let data = DayTimelineLayout.build(date: day.date, items: day.items,
                     catalog: catalog, timeIndex: page.timeIndex,
                     settings: preferences.effectiveCapacity, busy: calendar.spans)
+                layouts[day.date] = base.isEmpty ? data : data.orderingUntimed(by: assignments)
             }
         }
+        navigationRows = base.isEmpty ? visibleRows : ordered
         timeline = layouts
         try Task.checkCancellation()
         var next = page.nextExecutionChange
@@ -130,7 +166,17 @@ struct PlanCalendarSnapshot: Sendable {
                 today: request.backlog == .partial ? now : request.today,
                 filter: request.backlog, catalog: catalog, preferences: preferences,
                 planFilter: filter, timeIndex: page.timeIndex)
-            backlog = listing.items
+            if !base.isEmpty && filter.hideUnavailable {
+                let today = PlanPolicy.calendar.startOfDay(for: request.today)
+                backlogHierarchy = base.restricting(to: Set(items.lazy.filter {
+                    DayRoutineModel.visibleForReport($0, referenceDay: today, time: page.timeIndex, catalog: catalog)
+                }.map(\.id)))
+            } else {
+                backlogHierarchy = base
+            }
+            // "First N" in the batch picker follows the visible task order.
+            // Context headings must never enter selection or drop validation.
+            backlog = try backlogHierarchy.orderedAssignments(listing.items)
             backlogRemainders = listing.remainders
             if let boundary = listing.nextChange, boundary > now, boundary < (next ?? .distantFuture) {
                 next = boundary
@@ -138,6 +184,7 @@ struct PlanCalendarSnapshot: Sendable {
         } else {
             focus = []
             backlog = []
+            backlogHierarchy = .empty
             backlogRemainders = [:]
         }
         // Unrestricted pins may follow a task out of this week. Refresh its badge
@@ -152,7 +199,7 @@ struct PlanCalendarSnapshot: Sendable {
         nextExecutionChange = next
         if filter.scope == .day {
             let day = try DayRoutineModel.morning(in: items, today: filter.focus, catalog: catalog,
-                preferences: preferences, filter: filter, timeline: request.timeline)
+                preferences: preferences, filter: filter, timeline: request.timeline, dependencies: dependencies)
             carryover = day.carryover
             urgent = request.timeline ? day.suggestions.map(\.item) : []
         } else {
@@ -168,5 +215,28 @@ struct PlanCalendarSnapshot: Sendable {
             $0.title.localizedCaseInsensitiveContains(term) ||
             $0.project?.fullName.localizedCaseInsensitiveContains(term) == true
         }
+    }
+}
+
+private extension DayTimelineSnapshot {
+    /// Preserve overlap columns even when a parent and child have identical
+    /// titles, start times and durations. Only the untimed strip changes order.
+    func orderingUntimed(by assignments: [PlanItem]) -> Self {
+        guard !untimedItems.isEmpty else { return self }
+        let untimedIDs = Set(untimedItems.map(\.id))
+        return Self(date: date, timedBlocks: timedBlocks,
+                    untimedItems: assignments.filter { untimedIDs.contains($0.id) },
+                    allDayMeetings: allDayMeetings, meetingBlocks: meetingBlocks)
+    }
+}
+
+private extension PlannerListHierarchy {
+    func orderedAssignments(_ items: [PlanItem]) throws -> [PlanItem] {
+        guard !isEmpty, !items.isEmpty else { return items }
+        let rows = try outline(for: items).rows
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let ordered = rows.compactMap { $0.title == nil ? byID[$0.id] : nil }
+        guard ordered.count == items.count else { throw PlanArchivePolicy.invalidSync }
+        return ordered
     }
 }

@@ -27,12 +27,13 @@ struct TodayAgendaProjection: Sendable {
                     draggable.insert(item.id)
                 }
                 let project = row.project?.fullName ?? item.project?.fullName
+                let parent = page.hierarchy.parentTitle(of: row.id).map { PlanOutlineUI.parent + " " + $0 }
                 func add(_ interval: DateInterval, part: UUID? = nil, marker: String? = nil) {
                     guard interval.start < today.end,
                           marker == nil ? interval.end > today.start : interval.start >= today.start else { return }
                     let visible = DateInterval(start: max(today.start, interval.start), end: min(today.end, interval.end))
                     let phase = part == nil ? row.phase : row.phase?.inReservation(interval, now: now)
-                    let detail = [marker, project, phase?.label].compactMap { $0 }.joined(separator: OmniTodayUI.separator)
+                    let detail = [marker, parent, project, phase?.label].compactMap { $0 }.joined(separator: OmniTodayUI.separator)
                     let block = TodayAgenda.Block(taskID: row.id, partID: part, title: item.title,
                                                   detail: detail, interval: visible)
                     if group == .completed { completed.append(block) } else { pending.append(block) }

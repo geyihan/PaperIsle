@@ -26,6 +26,7 @@ struct SmartBatchInput: Identifiable, Sendable {
     let placement: Date?
     let reference: Date
     let settings: PlanCapacitySettings
+    let hierarchy: PlannerListHierarchy
     private let closingCatalog: OmniCatalog?
     var usesRemainder: Bool {
         switch source {
@@ -38,9 +39,10 @@ struct SmartBatchInput: Identifiable, Sendable {
 
     init(source: Source, day: Date, version: UUID, omniEnabled: Bool, items: [PlanItem],
          placement: Date? = nil, now: Date = .now, settings: PlanCapacitySettings = .init(),
-         catalog: OmniCatalog? = nil) {
+         catalog: OmniCatalog? = nil, hierarchy: PlannerListHierarchy = .empty) {
         self.closingCatalog = source == .evening && omniEnabled ? catalog : nil
         self.settings = settings
+        self.hierarchy = hierarchy
         self.placement = placement
         self.reference = now
         self.source = source

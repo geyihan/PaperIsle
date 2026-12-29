@@ -218,9 +218,9 @@ struct OmniPluginSettings: View {
     @ObservedObject var companion: OmniActionInstaller
 
     var body: some View {
-        PreferencesBlock("可选插件") {
+        PreferencesBlock(PreferencesLabel.plugins) {
             OmniActionRow(installer: companion).disabled(timer.state == .opening)
-            Divider()
+            PreferencesDivider()
             OmniActionRow(installer: timer).disabled(companion.state == .opening)
         }
     }
@@ -250,7 +250,7 @@ private struct OmniActionRow: View {
                 }
                 .disabled(installer.state == .opening || installer.plugin == nil)
                 .accessibilityLabel(installer.kind.name + UI.install)
-                .themedPrimary()
+                .buttonStyle(PreferencesActionStyle())
             }
             Text(installer.kind.hint).fixedSize(horizontal: false, vertical: true)
             Group {

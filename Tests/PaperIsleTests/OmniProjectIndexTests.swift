@@ -47,6 +47,10 @@ struct OmniProjectIndexTests {
                                       tags: [], plannedDates: [:], displayOnly: protected)
             return try Index(catalog: catalog, items: rows.reversed())
         }
+
+        static func outline(_ page: Index.Page) throws -> TaskBoardOutline {
+            try page.hierarchy.outline(for: page.rows.map(\.item))
+        }
     }
 
     @Test func folderRollupKeepsEmptyNodesAndSeparatesDuplicatePathsAndIDNamespaces() throws {
@@ -142,6 +146,39 @@ struct OmniProjectIndexTests {
             let page = try index.page(selection: selection, scope: .all, collapsed: [], now: now)
             #expect(page.sources == .omni && page.rows.allSatisfy { $0.item.origin == .omniFocus })
         }
+    }
+
+    @Test("客户文件夹和下钻项目显示本机任务的未排期上级，不带入其他客户和来源")
+    func filteredLocalHierarchy() throws {
+        let due = try Sample.sunday(), today = try WeekPolicy.decode(Sample.next)
+        let root = PlanItem(title: Sample.parentID, project: Sample.project)
+        let child = PlanItem(title: Sample.childID, project: Sample.project, localParentID: root.id)
+        let leaf = PlanItem(title: Sample.grandchildID, planned: today, due: due, project: Sample.project,
+                            localParentID: child.id)
+        let other = PlanItem(title: root.title, project: Sample.sibling)
+        let outside = PlanItem(title: leaf.title, planned: today, project: Sample.sibling, localParentID: other.id)
+        let items = [leaf, child, root, other, outside]
+        let index = try Index(catalog: Sample.catalog(items), items: items, sources: .all)
+        let folder = Sample.customer.id, project = Index.Key.project(Sample.first.id)
+        let folded: Set<UUID> = [root.id, child.id]
+        for scope in [Index.Scope.pending, .overdue, .today, .week] {
+            let inFolder = scope == .pending || scope == .overdue
+            let page = try index.page(selection: inFolder ? .folder(folder) : project, scope: scope,
+                                      collapsed: folded, now: today, projectFolderID: inFolder ? nil : folder)
+            #expect(page.rows.map(\.item) == [leaf])
+            #expect(page.counts[scope] == 1 && page.total == 1 && page.finished == 0)
+            let outline = try Sample.outline(page)
+            #expect(outline.rows.map(\.id) == [root.id, child.id, leaf.id])
+            #expect(outline.rows.map(\.depth) == [0, 1, 2])
+            #expect(outline.rows.compactMap(\.title) == [root.title, child.title])
+            #expect(outline.ancestors(of: leaf.id) == folded)
+            #expect(page.hierarchy.parentTitle(of: outside.id) == nil)
+            #expect(page.insertionPredecessor(in: scope) == nil)
+        }
+        let standard = try index.page(selection: project, scope: .today, collapsed: [], now: today)
+        #expect(standard.rows.isEmpty && standard.hierarchy.isEmpty)
+        let workbench = try index.page(selection: .folder(folder), scope: .all, collapsed: [], now: today)
+        #expect(workbench.hierarchy.parentTitle(of: leaf.id) == child.title)
     }
 
     @Test("全部来源仅延续到同一客户下的项目，侧栏折叠与搜索不泄漏其他客户的本机计数")
@@ -341,6 +378,30 @@ struct OmniProjectIndexTests {
         }
     }
 
+    @Test("收件箱只分拣命中日期且能编辑的任务，补出的父标题不参与分拣或新建定位")
+    func filteredInboxHierarchy() throws {
+        let day = try Sample.sunday()
+        let root = Sample.item(Sample.parentID, project: nil)
+        let child = Sample.item(Sample.childID, project: nil, planned: day)
+        let leaf = Sample.item(Sample.grandchildID, project: nil, planned: day)
+        let index = try Sample.inbox([root, child, leaf], parents: [
+            Sample.childID: Sample.parentID, Sample.grandchildID: Sample.childID
+        ], protected: [Sample.grandchildID])
+        let page = try index.page(selection: .inbox, scope: .today, collapsed: [root.id], now: day)
+        #expect(page.rows.map(\.id) == [child.id, leaf.id])
+        #expect(page.rows.filter(\.editable).map(\.id) == [child.id])
+        #expect(page.rows.map(\.canAddChild) == [true, false])
+        let outline = try Sample.outline(page)
+        #expect(outline.rows.map(\.id) == [root.id, child.id, leaf.id])
+        #expect(outline.rows.map(\.depth) == [0, 1, 2])
+        #expect(outline.rows.compactMap(\.title) == [root.title])
+        #expect(outline.visible(collapsed: [child.id]).map(\.id) == [root.id, child.id])
+        #expect(try index.locateCreated(root.id, page: page, selection: .inbox, scope: .today,
+                                        collapsed: [root.id], now: day) == .outside)
+        #expect(try index.locateCreated(child.id, page: page, selection: .inbox, scope: .today,
+                                        collapsed: [root.id], now: day) == .visible)
+    }
+
     @Test func emptyCatalogStillHasInboxAndWriteAccessFollowsRemoteState() throws {
         let day = try Sample.sunday()
         let empty = try Sample.inbox([])
@@ -396,7 +457,37 @@ struct OmniProjectIndexTests {
         #expect(completed.counts[.all] == 4 && completed.counts[.completed] == 2)
         #expect(completed.counts[.cancelled] == 1)
         #expect(completed.rows.allSatisfy { !$0.hasChildren && $0.depth == .zero })
+        let outline = try Sample.outline(completed)
+        #expect(outline.rows.map(\.id) == [parent.id, child.id, leaf.id, extra.id])
+        #expect(outline.rows.compactMap(\.title) == [parent.title, child.title])
         #expect(completed.total == page.total && completed.finished == page.finished)
+    }
+
+    @Test("今日完成保留历史实例内部的父子关系，禁止补回当前重复任务")
+    func filteredHistoricalHierarchy() throws {
+        let day = try Sample.sunday()
+        let current = Sample.item(Sample.parentID)
+        let past = Sample.item(Sample.childID, status: .done, completed: day)
+        let leaf = Sample.item(Sample.grandchildID, status: .done, completed: day)
+        let items = [current, past, leaf]
+        var catalog = Sample.catalog(items, parents: [
+            Sample.childID: Sample.parentID, Sample.grandchildID: Sample.childID
+        ])
+        catalog.tags = []
+        catalog.displayOnly = []
+        catalog.plannedDates = [:]
+        catalog.completionStates = [
+            Sample.parentID: .init(repeating: true, past: false, modified: nil),
+            Sample.childID: .init(repeating: false, past: true, modified: nil),
+            Sample.grandchildID: .init(repeating: false, past: false, modified: nil)
+        ]
+        let index = try Index(catalog: catalog, items: items)
+        let page = try index.page(selection: .folder(Sample.customer.id), scope: .completed,
+                                  collapsed: [current.id], now: day)
+        let outline = try Sample.outline(page)
+        #expect(outline.rows.map(\.id) == [past.id, leaf.id])
+        #expect(outline.rows.map(\.depth) == [0, 1])
+        #expect(outline.rows.allSatisfy { $0.title == nil })
     }
 
     @Test func inheritedPlanOrdersOpenTasksWithoutChangingOutlineOrProgress() throws {
@@ -433,6 +524,26 @@ struct OmniProjectIndexTests {
         }
         let following = try index.page(selection: project, scope: .week, collapsed: [], now: next)
         #expect(following.rows.map(\.item) == [own])
+        let outline = try Sample.outline(following)
+        #expect(outline.rows.map(\.id) == [parent.id, own.id])
+        #expect(outline.rows.compactMap(\.title) == [parent.title])
+    }
+
+    @Test("周计划按最先命中的子任务排列分支，晚于子任务的实际父行仅出现一次")
+    func chronologicalBranches() throws {
+        let monday = try WeekPolicy.decode(Sample.monday), sunday = try Sample.sunday()
+        let parent = Sample.item(Sample.parentID, planned: sunday)
+        let child = Sample.item(Sample.childID, planned: monday)
+        let other = Sample.item(Sample.empty.id, planned: monday)
+        let index = try Sample.index([parent, child, other], parents: [Sample.childID: Sample.parentID])
+        let page = try index.page(selection: .project(Sample.first.id), scope: .week,
+                                  collapsed: [parent.id], now: sunday)
+        #expect(page.rows.map(\.id) == [child.id, other.id, parent.id])
+        let outline = try Sample.outline(page)
+        #expect(outline.rows.map(\.id) == [parent.id, child.id, other.id])
+        #expect(page.insertionPredecessor(in: .week) == other)
+        #expect(outline.rows.map(\.depth) == [0, 1, 0])
+        #expect(outline.rows.allSatisfy { $0.title == nil })
     }
 
     @Test func dailyAndWeeklyScopesSeparatePlanDateFromCompletionDateAcrossYearBoundary() throws {
@@ -478,6 +589,9 @@ struct OmniProjectIndexTests {
             if scope == .cancelled {
                 #expect(page.rows.map(\.id) == [parent.id, child.id])
                 #expect(page.rows.allSatisfy { $0.depth == .zero && !$0.hasChildren })
+                let outline = try Sample.outline(page)
+                #expect(outline.rows.map(\.depth) == [0, 1])
+                #expect(outline.rows.allSatisfy { $0.title == nil })
             } else {
                 #expect(page.rows.isEmpty)
             }
@@ -500,6 +614,10 @@ struct OmniProjectIndexTests {
         #expect(page.rows.map(\.depth) == [0, 1])
         #expect(page.rows.map(\.hasChildren) == [true, false])
         #expect(page.total == 1 && page.finished == 1)
+        let completed = try index.page(selection: nil, scope: .completed, collapsed: [], now: day)
+        let cancelled = try index.page(selection: nil, scope: .cancelled, collapsed: [], now: day)
+        #expect(try Sample.outline(completed).rows.map(\.id) == [grandchild.id])
+        #expect(try Sample.outline(cancelled).rows.map(\.id) == [child.id])
         let collapsed = try index.page(selection: nil, scope: .all, collapsed: [parent.id], now: day)
         #expect(collapsed.rows.map(\.id) == [parent.id] && collapsed.counts == page.counts)
         let onlyChild = try Sample.index([parent, child], parents: [Sample.childID: Sample.parentID])

@@ -3,8 +3,38 @@ import Testing
 @testable import PaperIsle
 
 @MainActor
-@Suite("独立设置窗口布局和旧偏好")
+@Suite("设置面板布局和旧偏好")
 struct PreferencesLayoutTests {
+    private typealias UI = PreferencesLayout
+    private enum Sample {
+        static let compact: CGFloat = 188, regular: CGFloat = 220
+        static let minimum = CGSize(width: 760, height: 500), ideal = CGSize(width: 880, height: 640)
+        static let version = "12.3.45", invalid = ["", " ", "0..1", ".3", "3.", "12\n4", "v1"]
+        static let digit = "7", step = 1
+    }
+
+    @Test func sidebarWidthUsesFiniteWindowBounds() {
+        #expect(UI.minimum == Sample.minimum)
+        #expect(UI.ideal == Sample.ideal)
+        let compact: [CGFloat] = [.nan, .infinity, -.infinity, -UI.minimum.width, .zero,
+                                  UI.minimum.width, UI.compactWidth.nextDown]
+        for width in compact { #expect(UI.sidebarWidth(for: width) == Sample.compact) }
+        for width in [UI.compactWidth, UI.ideal.width, CGFloat.greatestFiniteMagnitude] {
+            #expect(UI.sidebarWidth(for: width) == Sample.regular)
+        }
+    }
+
+    @Test func sidebarFooterOnlyShowsBundledVersion() {
+        let limit = UI.Sidebar.versionLimit
+        let tooLong = String(repeating: Sample.digit, count: limit + Sample.step)
+        #expect(UI.Sidebar.subtitle(Sample.version) == Sample.version)
+        #expect(UI.Sidebar.subtitle(nil) == PreferencesPage.title)
+        #expect(UI.Sidebar.subtitle(Sample.step) == PreferencesPage.title)
+        for value in Sample.invalid + [tooLong] {
+            #expect(UI.Sidebar.subtitle(value) == PreferencesPage.title)
+        }
+    }
+
     @Test func pageCatalogAndSearch() {
         let pages = PreferencesPage.allCases
         #expect(Set(pages.map(\.id)).count == pages.count)

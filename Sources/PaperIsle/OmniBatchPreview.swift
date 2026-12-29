@@ -4,6 +4,7 @@ import IsleCore
 struct OmniBatchPreview: View {
     @ObservedObject var model: Workspace
     let batch: OmniBatch
+    private let hierarchy: PlannerListHierarchy
     let finish: (OmniBatch.Outcome) -> Void
     @ObservedObject private var store: PlanStore
     @ObservedObject private var sync: OmniRefreshController
@@ -15,9 +16,11 @@ struct OmniBatchPreview: View {
     @UIState private var confirming = false
     @UIState private var problem: String?
 
-    init(model: Workspace, batch: OmniBatch, finish: @escaping (OmniBatch.Outcome) -> Void) {
+    init(model: Workspace, batch: OmniBatch, hierarchy: PlannerListHierarchy,
+         finish: @escaping (OmniBatch.Outcome) -> Void) {
         self.model = model
         self.batch = batch
+        self.hierarchy = hierarchy
         self.finish = finish
         store = model.plans
         sync = model.omniRefresh
@@ -32,6 +35,8 @@ struct OmniBatchPreview: View {
     }
 
     var body: some View {
+        // Preserve the order of the external writes. Parent captions are local to this preview.
+        let context: PlannerListHierarchy = stale ? .empty : hierarchy
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             Text("OmniFocus 改期预览").font(.title3.weight(.semibold))
             Text("仅调整勾选项的独立计划日，保留原时刻。写回成功后本机排期跟随更新。本机任务和改期原因不会发送。")
@@ -44,6 +49,9 @@ struct OmniBatchPreview: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
                     ForEach(batch.entries) { row in
+                        if let parent = context.parentTitle(of: row.id) {
+                            PlannerParentCaption(title: parent)
+                        }
                         Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { on in
                             if on { selected.insert(row.id) } else { selected.remove(row.id) }
                         })) {
@@ -66,7 +74,8 @@ struct OmniBatchPreview: View {
                         Divider()
                         Text("已排除 \(batch.excluded.count) 项").font(.headline)
                         ForEach(batch.excluded, id: \.item.id) { row in
-                            Text(verbatim: row.item.title + " · " + row.reason).foregroundStyle(Ink.secondary)
+                            Text(verbatim: context.timelineLabel(row.item.title, for: row.item.id)
+                                 + PlanCalendarLayout.separator + row.reason).foregroundStyle(Ink.secondary)
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)

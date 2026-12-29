@@ -106,7 +106,8 @@ struct TodayAgendaView: View {
                 .background(focused?.taskID == block.taskID ? Ink.selected : Ink.sheet,
                             in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain).help(UI.locate + OmniTodayUI.separator + block.title)
+            }.buttonStyle(.plain).help([UI.locate, block.title, block.detail].filter { !$0.isEmpty }
+                .joined(separator: OmniTodayUI.separator))
         case .opening(let span):
             HStack(spacing: MistLayout.gap) {
                 Button { create(span) } label: {

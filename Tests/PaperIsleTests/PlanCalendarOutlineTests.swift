@@ -53,6 +53,12 @@ struct PlanCalendarOutlineTests {
         let outline = try #require(page.days.first?.outline)
         let group = tasks[2], parent = tasks[0]
         let visible = outline.visible(collapsed: [group.id])
+        let descendant = try #require(tasks.first { $0.remoteID == S.child })
+        #expect(outline.hides(descendant.id, collapsing: group.id))
+        #expect(outline.hides(descendant.id, collapsing: parent.id))
+        #expect(!outline.hides(group.id, collapsing: group.id))
+        #expect(!outline.hides(other.id, collapsing: parent.id))
+        #expect(!outline.hides(nil, collapsing: group.id))
         #expect(Set(visible.map(\.id)) == [parent.id, tasks[1].id, group.id, other.id])
         #expect(Set(outline.visible(collapsed: [group.id, parent.id]).map(\.id)) == [parent.id, other.id])
         #expect(outline.visible(collapsed: []).count == tasks.count)

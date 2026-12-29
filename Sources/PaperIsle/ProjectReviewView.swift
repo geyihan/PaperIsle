@@ -1,6 +1,26 @@
 import SwiftUI
 import IsleCore
 
+extension PlannerListHierarchy {
+    /// ActionSnapshot already validated the complete directory. A review
+    /// lists only leaf actions, so show context without changing its order.
+    static func projectReview(items: [PlanItem], catalog: OmniCatalog, work: PlanWorkScope.Resolution,
+                              allowed: Set<String>?) throws -> Self {
+        try Task.checkCancellation()
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        guard !work.unavailable else { throw PlanWorkScope.unavailable }
+        guard !catalog.parents.isEmpty, allowed?.isEmpty != true else { return .empty }
+        let visible = try items.filter { item in
+            try Task.checkCancellation()
+            guard item.origin == .omniFocus, item.isUnfinished, work.includes(item),
+                  let remote = item.remoteID, ExistingTaskLink.isCurrent(remote, catalog: catalog) else { return false }
+            if let allowed { return item.project.map { allowed.contains($0.id) } ?? false }
+            return true
+        }
+        return try Self(items: visible, catalog: catalog)
+    }
+}
+
 struct ProjectReviewButton: View {
     @ObservedObject var model: Workspace
     var folder: String?
@@ -65,6 +85,7 @@ struct ProjectReviewSheet: View {
         let ledger: FollowUpLedger?
         let backlog: [ActionSnapshot.Action]
         let labels: [String:String]
+        let hierarchy: PlannerListHierarchy
     }
     var input: Input {
         .init(version: store.generation, folder: folder, enabled: model.omniEnabled, clock: clock, zone: .current, rules: model.planner.actions.values.rules)
@@ -194,12 +215,15 @@ struct ProjectReviewSheet: View {
         let task = Task.detached(priority: .userInitiated) {
             let snapshot = try ActionSnapshot(items: items, catalog: catalog, preferences: prefs,
                                               dependencies: dependencies, rules: value.rules, now: value.clock)
+            let work = try prefs.workScope.resolve(catalog: catalog)
             var allowed: Set<String>?
             if let folder = value.folder {
-                guard let ids = try OmniFolderIndex(catalog: catalog, work: prefs.workScope.resolve(catalog: catalog))
+                guard let ids = try OmniFolderIndex(catalog: catalog, work: work)
                     .projectIDs(in: folder) else { throw OmniFolderIndex.unavailable }
-                allowed = Set(ids)
+                allowed = ids
             }
+            let hierarchy = try PlannerListHierarchy.projectReview(items: items, catalog: catalog,
+                                                                    work: work, allowed: allowed)
             let rows = snapshot.reviewQueue(in: allowed).map { activity in
                 var copy = activity
                 var seen = Set<EntryKey>()
@@ -236,7 +260,7 @@ struct ProjectReviewSheet: View {
             return Page(input: value, snapshot: snapshot, rows: rows, origins: origins,
                         historyUnavailable: history == nil, originals: originals,
                         checks: rows.filter { !snapshot.health($0).isEmpty },
-                        waiting: waiting, ledger: ledger, backlog: backlog, labels: labels)
+                        waiting: waiting, ledger: ledger, backlog: backlog, labels: labels, hierarchy: hierarchy)
         }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
@@ -275,7 +299,12 @@ struct ProjectReviewSheet: View {
                 }
                 ForEach(row.available.prefix(Layout.visible), id: \.self) { id in
                     if let action = page.snapshot.actions[id] {
-                        Button(action.item.title) { edit(.edit(action.item)) }.buttonStyle(.link)
+                        VStack(alignment: .leading, spacing: MistLayout.compact) {
+                            if let title = page.hierarchy.parentTitle(of: id) {
+                                PlannerParentCaption(title: title)
+                            }
+                            Button(action.item.title) { edit(.edit(action.item)) }.buttonStyle(.link)
+                        }
                     }
                 }
                 ForEach(row.materials.prefix(Layout.visible), id: \.self) { key in
@@ -307,6 +336,9 @@ struct ProjectReviewSheet: View {
     @ViewBuilder private func taskRow(_ action: ActionSnapshot.Action, page: Page, waiting: FollowUpQueue.Row?) -> some View {
         let item = action.item
         VStack(alignment: .leading, spacing: MistLayout.gap) {
+            if let title = page.hierarchy.parentTitle(of: item.id) {
+                PlannerParentCaption(title: title)
+            }
             HStack {
                 Text(verbatim: item.title).font(.headline)
                 Spacer()

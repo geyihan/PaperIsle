@@ -2,11 +2,9 @@ import SwiftUI
 
 struct ExtensionSettings: View {
     private enum UI {
-        static let iconSide: CGFloat = 42, iconSize: CGFloat = 21, inset: CGFloat = 16
-        static let subtitle = "在计划中心同步项目、标签与任务，支持多级子任务。"
-        static let writing = "润色选区、总结和复盘。日报、周报可一键整理素材并打开系统写作工具。"
+        static let extensionControl = "扩展", sync = "同步"
         static let writingNotice = "只控制纸屿新增的入口。选择千问等扩展时，内容可能交给第三方处理。"
-        static let enabled = "已启用", disabled = "未启用", enable = "启用 "
+        static let enable = "启用 "
         static let version = "需要 Mac 版 OmniFocus 4 Pro"
         static let read = "读取范围", create = "写入任务", cache = "本机副本"
         static let readHint = "同步文件夹、项目、任务、标签、项目回顾和自定义透视目录。仅主动查看或追加回链时读取单项备注，不读取附件。"
@@ -22,7 +20,6 @@ struct ExtensionSettings: View {
         static let confirm = "允许自动读取 OmniFocus？"
         static let details = "读取全部项目、标签、任务、项目回顾和自定义透视目录，在本机保存明文副本。不会自动上传本机计划。可能启动 OmniFocus，首次使用需要系统自动化授权。" + PlannerLayout.upgrade
         static let allow = "允许自动读取"
-        static let privacy = "OmniFocus 使用说明"
     }
 
     private struct Consent {
@@ -42,48 +39,48 @@ struct ExtensionSettings: View {
     @UIState private var showPerspectives = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: UI.inset) {
-                Group {
-                    VStack(alignment: .leading, spacing: UI.inset) {
-                        heading(item)
-                        switch item {
-                        case .omniFocus:
-                            if model.omniEnabled {
-                                Divider()
-                                refreshOptions
-                                ActionSettings(model: model, waiting: true)
-                                Button(OmniPerspectiveUI.action) { showPerspectives = true }
-                                    .help(OmniPerspectiveUI.help)
-                            }
-                        case .appleIntelligence:
-                            if model.appleWritingEnabled {
-                                Divider()
-                                AppleIntelligenceSettings()
-                            }
-                        }
-                    }
-                    .padding(UI.inset)
-                    .background(Ink.sheet, in: RoundedRectangle(cornerRadius: PaperLayout.cornerRadius))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: PaperLayout.cornerRadius)
-                            .strokeBorder(Ink.edge, lineWidth: MistLayout.separator)
-                    }
+        VStack(alignment: .leading, spacing: PreferencesSurface.sectionGap) {
+            PreferencesBlock(UI.extensionControl) {
+                let title = UI.enable + item.title
+                PreferencesRow(title, hint: item == .omniFocus ? UI.version : UI.writingNotice) {
+                    Toggle(title, isOn: Binding(get: { model.extensions.enabled.contains(item) },
+                        set: { value in save { $0.set(item, enabled: value) } }))
+                        .toggleStyle(.switch).labelsHidden().fixedSize().accessibilityLabel(title)
                 }
-                if item == .omniFocus {
-                    if model.omniEnabled { CompanionShortcutsView() }
-                    OmniPluginSettings(timer: model.preferencesWindow.timer, companion: model.preferencesWindow.companion)
-                    VStack(alignment: .leading, spacing: MistLayout.interval) {
-                        Text(UI.privacy).font(.headline)
-                        detail(UI.read, UI.readHint)
-                        detail(UI.create, UI.writeHint)
-                        detail(UI.cache, UI.cacheHint)
-                    }
-                }
-                if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if let problem { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            switch item {
+            case .omniFocus:
+                if model.omniEnabled {
+                    refreshOptions
+                    PreferencesBlock(PreferencesLabel.tools) {
+                        HStack(spacing: PlannerLayout.gap) {
+                            ActionSettings(model: model, waiting: true)
+                            Button(OmniPerspectiveUI.action) { showPerspectives = true }
+                                .help(OmniPerspectiveUI.help)
+                        }
+                        .buttonStyle(PreferencesActionStyle())
+                        PreferencesDivider()
+                        CompanionShortcutsView().buttonStyle(PreferencesActionStyle())
+                    }
+                }
+                OmniPluginSettings(timer: model.preferencesWindow.timer, companion: model.preferencesWindow.companion)
+                PreferencesBlock(PreferencesLabel.privacy) {
+                    PreferencesRow(UI.read, hint: UI.readHint) { EmptyView() }
+                    PreferencesDivider()
+                    PreferencesRow(UI.create, hint: UI.writeHint) { EmptyView() }
+                    PreferencesDivider()
+                    PreferencesRow(UI.cache, hint: UI.cacheHint) { EmptyView() }
+                }
+            case .appleIntelligence:
+                if model.appleWritingEnabled {
+                    PreferencesBlock(PreferencesLabel.capabilities) {
+                        AppleIntelligenceSettings().buttonStyle(PreferencesActionStyle())
+                    }
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .alert(pending?.background == true ? UI.backgroundConfirm : UI.confirm,
                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                presenting: pending) { value in
@@ -100,54 +97,20 @@ struct ExtensionSettings: View {
         .sheet(isPresented: $showSync) { OmniSyncDetailView(model: model).paperTint() }
     }
 
-    private func heading(_ item: BuiltInExtension) -> some View {
-        let enabled = model.extensions.enabled.contains(item)
-        return HStack(spacing: PlannerLayout.gap) {
-            Image(systemName: item.symbol).font(.system(size: UI.iconSize, weight: .medium))
-                .foregroundStyle(enabled ? Ink.accent : Ink.secondary)
-                .frame(width: UI.iconSide, height: UI.iconSide)
-                .background(enabled ? Ink.selected : Ink.wash, in: RoundedRectangle(cornerRadius: PaperLayout.cornerRadius))
-            VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
-                HStack {
-                    Text(item.title).font(.title3.weight(.semibold))
-                    Text(enabled ? UI.enabled : UI.disabled).font(.callout)
-                        .foregroundStyle(enabled ? Ink.accent : Ink.secondary)
-                }
-                switch item {
-                case .omniFocus:
-                    Text(UI.subtitle).fixedSize(horizontal: false, vertical: true)
-                    Text(UI.version).font(.callout).foregroundStyle(Ink.secondary)
-                case .appleIntelligence:
-                    Text(UI.writing).fixedSize(horizontal: false, vertical: true)
-                    Text(UI.writingNotice).font(.callout).foregroundStyle(Ink.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer()
-            Toggle(UI.enable + item.title, isOn: Binding(get: { model.extensions.enabled.contains(item) },
-                set: { value in save { $0.set(item, enabled: value) } }))
-                .toggleStyle(.switch).labelsHidden().fixedSize().accessibilityLabel(UI.enable + item.title)
-        }
-    }
-
     private var refreshOptions: some View {
-        VStack(alignment: .leading, spacing: MistLayout.gap) {
-            HStack {
-                Text(UI.mode).fontWeight(.medium)
-                Spacer()
-                Button(OmniSyncUI.shortTitle) { showSync = true }
-                    .controlSize(.small).help(OmniSyncUI.entryHint)
+        PreferencesBlock(UI.sync) {
+            let hint = model.extensions.refresh == .manual ? UI.manual : UI.timed
+            PreferencesRow(UI.mode, hint: model.extensions.background ? nil : hint) {
                 Picker(UI.mode, selection: Binding(get: { model.extensions.refresh }, set: { value in
                     guard value != model.extensions.refresh else { return }
                     if value == .manual { save { try $0.setRefresh(value) } }
                     else { pending = Consent(cadence: value, background: model.extensions.background) }
                 })) {
                     ForEach(OmniRefresh.allCases, id: \.self) { option in Text(option.title).tag(option) }
-                }.labelsHidden().fixedSize()
+                }.labelsHidden().fixedSize().accessibilityLabel(UI.mode)
             }
-            HStack {
-                Text(UI.background).fontWeight(.medium)
-                Spacer()
+            PreferencesDivider()
+            PreferencesRow(UI.background, hint: model.extensions.background ? UI.running : nil) {
                 Toggle(UI.background, isOn: Binding(get: { model.extensions.background }, set: { active in
                     if active {
                         pending = Consent(cadence: model.extensions.refresh.backgroundCadence, background: true)
@@ -156,21 +119,15 @@ struct ExtensionSettings: View {
                     }
                 })).toggleStyle(.switch).labelsHidden().accessibilityLabel(UI.background)
             }
-            if model.extensions.background {
-                Text(UI.running).font(.callout).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-                OmniRefreshStatusView(model: model)
-            } else {
-                Text(model.extensions.refresh == .manual ? UI.manual : UI.timed)
-                    .font(.callout).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
+            PreferencesDivider()
+            HStack(spacing: PlannerLayout.gap) {
+                Button(OmniSyncUI.shortTitle) { showSync = true }
+                    .buttonStyle(PreferencesActionStyle()).help(OmniSyncUI.entryHint)
+                if model.extensions.background {
+                    OmniRefreshStatusView(model: model).buttonStyle(PreferencesActionStyle())
+                }
             }
         }
-    }
-
-    private func detail(_ label: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: PlannerLayout.gap) {
-            Text(label).fixedSize()
-            Text(text).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-        }.font(.callout)
     }
 
     private func save(_ change: (inout ExtensionPreferences) throws -> Void) {

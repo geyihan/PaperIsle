@@ -54,6 +54,7 @@ struct DayEveningSheet: View {
         let target: Date?
         let changes: [UUID: Date]
         let updates: [Update]
+        let hierarchy: PlannerListHierarchy
         let skipped: Int
         var single = false
     }
@@ -94,16 +95,15 @@ struct DayEveningSheet: View {
         if personal && !PlanPolicy.calendar.isDateInToday(today) { throw Layout.changed }
     }
 
-    private var summary: Result<DayRoutineModel.EveningSnapshot, Error> {
-        Result {
-            if let issue = store.issue { throw Problem(issue) }
-            try validateDay()
-            let items = personal ? try Self.personalItems(store.items, catalog: catalog) : store.items
-            return try DayRoutineModel.eveningSummary(
-                in: items, today: today, catalog: catalog,
-                preferences: store.preferences, filter: filter, dependencies: store.dependencies
-            )
-        }
+    private func closingList(includeHierarchy: Bool) throws -> DayRoutineModel.EveningList {
+        if let issue = store.issue { throw Problem(issue) }
+        try validateDay()
+        let items = personal ? try Self.personalItems(store.items, catalog: catalog) : store.items
+        return try DayRoutineModel.eveningList(
+            in: items, today: today, catalog: catalog,
+            preferences: store.preferences, filter: filter, dependencies: store.dependencies,
+            includeHierarchy: includeHierarchy
+        )
     }
 
     private var tomorrow: Date {
@@ -132,9 +132,9 @@ struct DayEveningSheet: View {
             } else if let pending, let target = pending.target {
                 movePreview(pending, to: target)
             } else {
-                switch summary {
+                switch Result(catching: { try closingList(includeHierarchy: true) }) {
                 case .success(let data):
-                    wrapUp(data)
+                    wrapUp(data.summary, hierarchy: data.hierarchy)
                 case .failure(let failure):
                     VStack {
                         BlankState(symbol: Layout.warning, title: Layout.unavailable, detail: failure.localizedDescription)
@@ -148,17 +148,21 @@ struct DayEveningSheet: View {
         .disabled(saving).interactiveDismissDisabled(saving)
         .onChange(of: model.omniEnabled) { _, _ in
             missed = nil
+            if pending != nil {
+                pending = nil
+                error = Layout.changed.message
+            }
             guard personal else { return }
             smartBatch = nil
             report = nil
-            pending = nil
             batch = nil
             completion = nil
             message = nil
             error = Layout.changed.message
         }
         .sheet(item: $batch) { draft in
-            OmniBatchPreview(model: model, batch: draft) { result in
+            let hierarchy = (try? closingList(includeHierarchy: true).hierarchy) ?? .empty
+            OmniBatchPreview(model: model, batch: draft, hierarchy: hierarchy) { result in
                 message = Layout.externalMoves(result.verified)
                 error = result.complete ? nil : OmniBatch.Policy.unknown
             }
@@ -172,7 +176,7 @@ struct DayEveningSheet: View {
         }
     }
 
-    private func wrapUp(_ data: DayRoutineModel.EveningSnapshot) -> some View {
+    private func wrapUp(_ data: DayRoutineModel.EveningSnapshot, hierarchy: PlannerListHierarchy) -> some View {
         let version = store.generation
         let movable = data.movable
         let limits = try? GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
@@ -219,7 +223,7 @@ struct DayEveningSheet: View {
                             Text(Layout.remaining).font(.headline)
                             Spacer()
                             Button(Layout.smart) {
-                                openClosing(candidates, version: version)
+                                openClosing(candidates, version: version, hierarchy: hierarchy)
                             }.disabled(candidates.isEmpty)
                             Menu(Layout.batch) {
                                 Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
@@ -237,7 +241,10 @@ struct DayEveningSheet: View {
                         if movable.count < data.remainingToday.count {
                             Text(Layout.movableOnly).font(.caption).foregroundStyle(Ink.secondary)
                         }
-                        ForEach(data.remainingToday) { item in
+                        // A local batch immediately applies to every movable
+                        // task. Keep those targets in view until the batch ends.
+                        PlannerTaskRows(data.remainingToday, hierarchy: hierarchy, item: \.self,
+                                        locked: !movable.isEmpty) { item in
                             let tomorrowConflict = item.scheduleParts == nil && (limits?.conflicts(item, on: tomorrow) ?? true)
                             HStack(spacing: MistLayout.gap) {
                                 if item.origin != .omniFocus {
@@ -327,7 +334,7 @@ struct DayEveningSheet: View {
         try validateDay()
         guard !saving, !model.inProgress, !model.omniWrites.busy, !model.calendarSync.busy,
               store.issue == nil, version == store.generation,
-              try summary.get().remainingToday.contains(item)
+              try closingList(includeHierarchy: false).summary.remainingToday.contains(item)
         else { throw Layout.changed }
     }
 
@@ -372,7 +379,7 @@ struct DayEveningSheet: View {
                                      now: now, settings: store.preferences.effectiveCapacity, catalog: catalog)
     }
 
-    private func openClosing(_ candidates: [PlanItem], version: UUID) {
+    private func openClosing(_ candidates: [PlanItem], version: UUID, hierarchy: PlannerListHierarchy) {
         do {
             try validateDay()
             guard version == store.generation, !candidates.isEmpty, tomorrow > today,
@@ -381,7 +388,8 @@ struct DayEveningSheet: View {
             message = nil
             smartBatch = SmartBatchInput(source: .evening, day: tomorrow, version: version,
                                          omniEnabled: model.omniEnabled, items: candidates,
-                                         settings: store.preferences.effectiveCapacity, catalog: catalog)
+                                         settings: store.preferences.effectiveCapacity, catalog: catalog,
+                                         hierarchy: hierarchy)
             Desktop.log.info("Day closing reservation preview requested, candidates=\(candidates.count)")
         } catch { self.error = error.localizedDescription }
     }
@@ -445,9 +453,11 @@ struct DayEveningSheet: View {
                 let day = PlanPolicy.calendar.startOfDay(for: target)
                 var next = item
                 next.planned = day
+                let list = try closingList(includeHierarchy: true)
+                guard list.summary.movable.contains(item) else { throw Layout.changed }
                 pending = MoveDraft(version: store.generation, filter: filter, target: day,
-                                    changes: [item.id: day], updates: [(item, next, reason)], skipped: .zero,
-                                    single: true)
+                                    changes: [item.id: day], updates: [(item, next, reason)],
+                                    hierarchy: list.hierarchy, skipped: .zero, single: true)
                 return
             }
             _ = try store.quickMove(item, to: target, reason: reason, version: store.generation)
@@ -462,12 +472,12 @@ struct DayEveningSheet: View {
         message = nil
         do {
             try PlanPolicy.validateDate(target)
-            let data = try summary.get()
+            let list = try closingList(includeHierarchy: target != nil)
             let day = target.map(PlanPolicy.calendar.startOfDay)
             let limits = try GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
             var updates = [MoveDraft.Update](), changes = [UUID: Date]()
             var skipped = 0
-            for item in data.movable {
+            for item in list.summary.movable {
                 if let day, limits.conflicts(item, on: day) {
                     skipped += 1
                     continue
@@ -483,7 +493,7 @@ struct DayEveningSheet: View {
                 return
             }
             let draft = MoveDraft(version: store.generation, filter: filter, target: day,
-                                  changes: changes, updates: updates, skipped: skipped)
+                                  changes: changes, updates: updates, hierarchy: list.hierarchy, skipped: skipped)
             if day == nil { commit(draft) }
             else { pending = draft }
         } catch {
@@ -512,7 +522,12 @@ struct DayEveningSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
-                    ForEach(draft.updates.map { $0.before }) { item in
+                    // A skipped parent is only context. It must never return to
+                    // the changes sent to the capacity check or the store.
+                    let valid = draft.version == store.generation && draft.filter == filter &&
+                        draft.zone == .current && store.issue == nil
+                    PlannerTaskRows(draft.updates.map { $0.before }, hierarchy: valid ? draft.hierarchy : .empty,
+                                    item: \.self, locked: true) { item in
                         VStack(alignment: .leading, spacing: MistLayout.compact) {
                             Text(verbatim: item.title)
                             Text(MoveCapacityPreview.timing(for: item, target: target, catalog: catalog))
@@ -533,7 +548,7 @@ struct DayEveningSheet: View {
         error = nil
         pending = MoveDraft(version: draft.version, filter: draft.filter, target: draft.target,
                             changes: draft.changes.filter { !ids.contains($0.key) },
-                            updates: updates, skipped: draft.skipped + ids.count)
+                            updates: updates, hierarchy: draft.hierarchy, skipped: draft.skipped + ids.count)
     }
 
     private func commit(_ draft: MoveDraft) {

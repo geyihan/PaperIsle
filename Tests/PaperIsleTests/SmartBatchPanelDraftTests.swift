@@ -27,6 +27,19 @@ struct SmartBatchPanelDraftTests {
         SmartBatchInput(source: .backlog, day: day, version: UUID(), omniEnabled: false, items: items)
     }
 
+    @Test("派生清单的辅助父标题不影响实际选中与请求顺序")
+    func hierarchyContextDoesNotChangeRequestSelection() throws {
+        let parent = PlanItem(title: Sample.title)
+        let child = PlanItem(title: Sample.title, localParentID: parent.id)
+        let hierarchy = try PlannerListHierarchy(items: [parent, child], catalog: nil)
+        let scope = SmartBatchInput(source: .backlog, day: day, version: UUID(), omniEnabled: false,
+                                    items: [child], hierarchy: hierarchy)
+        let rows = try scope.hierarchy.outline(for: scope.items).rows
+        #expect(rows.map(\.id) == [parent.id, child.id])
+        #expect(rows.map(\.title) == [parent.title, nil])
+        #expect(try SmartBatchPanelDraft(input: scope).request(for: scope).selected == [child.id])
+    }
+
     @Test("已投入时间只作提示，不默认减少排期，取消选择清除对应时长")
     func explicitMinutes() throws {
         let second = PlanItem(title: Sample.title)

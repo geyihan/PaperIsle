@@ -28,7 +28,7 @@ enum AppleCalendarUI {
     static let draft = "选择要同步的日历"
     static let hint = "取消「计入忙碌」后，日程仍显示，不占用可用工时。"
     static let shortcut = "Apple 日历…"
-    static let link = "同「设置 → 扩展」共用开关，单独保存。"
+    static let link = "与「设置 → \(title)」共用开关，单独保存。"
     static let back = "返回每日容量"
     static let size = CGSize(width: 410, height: 436)
     static let listHeight: CGFloat = 226
@@ -46,18 +46,22 @@ enum AppleCalendarUI {
 /// owns a second copy of the calendar selection.
 struct AppleCalendarSettings: View {
     private typealias UI = AppleCalendarUI
+    private typealias Style = PreferencesSurface
     @EnvironmentObject private var workspace: Workspace
     @StateObject private var integration = CalendarIntegration()
     @UIState private var job: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: PreferencesLayout.gap) {
+        VStack(alignment: .leading, spacing: Style.sectionGap) {
             PreferencesBlock(UI.grid) {
                 if integration.state.enabled || (!integration.editing && !integration.asking) {
-                    Toggle(UI.toggle, isOn: Binding(get: { integration.state.enabled }, set: { enabled in
-                        if enabled { begin() }
-                        else { job?.cancel(); integration.disable() }
-                    })).toggleStyle(.switch)
+                    PreferencesRow(UI.toggle) {
+                        Toggle(UI.toggle, isOn: Binding(get: { integration.state.enabled }, set: { enabled in
+                            if enabled { begin() }
+                            else { job?.cancel(); integration.disable() }
+                        }))
+                        .toggleStyle(.switch).labelsHidden().fixedSize().accessibilityLabel(UI.toggle)
+                    }
                 }
                 if integration.asking {
                     HStack {
@@ -66,11 +70,14 @@ struct AppleCalendarSettings: View {
                         Button(PlannerLayout.cancel) { job?.cancel(); integration.cancel() }
                     }
                 } else if integration.editing && !integration.state.enabled {
-                    Text(UI.unsaved).foregroundStyle(Ink.secondary)
+                    Text(UI.unsaved).foregroundStyle(Style.secondary)
                 }
-                Text(UI.overview).fixedSize(horizontal: false, vertical: true)
-                Text(UI.privacy).font(.callout).foregroundStyle(Ink.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: Style.titleGap) {
+                    Text(UI.overview)
+                    Text(UI.privacy)
+                }
+                .font(.system(size: Style.detailFont)).foregroundStyle(Style.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 if !integration.editing && !integration.asking { status }
             }
             if integration.editing {
@@ -93,10 +100,8 @@ struct AppleCalendarSettings: View {
     @ViewBuilder private var status: some View {
         let saved = integration.state
         if saved.enabled {
-            HStack {
-                Text(UI.summary(saved.selection.count, saved.displayOnly.count)).font(.callout)
-                Spacer()
-                Button(UI.choose, action: begin)
+            PreferencesRow(UI.summary(saved.selection.count, saved.displayOnly.count)) {
+                Button(UI.choose, action: begin).buttonStyle(PreferencesActionStyle())
             }
             if integration.issue == nil && (!integration.authorized || saved.selection.isEmpty) {
                 Text(integration.authorized ? CalendarIntegration.UI.required.message : CalendarIntegration.UI.denied.message)
@@ -104,7 +109,8 @@ struct AppleCalendarSettings: View {
             }
         } else {
             Text(saved.selection.isEmpty ? UI.firstUse : UI.disabled)
-                .font(.callout).foregroundStyle(Ink.secondary)
+                .font(.system(size: Style.detailFont)).foregroundStyle(Style.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

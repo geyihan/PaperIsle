@@ -66,7 +66,7 @@ struct PlanProjectProgressView: View {
                     BlankState(symbol: UI.warning, title: UI.unavailable, detail: issue)
                 } else if let report, loaded == key {
                     if let project, let row = report.rows.first(where: { $0.id == project }) {
-                        tasks(row, key: key)
+                        tasks(row, hierarchy: report.hierarchy, key: key)
                     } else if report.rows.isEmpty {
                         BlankState(symbol: UI.emptySymbol, title: UI.empty, detail: report.scope)
                     } else {
@@ -157,7 +157,7 @@ struct PlanProjectProgressView: View {
         }
     }
 
-    private func tasks(_ row: Row, key: Query) -> some View {
+    private func tasks(_ row: Row, hierarchy: PlannerListHierarchy, key: Query) -> some View {
         VStack(spacing: .zero) {
             HStack {
                 Button(UI.back) { project = nil }
@@ -169,21 +169,23 @@ struct PlanProjectProgressView: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: .zero) {
-                    ForEach(row.remaining) { item in
+                    PlannerTaskRows(row.remaining, hierarchy: hierarchy, item: \.self) { item in
                         let status = row.status(for: item)
-                        Button { open(item, key: key) } label: {
-                            HStack(spacing: Style.dayInset) {
-                                Text(status.label).foregroundStyle(status == .doing ? Style.running : Ink.secondary)
-                                Text(item.title).lineLimit(UI.titleLines).help(item.title)
-                                Spacer()
-                                Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
-                                Image(systemName: UI.chevron).foregroundStyle(Ink.secondary)
+                        VStack(spacing: .zero) {
+                            Button { open(item, key: key) } label: {
+                                HStack(spacing: Style.dayInset) {
+                                    Text(status.label).foregroundStyle(status == .doing ? Style.running : Ink.secondary)
+                                    Text(item.title).lineLimit(UI.titleLines).help(item.title)
+                                    Spacer()
+                                    Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
+                                    Image(systemName: UI.chevron).foregroundStyle(Ink.secondary)
+                                }
+                                .padding(Style.dayTop)
+                                .contentShape(Rectangle())
                             }
-                            .padding(Style.dayTop)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            Divider()
                         }
-                        .buttonStyle(.plain)
-                        Divider()
                     }
                 }
             }

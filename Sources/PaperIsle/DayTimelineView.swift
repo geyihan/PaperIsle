@@ -7,6 +7,30 @@ enum TimelineCalendarLabel {
     static let allDay = "全天日程", allDayDisplayOnly = allDay + PlanCalendarLayout.separator + displayOnly
 }
 
+extension PlannerListHierarchy {
+    /// Clock positions and preview slots belong to the task, not its parent.
+    /// Keep the task name first in narrow columns and the parent name in help.
+    func timelineLabel(_ label: String, for id: UUID) -> String {
+        guard let parent = parentTitle(of: id) else { return label }
+        return label + PlanCalendarLayout.separator + PlanOutlineUI.parent + " " + parent
+    }
+}
+
+struct TimelineTaskTitle: View {
+    let item: PlanItem
+    let hierarchy: PlannerListHierarchy
+
+    var body: some View {
+        HStack(spacing: MistLayout.compact) {
+            if hierarchy.parentTitle(of: item.id) != nil {
+                Image(systemName: PlanOutlineUI.childSymbol)
+                    .font(.caption2).foregroundStyle(Ink.secondary).accessibilityHidden(true)
+            }
+            Text(verbatim: hierarchy.timelineLabel(item.title, for: item.id))
+        }
+    }
+}
+
 extension DayTimelineBlock {
     /// The projection owns execution evidence and precise synced times.
     /// Only split reservations have a separate clock for each grid block.
@@ -74,12 +98,14 @@ struct DayTimelineView: View {
     var completion: OmniCompletionAccess = .disabled
     var runningIDs: Set<UUID> = []
     var executionPhases: [UUID: PlanExecution.Phase] = [:]
+    var hierarchy: PlannerListHierarchy = .empty
     var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
     var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
     private enum Marker {
         static let gutter: CGFloat = 49
         static let untimedPreview = 4
+        static let pillTitleWidth: CGFloat = 160
         static let conflict = "与日历日程重叠"
         static let compactHeight: CGFloat = 28
         static let minimumLabelHeight: CGFloat = 12
@@ -294,7 +320,7 @@ struct DayTimelineView: View {
             if items.isEmpty, let empty {
                 Text(empty).font(.caption).foregroundStyle(Ink.secondary).padding(.vertical, 4)
             } else {
-                ForEach(items) { item in
+                PlannerTaskRows(items, hierarchy: hierarchy, item: \.self, reveal: keyboardFocus) { item in
                     railCard(item)
                 }
             }
@@ -408,7 +434,8 @@ struct DayTimelineView: View {
                     .font(.caption2)
                     .foregroundStyle(mark.symbolTone)
                     .accessibilityHidden(true)
-                Text(verbatim: item.title).font(.caption).lineLimit(1).frame(maxWidth: 160, alignment: .leading)
+                TimelineTaskTitle(item: item, hierarchy: hierarchy)
+                    .font(.caption).lineLimit(Layout.secondaryLines).frame(maxWidth: Marker.pillTitleWidth, alignment: .leading)
             }
             .padding(.horizontal, MistLayout.gap).padding(.vertical, 3)
             .background(Ink.sheet, in: Capsule())
@@ -416,7 +443,7 @@ struct DayTimelineView: View {
         }
         .buttonStyle(.plain)
         .accessibilityValue(Text(mark.stateLabel))
-        .help(item.title + Layout.separator + mark.stateLabel)
+        .help(hierarchy.timelineLabel(item.title, for: item.id) + Layout.separator + mark.stateLabel)
         .contextMenu {
             Button("查看详情") { edit(item) }
             PlanCalendarSyncButton(item: item)
@@ -607,7 +634,7 @@ struct DayTimelineView: View {
             }
             .help(blockTooltip(block, stateLabel: mark.stateLabel))
             .modifier(TimelineBlockControls(
-                block: block, stateLabel: mark.stateLabel,
+                block: block, stateLabel: hierarchy.timelineLabel(mark.stateLabel, for: item.id),
                 day: date, version: storeGeneration, editable: canEdit && block.part == nil, edit: edit, commit: commitBlock
             ))
             .gesture(
@@ -704,7 +731,7 @@ struct DayTimelineView: View {
             } else {
                 statusButton(item)
             }
-            Text(verbatim: item.title)
+            TimelineTaskTitle(item: item, hierarchy: hierarchy)
                 .font(height < Marker.compactHeight ? .caption2 : .callout.weight(.medium))
                 .foregroundStyle(item.status == .done ? Ink.secondary : Ink.primary)
                 .strikethrough(item.status == .done)
@@ -715,7 +742,8 @@ struct DayTimelineView: View {
     }
 
     private func blockTooltip(_ block: DayTimelineBlock, stateLabel: String) -> String {
-        var parts = [block.item.title, stateLabel, block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
+        var parts = [hierarchy.timelineLabel(block.item.title, for: block.item.id), stateLabel,
+                     block.timeRangeLabel, PlanTimeModel.formatMinutes(block.durationMinutes)]
         if block.pinnedOnGrid { parts.append(GridPartLabel.pinned) }
         if block.overlapsVisibleTask { parts.append(GridPartLabel.overlap) }
         if let part = block.part { parts.append(part.label) }

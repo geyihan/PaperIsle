@@ -112,6 +112,7 @@ struct WeekTimeGridView: View {
     var onDropProblem: (String) -> Void = { _ in }
     var runningIDs: Set<UUID> = []
     var executionPhases: [UUID: PlanExecution.Phase] = [:]
+    var hierarchy: PlannerListHierarchy = .empty
     var togglePin: ((PlanItem, UUID?, UUID) -> Void)? = nil
     var suggestBlock: ((DayTimelineTimeProposal) -> Void)? = nil
     @UIState private var meetingWindow: MeetingWindow?
@@ -393,7 +394,7 @@ struct WeekTimeGridView: View {
                     .accessibilityHidden(true)
             }
             if !compact {
-                Text(verbatim: mark.item.title)
+                TimelineTaskTitle(item: mark.item, hierarchy: hierarchy)
                     .foregroundStyle(mark.item.status == .done ? Ink.secondary : Ink.primary)
                     .strikethrough(mark.item.status == .done)
                     .lineLimit(lines)
@@ -406,7 +407,7 @@ struct WeekTimeGridView: View {
     @ViewBuilder
     private func untimedChip(_ item: PlanItem) -> some View {
         let mark = PlanCalendarMark(item: item, today: today, running: runningIDs.contains(item.id))
-        let label = [mark.stateLabel, item.title].joined(separator: Layout.separator)
+        let label = [mark.stateLabel, hierarchy.timelineLabel(item.title, for: item.id)].joined(separator: Layout.separator)
         let frame = RoundedRectangle(cornerRadius: Layout.secondaryInset)
         let chip = Button { edit(item) } label: {
             taskTitle(mark)
@@ -634,8 +635,9 @@ struct WeekTimeGridView: View {
                 }
             }
         }
-        .help(item.title + Layout.separator + label)
-        .modifier(TimelineBlockControls(block: block, stateLabel: mark.stateLabel, day: day, version: storeGeneration,
+        .help(hierarchy.timelineLabel(item.title, for: item.id) + Layout.separator + label)
+        .modifier(TimelineBlockControls(block: block, stateLabel: hierarchy.timelineLabel(mark.stateLabel, for: item.id),
+                                        day: day, version: storeGeneration,
                                         editable: canEdit && block.part == nil, edit: edit, commit: commitBlock))
         .timelineFocus(item, selected: keyboardFocus)
         .id(block.gridID)

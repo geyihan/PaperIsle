@@ -28,7 +28,6 @@ struct WeekScheduleReview: View {
     var body: some View {
         let conflicts = page.conflicts.union(inspection?.conflicts ?? [])
         let filter = onlyConflicts && !conflicts.isEmpty
-        let rows = filter ? page.changed.filter { conflicts.contains($0.id) } : page.changed
         VStack(spacing: .zero) {
             HStack(spacing: PlannerLayout.gap) {
                 Text(UI.title).font(.headline)
@@ -58,10 +57,17 @@ struct WeekScheduleReview: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: .zero) {
-                    ForEach(rows) { row in
-                        if let target = changes[row.id] {
-                            entry(row, target: target)
-                            Divider()
+                    ForEach(board.days, id: \.self) { day in
+                        if let changesForDay = page.changedByDay[day] {
+                            let rows = filter ? changesForDay.filter { conflicts.contains($0.id) } : changesForDay
+                            PlannerTaskRows(rows, hierarchy: board.hierarchy, item: \.item, locked: true) { row in
+                                if let target = changes[row.id] {
+                                    VStack(spacing: .zero) {
+                                        entry(row, target: target)
+                                        Divider()
+                                    }
+                                }
+                            }
                         }
                     }
                 }

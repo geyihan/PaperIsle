@@ -111,8 +111,17 @@ struct OmniTodayIndex: Sendable {
             return projectChoices.labels[id] != nil
         }
 
+        // A name can provide context outside the search results or today's
+        // sections, but never outside the selected folder, project or tag.
+        fileprivate func permits(_ item: PlanItem) -> Bool {
+            !unavailable && filter.includes(item, projects: projectChoices)
+        }
+
         fileprivate func matches(_ item: PlanItem, parentTitle: String?) -> Bool {
-            guard !unavailable, filter.includes(item, projects: projectChoices) else { return false }
+            permits(item) && matchesQuery(item, parentTitle: parentTitle)
+        }
+
+        fileprivate func matchesQuery(_ item: PlanItem, parentTitle: String?) -> Bool {
             return term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
                 || parentTitle?.localizedCaseInsensitiveContains(term) == true
                 || (item.project.map { foundProjects.contains($0.id) } ?? includeInbox)
@@ -127,6 +136,7 @@ struct OmniTodayIndex: Sendable {
         fileprivate let groups: [Group: [Row]]
         let selection: Selection
         let nextRefresh: Date
+        let hierarchy: PlannerListHierarchy
         // The personal index verifies unique execution IDs before matching.
         // Effort belongs to the day worked, even for tasks completed elsewhere.
         fileprivate(set) var personalSeconds = Int.zero
@@ -202,7 +212,7 @@ struct OmniTodayIndex: Sendable {
     private struct Entry: Sendable {
         let item: PlanItem
         let project: PlanFacet?
-        let parentTitle: String?
+        var parentTitle: String?
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
         var canInspect = true
@@ -243,6 +253,7 @@ struct OmniTodayIndex: Sendable {
     }
 
     private let entries: [Entry]
+    private let hierarchy: PlannerListHierarchy
     let folders: OmniFolderIndex
     private let projects: Choices
     private let tags: Choices
@@ -317,6 +328,26 @@ struct OmniTodayIndex: Sendable {
             let plan = item.planned.map { OmniPlanSchedule.own(day: $0, external: nil, instant: nil) }
             rows.append(Entry(item: item, project: project, parentTitle: nil,
                               hasChildren: localParents.contains(item.id), schedule: plan))
+        }
+        if localParents.isEmpty && catalog.parents.isEmpty {
+            hierarchy = .empty
+        } else {
+            let eligible = try rows.compactMap { entry -> PlanItem? in
+                try Task.checkCancellation()
+                let item = entry.item
+                return !item.missing && item.status.countsAsWork ? item : nil
+            }
+            let tree = try PlannerListHierarchy(items: eligible, catalog: catalog)
+            hierarchy = tree
+            // Today, resume and reports search the same direct parent. Resolve
+            // local links only after validating both endpoints in this directory.
+            if !localParents.isEmpty {
+                for index in rows.indices where rows[index].item.origin == .local {
+                    try Task.checkCancellation()
+                    let id = rows[index].item.id
+                    rows[index].parentTitle = tree.parentTitle(of: id)
+                }
+            }
         }
         entries = rows
     }
@@ -418,15 +449,18 @@ struct OmniTodayIndex: Sendable {
         let day = PlanFilter(scope: .day, focus: now).interval
         guard day.end > now else { throw PlanPolicy.invalid }
         var groups = [Group: [Row]](), next = day.end
+        var authorized = Set<UUID>()
         for entry in entries {
             try Task.checkCancellation()
             let item = entry.item
-            guard selection.includesSource(item) else { continue }
+            guard selection.includesSource(item), !item.missing, item.status.countsAsWork else { continue }
+            let permitted = selection.permits(item)
+            if permitted && !hierarchy.isEmpty { authorized.insert(item.id) }
             guard let group = Self.group(for: item, schedule: entry.schedule, at: now, day: day) else { continue }
             if group == .dueToday, let due = item.due, !PlanDeadline.isDateOnly(item) {
                 next = min(next, due.addingTimeInterval(Self.afterDeadline))
             }
-            guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
+            guard permitted, selection.matchesQuery(item, parentTitle: entry.parentTitle) else { continue }
             groups[group, default: []].append(entry.row(in: group, day: day))
         }
         // Stable sort retains catalog order when timestamps tie or are absent.
@@ -434,7 +468,8 @@ struct OmniTodayIndex: Sendable {
             try Task.checkCancellation()
             groups[group]?.sort(by: Row.earlier)
         }
-        return Page(groups: groups, selection: selection, nextRefresh: next)
+        return Page(groups: groups, selection: selection, nextRefresh: next,
+                    hierarchy: hierarchy.restricting(to: authorized))
     }
 }
 
@@ -450,6 +485,7 @@ extension OmniTodayIndex {
         private let allowsInbox: Bool
         private let catalog: OmniCatalog?
         private let capacity: PlanCapacitySettings
+        private let hierarchy: PlannerListHierarchy
 
         init(items: [PlanItem], catalog: OmniCatalog?, enabled: Bool, preferences: PlanPreferences,
              origin: PlanOrigin?) throws {
@@ -488,6 +524,11 @@ extension OmniTodayIndex {
                 visible.append(item)
             }
             try PlanWorkLog.validate(visible)
+            if localParents.isEmpty && remoteParents.isEmpty {
+                hierarchy = .empty
+            } else {
+                hierarchy = try PlannerListHierarchy(items: visible, catalog: directory)
+            }
             let current = try directory?.projectFacets().filter { work.allowsProject($0.id) } ?? []
             let projectOptions = PlanWorkflow.facets(visible, group: .project, catalogProjects: current)
             let tagOptions = PlanWorkflow.facets(visible, group: .tag, catalogTags: directory?.tags ?? [])
@@ -545,11 +586,15 @@ extension OmniTodayIndex {
             try period.validate()
             let day = period.interval
             var groups = [Group: [Row]](), next = day.end
+            var authorized = Set<UUID>()
             var seconds = Int.zero
             for entry in rows {
                 try Task.checkCancellation()
                 let item = entry.item
-                guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
+                // Source and work visibility have already been applied to personal rows.
+                guard selection.permits(item) else { continue }
+                if !hierarchy.isEmpty { authorized.insert(item.id) }
+                guard selection.matchesQuery(item, parentTitle: entry.parentTitle) else { continue }
                 let execution = PlanExecution(item, at: now, catalog: catalog, settings: capacity)
                 if let change = execution.nextChange, change > now { next = min(next, change) }
                 let todaySeconds = period.actualSeconds(for: item, now: now)
@@ -585,7 +630,8 @@ extension OmniTodayIndex {
                 try Task.checkCancellation()
                 groups[group]?.sort(by: Row.earlier)
             }
-            return Page(groups: groups, selection: selection, nextRefresh: next, personalSeconds: seconds)
+            return Page(groups: groups, selection: selection, nextRefresh: next,
+                        hierarchy: hierarchy.restricting(to: authorized), personalSeconds: seconds)
         }
 
         private func group(_ entry: Entry, execution: PlanStatus, workedToday: Bool,

@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 /// validates the preview and the store's final transaction.
 struct WeekSchedule: Sendable {
     final class Row: Identifiable, Sendable {
-        private let item: PlanItem
+        let item: PlanItem
         private let bounds: GanttDateBounds?
         var id: UUID { item.id }
         var title: String { item.title }
@@ -56,6 +56,7 @@ struct WeekSchedule: Sendable {
         var selectable = Set<UUID>()
         var byDay = [Date: [Row]]()
         var changed = [Row]()
+        var changedByDay = [Date: [Row]]()
         var conflicts = Set<UUID>()
     }
 
@@ -70,13 +71,14 @@ struct WeekSchedule: Sendable {
 
     let start: Date
     let days: [Date]
+    let hierarchy: PlannerListHierarchy
     private let rows: [Row]
     private let byID: [UUID: Row]
     private let next: Date
     private let zone = TimeZone.current
 
     init(items: [PlanItem], start: Date, workScope: PlanWorkScope = .init(), catalog: OmniCatalog? = nil,
-         constraintCatalog: OmniCatalog? = nil) throws {
+         constraintCatalog: OmniCatalog? = nil, includeHierarchy: Bool = false) throws {
         try Task.checkCancellation()
         let calendar = PlanPolicy.calendar
         try PlanPolicy.validateDate(start)
@@ -106,8 +108,12 @@ struct WeekSchedule: Sendable {
         // The hidden directory cannot expand scope or provide project labels.
         let limits = try GanttDateBounds.Index(timeBlocks: items, catalog: catalog ?? constraintCatalog)
         var rows = [Row](), byID = [UUID: Row]()
+        var visible = [PlanItem]()
         for item in items {
             try Task.checkCancellation()
+            if includeHierarchy, !item.missing, item.status.countsAsWork, work.includes(item) {
+                visible.append(item)
+            }
             guard let planned = item.planned else { continue }
             try PlanPolicy.validateDate(planned)
             guard planned >= start, planned < following.end, !item.missing, item.scheduleParts == nil,
@@ -123,6 +129,9 @@ struct WeekSchedule: Sendable {
         self.start = start
         self.next = following.start
         self.days = dates
+        // Context can cross weeks, but never consult the hidden constraint
+        // directory for a title or add an ancestor to the move index.
+        self.hierarchy = includeHierarchy ? try PlannerListHierarchy(items: visible, catalog: catalog) : .empty
         self.rows = rows.sorted { $0.day < $1.day }
         self.byID = byID
     }
@@ -185,7 +194,10 @@ struct WeekSchedule: Sendable {
         }
         guard draft.selected.isSubset(of: result.selectable) else { throw PlanArchivePolicy.stale }
         for day in days {
-            result.changed.append(contentsOf: (result.byDay[day] ?? []).filter { draft.changes[$0.id] != nil })
+            let changed = (result.byDay[day] ?? []).filter { draft.changes[$0.id] != nil }
+            guard !changed.isEmpty else { continue }
+            result.changedByDay[day] = changed
+            result.changed.append(contentsOf: changed)
         }
         return result
     }

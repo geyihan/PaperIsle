@@ -1,38 +1,74 @@
+import AppKit
 import SwiftUI
+import IsleCore
 
 enum PreferencesLayout {
     static let minimum = CGSize(width: 760, height: 500)
-    static let ideal = CGSize(width: 892, height: 590)
+    static let ideal = CGSize(width: 880, height: 640)
     static let compactWidth: CGFloat = 818
-    static let compactSidebar: CGFloat = 168
-    static let sidebar: CGFloat = 210
+    static let compactSidebar: CGFloat = 188
+    static let sidebar: CGFloat = 220
     static let inset: CGFloat = 20
     static let gap: CGFloat = 12
     static let row: CGFloat = 24
+    static let singleLine = 1
     static let searchLimit = 100
     static let key = "PaperIsle.preferences.page"
     static let search = "搜索设置"
     static let noMatches = "没有匹配的设置"
-    static let done = "完成"
+
+    static func sidebarWidth(for width: CGFloat) -> CGFloat {
+        guard width.isFinite, width > .zero, width >= compactWidth else { return compactSidebar }
+        return sidebar
+    }
+
+    enum Sidebar {
+        static let rowHeight: CGFloat = 40, compactRowHeight: CGFloat = 34, rowSpacing: CGFloat = 2, radius: CGFloat = 10
+        static let labelSize: CGFloat = 14, symbolSize: CGFloat = 15, symbolWidth: CGFloat = 18
+        static let searchHeight: CGFloat = 32, searchSize: CGFloat = 13, searchGap: CGFloat = 8
+        static let appIcon: CGFloat = 32, appName: CGFloat = 13, subtitleSize: CGFloat = 12
+        static let selected = 0.09, hover = 0.05, searchFill = 0.045
+        static let searchSymbol = "magnifyingglass", clearSymbol = "xmark.circle.fill"
+        static let clear = "清空搜索"
+        static let versionKey = "CFBundleShortVersionString"
+        static let versionLimit = 32
+        static let versionSeparator: Character = "."
+
+        static func height(in available: CGFloat) -> CGFloat {
+            let count = CGFloat(PreferencesPage.allCases.count)
+            guard available.isFinite, available > .zero, count > .zero else { return compactRowHeight }
+            let height = (available + rowSpacing) / count - rowSpacing
+            return min(rowHeight, max(compactRowHeight, height.rounded(.down)))
+        }
+
+        static func subtitle(_ value: Any?) -> String {
+            guard let version = value as? String, !version.isEmpty, version.utf8.count <= versionLimit,
+                  version.split(separator: versionSeparator, omittingEmptySubsequences: false).allSatisfy({
+                      !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber }
+                  }) else { return PreferencesPage.title }
+            return version
+        }
+    }
 }
 
 enum PreferencesLabel {
     static let startup = "启动"
     static let colors = "界面与配色"
+    static let example = "示例内容", access = "访问范围"
+    static let layout = "阅读布局", restoreLibrary = "恢复知识库"
+    static let plugins = "可选插件", tools = "跟进与快捷操作", capabilities = "设备支持"
+    static let privacy = "OmniFocus 使用说明"
     static let document = "文档"
     static let size = "正文字号"
     static let focus = "打开文档时进入专注阅读"
     static let focusHint = "阅读时按 ⇧⌘F 切换布局，也会记住选择。"
     static let backup = "知识库备份"
-    static let backupHint = "选择备份，在恢复前核对内容和目标位置。"
     static let restore = "从备份恢复…"
     static let permissions = "客户端授权"
-    static let accessHint = "管理各客户端可访问的知识库和资料范围，查看连接状态或撤销授权。"
     static let mount = "挂载文件夹…"
     static let mounts = "已挂载的文件夹"
     static let offline = "未连接"
     static let verify = "校验"
-    static let separator = "chevron.right"
     static let sync = "后台自动同步"
     static let refresh = "计划刷新"
     static let install = "安装到 OmniFocus…"
@@ -77,16 +113,16 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         return switch self {
         case .general: [Label.startup, EditorRestorePolicy.label]
         case .appearance: [Label.colors, PaperStyle.label, MistLayout.glass]
-        case .reading: [Label.document, Label.size, DocumentTheme.label, Label.focus, PaperStyle.outline]
-        case .libraries: [Desktop.showSample, Label.mounts, Label.mount, Label.verify]
+        case .reading: [Label.document, Label.size, DocumentTheme.label, Label.layout, Label.focus, PaperStyle.outline]
+        case .libraries: [Label.example, Desktop.showSample, Label.mounts, Label.mount, Label.verify]
         case .planner:
-            [PlanProjectDisplay.label, PlannerSettingsRoute.title, PlannerHomeLink.settingsTitle]
+            [PlanProjectDisplay.label, PlannerSettingsRoute.title, PlannerSettingsRoute.actions, PlannerHomeLink.settingsTitle]
                 + PlannerHomeLink.allCases.map(\.title) + PlannerSettingsRoute.allCases.map(\.rawValue)
-        case .backup: [Label.backup, Label.restore]
-        case .mcp: [Label.permissions]
-        case .omniFocus: [Label.sync, Label.refresh, Label.install, "等待回复设置", "项目回顾"]
-        case .appleCalendar: [AppleCalendarUI.toggle, AppleCalendarUI.choose, AppleCalendarUI.enable]
-        case .appleIntelligence: ["系统写作工具", "设备端模型", "重新检测"]
+        case .backup: [Label.backup, Label.restoreLibrary, Label.restore]
+        case .mcp: [Label.access, Label.permissions]
+        case .omniFocus: [Label.sync, Label.refresh, Label.tools, Label.plugins, Label.install, Label.privacy, "等待回复设置", "项目回顾"]
+        case .appleCalendar: [AppleCalendarUI.grid, AppleCalendarUI.toggle, AppleCalendarUI.choose, AppleCalendarUI.enable]
+        case .appleIntelligence: [Label.capabilities, "系统写作工具", "设备端模型", "重新检测"]
         }
     }
 
@@ -105,6 +141,9 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
 final class PreferencesNavigation: ObservableObject {
     @Published private(set) var page: PreferencesPage
     @Published private(set) var query = ""
+    // An external shortcut can request the same page again after the user
+    // has scrolled it out of view. Keep that request separate from defaults.
+    @Published fileprivate(set) var presentationID = UUID()
     private let defaults: UserDefaults?
 
     init(defaults: UserDefaults? = nil) {
@@ -119,6 +158,7 @@ final class PreferencesNavigation: ObservableObject {
     }
 
     func open(_ destination: PreferencesPage?) {
+        presentationID = UUID()
         search("")
         guard let destination else { return }
         page = destination
@@ -128,46 +168,166 @@ final class PreferencesNavigation: ObservableObject {
     func submit() {
         if let first = matches.first { open(first) }
     }
+
+    func cancel(close: () -> Void) {
+        if query.isEmpty { close() }
+        else { search("") }
+    }
 }
 
 struct PreferencesSidebar: View {
     private typealias UI = PreferencesLayout
+    private typealias Style = PreferencesLayout.Sidebar
+    private struct Reveal: Equatable {
+        let presentationID: UUID
+        let query: String
+        let target: PreferencesPage?
+        let height: CGFloat
+    }
+
     @ObservedObject var navigation: PreferencesNavigation
+    let close: () -> Void
     @FocusState private var searching: Bool
+    @FocusState private var focusedPage: PreferencesPage?
+    @UIState private var hovered: PreferencesPage?
 
     var body: some View {
         let matches = navigation.matches
-        VStack(spacing: .zero) {
-            TextField(UI.search, text: Binding(get: { navigation.query }, set: { navigation.search($0) }))
-                .textFieldStyle(.roundedBorder)
-                .focused($searching)
-                .onSubmit { navigation.submit() }
-                .onExitCommand { navigation.search(""); searching = false }
-                .padding(UI.gap)
-            if matches.isEmpty {
-                Text(UI.noMatches).foregroundStyle(.secondary).padding()
-                Spacer()
-            } else {
-                List(selection: Binding<PreferencesPage?>(get: { navigation.page }, set: {
-                    if let target = $0 { navigation.open(target) }
-                })) {
-                    ForEach(PreferencesGroup.allCases, id: \.self) { group in
-                        let pages = matches.filter { $0.info.group == group }
-                        if !pages.isEmpty {
-                            Section(group.rawValue) {
-                                ForEach(pages) { page in
-                                    Label(page.info.title, systemImage: page.info.icon)
-                                        .frame(minHeight: UI.row).tag(page)
-                                        .listRowSeparator(.hidden)
-                                }
+        VStack(alignment: .leading, spacing: UI.gap) {
+            searchBar
+            GeometryReader { space in
+                let height = Style.height(in: space.size.height)
+                let reveal = Reveal(presentationID: navigation.presentationID, query: navigation.query,
+                                    target: navigation.query.isEmpty ? navigation.page : matches.first,
+                                    height: space.size.height)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Style.rowSpacing) {
+                            if matches.isEmpty {
+                                Text(UI.noMatches).foregroundStyle(Ink.secondary).padding(UI.gap)
+                            }
+                            ForEach(matches) { page in
+                                row(page, height: height).id(page.id)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .task(id: reveal) {
+                        guard let target = reveal.target else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(target.id)
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+            }
+            application
+        }
+        .padding(.horizontal, UI.gap)
+        .padding(.vertical, UI.inset)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: Style.searchGap) {
+            Image(systemName: Style.searchSymbol).foregroundStyle(Ink.secondary).accessibilityHidden(true)
+            TextField(UI.search, text: Binding(get: { navigation.query }, set: { navigation.search($0) }))
+                .textFieldStyle(.plain)
+                .focused($searching)
+                .onSubmit {
+                    guard !navigation.matches.isEmpty else { return }
+                    navigation.submit()
+                    searching = false
+                }
+                .onExitCommand {
+                    navigation.cancel(close: close)
+                    searching = false
+                }
+            if !navigation.query.isEmpty {
+                Button {
+                    navigation.search("")
+                    searching = true
+                } label: {
+                    Image(systemName: Style.clearSymbol)
+                        .foregroundStyle(Ink.secondary)
+                        .frame(width: Style.symbolWidth, height: UI.row)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel(Style.clear).help(Style.clear)
             }
         }
-        .background(.bar)
+        .font(.system(size: Style.searchSize))
+        .foregroundStyle(Ink.primary)
+        .padding(.horizontal, MistLayout.interval)
+        .frame(height: Style.searchHeight)
+        .background(Ink.primary.opacity(Style.searchFill), in: RoundedRectangle(cornerRadius: Style.radius))
+        .overlay {
+            if searching {
+                RoundedRectangle(cornerRadius: Style.radius)
+                    .strokeBorder(Ink.accent, lineWidth: MistLayout.separator).allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func row(_ page: PreferencesPage, height: CGFloat) -> some View {
+        let selected = page == navigation.page
+        let opacity = selected ? Style.selected : (hovered == page ? Style.hover : .zero)
+        return Button {
+            searching = false
+            navigation.open(page)
+        } label: {
+            HStack(spacing: UI.gap) {
+                Image(systemName: page.info.icon)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: Style.symbolSize))
+                    .frame(width: Style.symbolWidth)
+                    .accessibilityHidden(true)
+                Text(page.info.title).font(.system(size: Style.labelSize)).lineLimit(UI.singleLine)
+            }
+            .foregroundStyle(Ink.primary)
+            .padding(.horizontal, UI.gap)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: height)
+            .background(Ink.primary.opacity(opacity), in: RoundedRectangle(cornerRadius: Style.radius))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focusedPage, equals: page)
+        .onMoveCommand { direction in move(from: page, direction: direction) }
+        .onHover { inside in
+            if inside { hovered = page }
+            else if hovered == page { hovered = nil }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func move(from page: PreferencesPage, direction: MoveCommandDirection) {
+        let pages = navigation.matches
+        guard let index = pages.firstIndex(of: page) else { return }
+        let next: Int
+        switch direction {
+        case .up where index > pages.startIndex: next = pages.index(before: index)
+        case .down: next = pages.index(after: index)
+        default: return
+        }
+        guard pages.indices.contains(next) else { return }
+        navigation.open(pages[next])
+        focusedPage = pages[next]
+    }
+
+    private var application: some View {
+        let icon: NSImage? = NSApplication.shared.applicationIconImage
+        let subtitle = Style.subtitle(Bundle.main.object(forInfoDictionaryKey: Style.versionKey))
+        return HStack(spacing: MistLayout.interval) {
+            if let icon {
+                Image(nsImage: icon).resizable().scaledToFit()
+                    .frame(width: Style.appIcon, height: Style.appIcon).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: Style.rowSpacing) {
+                Text(Policy.displayName).font(.system(size: Style.appName)).foregroundStyle(Ink.primary)
+                Text(verbatim: subtitle).font(.system(size: Style.subtitleSize)).foregroundStyle(Ink.secondary)
+            }
+        }
+        .lineLimit(UI.singleLine)
+        .padding(.horizontal, MistLayout.interval)
+        .accessibilityElement(children: .combine)
     }
 }

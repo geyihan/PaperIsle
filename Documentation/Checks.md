@@ -2,6 +2,41 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 1.0.2 发布复审
+
+以 1.0.1（114）为基线。所有计划测试使用模拟任务和隔离资料库。未向个人 OmniFocus 或日历写入记录。
+
+| 检查 | 复核结果 |
+| --- | --- |
+| 计划中心 | [今日任务](../Tests/PaperIsleTests/OmniTodayIndexTests.swift)可按授权范围内的本机直属父任务名搜索。[甘特图](../Tests/PaperIsleTests/GanttProjectionTests.swift)标签筛选截断中间层后，收起祖先仍保留独立后代。叶子计数和项目进度保持原口径。 |
+| 日历与规划 | [折叠定位](../Tests/PaperIsleTests/PlanCalendarOutlineTests.swift)核对收起目标分支与兄弟分支的区别。[时间轴](../Tests/PaperIsleTests/CalendarListHierarchyTests.swift)与[早规划](../Tests/PaperIsleTests/RoutineListHierarchyTests.swift)使用同一依赖范围，屏蔽受阻候选，保留已排容量。外部改期预览只在本机显示上级，写回顺序和字段保持不变。 |
+| 周视图与批量选择 | 选择本周重点时先截取候选再补标题。[批量排期](../Tests/PaperIsleTests/SmartBatchPanelDraftTests.swift)验证同名父子中只选中子任务时，预览保留父标题，提交请求只包含子任务标识。 |
+| 设置中心 | [分类和布局](../Tests/PaperIsleTests/PreferencesLayoutTests.swift)、[呈现状态](../Tests/PaperIsleTests/PreferencesPresentationTests.swift)及隔离窗口复核覆盖十个分类、搜索、深浅外观和缩放。主窗口恢复后能打开目标页。编辑弹窗打开时，重复调用设置保留当前页面。Esc 先清除搜索再关闭。 |
+
+- **测试范围**　`Scripts/test.sh` 通过 581 组、3,830 项，包含已单独串行核对的 109 组、573 项。31 项工程和分发检查及 11 项插件模拟测试通过。上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛五个时区各通过 8 组、81 项。再次用 20,000 条同名模拟任务核对分支和折叠结果。
+- **原生窗口**　在隔离的 AppKit 窗口点按日历父任务，确认隐藏子项的高亮清除。重新定位后，分支自动展开，画面恢复，计划版本和看板归档未变化。「今日任务」也通过两层收起、展开与定位检查。设置中心从 1,120 × 716 缩至 878 × 566，遮罩跟随主窗口。浅色计划设置和深色阅读设置重新渲染后与文档截图逐像素一致。
+
+- **严格并发**　第一次构建时，进度输出插入已有的富文本属性警告，脚本将其误计为新增项。基线和脚本均未改动，重新执行 `python3 -B Scripts/check_concurrency.py` 通过，共 23 条既有诊断，新增 0 条，减少 1 条。
+- **安装镜像**　1.0.2（115）arm64 通过只读挂载和模拟安装。核对 28 个文件及目录条目、6 篇内置示例和两份插件摘要。20 个文件通过开发机路径扫描。主程序与助手均使用临时签名，未经 Apple 公证。链接器提示两个开发工具搜索目录缺失，主程序 51 项、助手 33 项直接依赖均来自系统库。
+- **镜像内 MCP**　305 帧标准输入输出检查通过。Python SDK 2.3.0、TypeScript SDK 2.5.0 核对两个协议版本、7 个默认只读工具、图片预览、权限即时撤销及退出后资料不变。计划与授权测试 2 组、13 项通过。配置使用 `/Applications/纸屿.app/Contents/Helpers/paperisle-mcp` 和空参数数组。
+
+### 计划中心跨视图层级复核
+
+基于 1.0.1（114）的开发检查。使用临时资料库和模拟任务，未连接个人 OmniFocus 数据库。显示规则见[在清单里查看父子任务](Planner.md#在清单里查看父子任务)。
+
+| 检查 | 输入和预期结果 |
+| --- | --- |
+| 清单与看板 | [通用清单](../Tests/PaperIsleTests/PlannerListOutlineTests.swift)中父子同时命中，父任务保留原操作，只出现一次。只命中子项时补只读标题。看板仍拒绝把同一标识同时作为卡片和标题。 |
+| 可见范围与定位 | [层级范围](../Tests/PaperIsleTests/PlannerListHierarchyTests.swift)、[今日任务](../Tests/PaperIsleTests/OmniTodayIndexTests.swift)、[项目](../Tests/PaperIsleTests/OmniProjectIndexTests.swift)覆盖同名任务、来源、客户、标签、失联项、历史实例与跨象限标题。筛选后按 Tab 新建，以屏幕最后一支的真实根任务为候选，辅助标题不能接收新任务。 |
+| 时间与批量操作 | [日历](../Tests/PaperIsleTests/CalendarListHierarchyTests.swift)核对同名同刻重叠列、跨日父项、全天预览和周待排。[早晚规划与下周排期](../Tests/PaperIsleTests/RoutineListHierarchyTests.swift)核对阻塞依赖、跨天改期、选中范围与报告输入。 |
+| 明细与统计 | [客户工作台](../Tests/PaperIsleTests/WorkbenchHierarchyTests.swift)先取预览再补标题。[工作负荷和周明细](../Tests/PaperIsleTests/PlannerDetailHierarchyTests.swift)保留风险顺序与统计范围。[项目回顾](../Tests/PaperIsleTests/ProjectReviewHierarchyTests.swift)只为末级任务补可见上级名，跟进仍按原有顺序排列。 |
+
+在隔离窗口中打开「今日任务」，用一个无排期的上级、一个今日父任务和两个今日子任务核对三项计数。逐层收起、展开，随后同时收起两层并定位子任务。目标自动展开并高亮，高亮结束后画面与初始状态逐字节相同，任务、计划版本和看板归档均未变化。
+
+专项 55 组、350 项通过，包含在 `Scripts/test.sh` 的 580 组、3,821 项中。另用上海、洛杉矶、加德满都、豪勋爵岛和基里蒂马蒂岛的时区分别复测 9 组、74 项。逆序输入 20,000 条同名模拟任务，按独立父链逐项核对层级、下级数与折叠。收窄范围后有 13,713 个实际任务、1,141 个辅助标题，未跨越被过滤的中间层。
+
+`python3 -B Scripts/check_concurrency.py` 检出 23 条既有诊断，较基线新增 0 条，减少 1 条。以上为开发阶段结果，正式构建的测试范围见本页的 [1.0.2 发布复审](#102-发布复审)。
+
 ## 1.0.1 发布复审
 
 以 1.0.0（113）为基线。看板按每列通过筛选的末级任务和可见的直接上级生成标题。父任务只提供层级和组内数量，原有列位置、任务归属和归档格式保持不变。

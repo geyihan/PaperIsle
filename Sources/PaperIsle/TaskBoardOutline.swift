@@ -1,7 +1,7 @@
 import Foundation
 
-/// Each lane contributes its ordered leaf IDs. Only their reachable ancestors
-/// become headers, ordered by first encounter and shared within this lane.
+/// A lane contributes leaf IDs. A general list may also contain an actionable
+/// parent. Only absent ancestors become headers, shared within one section.
 struct TaskBoardOutline: Sendable {
     struct Row: Identifiable, Equatable, Sendable {
         let id: UUID
@@ -15,13 +15,18 @@ struct TaskBoardOutline: Sendable {
         static let beforeRootDepth = -1
         static let depthStep = 1
         static let zeroCount = 0
-        static let leafContribution = 1
+        static let taskContribution = 1
         static let parentField = "上级任务名"
+    }
+
+    private enum Mode {
+        case leavesOnly
+        case tasks
     }
 
     private enum Visit {
         case enter(id: UUID, depth: Int)
-        case exit(rowIndex: Int, startLeaves: Int)
+        case exit(rowIndex: Int, startTasks: Int)
     }
 
     let rows: [Row]
@@ -31,6 +36,23 @@ struct TaskBoardOutline: Sendable {
         ids: [UUID],
         parents: [UUID: UUID],
         titles: [UUID: String]
+    ) throws {
+        try self.init(ids: ids, parents: parents, titles: titles, mode: .leavesOnly)
+    }
+
+    init(
+        tasks ids: [UUID],
+        parents: [UUID: UUID],
+        titles: [UUID: String]
+    ) throws {
+        try self.init(ids: ids, parents: parents, titles: titles, mode: .tasks)
+    }
+
+    private init(
+        ids: [UUID],
+        parents: [UUID: UUID],
+        titles: [UUID: String],
+        mode: Mode
     ) throws {
         try Task.checkCancellation()
 
@@ -48,12 +70,13 @@ struct TaskBoardOutline: Sendable {
             return
         }
 
-        var leafSet: Set<UUID> = []
-        leafSet.reserveCapacity(ids.count)
-        for leafID in ids {
+        var nodeSet: Set<UUID> = []
+        nodeSet.reserveCapacity(ids.count)
+        for nodeID in ids {
             try Task.checkCancellation()
-            guard titles[leafID] == nil,
-                  leafSet.insert(leafID).inserted else {
+            let titleAllowed = mode == .tasks || titles[nodeID] == nil
+            guard titleAllowed,
+                  nodeSet.insert(nodeID).inserted else {
                 throw TaskBoardPolicy.invalidHierarchy
             }
         }
@@ -61,34 +84,40 @@ struct TaskBoardOutline: Sendable {
         var rootChildren: [UUID] = []
         var childrenByParent: [UUID: [UUID]] = [:]
         var validatedDepth: [UUID: Int] = [:]
+        var validatedParents: Set<UUID> = []
         var visibleParents: [UUID: UUID] = [:]
-        var totalNodeCount = ids.count
 
-        for leafID in ids {
+        for nodeID in ids {
             try Task.checkCancellation()
 
+            if validatedDepth[nodeID] != nil {
+                continue
+            }
+
             var segment: [UUID] = []
-            var visiting: Set<UUID> = []
+            var visiting: Set<UUID> = [nodeID]
             var anchor: UUID?
-            var current = parents[leafID]
+            var current = parents[nodeID]
 
             while let groupID = current {
                 try Task.checkCancellation()
 
-                guard !leafSet.contains(groupID) else {
+                if mode == .leavesOnly, nodeSet.contains(groupID) {
                     throw TaskBoardPolicy.invalidHierarchy
+                }
+                guard visiting.insert(groupID).inserted else {
+                    throw TaskBoardPolicy.invalidHierarchy
+                }
+                if validatedParents.insert(groupID).inserted {
+                    guard let title = titles[groupID] else {
+                        throw TaskBoardPolicy.invalidHierarchy
+                    }
+                    try PlanPolicy.check(title, Layout.parentField, limit: PlanPolicy.maxTitle)
                 }
                 if validatedDepth[groupID] != nil {
                     anchor = groupID
                     break
                 }
-                guard visiting.insert(groupID).inserted else {
-                    throw TaskBoardPolicy.invalidHierarchy
-                }
-                guard let title = titles[groupID] else {
-                    throw TaskBoardPolicy.invalidHierarchy
-                }
-                try PlanPolicy.check(title, Layout.parentField, limit: PlanPolicy.maxTitle)
                 guard segment.count < maxDepth else {
                     throw TaskBoardPolicy.invalidHierarchy
                 }
@@ -107,10 +136,9 @@ struct TaskBoardOutline: Sendable {
                   segment.count <= maxDepth - startDepth else {
                 throw TaskBoardPolicy.invalidHierarchy
             }
-            guard segment.count <= maxItems - totalNodeCount else {
+            guard segment.count < maxItems - validatedDepth.count else {
                 throw TaskBoardPolicy.invalidHierarchy
             }
-            totalNodeCount += segment.count
 
             var previous = anchor
             var depth = startDepth
@@ -126,56 +154,70 @@ struct TaskBoardOutline: Sendable {
                 depth += Layout.depthStep
             }
 
+            validatedDepth[nodeID] = depth
             if let directParent = previous {
-                childrenByParent[directParent, default: []].append(leafID)
-                visibleParents[leafID] = directParent
+                childrenByParent[directParent, default: []].append(nodeID)
+                visibleParents[nodeID] = directParent
             } else {
-                rootChildren.append(leafID)
+                rootChildren.append(nodeID)
             }
         }
 
         var flatRows: [Row] = []
-        flatRows.reserveCapacity(totalNodeCount)
+        flatRows.reserveCapacity(validatedDepth.count)
         var stack: [Visit] = []
         stack.reserveCapacity(rootChildren.count)
         for id in rootChildren.reversed() {
             stack.append(.enter(id: id, depth: Layout.rootDepth))
         }
 
-        var seenLeaves = Layout.zeroCount
+        var seenTasks = Layout.zeroCount
         while let visit = stack.popLast() {
             try Task.checkCancellation()
 
             switch visit {
             case .enter(let id, let depth):
+                let isActual = nodeSet.contains(id)
                 if let children = childrenByParent[id], !children.isEmpty {
-                    guard let title = titles[id] else {
-                        throw TaskBoardPolicy.invalidHierarchy
+                    let rowTitle: String?
+                    if isActual {
+                        rowTitle = nil
+                    } else {
+                        guard let title = titles[id] else {
+                            throw TaskBoardPolicy.invalidHierarchy
+                        }
+                        rowTitle = title
                     }
                     let rowIndex = flatRows.count
                     flatRows.append(
-                        Row(id: id, depth: depth, title: title, count: Layout.zeroCount)
+                        Row(id: id, depth: depth, title: rowTitle, count: Layout.zeroCount)
                     )
-                    stack.append(.exit(rowIndex: rowIndex, startLeaves: seenLeaves))
+                    stack.append(.exit(rowIndex: rowIndex, startTasks: seenTasks))
                     let childDepth = depth + Layout.depthStep
                     for childID in children.reversed() {
                         stack.append(.enter(id: childID, depth: childDepth))
                     }
                 } else {
+                    guard isActual else {
+                        throw TaskBoardPolicy.invalidHierarchy
+                    }
                     flatRows.append(
                         Row(id: id, depth: depth, title: nil, count: Layout.zeroCount)
                     )
-                    seenLeaves += Layout.leafContribution
+                    seenTasks += Layout.taskContribution
                 }
 
-            case .exit(let rowIndex, let startLeaves):
+            case .exit(let rowIndex, let startTasks):
                 let existing = flatRows[rowIndex]
                 flatRows[rowIndex] = Row(
                     id: existing.id,
                     depth: existing.depth,
                     title: existing.title,
-                    count: seenLeaves - startLeaves
+                    count: seenTasks - startTasks
                 )
+                if nodeSet.contains(existing.id) {
+                    seenTasks += Layout.taskContribution
+                }
             }
         }
 
@@ -198,7 +240,7 @@ struct TaskBoardOutline: Sendable {
                 hiddenDepth = nil
             }
             result.append(row)
-            if row.title != nil, collapsed.contains(row.id) {
+            if row.count > Layout.zeroCount, collapsed.contains(row.id) {
                 hiddenDepth = row.depth
             }
         }

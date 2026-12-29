@@ -83,6 +83,7 @@ struct WeekDashboardDetails: View {
     let rows: [PlanItem]
     let today: Date
     let stats: PlanStats
+    var hierarchy: PlannerListHierarchy = .empty
     var runningIDs: Set<UUID> = []
     var conflicts = WeekConflictSummary()
     let load: WeekDashboardLoad
@@ -142,7 +143,7 @@ struct WeekDashboardDetails: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Layout.gap) {
-                    ForEach(items) { item in taskRow(item) }
+                    PlannerTaskRows(items, hierarchy: hierarchy, item: \.self) { item in taskRow(item) }
                 }
             }
             .frame(maxHeight: Layout.height)

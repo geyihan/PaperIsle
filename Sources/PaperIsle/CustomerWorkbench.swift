@@ -30,6 +30,7 @@ struct CustomerWorkbench: Identifiable, Sendable {
     let projects: [Project]
     let pending: [OmniProjectIndex.Row]
     let deliveries: [OmniProjectIndex.Row]
+    let hierarchy: PlannerListHierarchy
     let thisWeek: Int
     let overdue: Int
     let today: Int
@@ -122,6 +123,7 @@ struct CustomerWorkbench: Identifiable, Sendable {
         self.projects = projects
         self.pending = pending
         self.deliveries = deliveries
+        self.hierarchy = page.hierarchy
         self.thisWeek = thisWeek
         self.overdue = page.counts[.overdue, default: .zero]
         self.today = page.counts[.pending, default: .zero]

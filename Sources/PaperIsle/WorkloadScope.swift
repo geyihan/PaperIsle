@@ -13,6 +13,7 @@ struct WorkloadScope: Sendable {
 
     let inputID: UUID
     let rows: [Row]
+    let hierarchy: PlannerListHierarchy
     let label: String
     let catalog: OmniCatalog?
     let dependencies: [PlanDependency]
@@ -50,6 +51,8 @@ struct WorkloadScope: Sendable {
             return PlanProjection.matchesGroup(item, preferences: preferences, selected: selected, tagParents: parents)
         }
 
+        // Do not consult capacity's unfiltered allItems for display titles.
+        hierarchy = try PlannerListHierarchy(items: pending, catalog: catalog)
         let paths = try Self.paths(for: pending, snapshot: items, catalog: catalog)
         rows = try pending.map { item in
             try Task.checkCancellation()

@@ -96,10 +96,11 @@ struct PaperIsleApp: App {
             }
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
-                    if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
-                        delegate.reopen?()
+                    if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }), let reopen = delegate.reopen {
+                        model.preferencesWindow.presentAfterReopening(model, reopen: reopen)
+                    } else {
+                        model.showPreferences()
                     }
-                    model.showPreferences()
                 }.keyboardShortcut(",")
                     .disabled(!model.canShowPreferences)
             }
@@ -385,6 +386,7 @@ struct RootView: View {
             if let next, next != model.browseTrail.current { model.browseTrail.record(next) }
         }
         .background {
+            PreferencesAnchor(controller: model.preferencesWindow)
             if !model.editorTabs.isEmpty || model.reference != nil || model.showingPlannerHome {
                 EditorWindowBridge(model: model)
             }

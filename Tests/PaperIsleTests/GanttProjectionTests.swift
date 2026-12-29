@@ -6,6 +6,8 @@ import Testing
 @Suite("甘特图排期、层级与客户范围")
 struct GanttProjectionTests {
     private enum Sample {
+        static let ancestorID = "ancestor", middleID = "middle", leafID = "leaf"
+        static let earlierID = "earlier", laterID = "later"
         static let folder = OmniCatalog.Folder(id: "first", name: "书展", parentID: nil)
         static let other = OmniCatalog.Folder(id: "other", name: folder.name, parentID: nil)
         static let empty = OmniCatalog.Folder(id: "empty", name: "备选", parentID: nil)
@@ -44,6 +46,69 @@ struct GanttProjectionTests {
         try GanttProjection.make(items: items, catalog: catalog, preferences: preferences,
                                  filter: filter ?? .init(focus: start), interval: .init(start: start, end: end),
                                  now: now).projects
+    }
+
+    @Test("标签筛选隐藏中间节点时后代作为独立根且不保留时段外祖先")
+    func tagFilterPromotesDescendantsAcrossHiddenParent() throws {
+        var preferences = PlanPreferences()
+        preferences.group = .tag
+        let filter = PlanFilter(focus: start, selected: [S.tag.id])
+
+        let inWindow = [
+            S.remote(S.ancestorID, day: start, tags: [S.tag]),
+            S.remote(S.middleID, day: start),
+            S.remote(S.leafID, day: start, tags: [S.tag]),
+        ]
+        let chainParents = [S.middleID: S.ancestorID, S.leafID: S.middleID]
+        let endpointProject = try #require(try projects(
+            inWindow, catalog: S.catalog(inWindow, parents: chainParents),
+            preferences: preferences, filter: filter
+        ).first)
+        #expect(endpointProject.rows.map(\.item.title) == [S.ancestorID, S.leafID])
+        #expect(endpointProject.rows.map(\.depth) == [0, 0])
+        #expect(endpointProject.rows.map(\.hasChildren) == [false, false])
+        #expect(endpointProject.total == 1)
+
+        let outOfWindow = [
+            S.remote(S.ancestorID, day: before, tags: [S.tag]),
+            S.remote(S.middleID, day: start),
+            S.remote(S.leafID, day: start, tags: [S.tag]),
+        ]
+        let prunedProject = try #require(try projects(
+            outOfWindow, catalog: S.catalog(outOfWindow, parents: chainParents),
+            preferences: preferences, filter: filter
+        ).first)
+        #expect(prunedProject.rows.map(\.item.title) == [S.leafID])
+        #expect(prunedProject.rows.map(\.depth) == [0])
+        #expect(prunedProject.rows.map(\.hasChildren) == [false])
+        #expect(prunedProject.total == 1)
+
+        let withSiblings = [
+            S.remote(S.ancestorID, day: before, tags: [S.tag]),
+            S.remote(S.earlierID, day: start, tags: [S.tag]),
+            S.remote(S.middleID, day: start),
+            S.remote(S.laterID, day: start, tags: [S.tag]),
+            S.remote(S.leafID, day: start, tags: [S.tag]),
+        ]
+        let siblingParents = [S.earlierID: S.ancestorID, S.middleID: S.ancestorID,
+                              S.laterID: S.ancestorID, S.leafID: S.middleID]
+        let period = try GanttPeriod(focus: start, zoom: .day, now: now)
+        let projection = try GanttProjection.make(
+            items: withSiblings, catalog: S.catalog(withSiblings, parents: siblingParents),
+            preferences: preferences, filter: filter, interval: .init(start: start, end: end), now: now
+        )
+        let siblingProject = try #require(projection.projects.first)
+        #expect(siblingProject.rows.map(\.item.title) == [S.ancestorID, S.earlierID, S.laterID, S.leafID])
+        #expect(siblingProject.rows.map(\.depth) == [0, 1, 1, 0])
+        #expect(siblingProject.rows.map(\.hasChildren) == [true, false, false, false])
+        #expect(siblingProject.total == 3)
+        let root = try #require(withSiblings.first)
+        let listing = try GanttListing(period: period, projection: projection, selection: .init(collapsed: [root.id]))
+        let titles = listing.lines.compactMap { line -> String? in
+            guard case .task(let row, _) = line else { return nil }
+            return row.item.title
+        }
+        #expect(titles == [S.ancestorID, S.leafID])
     }
 
     @Test("半开周界按跨度相交，单点、未排期和逾期按各自日期判断")

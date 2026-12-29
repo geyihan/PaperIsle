@@ -112,6 +112,7 @@ enum DayRoutineModel {
         var carryover = [PlanItem]()
         var suggestions = [MorningSuggestion]()
         var existing = [PlanItem]()
+        var hierarchy = PlannerListHierarchy.empty
     }
 
     /// A split's planned date is a mirror of its first part. Use only the
@@ -134,30 +135,45 @@ enum DayRoutineModel {
     /// Build the work scope and inherited calendar only once for the whole sheet.
     static func morning(in snapshot: [PlanItem], today: Date, catalog: OmniCatalog?,
                         preferences: PlanPreferences, filter: PlanFilter,
-                        calendar: Calendar = PlanPolicy.calendar, timeline: Bool = false) throws -> MorningSnapshot {
+                        calendar: Calendar = PlanPolicy.calendar, timeline: Bool = false,
+                        includeHierarchy: Bool = false, dependencies: [PlanDependency] = []) throws -> MorningSnapshot {
         let (scoped, schedules) = try inScopeItems(snapshot, catalog: catalog, preferences: preferences, filter: filter)
         let start = calendar.startOfDay(for: today)
         let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start
         let horizon = calendar.date(byAdding: .hour, value: 48, to: start) ?? start
         var result = MorningSnapshot()
+        let hideUnavailable = filter.hideUnavailable && filter.scope != .review
+        let time = hideUnavailable
+            ? PlanTimeIndex(items: snapshot, catalog: catalog, dependencies: dependencies) : nil
+        let visible = hideUnavailable || includeHierarchy ? scoped.filter {
+            visibleForReport($0, referenceDay: start, time: time, catalog: catalog, calendar: calendar)
+        } : []
+        if includeHierarchy {
+            // Both steps share the same scope. An unscheduled parent supplies
+            // context without taking a slot in the selection or capacity.
+            result.hierarchy = try PlannerListHierarchy(items: visible, catalog: catalog)
+        }
+        let visibleIDs = hideUnavailable ? Set(visible.map(\.id)) : nil
         for item in scoped where item.status == .todo || item.status == .doing {
+            let isVisible = visibleIDs?.contains(item.id) ?? true
             if let split = try splitSchedule(item, during: start..<end, calendar: calendar) {
                 // A past first part does not make the whole task overdue.
                 // Keep the remaining reservations out of whole-task scheduling.
                 if split.minutes > .zero {
                     result.existing.append(item)
-                } else if split.last < start {
+                } else if split.last < start, isVisible {
                     result.carryover.append(item)
                 }
                 continue
             }
             if let planned = item.planned, planned < end {
                 if planned >= start { result.existing.append(item); continue }
-                result.carryover.append(item)
+                if isVisible { result.carryover.append(item) }
                 // The timeline's urgent list remains independent. Only the
                 // two-step morning sheet must prevent duplicate decisions.
                 if !timeline { continue }
             }
+            guard isVisible else { continue }
             if item.hasSchedulePin && !timeline { continue }
             if item.planned == nil, schedules[item] != nil { continue }
             var tags = [MorningSuggestion.Tag]()
@@ -202,6 +218,27 @@ enum DayRoutineModel {
         dependencies: [PlanDependency] = [],
         now: Date = .now
     ) throws -> EveningSnapshot {
+        try eveningList(in: snapshot, today: today, catalog: catalog, preferences: preferences,
+                        filter: filter, calendar: calendar, dependencies: dependencies,
+                        now: now, includeHierarchy: false).summary
+    }
+
+    struct EveningList {
+        let summary: EveningSnapshot
+        let hierarchy: PlannerListHierarchy
+    }
+
+    static func eveningList(
+        in snapshot: [PlanItem],
+        today: Date,
+        catalog: OmniCatalog?,
+        preferences: PlanPreferences,
+        filter: PlanFilter,
+        calendar: Calendar = PlanPolicy.calendar,
+        dependencies: [PlanDependency] = [],
+        now: Date = .now,
+        includeHierarchy: Bool = true
+    ) throws -> EveningList {
         try PlanPolicy.validateDate(today)
         try PlanPolicy.validateDate(now)
         guard snapshot.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies,
@@ -225,6 +262,7 @@ enum DayRoutineModel {
         let settings = preferences.effectiveCapacity
         var runningIDs = Set<UUID>()
         var planned = [PlanItem](), completed = [PlanItem](), remaining = [PlanItem]()
+        var visible = [PlanItem]()
         var unknown = [PlanItem](), elsewhere = [PlanItem]()
         var effortOnly = [PlanItem](), effortSeconds = [UUID: Int]()
         var estimated = 0, recorded = 0, estimatedCount = 0, recordedCount = 0
@@ -235,6 +273,7 @@ enum DayRoutineModel {
         for item in scoped {
             guard visibleForReport(item, referenceDay: day.start, time: time, catalog: catalog, calendar: calendar)
             else { continue }
+            if includeHierarchy { visible.append(item) }
             let split = try splitSchedule(item, during: range, calendar: calendar)
             let scheduled = split.map { $0.minutes > .zero } ?? (item.planned.map(range.contains) == true)
             let finished = item.status == .done && item.completed.map(range.contains) == true
@@ -283,7 +322,7 @@ enum DayRoutineModel {
                 elsewhere.append(item)
             }
         }
-        return EveningSnapshot(
+        let summary = EveningSnapshot(
             day: day.start, filter: filter, group: preferences.group, workRestricted: preferences.workScope.active,
             plan: PlanStats(planned, runningIDs: runningIDs), completedToday: completed, completedElsewhere: elsewhere,
             unknownCompletions: unknown, remainingToday: remaining, effortOnly: effortOnly, effortSeconds: effortSeconds,
@@ -292,6 +331,8 @@ enum DayRoutineModel {
             unscheduled: unscheduled, totalEstimatedMinutes: estimated, totalCompletedSeconds: recorded,
             estimatedCount: estimatedCount, recordedCount: recordedCount
         )
+        let hierarchy = includeHierarchy ? try PlannerListHierarchy(items: visible, catalog: catalog) : .empty
+        return EveningList(summary: summary, hierarchy: hierarchy)
     }
 }
 
@@ -312,9 +353,10 @@ struct DayMorningSheet: View {
     @UIState private var reason = "每日规划"
     @UIState private var error: String?
 
-    private var snapshot: DayRoutineModel.MorningSnapshot {
+    private func snapshot(includeHierarchy: Bool) -> DayRoutineModel.MorningSnapshot {
         (try? DayRoutineModel.morning(in: store.items, today: today, catalog: catalog,
-            preferences: store.preferences, filter: filter)) ?? .init()
+            preferences: store.preferences, filter: filter, includeHierarchy: includeHierarchy,
+            dependencies: store.dependencies)) ?? .init()
     }
 
     private func projectedCapacity(_ data: DayRoutineModel.MorningSnapshot) -> DayCapacitySummary {
@@ -345,7 +387,7 @@ struct DayMorningSheet: View {
     }
 
     var body: some View {
-        let data = snapshot
+        let data = snapshot(includeHierarchy: true)
         let carryover = data.carryover
         let suggestions = data.suggestions
         VStack(spacing: .zero) {
@@ -365,12 +407,12 @@ struct DayMorningSheet: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: MistLayout.interval) {
                         if step == 1 {
-                            carryoverSection(carryover)
+                            carryoverSection(carryover, hierarchy: data.hierarchy)
                         } else {
                             if PlanPolicy.calendar.isDateInToday(today) {
                                 DailyFocusPanel(model: model, store: store, scope: .morning(filter))
                             }
-                            suggestionsSection(suggestions)
+                            suggestionsSection(suggestions, hierarchy: data.hierarchy)
                         }
                     }
                     .padding(PlannerLayout.margin)
@@ -412,7 +454,7 @@ struct DayMorningSheet: View {
         .frame(width: 780, height: 520)
         .mistSheet().foregroundStyle(Ink.primary)
         .sheet(item: $batch) { draft in
-            OmniBatchPreview(model: model, batch: draft) { outcome in
+            OmniBatchPreview(model: model, batch: draft, hierarchy: data.hierarchy) { outcome in
                 for id in outcome.states.keys { carryoverActions[id] = nil }
                 pickedIDs.subtract(outcome.states.keys)
                 error = outcome.complete ? nil : OmniBatch.Policy.unknown
@@ -421,11 +463,12 @@ struct DayMorningSheet: View {
     }
 
     @ViewBuilder
-    private func carryoverSection(_ carryover: [PlanItem]) -> some View {
+    private func carryoverSection(_ carryover: [PlanItem], hierarchy: PlannerListHierarchy) -> some View {
         if carryover.isEmpty {
             BlankState(symbol: "checkmark.seal", title: "没有昨日未完任务", detail: "可以直接进入下一步挑选今日重点。")
         } else {
-            ForEach(carryover) { item in
+            let hasAction = carryoverActions.values.contains { $0 != .skip }
+            PlannerTaskRows(carryover, hierarchy: hierarchy, item: \.self, locked: hasAction) { item in
                 let action = carryoverActions[item.id] ?? .skip
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
                     HStack {
@@ -480,12 +523,13 @@ struct DayMorningSheet: View {
     }
 
     @ViewBuilder
-    private func suggestionsSection(_ suggestions: [DayRoutineModel.MorningSuggestion]) -> some View {
+    private func suggestionsSection(_ suggestions: [DayRoutineModel.MorningSuggestion],
+                                    hierarchy: PlannerListHierarchy) -> some View {
         Text("手动排期 · 今日解冻、临近截止或旗标任务").font(.headline)
         if suggestions.isEmpty {
             BlankState(symbol: "sun.max", title: "暂无待排期项", detail: "当前范围内没有今日解冻、48 小时内截止或旗标待办。")
         } else {
-            ForEach(suggestions) { suggestion in
+            PlannerTaskRows(suggestions, hierarchy: hierarchy, item: \.item, locked: !pickedIDs.isEmpty) { suggestion in
                 let item = suggestion.item
                 let picked = pickedIDs.contains(item.id)
                 let conflict = PlanDeadline.conflicts(day: PlanPolicy.calendar.startOfDay(for: today), due: item.due)
@@ -556,7 +600,7 @@ struct DayMorningSheet: View {
         let todayStart = PlanPolicy.calendar.startOfDay(for: today)
         let explanation = reason.clean.isEmpty ? "每日规划" : reason.clean
         var updates = [(before: PlanItem, after: PlanItem, reason: String)]()
-        let data = snapshot
+        let data = snapshot(includeHierarchy: false)
         for item in data.carryover where item.scheduleParts == nil && !item.hasSchedulePin {
             guard let action = carryoverActions[item.id], action != .skip else { continue }
             var next = item

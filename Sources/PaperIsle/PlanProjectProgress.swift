@@ -20,6 +20,7 @@ struct PlanProjectProgress: Sendable {
     }
 
     let rows: [Row]
+    let hierarchy: PlannerListHierarchy
     let dates: String
     let scope: String
     let weekSeconds: Int
@@ -47,6 +48,8 @@ struct PlanProjectProgress: Sendable {
             let reference = item.planned ?? scoped.schedules[item]?.day ?? filter.focus
             return DayRoutineModel.visibleForReport(item, referenceDay: reference, time: time, catalog: catalog)
         }
+        // Build before selecting unfinished rows so visible completed parents can supply context.
+        hierarchy = try PlannerListHierarchy(items: visible, catalog: catalog)
         let paths = try WorkloadScope.paths(for: visible, snapshot: items, catalog: catalog)
         let week = PlanFilter(scope: .week, focus: filter.focus)
         let bounds = week.interval

@@ -6,6 +6,7 @@ struct WeekPlanSummary: View {
     let rows: [PlanItem]
     let start: Date
     let edit: (PlanItem) -> Void
+    var hierarchy: PlannerListHierarchy = .empty
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var runningIDs: Set<UUID> = []
     var today: Date = .now
@@ -297,7 +298,7 @@ struct WeekPlanSummary: View {
         .help(help + action)
         .contextMenu { Button(Layout.details) { showing = key } }
         .popover(isPresented: presented(key)) {
-            WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats, runningIDs: runningIDs,
+            WeekDashboardDetails(key: key, rows: rows, today: today, stats: stats, hierarchy: hierarchy, runningIDs: runningIDs,
                                  conflicts: conflicts,
                                  load: WeekDashboardLoad(start: start, capacities: dayCapacities)) { item in
                 showing = nil

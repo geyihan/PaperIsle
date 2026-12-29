@@ -43,7 +43,8 @@ extension PlanCenter {
         let carryoverItems = snapshot.carryover
         let urgentItems = snapshot.urgent
         let focusStrip = WeekFocusStrip(
-            focusItems: focusItems, runningIDs: snapshot.focusRunningIDs, candidates: snapshot.visibleRows, edit: edit,
+            focusItems: focusItems, runningIDs: snapshot.focusRunningIDs, candidates: snapshot.visibleRows,
+            hierarchy: snapshot.hierarchy, edit: edit,
             toggleFocus: { toggleWeeklyFocus($0, weekStart: weekStart) }
         )
         return VStack(spacing: Layout.gap) {
@@ -110,6 +111,7 @@ extension PlanCenter {
                     showBacklog: dayBacklogOpen && inspector.item == nil && plannerWorkWidth >= Layout.dayRailThreshold, meetingWorkspace: meetingWorkspace,
                     keyboardFocus: focusedTaskID, completion: completion, runningIDs: page.runningIDs,
                     executionPhases: page.executionPhases,
+                    hierarchy: snapshot.hierarchy,
                     togglePin: toggleGridPin, suggestBlock: suggestAlternative
                 )
             } else if filter.scope == .week {
@@ -143,6 +145,7 @@ extension PlanCenter {
             }
         } else if filter.scope == .week {
             WeekPlanSummary(stats: page.stats, rows: page.rows, start: weekStart, edit: edit,
+                            hierarchy: snapshot.weekDetailHierarchy,
                             dayCapacities: page.dayCapacities, runningIDs: page.runningIDs, today: request.today,
                             conflicts: snapshot.weekConflicts,
                             selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
@@ -186,7 +189,7 @@ extension PlanCenter {
             }
             dialog = .smartBatch(SmartBatchInput(source: supplement ? .remainder : .backlog,
                 day: filter.interval.start, version: store.generation, omniEnabled: model.omniEnabled,
-                items: selection, placement: placement, now: now))
+                items: selection, placement: placement, now: now, hierarchy: page.backlogHierarchy))
         }
     }
 
@@ -204,7 +207,7 @@ extension PlanCenter {
                     dragAccess: snapshot.access, dragSession: dragSession,
                     storeGeneration: store.generation, onDragStart: { activeDraggedItem = $0 },
                     addUnscheduled: { add(nil) }, edit: edit, close: toggleBacklogRail,
-                    gridDefaultMinutes: grid ? defaultMinutes : nil
+                    gridDefaultMinutes: grid ? defaultMinutes : nil, hierarchy: snapshot.backlogHierarchy
                 )
                 if grid || isWideForBacklog {
                     // A modal backdrop would intercept the drop, especially on small displays.
@@ -251,6 +254,7 @@ extension PlanCenter {
                 onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 },
                 runningIDs: snapshot.projection.runningIDs,
                 executionPhases: snapshot.projection.executionPhases,
+                hierarchy: snapshot.hierarchy,
                 togglePin: toggleGridPin, suggestBlock: suggestAlternative
             )
         } else {
@@ -266,7 +270,7 @@ extension PlanCenter {
             scope: filter.scope, days: snapshot.visibleDays, focus: filter.focus, today: today,
             group: group, projectLabels: page.projectLabels, selectDay: showDay, add: add, edit: edit, toggle: toggle, reveal: reveal,
             omniEnabled: model.omniEnabled, completion: completion, createdID: createdID,
-            onlyUnfinished: request.onlyUnfinished,
+            onlyUnfinished: request.onlyUnfinished, hierarchy: snapshot.hierarchy,
             mixedCustomer: filter.customer?.sources == .all,
             dayCapacities: page.dayCapacities, availabilities: page.availabilities, runningIDs: page.runningIDs,
             executionPhases: page.executionPhases,
@@ -279,6 +283,7 @@ extension PlanCenter {
             selectDayCapacity: { showDayTimeline($0) },
             quickReschedule: { item, day, reason in handleQuickReschedule(item, to: day, reason: reason) },
             changeProgress: { changeWeekProgress($0) },
+            onHideHighlight: { focusedTaskID = nil; createdID = nil },
             narrowWeek: plannerWorkWidth < Layout.min.width
         )
     }

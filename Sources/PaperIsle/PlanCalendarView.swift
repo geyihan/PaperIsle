@@ -97,6 +97,7 @@ struct PlanCalendarView: View {
     var completion: OmniCompletionAccess = .disabled
     var createdID: UUID? = nil
     var onlyUnfinished = false
+    var hierarchy: PlannerListHierarchy = .empty
     var mixedCustomer = false
     var dayCapacities: [Date: DayCapacitySummary] = [:]
     var availabilities: [UUID: PlanAvailability] = [:]
@@ -114,6 +115,7 @@ struct PlanCalendarView: View {
     var selectDayCapacity: ((Date) -> Void)? = nil
     var quickReschedule: ((PlanItem, Date?, String) -> Void)? = nil
     var changeProgress: ((PlanItem) -> Void)? = nil
+    var onHideHighlight: (() -> Void)? = nil
     var narrowWeek = false
     @AppStorage(PlanCreationUI.showOriginsKey) private var showOrigins = false
     @UIState private var collapsed = Set<UUID>()
@@ -572,6 +574,11 @@ struct PlanCalendarView: View {
 
     private func calendarRow(_ row: PlanCalendarOutline.Row, day: Date, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: .zero) {
+            // A parent on another date is context, never a second assignment
+            // or a drag/inline target on this date.
+            if row.depth == .zero, let parent = hierarchy.parentTitle(of: row.id) {
+                PlannerParentCaption(title: parent).padding(.bottom, Layout.secondaryInset)
+            }
             let rowCard = card(row, day: day, compact: compact).disabled(inline != nil)
             if scope == .week, compact, inline == nil, let dragAccess, dragAccess.canMove(row.item) {
                 rowCard.draggable(PlanDragPayload(
@@ -622,7 +629,14 @@ struct PlanCalendarView: View {
                 let label = Outline.children(row.childCount)
                 let action = (folded ? Outline.expandLabel : Outline.collapseLabel) + label
                 Button {
-                    if folded { collapsed.remove(row.id) } else { collapsed.insert(row.id) }
+                    if folded {
+                        collapsed.remove(row.id)
+                    } else {
+                        if days.contains(where: { $0.outline.hides(createdID, collapsing: row.id) }) {
+                            onHideHighlight?()
+                        }
+                        collapsed.insert(row.id)
+                    }
                 } label: {
                     HStack(spacing: Layout.secondaryInset) {
                         Image(systemName: folded ? Outline.expand : Outline.collapse)

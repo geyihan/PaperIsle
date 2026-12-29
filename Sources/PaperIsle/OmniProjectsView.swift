@@ -9,8 +9,8 @@ extension OmniProjectIndex {
         case outside
     }
 
-    /// Date scopes are flat. Only the full outline can hide a matching task
-    /// under a folded parent. Never search outside this directory or scope.
+    /// Filtered lists retain every match and reveal the target's path in the
+    /// view. Only the full outline omits folded descendants from page.rows.
     func locateCreated(_ id: UUID, page: Page, selection: Key?, scope: Scope,
                        collapsed: Set<UUID>, now: Date) throws -> CreationLocation {
         try Task.checkCancellation()
@@ -563,17 +563,9 @@ struct OmniProjectsView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: .zero) {
-                            ForEach(page.rows) { row in
-                                VStack(alignment: .leading, spacing: .zero) {
-                                    taskRow(row).disabled(inline != nil)
-                                    if let inline, inline.entry.anchor == row.id {
-                                        InlineTaskRow(inline, depth: row.depth, step: UI.taskIndent)
-                                            .padding(.leading, UI.entryGutter)
-                                    }
-                                }.id(row.id)
-                            }
+                            taskRows(page)
                             if let inline, inline.entry.anchor == nil {
-                                let previous = page.rows.last { $0.depth == .zero }?.item
+                                let previous = rendered == request ? page.insertionPredecessor(in: scope) : nil
                                 InlineTaskRow(inline, step: UI.taskIndent, previous: previous)
                                     .padding(.leading, UI.entryGutter).id(inline.entry.id)
                             }
@@ -598,6 +590,7 @@ struct OmniProjectsView: View {
                         reveal = nil
                     }
                     .id(data.current?.id)
+                    .id(rendered?.scope)
                 }
             }
         }
@@ -749,6 +742,31 @@ struct OmniProjectsView: View {
         .frame(width: UI.bar).help(UI.calculation).accessibilityLabel(UI.progress)
     }
 
+    @ViewBuilder private func taskRows(_ page: Index.Page) -> some View {
+        if rendered?.scope == .all {
+            // The full outline already applied its own depth and folding.
+            ForEach(page.rows) { row in taskEntry(row).id(row.id) }
+        } else {
+            // Wait for the matching snapshot before revealing a newly added
+            // child, otherwise the old outline does not know its ancestors.
+            let target = rendered == request ? (inline?.entry.anchor ?? reveal ?? createdID) : nil
+            PlannerTaskRows(page.rows, hierarchy: page.hierarchy, item: \.item,
+                            reveal: target, locked: inline != nil) { row in
+                taskEntry(row)
+            }
+        }
+    }
+
+    private func taskEntry(_ row: Index.Row) -> some View {
+        VStack(alignment: .leading, spacing: .zero) {
+            taskRow(row).disabled(inline != nil)
+            if let inline, inline.entry.anchor == row.id {
+                InlineTaskRow(inline, depth: row.depth, step: UI.taskIndent)
+                    .padding(.leading, UI.entryGutter)
+            }
+        }
+    }
+
     private func taskRow(_ row: Index.Row) -> some View {
         let item = row.item
         let title = item.title
@@ -756,9 +774,11 @@ struct OmniProjectsView: View {
         let mark = PlanCalendarMark(item: item, today: listing?.day ?? .now,
                                     completion: toggleTask == nil ? .disabled : completion)
         return HStack(spacing: MistLayout.verticalInset) {
-            if row.hasChildren {
-                disclosure(collapsed.contains(row.id), name: title) { toggle(row.id, in: $collapsed) }
-            } else { Color.clear.frame(width: UI.icon) }
+            if rendered?.scope == .all {
+                if row.hasChildren {
+                    disclosure(collapsed.contains(row.id), name: title) { toggle(row.id, in: $collapsed) }
+                } else { Color.clear.frame(width: UI.icon) }
+            }
             PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggleTask?(item) })
             Button { edit(item) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: MistLayout.interval) {

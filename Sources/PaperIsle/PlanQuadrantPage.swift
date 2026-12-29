@@ -228,6 +228,13 @@ struct PlanQuadrantPage: Sendable {
         } else { selectedLabel = "\(preferences.group.label)筛选 · \(filter.selected.count)" }
     }
 
+    /// Accept section rows after grouping. A separate priority, due date or
+    /// completion state can put the direct parent in another visible section.
+    func parentCaption(for row: PlanQuadrantProjection.Row) -> String? {
+        guard row.depth == .zero, let parent = row.parentID else { return nil }
+        return rows[parent]?.title
+    }
+
     /// Offsets refer to the original projection, but only include visible rail matches.
     func row(for id: UUID) -> PlanQuadrantProjection.Row? {
         guard let offset = rowOffsets[id] else { return nil }

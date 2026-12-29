@@ -24,6 +24,8 @@ struct OmniTodayIndexTests {
         static let another = PlanFacet(id: "other", path: category.path + ["其他"])
         static let source = "cycle", occurrence = "cycle.1", absent = "gone", inboxDone = "inboxDone"
         static let privateNote = "本机备注"
+        static let parent = "复核", stage = "校对", firstChild = "标题", secondChild = "脚注"
+        static let otherChild = "目录", finishedChild = "封面"
 
         static func task(_ id: String, status: PlanStatus = .todo, planned: Date? = nil, due: Date? = nil,
                          completed: Date? = nil, project: PlanFacet? = nil, tags: [PlanFacet] = [],
@@ -47,6 +49,65 @@ struct OmniTodayIndexTests {
     }
 
     private typealias S = Sample
+
+    private func outline(_ page: Index.Page, in group: Index.Group) throws -> [TaskBoardOutline.Row] {
+        try page.hierarchy.outline(for: page.rows(in: group).map(\.item)).rows
+    }
+
+    @Test("个人与客户今日任务按标识聚合同名上级，跨组标题不影响列表、计数和定位")
+    func localHierarchyInPersonalAndCustomerSections() throws {
+        let parent = PlanItem(title: S.parent, planned: S.today, project: S.project)
+        let twin = PlanItem(title: S.parent, project: S.twin)
+        let stage = PlanItem(title: S.stage, project: S.project, localParentID: parent.id)
+        let first = PlanItem(title: S.firstChild, planned: S.today, project: S.project, tags: [S.tag],
+                             localParentID: stage.id)
+        let other = PlanItem(title: S.otherChild, planned: S.today, project: S.twin, localParentID: twin.id)
+        let second = PlanItem(title: S.secondChild, planned: S.today, project: S.project, localParentID: stage.id)
+        let finished = PlanItem(title: S.finishedChild, status: .done, completed: S.now, project: S.project,
+                                localParentID: stage.id)
+        let planned = [first, other, second, parent]
+        let items = planned + [stage, twin, finished]
+        let customer = try Index(catalog: S.catalog(items), items: items)
+        let personal = try Index.Personal(items: items, catalog: nil, enabled: false, preferences: .init(), origin: .local)
+        let branch = Index.Filter(folderID: S.folder.id, sources: .all)
+        for page in try [personal.page(now: S.now), customer.page(now: S.now, filter: branch)] {
+            #expect(page.rows(in: .planned).map(\.item) == planned)
+            let rows = try outline(page, in: .planned)
+            #expect(rows.map(\.id) == [parent.id, stage.id, first.id, second.id, twin.id, other.id])
+            #expect(rows.compactMap(\.title) == [stage.title, twin.title])
+            let done = try outline(page, in: .completed)
+            #expect(done.map(\.id) == [parent.id, stage.id, finished.id])
+            #expect(done.compactMap(\.title) == [parent.title, stage.title])
+            #expect(page.pending == planned.count && page.rows(in: .completed).map(\.id) == [finished.id])
+            #expect(page.group(containing: parent.id) == .planned && page.group(containing: stage.id) == nil)
+            #expect(page.group(containing: finished.id) == .completed)
+        }
+        let search = try personal.page(now: S.now, filter: .init(query: first.title))
+        #expect(try outline(search, in: .planned).map(\.id) == [parent.id, stage.id, first.id])
+        let tagged = try personal.page(now: S.now, filter: .init(tag: .tag(S.tag.id)))
+        #expect(try outline(tagged, in: .planned).map(\.id) == [first.id])
+        let untagged = try personal.page(now: S.now, filter: .init(tag: .untagged))
+        #expect(untagged.hierarchy.parentTitle(of: first.id) == nil)
+        #expect(untagged.hierarchy.parentTitle(of: second.id) == stage.title)
+        let remoteOnly = try customer.page(now: S.now, filter: .init(folderID: S.folder.id))
+        #expect(remoteOnly.pending == .zero && remoteOnly.hierarchy.isEmpty)
+
+        var byParent = branch
+        byParent.query = stage.title
+        let matches = try customer.page(now: S.now, filter: byParent)
+        #expect(matches.rows(in: .planned).map(\.id) == [first.id, second.id])
+        #expect(matches.rows(in: .completed).map(\.id) == [finished.id])
+        #expect(try outline(matches, in: .planned).compactMap(\.title) == [parent.title, stage.title])
+        // Resume and reports also include the matching undated parent itself.
+        #expect(try customer.resumableIDs(filter: byParent) == [first.id, second.id, stage.id])
+        var reported = [UUID]()
+        _ = try customer.visitReportItems(filter: byParent) { reported.append($0.id) }
+        #expect(reported == [first.id, second.id, stage.id, finished.id])
+        byParent.tag = .tag(S.tag.id)
+        let taggedMatches = try customer.page(now: S.now, filter: byParent)
+        #expect(try outline(taggedMatches, in: .planned).map(\.id) == [first.id])
+        #expect(try customer.resumableIDs(filter: byParent) == [first.id])
+    }
 
     private func draft(_ selection: Index.Filter, at date: Date = S.now) throws -> OmniEditDraft {
         try OmniEditDraft(target: selection.newTask(at: date), catalog: S.catalog([]),
@@ -112,12 +173,14 @@ struct OmniTodayIndexTests {
         #expect(Set(branch.projects.map(\.id)) == [S.first.id, S.empty.id, nestedProject.id])
         #expect(branch.projectLabel(other.id) == nil && branch.tagLabel(S.tag.id) != nil)
         #expect(branch.rows(in: .completed).map(\.item) == [direct])
+        #expect(try outline(branch, in: .planned).map(\.id) == [parent.id, child.id])
         filter.project = .project(nestedProject.id)
         filter.tag = .tag(S.tag.id)
         filter.query = parent.title
         let narrowed = try index.page(now: S.now, filter: filter)
         #expect(narrowed.rows(in: .planned).map(\.item) == [child])
         #expect(narrowed.rows(in: .planned).first?.schedule?.inherited == true)
+        #expect(try outline(narrowed, in: .planned).map(\.id) == [child.id])
         #expect(filter.clearingLocalFilters == Index.Filter(folderID: S.folder.id))
         let vacant = try index.page(now: S.now, filter: .init(folderID: empty.id))
         #expect(!vacant.unavailable && vacant.projects.isEmpty && vacant.pending == 0 && vacant.completed == 0)
@@ -210,7 +273,8 @@ struct OmniTodayIndexTests {
         let rows = [later, parent, child, nested, own, due, late, done, cancelled]
         let parents = ["child": "parent", "nested": "child", "own": "parent", "due": "parent",
                        "late": "parent", "done": "parent", "cancelled": "parent"]
-        let index = try S.index(rows, parents: parents, times: ["parent": S.now, "later": S.soon])
+        let catalog = S.catalog(rows, parents: parents, times: ["parent": S.now, "later": S.soon])
+        let index = try Index(catalog: catalog, items: rows.reversed())
         let page = try index.page(now: S.now)
         let planned = page.rows(in: .planned)
         #expect(planned.map(\.item) == [parent, child, nested, later])
@@ -219,11 +283,32 @@ struct OmniTodayIndexTests {
         #expect(page.rows(in: .dueToday).map(\.item) == [due])
         #expect(page.rows(in: .overdue).map(\.item) == [late])
         #expect(page.rows(in: .completed).map(\.item) == [done])
+        for group in [Index.Group.dueToday, .overdue, .completed] {
+            let rows = try outline(page, in: group)
+            #expect(rows.map(\.id) == [parent.id] + page.rows(in: group).map(\.id))
+            #expect(rows.compactMap(\.title) == [parent.title])
+        }
         #expect(page.pending == 6 && page.completed == 1)
         let filtered = try index.page(now: S.now, filter: .init(tag: .tag(S.tag.id)))
         #expect(filtered.rows(in: .planned).map(\.item) == [nested])
         #expect(filtered.rows(in: .planned).first?.plannedTime == S.now)
         #expect(try index.page(now: S.tomorrow).rows(in: .planned).map(\.item) == [own])
+
+        let personal = try Index.Personal(items: rows, catalog: catalog, enabled: true,
+                                          preferences: .init(), origin: .omniFocus)
+        let personalPage = try personal.page(now: S.now)
+        let agenda = try TodayAgendaProjection(page: personalPage, now: S.now, version: UUID(), catalog: catalog,
+                                               settings: .init())
+        let target = try #require(agenda.destinations[nested.id]?.taskID)
+        #expect(agenda.destinations[nested.id]?.detail.contains(child.title) == true)
+        let narrowAgenda = try TodayAgendaProjection(page: filtered, now: S.now, version: UUID(), catalog: catalog,
+                                                    settings: .init())
+        #expect(narrowAgenda.destinations[nested.id]?.detail.contains(child.title) == false)
+        #expect(personalPage.group(containing: target) == .planned)
+        #expect(personalPage.group(containing: child.id) == .running)
+        let tree = try personalPage.hierarchy.outline(for: personalPage.rows(in: .planned).map(\.item))
+        #expect(tree.ancestors(of: target) == [parent.id, child.id])
+        #expect(tree.rows.compactMap(\.title) == [child.title])
     }
 
     @Test func movedParentPassesTheDayWithoutAnObsoleteTime() throws {
@@ -296,6 +381,7 @@ struct OmniTodayIndexTests {
             let page = try index.page(now: S.now, filter: .init(query: term))
             let row = try #require(page.rows(in: .planned).first)
             #expect(page.pending == 1 && row.id == child.id && row.parentTitle == "release" && row.hasChildren)
+            #expect(try outline(page, in: .planned).map(\.id) == [child.id])
         }
         let inbox = try index.page(now: S.now, filter: .init(query: "收件箱"))
         #expect(inbox.rows(in: .planned).first?.hasChildren == false)
@@ -310,12 +396,13 @@ struct OmniTodayIndexTests {
         occurrence.reviewID = live.id
         occurrence.title = live.title
         let rows = [live, occurrence]
-        var catalog = S.catalog(rows)
+        var catalog = S.catalog(rows, parents: [S.occurrence: S.source])
         catalog.completionStates = [S.source: .init(repeating: true, past: false, modified: nil),
                                     S.occurrence: .init(repeating: false, past: true, modified: nil)]
         let page = try Index(catalog: catalog, items: rows).page(now: S.now)
         #expect(page.rows(in: .completed).map(\.id) == [occurrence.id])
         #expect(page.rows(in: .planned).map(\.id) == [live.id])
+        #expect(try outline(page, in: .completed).map(\.id) == [occurrence.id])
         #expect(page.pending == 1 && page.completed == 1)
     }
 

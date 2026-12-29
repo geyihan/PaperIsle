@@ -35,24 +35,33 @@ struct TaskBoardFolds {
 }
 
 struct TaskBoardGroupHeader: View {
+    enum Scope {
+        case column, section
+        func count(_ value: Int) -> String {
+            switch self {
+            case .column: "本列 \(value) 项子任务"
+            case .section: "本组 \(value) 项子任务"
+            }
+        }
+    }
     private enum UI {
         static let open = "chevron.down", closed = "chevron.right"
         static let show = "展开子任务", hide = "收起子任务"
         static let expanded = "已展开", collapsed = "已收起"
         static func level(_ depth: Int) -> String { "第 \(depth + TaskBoardUI.single) 层" }
         static let lines = 2
-        static func count(_ value: Int) -> String { "本列 \(value) 项子任务" }
     }
 
     let title: String
     let depth: Int
     let count: Int
     let collapsed: Bool
+    var scope: Scope = .column
     let toggle: () -> Void
 
     var body: some View {
         let label = collapsed ? UI.show : UI.hide
-        let description = [UI.level(depth), UI.count(count), collapsed ? UI.collapsed : UI.expanded]
+        let description = [UI.level(depth), scope.count(count), collapsed ? UI.collapsed : UI.expanded]
             .joined(separator: PlanCalendarLayout.separator)
         Button(action: toggle) {
             HStack(spacing: MistLayout.gap) {
