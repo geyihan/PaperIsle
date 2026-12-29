@@ -31,6 +31,20 @@ struct TaskBoardPeriodRenderTests {
         ]
     }
     private typealias F = Fixture
+    private enum Hierarchy {
+        static let folder = ".build/boardHierarchy"
+        static let layouts: [(name: String, size: CGSize)] = [
+            ("board.png", PlannerLayout.base),
+            ("board-minimum.png", PlannerLayout.min),
+            ("board-guide.png", CGSize(width: PlannerLayout.base.width,
+                                       height: PlannerLayout.base.height + PlannerLayout.margin))
+        ]
+        static let course = "设计写作课程", lesson = "第一课讲义", event = "筹备读书会"
+        static let introduction = "设计开场问题", practice = "编写课堂练习", answers = "补充参考答案"
+        static let venue = "预订活动场地", equipment = "确认投影设备", check = "复核报名表"
+        static let reading = "整理阅读材料"
+        static let unexpectedEdit: Testing.Comment = "查看子任务层级不应打开编辑器"
+    }
 
     @Test("跨年周切换周期和已完成筛选，分段学习任务只占一张卡，保留手动列和原始用时")
     func board() async throws {
@@ -117,8 +131,80 @@ struct TaskBoardPeriodRenderTests {
         }
     }
 
+    @Test("交错存放的多级子任务按上级展示，跨列和完成项各自保留，查看层级不改归档")
+    func hierarchy() async throws {
+        typealias H = Hierarchy
+        try await WorkspaceTestStartup.run(prepare: { files in
+            try LocalState(examples: false).save(to: files.settings)
+        }) { model, _ in
+            let store = model.plans
+            try #require(!model.omniEnabled && store.reportHome != Desktop.home)
+            let monday = try WeekPolicy.decode(F.monday)
+            let week = PlanFilter(scope: .week, focus: monday)
+            let period = TaskBoardPeriod(unit: .week, focus: monday)
+            let observed = try #require(WeekPolicy.shift(monday, by: WeekPolicy.next))
+            let learning = try PlanFacet.local(F.learning), work = try PlanFacet.local(F.work)
+            let course = PlanItem(title: H.course, project: learning)
+            let lesson = PlanItem(title: H.lesson, project: learning, localParentID: course.id)
+            let event = PlanItem(title: H.event, project: work)
+            func child(_ title: String, of parent: PlanItem, status: PlanStatus = .todo) -> PlanItem {
+                PlanItem(title: title, status: status, planned: monday, completed: status == .done ? monday : nil,
+                         project: parent.project, localParentID: parent.id)
+            }
+            let first = child(H.introduction, of: lesson), other = child(H.venue, of: event)
+            let second = child(H.practice, of: lesson), writing = child(H.answers, of: lesson, status: .doing)
+            let waiting = child(H.equipment, of: event), review = child(H.check, of: event)
+            let finished = child(H.reading, of: lesson, status: .done)
+            for item in [course, lesson, event, first, other, second, writing, waiting, review, finished] {
+                try store.save(item, replacing: nil)
+            }
+
+            let items = store.items, version = store.generation
+            let archive = TaskBoardArchive(home: store.reportHome)
+            let initial = try archive.read()
+            var state = initial.state
+            // Pin the interleaved source order so the example does not depend
+            // on insertion order, task names or randomly generated IDs.
+            let queue = [first.id, other.id, second.id]
+            for index in state.columns.indices {
+                switch state.columns[index].id {
+                case .queue: state.columns[index].positions = queue
+                case .waiting: state.columns[index].positions = [waiting.id]
+                case .review: state.columns[index].positions = [review.id]
+                case .doing: break
+                }
+            }
+            let saved = try archive.save(state, replacing: initial, store: store, version: version)
+            let scope = try TaskBoardScope(items: items, catalog: nil, version: version, enabled: false,
+                                           preferences: store.preferences, filter: week, now: observed)
+            let result = try TaskBoardProjection(scope: scope, state: saved.state, period: period)
+            let expected = Set(queue + [writing.id, waiting.id, review.id, finished.id])
+            #expect(result.displayed == expected && result.summary.total == expected.count)
+            let column = try #require(result.lanes.first { $0.id == .queue })
+            #expect(column.outline.rows.map(\.id) == [course.id, lesson.id, first.id, second.id, event.id, other.id])
+            #expect(result.completedOutline.rows.map(\.id) == [course.id, lesson.id, finished.id])
+            #expect(result.done == [finished.id])
+            #expect(result.location[writing.id] == .doing && result.location[waiting.id] == .waiting)
+            #expect(result.location[review.id] == .review)
+            #expect(queue.allSatisfy { result.location[$0] == .queue })
+            let suite = UUID().uuidString
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(false, forKey: CalendarBusyFeed.preference)
+            defaults.set(true, forKey: TaskBoardUI.showDoneKey)
+            for layout in H.layouts {
+                let view = TaskBoardView(model: model, store: store, filter: week, clearSelection: {},
+                                         edit: { _ in Issue.record(H.unexpectedEdit) }, period: period)
+                try await capture(view, size: layout.size, scheme: .light, defaults: defaults,
+                                  name: layout.name, directory: H.folder)
+                try archive.check(saved)
+                #expect(store.generation == version && store.items == items)
+            }
+        }
+    }
+
     private func capture(_ view: TaskBoardView, size: CGSize, scheme: ColorScheme,
-                         defaults: UserDefaults, name: String) async throws {
+                         defaults: UserDefaults, name: String, directory: String = Fixture.folder) async throws {
         let viewport = CGSize(width: size.width, height: size.height - PlannerLayout.topHeight - PlannerLayout.footer)
         let host = NSHostingView(rootView: view.background(Ink.sheet).foregroundStyle(Ink.primary)
             .environment(\.paperStyle, .plain).environment(\.colorScheme, scheme).defaultAppStorage(defaults))
@@ -136,7 +222,7 @@ struct TaskBoardPeriodRenderTests {
         guard F.preview else { return }
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let folder = URL(fileURLWithPath: F.folder, isDirectory: true)
+        let folder = URL(fileURLWithPath: directory, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let data = try #require(bitmap.representation(using: .png, properties: [:]))
         try data.write(to: folder.appending(path: name), options: .atomic)

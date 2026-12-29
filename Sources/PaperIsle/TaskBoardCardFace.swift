@@ -3,7 +3,7 @@ import IsleCore
 
 private enum BoardFaceUI {
     static let complete = "标记完成", reopen = "重新打开", schedule = "安排时间"
-    static let empty = "circle", started = "circle.lefthalf.filled", checked = "checkmark.circle.fill", parent = "arrow.turn.down.right"
+    static let empty = "circle", started = "circle.lefthalf.filled", checked = "checkmark.circle.fill"
     static let calendar = "calendar", pin = "pin.fill"
     static let selectedStroke: CGFloat = 2
     static let badgePriority: Double = 1
@@ -41,10 +41,6 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
                 completion
                 title
                 actions()
-            }
-            if let parent = row.parent {
-                Label { Text(verbatim: parent) } icon: { Image(systemName: UI.parent) }
-                    .font(.caption).lineLimit(TaskBoardUI.single).foregroundStyle(Ink.secondary).help(parent)
             }
             HStack(spacing: MistLayout.gap) {
                 Text(verbatim: project).font(.caption).foregroundStyle(Ink.secondary)
@@ -92,7 +88,8 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
             .lineLimit(TaskBoardUI.titleLines).multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         if let edit, row.readOnlyHint == nil {
-            Button(action: edit) { text }.buttonStyle(.plain).help(row.item.title)
+            Button(action: edit) { text }.buttonStyle(.plain)
+                .help([row.parent, row.item.title].compactMap { $0 }.joined(separator: PlanCalendarLayout.separator))
         } else {
             text.help(row.readOnlyHint ?? row.item.title)
         }

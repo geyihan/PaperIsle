@@ -14,8 +14,10 @@ struct TaskBoardViewTests {
             try LocalState(examples: false).save(to: files.settings)
         }) { model, _ in
             let now = ActionFixture.now
-            let item = PlanItem(title: Fixture.completed, status: .done, completed: now)
+            let parent = PlanItem(title: Fixture.active)
+            let item = PlanItem(title: Fixture.completed, status: .done, completed: now, localParentID: parent.id)
             let store = model.plans
+            try store.save(parent, replacing: nil)
             try store.save(item, replacing: nil)
             let inspector = PlanTaskInspectorState()
             inspector.open(item, model: model)
@@ -36,7 +38,13 @@ struct TaskBoardViewTests {
             #expect(visible.hidesSelection(inspector, current: visible.request, showDone: false))
             #expect(!filtered.hidesSelection(inspector, current: visible.request, showDone: true))
             #expect(filtered.hidesSelection(inspector, current: filtered.request, showDone: true))
+            var folds = TaskBoardFolds()
+            folds.toggle(parent.id, in: .queue)
+            #expect(!visible.hidesSelection(inspector, current: visible.request, showDone: true, folds: folds))
+            folds.toggle(parent.id, in: nil)
+            #expect(visible.hidesSelection(inspector, current: visible.request, showDone: true, folds: folds))
             draft.form.item.note = Fixture.note
+            #expect(!visible.hidesSelection(inspector, current: visible.request, showDone: true, folds: folds))
             #expect(inspector.dirty && !filtered.hidesSelection(inspector, current: filtered.request, showDone: true))
             #expect(inspector.draft === draft && draft.form.item.note == Fixture.note)
         }

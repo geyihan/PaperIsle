@@ -21,7 +21,8 @@ struct TaskBoardScope: Sendable {
         var finished: Bool { item.status == .done }
     }
 
-    /// Adding a subtask retires the parent's card, not its own recorded time.
+    /// Group headers are not executable cards. An eligible group's own
+    /// time is still counted exactly once, even when several lanes show it.
     struct LoggedParent: Sendable {
         let item: PlanItem
         let parent: String?
@@ -37,6 +38,14 @@ struct TaskBoardScope: Sendable {
     let retained: Set<UUID>
     let historicalIDs: Set<String>
     let loggedParents: [LoggedParent]
+    /// Direct execution-to-execution edges only. Neither a hidden ancestor nor
+    /// its name may be recovered by walking through a filtered-out group.
+    let parentLinks: [UUID: UUID]
+    let parentTitles: [UUID: String]
+    /// Leaf-only keys for sibling sorting. A filter may hide the heading
+    /// without making tasks from different branches siblings.
+    let sortParents: [UUID: UUID]
+    let waitingTag: String?
     let nextChange: Date?
 
     init(items: [PlanItem], catalog: OmniCatalog?, version: UUID, enabled: Bool,
@@ -76,31 +85,51 @@ struct TaskBoardScope: Sendable {
         // ordinary child IDs. Scheduling and the board must agree on that set.
         let access = OmniCompletionAccess(enabled: enabled, catalog: directory)
         let historicalIDs = Set(directory?.taskIDs.filter { access.isHistorical($0) } ?? [])
+        // ActionSnapshot validated the complete local tree and remote catalog.
+        // Apply the same access rules to both endpoints, independently of the
+        // order in which tasks arrived from the archive.
+        func eligible(_ item: PlanItem) -> (historical: Bool, closed: Bool)? {
+            guard !item.missing, item.status.countsAsWork, work.includes(item) else { return nil }
+            guard let id = item.remoteID else { return (false, false) }
+            let closedProject = item.project.map { closed.contains($0.id) } ?? false
+            let historical = historicalIDs.contains(id)
+            guard item.project.map({ !dropped.contains($0.id) }) ?? true,
+                  !(historical || closedProject) || (includeCompletedHistory && item.status == .done)
+            else { return nil }
+            return (historical, closedProject)
+        }
+        var links = [UUID: UUID](), titles = [UUID: String](), sorting = [UUID: UUID]()
         let settings = preferences.effectiveCapacity
         var nextChange: Date?
         for item in external + items.filter({ $0.origin != .omniFocus }) {
             try Task.checkCancellation()
-            guard !item.missing, item.status.countsAsWork, work.includes(item) else { continue }
-            var isGroup = groups.contains(item.id)
-            var parent = item.localParentID.flatMap { local[$0]?.title }
-            var historical = false, closedProject = false
-            if let id = item.remoteID {
-                closedProject = item.project.map { closed.contains($0.id) } ?? false
-                historical = historicalIDs.contains(id)
-                guard item.project.map({ !dropped.contains($0.id) }) ?? true,
-                      !(historical || closedProject) || (includeCompletedHistory && item.status == .done)
-                else { continue }
-                isGroup = parents.contains(id)
-                parent = directory?.parents[id].flatMap { remote[$0]?.title }
+            guard let membership = eligible(item) else { continue }
+            let isGroup = item.remoteID.map(parents.contains) ?? groups.contains(item.id)
+            let action = graph.actions[item.id]
+            guard isGroup || item.status == .done || action != nil else { continue }
+            let included = selected.contains(item.id)
+            let direct = item.localParentID.flatMap { local[$0] }
+                ?? item.remoteID.flatMap { directory?.parents[$0] }.flatMap { remote[$0] }
+            var parent: String?
+            if let direct, let ancestor = eligible(direct), ancestor.historical == membership.historical {
+                if !isGroup { sorting[item.reviewIdentity] = direct.reviewIdentity }
+                if included && selected.contains(direct.id) {
+                    links[item.reviewIdentity] = direct.reviewIdentity
+                    parent = direct.title
+                } else if !included {
+                    // Hidden cards are retained for capacity and saved ordering.
+                    // They cannot supply headings or search matches.
+                    parent = direct.title
+                }
             }
             if isGroup {
-                if item.workLog != nil, selected.contains(item.id) {
+                guard included else { continue }
+                titles[item.reviewIdentity] = item.title
+                if item.workLog != nil {
                     loggedParents.append(LoggedParent(item: item, parent: parent))
                 }
                 continue
             }
-            let action = graph.actions[item.id]
-            guard item.status == .done || action != nil else { continue }
             // Only project progress for display. Editors, dependency checks and
             // external writes use the unchanged task from the authorized scope.
             let execution = PlanExecution(item, at: now, catalog: directory, settings: settings)
@@ -115,10 +144,10 @@ struct TaskBoardScope: Sendable {
                             deadline: action?.due ?? item.due, execution: execution.status, phase: execution.phase,
                             schedule: schedule, explicitEnd: explicitEnd,
                             estimatedMinutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: directory),
-                            isHistorical: historical, closedProject: closedProject)
+                            isHistorical: membership.historical, closedProject: membership.closed)
             cards[card.id] = card
             order.append(card.id)
-            if selected.contains(item.id) { visible.insert(card.id) }
+            if included { visible.insert(card.id) }
         }
         self.version = version
         self.now = now
@@ -127,6 +156,10 @@ struct TaskBoardScope: Sendable {
         self.retained = retained
         self.historicalIDs = historicalIDs
         self.loggedParents = loggedParents
+        self.parentLinks = links
+        self.parentTitles = titles
+        self.sortParents = sorting
+        self.waitingTag = graph.rules.waitingTag
         self.cards = cards
         self.order = order
         self.visible = visible

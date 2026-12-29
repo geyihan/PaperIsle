@@ -114,6 +114,8 @@ struct TaskBoardHistoryTests {
         #expect(scope.cards[parent.id] == nil && scope.cards[open.id] == nil)
         let result = try board(scope)
         #expect(result.displayed == [child.id] && result.done == [child.id])
+        #expect(result.completedOutline.rows.map(\.id) == [parent.reviewIdentity, child.reviewIdentity])
+        #expect(result.completedOutline.rows.first?.title == parent.title)
         #expect(result.summary.done == result.done.count && result.summary.total == result.done.count)
     }
 

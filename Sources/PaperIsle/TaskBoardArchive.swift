@@ -10,6 +10,8 @@ enum TaskBoardPolicy: LocalArchivePolicy {
     static let capacity = 1...PlanPolicy.maxItems
     static let unavailable = Problem("无法读取或保存任务看板。请检查文件格式、权限和磁盘空间，原文件已保留。")
     static let stale = Problem("看板或计划已变化，请重新载入后操作。")
+    static let differentParent = Problem("同列排序只能调整同一上级下的任务。拖动不会更改上级。")
+    static let invalidHierarchy = Problem("任务层级无效，请核对上级关系和层级深度。已保留原有任务和看板位置。")
     static let invalid = Problem("请核对列名、顺序、在制上限和标签。列名及绑定标签不能重复。")
     static let finished = "已完成"
 }

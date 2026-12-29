@@ -8,11 +8,16 @@ struct TaskBoardProjection: Sendable {
         var id: TaskBoardLane { column.id }
         let all: [UUID]
         let shown: [UUID]
+        let outline: TaskBoardOutline
+        fileprivate let hasGroups: Bool
+        fileprivate let peers: [UUID?: [UUID]]
         var full: Bool { column.limit.map { all.count >= $0 } ?? false }
     }
 
     let lanes: [Lane]
     let done: [UUID]
+    let completedOutline: TaskBoardOutline
+    private let parents: [UUID: UUID]
     let location: [UUID:TaskBoardLane]
     // Only visible manual positions can be released. A pin remains a pin
     // when its current column happens to match the inferred status.
@@ -38,10 +43,26 @@ struct TaskBoardProjection: Sendable {
         try period?.validate()
         try PlanPolicy.checkInput(query, "看板搜索", limit: PlanPolicy.maxTitle)
         let text = query.clean
-        func matches(_ item: PlanItem, parent: String?) -> Bool {
-            text.isEmpty || [item.title, parent, item.project?.fullName].contains {
-                $0?.localizedCaseInsensitiveContains(text) == true
+        // Only the scoped links can participate in a title search. Cache each
+        // parent match once even when a project has many visible descendants.
+        var matchingParents = Set<UUID>()
+        if !text.isEmpty {
+            for (id, title) in scope.parentTitles {
+                try Task.checkCancellation()
+                if title.localizedCaseInsensitiveContains(text) { matchingParents.insert(id) }
             }
+        }
+        func matches(_ item: PlanItem) -> Bool {
+            if text.isEmpty || item.title.localizedCaseInsensitiveContains(text) ||
+                item.project?.fullName.localizedCaseInsensitiveContains(text) == true { return true }
+            guard !matchingParents.isEmpty else { return false }
+            var current = item.reviewIdentity
+            for _ in .zero..<PlanPolicy.maxDepth {
+                guard let parent = scope.parentLinks[current] else { break }
+                if matchingParents.contains(parent) { return true }
+                current = parent
+            }
+            return false
         }
         var shown = Set<UUID>(), completed = [UUID]()
         var summary = TaskBoardPeriod.Summary(), metrics = [UUID: TaskBoardPeriod.Metrics]()
@@ -72,7 +93,7 @@ struct TaskBoardProjection: Sendable {
                 placement[id] = lane
                 grouped[lane, default: []].append(id)
             }
-            guard scope.visible.contains(id), matches(card.item, parent: card.parent) else { continue }
+            guard scope.visible.contains(id), matches(card.item) else { continue }
             // Date and subset restrict only this view. A completion belongs
             // to one date, while its work can contribute to earlier periods.
             if let period {
@@ -88,7 +109,7 @@ struct TaskBoardProjection: Sendable {
         if let period {
             for group in scope.loggedParents {
                 try Task.checkCancellation()
-                guard matches(group.item, parent: group.parent) else { continue }
+                guard matches(group.item) else { continue }
                 summary.includeParent(group.item, seconds: period.actualSeconds(for: group.item, now: scope.now))
             }
             completed.sort {
@@ -96,14 +117,23 @@ struct TaskBoardProjection: Sendable {
             }
             PlanArchivePolicy.log.debug("Board projected, unit=\(period.unit.rawValue), subset=\(period.subset.rawValue), cards=\(shown.count), done=\(completed.count)")
         }
-        lanes = state.columns.map { column in
+        parents = scope.sortParents
+        completedOutline = try TaskBoardOutline(ids: completed, parents: scope.parentLinks, titles: scope.parentTitles)
+        lanes = try state.columns.map { column in
             let all = grouped[column.id] ?? []
-            return Lane(column: column, all: all, shown: all.filter(shown.contains))
+            let ids = all.filter(shown.contains)
+            let outline = try TaskBoardOutline(ids: ids, parents: scope.parentLinks, titles: scope.parentTitles)
+            let peers = Dictionary(grouping: ids) { scope.sortParents[$0] }
+            let hasGroups = all.contains { scope.sortParents[$0] != nil }
+            return Lane(column: column, all: all, shown: ids, outline: outline, hasGroups: hasGroups, peers: peers)
         }
         var ordinal = [UUID:Int]()
         for lane in lanes {
-            for (index, id) in lane.shown.enumerated() { ordinal[id] = index }
+            for ids in lane.peers.values {
+                for (index, id) in ids.enumerated() { ordinal[id] = index }
+            }
         }
+        PlanArchivePolicy.log.debug("Board outline projected, groups=\(scope.parentTitles.count), visible=\(shown.count)")
         self.ordinal = ordinal
         retained = scope.retained
         externalVersion = scope.enabled ? scope.version : nil
@@ -117,23 +147,51 @@ struct TaskBoardProjection: Sendable {
         self.state = state
     }
 
+    func siblings(of id: UUID, in lane: Lane) -> [UUID] {
+        lane.peers[parents[id]] ?? []
+    }
+
+    func ancestors(of id: UUID, in lane: TaskBoardLane?) -> Set<UUID> {
+        if let lane {
+            return lanes.first { $0.id == lane }?.outline.ancestors(of: id) ?? []
+        }
+        return completedOutline.ancestors(of: id)
+    }
+
     func checkBinding(_ id: UUID, lane: TaskBoardLane, snapshot: TaskBoardArchive.Snapshot, version: UUID) throws {
         guard externalVersion == version, state == snapshot.state, displayed.contains(id), location[id] == lane
         else { throw TaskBoardPolicy.stale }
     }
 
-    func moving(_ id: UUID, to lane: TaskBoardLane, before anchor: UUID?) throws -> TaskBoardState {
+    func moving(_ id: UUID, to lane: TaskBoardLane, before anchor: UUID?, onGroup: UUID? = nil) throws -> TaskBoardState {
         let target = try destination(for: id, lane: lane)
         guard anchor != id, anchor.map(target.shown.contains) ?? true,
               let index = state.columns.firstIndex(where: { $0.id == lane }) else { throw TaskBoardPolicy.stale }
-        var ordered = target.all.filter { $0 != id }
-        let offset = anchor.flatMap { ordered.firstIndex(of: $0) } ?? ordered.endIndex
+        let sameLane = location[id] == lane
+        if let onGroup {
+            guard anchor == nil, target.outline.rows.contains(where: { $0.id == onGroup && $0.title != nil })
+            else { throw TaskBoardPolicy.stale }
+            // A header never means "move to the end" in the current lane.
+            if sameLane {
+                guard parents[id] == onGroup else { throw TaskBoardPolicy.differentParent }
+                return state
+            }
+        }
+        let peers = siblings(of: id, in: target)
+        // Reorder siblings in their own slots. Moving A1 below A2 in an
+        // interleaved [A1, B1, A2] must not move the entire B group first.
+        let grouped = sameLane && target.hasGroups
+        if grouped, let anchor, parents[id] != parents[anchor] { throw TaskBoardPolicy.differentParent }
+        let reference = grouped ? peers : target.all
+        var ordered = reference.filter { $0 != id }
+        let before = !sameLane && anchor.map({ parents[$0] != parents[id] }) == true ? nil : anchor
+        let offset = before.flatMap { ordered.firstIndex(of: $0) } ?? ordered.endIndex
         ordered.insert(id, at: offset)
-        guard ordered != target.all else { return state }
+        guard ordered != reference else { return state }
 
         // Pin only the dragged execution on a cross-column move. An implicit
         // neighbour may have changed status since its last saved sort order.
-        let members = Set(ordered)
+        let members = Set(target.all).union([id])
         var pinned = Set<UUID>()
         var result = state
         for i in result.columns.indices {
@@ -145,11 +203,21 @@ struct TaskBoardProjection: Sendable {
             }
         }
         if location[id] != lane { pinned.insert(id) }
-        var positions = target.column.positions.filter { $0 != id }
+        var positions = target.column.positions.filter { grouped || $0 != id }
         let existing = Set(positions)
-        positions.append(contentsOf: target.all.filter { $0 != id && !existing.contains($0) })
-        let insertion = anchor.flatMap { positions.firstIndex(of: $0) } ?? positions.endIndex
-        positions.insert(id, at: insertion)
+        positions.append(contentsOf: target.all.filter { (grouped || $0 != id) && !existing.contains($0) })
+        if grouped {
+            let peers = Set(peers)
+            var replacements = ordered.makeIterator()
+            for index in positions.indices where peers.contains(positions[index]) {
+                guard let next = replacements.next() else { throw TaskBoardPolicy.stale }
+                positions[index] = next
+            }
+            guard replacements.next() == nil else { throw TaskBoardPolicy.stale }
+        } else {
+            let insertion = before.flatMap { positions.firstIndex(of: $0) } ?? positions.endIndex
+            positions.insert(id, at: insertion)
+        }
         result.columns[index].positions = positions
         result.columns[index].followsStatus = positions.filter { !pinned.contains($0) }
         result = result.retaining(retained)

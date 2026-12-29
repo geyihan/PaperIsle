@@ -216,6 +216,157 @@ struct TaskBoardProjectionTests {
 }
 
 extension TaskBoardProjectionTests {
+    private enum Branch {
+        static let group = "课程", module = "导论", next = "练习甲", later = "练习乙", other = "练习丙"
+        static let hidden = "讲义", phrase = "练习", completed = "阅读", active = "备课"
+    }
+
+    @Test("搜索祖先时保留整条路径，收起、定位和切换列不改变任务数量")
+    func parentSearchAndFolding() throws {
+        let root = PlanItem(title: Branch.group)
+        let module = PlanItem(title: Branch.module, localParentID: root.id)
+        let active = PlanItem(title: Branch.active, status: .doing, planned: Shift.day, localParentID: module.id)
+        let next = PlanItem(title: Branch.next, planned: Shift.day, localParentID: module.id)
+        let finished = PlanItem(title: Branch.completed, status: .done, completed: F.now, localParentID: module.id)
+        let other = PlanItem(title: Branch.other, planned: Shift.day)
+        let scope = try TaskBoardScope(items: [other, active, finished, module, root, next], catalog: nil,
+                                       version: UUID(), enabled: false, now: F.now)
+        let period = TaskBoardPeriod(focus: Shift.day)
+        let board = try TaskBoardProjection(scope: scope, state: .init(), query: root.title, period: period)
+        let queue = try #require(board.lanes.first { $0.id == .queue })
+        let doing = try #require(board.lanes.first { $0.id == .doing })
+        let expected: Set<UUID> = [active.id, next.id, finished.id]
+        #expect(board.displayed == expected && board.summary.total == expected.count)
+        #expect(queue.all == [other.id, next.id] && queue.shown == [next.id])
+        #expect(board.completedOutline.rows.map(\.id) == [root.id, module.id, finished.id])
+        var folds = TaskBoardFolds()
+        folds.toggle(module.id, in: .queue)
+        folds.toggle(root.id, in: .queue)
+        folds.toggle(root.id, in: nil)
+        #expect(queue.outline.visible(collapsed: folds.collapsed(in: .queue)).map(\.id) == [root.id])
+        #expect(doing.outline.visible(collapsed: folds.collapsed(in: .doing)).map(\.id) == [root.id, module.id, active.id])
+        folds.reveal(next.id, in: .queue, projection: board)
+        #expect(folds.collapsed(in: .queue).isEmpty && folds.collapsed(in: nil) == [root.id])
+        folds.reveal(finished.id, in: nil, projection: board)
+        #expect(folds.collapsed(in: nil).isEmpty)
+        folds.toggle(root.id, in: .queue)
+        folds.retain([module.id: module.title].keys)
+        #expect(folds.collapsed(in: .queue).isEmpty)
+        let narrow = try TaskBoardProjection(scope: scope, state: .init(), query: next.title, period: period)
+        let result = try #require(narrow.lanes.first { $0.id == .queue })
+        #expect(result.outline.rows.map(\.id) == [root.id, module.id, next.id])
+        #expect(narrow.displayed == [next.id] && narrow.completedOutline.rows.isEmpty)
+    }
+
+    @Test("同名父任务各自成组，重排只交换可见同级位置，跨列仍归原父任务")
+    func groupedPositions() throws {
+        let root = PlanItem(title: Branch.group), another = PlanItem(title: Branch.group)
+        let first = PlanItem(title: Branch.next, localParentID: root.id)
+        let second = PlanItem(title: Branch.later, localParentID: root.id)
+        let hidden = PlanItem(title: Branch.hidden, localParentID: root.id)
+        let other = PlanItem(title: Branch.other, localParentID: another.id)
+        let active = PlanItem(title: Branch.active, status: .doing, localParentID: another.id)
+        let scope = try TaskBoardScope(items: [first, other, hidden, second, another, root, active],
+                                       catalog: nil, version: UUID(), enabled: false, now: F.now)
+        let board = try TaskBoardProjection(scope: scope, state: .init(), query: Branch.phrase)
+        let queue = try #require(board.lanes.first { $0.id == .queue })
+        #expect(queue.outline.rows.map(\.id) == [root.id, first.id, second.id, another.id, other.id])
+        #expect(board.siblings(of: second.id, in: queue) == [first.id, second.id])
+        #expect(board.ordinal[other.id] == .zero && board.ordinal[second.id] == TaskBoardUI.single)
+        #expect(throws: Problem.self) { try board.moving(first.id, to: .queue, before: other.id) }
+        #expect(throws: Problem.self) { try board.moving(first.id, to: .queue, before: nil, onGroup: another.id) }
+        #expect(try board.moving(first.id, to: .queue, before: nil, onGroup: root.id) == TaskBoardState())
+        #expect(throws: Problem.self) { try board.moving(root.id, to: .doing, before: nil) }
+        let sorted = try board.moving(first.id, to: .queue, before: nil)
+        let restored = try TaskBoardProjection(scope: scope, state: sorted)
+        let after = try #require(restored.lanes.first { $0.id == .queue })
+        #expect(after.all == [second.id, other.id, hidden.id, first.id])
+        #expect(after.outline.rows.map(\.id) == [root.id, second.id, hidden.id, first.id, another.id, other.id])
+        let moved = try restored.moving(second.id, to: .doing, before: active.id)
+        #expect(try restored.moving(second.id, to: .doing, before: nil, onGroup: another.id) == moved)
+        let changed = try TaskBoardProjection(scope: scope, state: moved)
+        let doing = try #require(changed.lanes.first { $0.id == .doing })
+        #expect(doing.outline.rows.map(\.id) == [another.id, active.id, root.id, second.id])
+        #expect(changed.automaticTargets == [second.id: .queue])
+        let reset = try changed.restoringAutomatic(second.id)
+        let automatic = try TaskBoardProjection(scope: scope, state: reset)
+        #expect(automatic.location[second.id] == .queue)
+        let original = try #require(automatic.lanes.first { $0.id == .queue })
+        #expect(original.outline.ancestors(of: second.id) == [root.id])
+    }
+
+    @Test("只显示顶级任务时排序仍保留隐藏父组的位置")
+    func hiddenGroupKeepsPosition() throws {
+        let parent = PlanItem(title: Branch.group)
+        let child = PlanItem(title: Branch.hidden, localParentID: parent.id)
+        let first = PlanItem(title: Branch.next), second = PlanItem(title: Branch.later)
+        let scope = try TaskBoardScope(items: [first, parent, child, second], catalog: nil,
+                                       version: UUID(), enabled: false, now: F.now)
+        let filtered = try TaskBoardProjection(scope: scope, state: .init(), query: Branch.phrase)
+        let moved = try filtered.moving(second.id, to: .queue, before: first.id)
+        let full = try TaskBoardProjection(scope: scope, state: moved)
+        let queue = try #require(full.lanes.first { $0.id == .queue })
+        #expect(queue.outline.rows.map(\.id) == [second.id, parent.id, child.id, first.id])
+    }
+
+    @Test("标签只命中子卡时保留同级边界，不显示上级或允许跨组换位")
+    func filteredSiblings() throws {
+        let root = PlanItem(title: Branch.group), otherRoot = PlanItem(title: Branch.module)
+        let first = PlanItem(title: Branch.next, tags: [F.wait], localParentID: root.id)
+        let other = PlanItem(title: Branch.other, tags: [F.wait], localParentID: otherRoot.id)
+        let second = PlanItem(title: Branch.later, tags: [F.wait], localParentID: root.id)
+        let doing = PlanItem(title: Branch.active, status: .doing, tags: [F.wait], localParentID: otherRoot.id)
+        let items = [root, otherRoot, first, other, second, doing]
+        let narrow = try TaskBoardScope(items: items, catalog: nil, version: UUID(), enabled: false,
+                                        preferences: .init(group: .tag), filter: .init(selected: [F.wait.id]), now: F.now)
+        let board = try TaskBoardProjection(scope: narrow, state: .init())
+        let queue = try #require(board.lanes.first { $0.id == .queue })
+        #expect(queue.outline.rows.map(\.id) == [first.id, other.id, second.id])
+        #expect(board.siblings(of: first.id, in: queue) == [first.id, second.id])
+        #expect(try TaskBoardProjection(scope: narrow, state: .init(), query: root.title).displayed.isEmpty)
+        #expect(throws: Problem.self) { try board.moving(other.id, to: .queue, before: first.id) }
+        let all = try TaskBoardScope(items: items, catalog: nil, version: narrow.version, enabled: false, now: F.now)
+        let sorted = try board.moving(second.id, to: .queue, before: first.id)
+        let restored = try TaskBoardProjection(scope: all, state: sorted)
+        #expect(try restored.destination(for: first.id, lane: .queue).all == [second.id, other.id, first.id])
+        let moved = try board.moving(first.id, to: .doing, before: doing.id)
+        let changed = try TaskBoardProjection(scope: all, state: moved)
+        #expect(try changed.destination(for: first.id, lane: .doing).all == [doing.id, first.id])
+    }
+
+    @MainActor @Test("等待标签变更后撤销不能将子任务放回已满列")
+    func undoAfterWaitingRuleChange() throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = PlanStore(home: home), root = PlanItem(title: Branch.group)
+        let child = PlanItem(title: Branch.next, localParentID: root.id)
+        try store.save(root, replacing: nil)
+        try store.save(child, replacing: nil)
+        let version = store.generation
+        var remote = F.item(Shift.remote)
+        remote.tags = [F.wait]
+        func scope(_ rules: ActionRules) throws -> TaskBoardScope {
+            try TaskBoardScope(items: store.items + [remote], catalog: F.catalog([remote]), version: version,
+                               enabled: true, rules: rules, now: F.now)
+        }
+        let archive = TaskBoardArchive(home: home), start = try archive.read()
+        var pinned = start.state
+        let index = try #require(pinned.columns.firstIndex { $0.id == .waiting })
+        pinned.columns[index].positions = [child.id]
+        pinned.columns[index].limit = pinned.columns[index].positions.count
+        let before = try archive.save(pinned, replacing: start, store: store, version: version)
+        let oldScope = try scope(.init())
+        let original = try TaskBoardProjection(scope: oldScope, state: before.state)
+        let moved = try original.moving(child.id, to: .queue, before: nil)
+        let saved = try archive.save(moved, replacing: before, store: store, version: version)
+        let undo = TaskBoardUndo(instance: child.id, version: version, enabled: true, before: before.state, after: saved.state)
+        let updated = try scope(.init(waitingTag: F.wait.id))
+        let current = try TaskBoardProjection(scope: updated, state: saved.state)
+        #expect(current.location[remote.id] == .waiting && current.lanes[index].full)
+        #expect(throws: Problem.self) { try undo.restoring(saved.state, scope: updated, projection: current) }
+        try archive.check(saved)
+    }
+
     @Test func moveGuardsAndAutomaticNeighbours() throws {
         var first = PlanItem(title:"可见一")
         let second = PlanItem(title:"未显示")
