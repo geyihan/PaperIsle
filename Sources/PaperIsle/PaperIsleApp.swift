@@ -37,13 +37,13 @@ struct PaperIsleApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("新建笔记") { model.newDocument() }.keyboardShortcut("n")
-                    .disabled(model.panel != nil || model.inProgress)
+                    .disabled(!model.canStartDocument)
                 Button(ClosedEditors.label) { model.reopenEditor() }
                     .keyboardShortcut(ClosedEditors.shortcut, modifiers: Workbench.modifiers)
                     .disabled(!model.canReopenEditor)
-                if !model.editorTabs.isEmpty || model.selection.article != nil {
-                    Button("返回知识库") { model.returnToLibrary() }
-                        .keyboardShortcut("0").disabled(model.panel != nil || (model.activeEditorID == nil && model.browsing))
+                if !model.editorTabs.isEmpty || model.selection.article != nil || model.showingPlannerHome {
+                    Button(PlannerHomeUI.back) { model.returnToLibrary() }
+                        .keyboardShortcut("0").disabled(model.panel != nil || model.plannerHomeLocked || (!model.showingPlannerHome && model.activeEditorID == nil && model.browsing))
                     Button("上一个笔记标签") { model.cycleEditor(TabPolicy.previous) }
                         .keyboardShortcut("[", modifiers: [.command, .shift]).disabled(model.panel != nil)
                     Button("下一个笔记标签") { model.cycleEditor(TabPolicy.next) }
@@ -54,6 +54,7 @@ struct PaperIsleApp: App {
                 Button("模板中心…") { model.panel = .templates(nil) }
                     .keyboardShortcut("n", modifiers: [.command, .option]).disabled(model.panel != nil || model.inProgress)
                 Button("导入资料…") { model.browseFiles() }.keyboardShortcut("o")
+                    .disabled(model.plannerHomeLocked)
                 Button(FolderOpeningUI.importFolder) { model.browseDirectory() }
                     .keyboardShortcut("o", modifiers: [.command, .option])
                 Button("同步访达文件夹…") {
@@ -111,11 +112,11 @@ struct PaperIsleApp: App {
                 Button("快速打开…") { model.panel = .quickOpen }
                     .keyboardShortcut(Workbench.quickKey, modifiers: Workbench.modifiers)
                     .disabled(model.panel != nil || model.inProgress)
-                Button(PlanPolicy.groupLabel + "…") { model.showPlans() }
+                Button(PlanPolicy.groupLabel) { model.openPlannerHome(.calendar) }
                     .keyboardShortcut(KeyEquivalent(PlanPolicy.key), modifiers: Workbench.modifiers)
-                    .disabled(model.panel != nil || model.inProgress)
-                Button(OmniTodayUI.shortTitle) { model.showPlans(startToday: true) }
-                    .disabled(model.panel != nil || model.inProgress)
+                    .disabled(model.panel != nil || model.inProgress || model.plannerHomeLocked)
+                Button(OmniTodayUI.shortTitle) { model.openPlannerHome(.today) }
+                    .disabled(model.panel != nil || model.inProgress || model.plannerHomeLocked)
                 Button(SidebarAction.refresh) { model.refresh() }.keyboardShortcut("r")
                     .disabled(model.panel != nil || model.inProgress)
                 Button(TopicUI.entry) { model.showTopic() }
@@ -179,7 +180,7 @@ struct PaperIsleApp: App {
                     if model.visibleEditorTabs.indices.contains(index) {
                         let tab = model.visibleEditorTabs[index]
                         Button("切换到「\(tab.tabName)」") { model.activateEditor(tab.id) }
-                            .keyboardShortcut(KeyEquivalent(TabPolicy.numberKeys[index]), modifiers: [.command, .option])
+                            .keyboardShortcut(model.editorTabShortcut(for: TabPolicy.numberKeys[index]))
                             .disabled(model.panel != nil)
                     }
                 }
@@ -195,6 +196,7 @@ struct PaperIsleApp: App {
             }
             CommandMenu("阅读") {
                 let readerUnavailable = model.panel != nil || model.activeReader == nil
+                let hiddenArticle = model.showingPlannerHome || model.activeEditorID != nil || model.browsing || model.panel != nil
                 Button("知识库目录") { model.showDirectory() }.keyboardShortcut("1").disabled(model.panel != nil)
                 Button("打开阅读") { if let key = model.readingDestination { model.choose(key) } }
                     .keyboardShortcut("2").disabled(model.activeEditorID != nil || model.readingDestination == nil || model.busySearching || model.panel != nil)
@@ -221,7 +223,7 @@ struct PaperIsleApp: App {
                 Button(SemanticUI.similar) {
                     if let entry = model.selected { model.beginSimilarity(entry) }
                 }
-                .disabled(model.panel != nil || model.browsing || model.selected == nil ||
+                .disabled(model.panel != nil || model.showingPlannerHome || model.browsing || model.selected == nil ||
                           model.activeEditorID != nil || !SemanticScopeStamp.ready(model))
                 Button("保存当前搜索…") { model.panel = .saveSearch }
                     .disabled(!model.hasConditions || model.busySearching || model.queryIssue != nil || model.panel != nil)
@@ -238,15 +240,15 @@ struct PaperIsleApp: App {
                     .disabled(readerUnavailable)
                 Divider()
                 Button("上一篇") { model.chooseOffset(-1) }.keyboardShortcut(.upArrow, modifiers: .command)
-                    .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
+                    .disabled(hiddenArticle || model.busySearching)
                 Button("下一篇") { model.chooseOffset(1) }.keyboardShortcut(.downArrow, modifiers: .command)
-                    .disabled(model.activeEditorID != nil || model.browsing || model.panel != nil || model.busySearching)
+                    .disabled(hiddenArticle || model.busySearching)
                 Button(model.focus ? "退出专注阅读" : "专注阅读") { model.preferFocus(!model.focus) }
-                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.activeEditorID != nil || model.browsing || model.selected == nil || model.panel != nil)
+                    .keyboardShortcut("f", modifiers: [.command, .shift]).disabled(hiddenArticle || model.selected == nil)
                 Button("编辑当前文档") { if let entry = model.selected { model.editCurrentArticle(entry) } }
-                    .keyboardShortcut("e").disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode.writable != true || model.panel != nil)
+                    .keyboardShortcut("e").disabled(hiddenArticle || model.selected?.mode.writable != true)
                 Button("版本历史…") { if let entry = model.selected { model.panel = .history(entry) } }
-                    .disabled(model.activeEditorID != nil || model.browsing || model.selected?.mode == .example || model.selected == nil || model.panel != nil)
+                    .disabled(hiddenArticle || model.selected?.mode == .example || model.selected == nil)
             }
         }
     }
@@ -291,6 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = workspace else { return .terminateNow }
         if model.inProgress || model.omniWrites.busy { NSSound.beep(); return .terminateCancel }
+        if model.planner.homeDraft || model.plannerHomeHasSheet {
+            model.notify(PlannerHomeUI.pending)
+            return .terminateCancel
+        }
         guard ReportSession.flushAll() else { NSSound.beep(); return .terminateCancel }
         switch model.panel {
         case .taskLinks where model.taskTransfer.busy: NSSound.beep(); return .terminateCancel
@@ -298,7 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .templates where !model.editingTemplate: break
         case .taskLinks where !model.taskTransfer.editing: break
         case .planner where !model.editingPlan: break
-        case .summary, .topic, .capture, .clippings, .templates, .taskLinks, .planner:
+        case .none where model.plannerHomeLocked, .summary, .topic, .capture, .clippings, .templates, .taskLinks, .planner:
             let prompt = NSAlert()
             prompt.messageText = "文档仍在编辑中"
             prompt.informativeText = "退出会丢失尚未保存的内容。"
@@ -312,6 +318,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension Workspace {
+    func editorTabShortcut(for key: Character) -> KeyboardShortcut? {
+        // The embedded calendar registers these shortcuts in its own toolbar.
+        if plannerHomeSection == .calendar,
+           key == PlanQuadrantUI.key.character || key == TaskBoardUI.key.character { return nil }
+        return KeyboardShortcut(KeyEquivalent(key), modifiers: [.command, .option])
+    }
+
     func browseFiles() {
         let urls = FilePanels.documents(oneTopic: false)
         if !urls.isEmpty { receive(urls) }
@@ -326,6 +339,7 @@ extension Workspace {
 struct RootView: View {
     @ObservedObject var model: Workspace
     @UIState private var targeted = false
+    @UIState private var plannerSidebar: Bool?
     @Environment(\.accessibilityReduceTransparency) private var reduced
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -343,7 +357,9 @@ struct RootView: View {
                 Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
             }
             VStack(spacing: .zero) {
-                if !model.visibleEditorTabs.isEmpty { EditorTabBar(model: model) }
+                if !model.visibleEditorTabs.isEmpty {
+                    EditorTabBar(model: model).disabled(model.plannerHomeLocked)
+                }
                 ReferenceSplit(model: model) {
                     ZStack {
                         // Keep the folder scroll view alive behind writing and reading
@@ -368,7 +384,11 @@ struct RootView: View {
         .onChange(of: model.trailStop, initial: true) { _, next in
             if let next, next != model.browseTrail.current { model.browseTrail.record(next) }
         }
-        .background { if !model.editorTabs.isEmpty || model.reference != nil { EditorWindowBridge(model: model) } }
+        .background {
+            if !model.editorTabs.isEmpty || model.reference != nil || model.showingPlannerHome {
+                EditorWindowBridge(model: model)
+            }
+        }
         .background(plain ? Ink.sheet : Ink.chrome)
         .ignoresSafeArea(.container, edges: .top)
         .foregroundStyle(Ink.primary).paperTint()
@@ -381,7 +401,7 @@ struct RootView: View {
         .environment(\.mistMaterial, material)
         .overlay { if targeted { RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.accent, lineWidth: 2) } }
         .dropDestination(for: URL.self) { urls, _ in
-            guard model.panel == nil, model.activeEditor == nil, !urls.isEmpty, urls.allSatisfy({ $0.isFileURL }) else { return false }
+            guard model.panel == nil, !model.showingPlannerHome, model.activeEditor == nil, !urls.isEmpty, urls.allSatisfy({ $0.isFileURL }) else { return false }
             model.receive(urls)
             return true
         } isTargeted: { targeted = $0 }
@@ -421,16 +441,31 @@ struct RootView: View {
     }
 
     private var library: some View {
-        VStack(spacing: 0) {
-            TopBar(model: model)
-            if !model.focus && !plain {
+        GeometryReader { proxy in
+            let sideWidth = plain ? PaperLayout.sideWidth : Desktop.sidebarWidth + MistLayout.separator
+            let fits = proxy.size.width >= PlannerLayout.min.width + sideWidth
+            let sidebar = plannerSidebar ?? fits
+            libraryWorkspace(sidebar: model.showingPlannerHome ? sidebar : !model.focus && model.reference == nil)
+        }
+        .onChange(of: model.showingPlannerHome) { _, active in
+            if !active { plannerSidebar = nil }
+        }
+    }
+
+    private func libraryWorkspace(sidebar: Bool) -> some View {
+        VStack(spacing: .zero) {
+            if model.showingPlannerHome {
+                PlannerHomeBar(model: model, sidebar: sidebar) { plannerSidebar = !sidebar }
+            } else { TopBar(model: model) }
+            if (!model.focus || model.showingPlannerHome) && !plain {
                 Rectangle().fill(Ink.edge).frame(height: MistLayout.separator)
             }
             HStack(spacing: 0) {
-                if !model.focus && model.reference == nil {
+                if sidebar {
                     Sidebar(model: model).frame(width: plain ? PaperLayout.sideWidth : Desktop.sidebarWidth)
+                        .disabled(model.plannerHomeLocked)
                     if !plain { Rectangle().fill(Ink.edge).frame(width: MistLayout.separator) }
-                    if !model.browsing, model.selection.article == nil, model.libraryEditor == nil {
+                    if !model.showingPlannerHome, !model.browsing, model.selection.article == nil, model.libraryEditor == nil {
                         DocumentList(model: model).frame(width: Desktop.listWidth)
                         Rectangle().fill(Ink.edge).frame(width: MistLayout.separator)
                     }
@@ -438,11 +473,14 @@ struct RootView: View {
                 ZStack {
                     if model.showingHome || (model.browsing && !model.showingRecent) {
                         LibraryBrowser(model: model)
-                            .opacity(model.browsing ? 1 : 0)
-                            .allowsHitTesting(model.browsing)
-                            .accessibilityHidden(!model.browsing)
+                            .opacity(model.browsing && !model.showingPlannerHome ? 1 : 0)
+                            .disabled(model.showingPlannerHome)
+                            .allowsHitTesting(model.browsing && !model.showingPlannerHome)
+                            .accessibilityHidden(!model.browsing || model.showingPlannerHome)
                     }
-                    if model.browsing {
+                    if model.showingPlannerHome {
+                        PlannerHomePane(model: model)
+                    } else if model.browsing {
                         if model.showingRecent { RecentDocuments(model: model) }
                     } else if model.libraryEditor == nil && model.activeEditorID == nil {
                         if let entry = model.selected {

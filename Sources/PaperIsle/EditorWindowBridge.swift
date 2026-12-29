@@ -30,6 +30,7 @@ struct EditorWindowBridge: NSViewRepresentable {
             uninstall()
             guard let window else { return }
             owner = window
+            model?.planner.hostWindow = window
             original = window.delegate
             window.delegate = self
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self] event in
@@ -41,6 +42,7 @@ struct EditorWindowBridge: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             if let owner, owner.delegate === self { owner.delegate = original }
+            if let owner, model?.planner.hostWindow === owner { model?.planner.hostWindow = nil }
             owner = nil
             original = nil
         }
@@ -56,7 +58,7 @@ struct EditorWindowBridge: NSViewRepresentable {
 
         private func handle(_ event: NSEvent) -> Bool {
             guard let model, let owner, event.window === owner, owner.attachedSheet == nil,
-                  model.panel == nil, model.closingEditor == nil else { return false }
+                  model.panel == nil, !model.plannerHomeLocked, model.closingEditor == nil else { return false }
             if event.type == .otherMouseDown {
                 guard event.buttonNumber == TabPolicy.middleButton, owner.isKeyWindow,
                       let id = model.editors.tabHits.tab(at: event.locationInWindow, in: owner),
@@ -125,6 +127,12 @@ struct EditorWindowBridge: NSViewRepresentable {
         }
 
         func windowShouldClose(_ sender: NSWindow) -> Bool {
+            if let model, model.showingPlannerHome {
+                guard sender.attachedSheet == nil, !model.plannerHomeLocked, model.canSwitchEditor else {
+                    if model.planner.homeDraft { model.notify(PlannerHomeUI.pending) }
+                    return false
+                }
+            }
             guard let model, !model.editorTabs.isEmpty else { return original?.windowShouldClose?(sender) ?? true }
             guard model.panel == nil, sender.attachedSheet == nil, model.prepareEditorClose(),
                   original?.windowShouldClose?(sender) != false else { return false }

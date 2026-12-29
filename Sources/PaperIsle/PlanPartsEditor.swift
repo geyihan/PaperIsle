@@ -44,17 +44,9 @@ private enum PartsUI {
 }
 
 struct PlanPartsEditor: View {
-    private struct Presentation: Identifiable {
-        let draft: PlanPartsEditorDraft
-        let target: UUID?
-        var id: UUID { draft.id }
-    }
-
     @ObservedObject var store: PlanStore
     let item: PlanItem
-    let omniEnabled: Bool
-    let saved: (PlanItem) -> Void
-    @UIState private var presentation: Presentation?
+    let showEditor: (PlanTaskInspectorState.ChildEditor) -> Void
     @UIState private var issue: String?
 
     var body: some View {
@@ -94,10 +86,6 @@ struct PlanPartsEditor: View {
                 }
                 if let issue { Text(issue).font(.caption).foregroundStyle(.red) }
             }
-            .sheet(item: $presentation) { initial in
-                SegmentRescheduleSheet(store: store, omniEnabled: omniEnabled, saved: saved,
-                                       draft: initial.draft, target: initial.target).id(initial.id)
-            }
         }
     }
 
@@ -105,7 +93,7 @@ struct PlanPartsEditor: View {
         issue = nil
         do {
             let draft = try PlanPartsEditorDraft(item, version: store.generation, settings: store.preferences.effectiveCapacity)
-            presentation = Presentation(draft: draft, target: id)
+            showEditor(.parts(draft, id))
         }
         catch { issue = error.localizedDescription }
     }

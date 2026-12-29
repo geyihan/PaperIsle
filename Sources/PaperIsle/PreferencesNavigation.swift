@@ -79,7 +79,9 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .appearance: [Label.colors, PaperStyle.label, MistLayout.glass]
         case .reading: [Label.document, Label.size, DocumentTheme.label, Label.focus, PaperStyle.outline]
         case .libraries: [Desktop.showSample, Label.mounts, Label.mount, Label.verify]
-        case .planner: [PlanProjectDisplay.label, PlannerSettingsRoute.title] + PlannerSettingsRoute.allCases.map(\.rawValue)
+        case .planner:
+            [PlanProjectDisplay.label, PlannerSettingsRoute.title, PlannerHomeLink.settingsTitle]
+                + PlannerHomeLink.allCases.map(\.title) + PlannerSettingsRoute.allCases.map(\.rawValue)
         case .backup: [Label.backup, Label.restore]
         case .mcp: [Label.permissions]
         case .omniFocus: [Label.sync, Label.refresh, Label.install, "等待回复设置", "项目回顾"]

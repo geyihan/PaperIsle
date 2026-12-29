@@ -301,7 +301,7 @@ extension PlanCenter {
             problem = PlanReport.Format.stale.localizedDescription
             return
         }
-        guard case .planner = model.panel, model.canSwitchEditor,
+        guard model.presentingPlanner, model.canSwitchEditor,
               let personal = model.writable.first(where: { $0.mode == .local }) else {
             problem = Layout.noteUnavailable
             return

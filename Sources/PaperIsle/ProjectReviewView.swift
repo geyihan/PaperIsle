@@ -349,7 +349,7 @@ struct ProjectReviewSheet: View {
         do {
             let stamp = MaterialReviewStamp(model, customer: nil)
             guard let page, page.input == input, stamp.ready, stamp.enabled, !busy,
-                  case .planner = model.panel, model.canSwitchEditor,
+                  model.presentingPlanner, model.canSwitchEditor,
                   let personal = model.writable.first(where: { $0.mode == .local }),
                   !stamp.blocked.contains(personal.id),
                   page.backlog.contains(where: { $0.item == item }),

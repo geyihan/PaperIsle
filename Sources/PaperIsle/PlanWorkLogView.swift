@@ -79,7 +79,7 @@ struct PlanWorkLogViewDraft: Equatable {
     }
 }
 
-private struct WorkLogRequest: Identifiable {
+struct WorkLogRequest: Identifiable {
     let id = UUID()
     let original: PlanItem
     let sessions: [PlanWorkSession]
@@ -101,9 +101,7 @@ private struct WorkLogRequest: Identifiable {
 struct PlanWorkLogView: View {
     @ObservedObject var store: PlanStore
     let item: PlanItem
-    let saved: (PlanItem) -> Void
-    let active: @MainActor () -> FocusSessionState?
-    @UIState private var request: WorkLogRequest?
+    let present: (PlanTaskInspectorState.ChildEditor) -> Void
 
     var body: some View {
         HStack(spacing: MistLayout.gap) {
@@ -111,19 +109,16 @@ struct PlanWorkLogView: View {
             Text(PlanWorkFormat.duration(item.actualSeconds)).monospacedDigit().foregroundStyle(Ink.accent)
             Spacer(minLength: .zero)
             Button(WorkLogUI.detail) {
-                guard request == nil, store.issue == nil, store.items.contains(item) else { return }
-                request = WorkLogRequest(item)
+                guard store.issue == nil, store.items.contains(item) else { return }
+                present(.workLog(WorkLogRequest(item)))
             }
             .controlSize(.small).disabled(store.issue != nil)
         }
         .font(.callout)
-        .sheet(item: $request) { selection in
-            WorkLogSheet(store: store, request: selection, saved: saved, active: active)
-        }
     }
 }
 
-private struct WorkLogSheet: View {
+struct WorkLogSheet: View {
     private typealias UI = WorkLogUI
     @ObservedObject var store: PlanStore
     let request: WorkLogRequest

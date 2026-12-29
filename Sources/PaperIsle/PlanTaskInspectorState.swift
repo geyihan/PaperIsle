@@ -131,6 +131,27 @@ final class PlanTaskInspectorDraft: ObservableObject, Identifiable {
 
 @MainActor
 final class PlanTaskInspectorState: ObservableObject {
+    // Keep the sheet above the replaceable fields. A store update cannot
+    // invalidate its presenter while the user is still checking a change.
+    enum ChildEditor: Identifiable {
+        case workLog(WorkLogRequest)
+        case parts(PlanPartsEditorDraft, UUID?)
+
+        var id: UUID {
+            switch self {
+            case .workLog(let request): request.id
+            case .parts(let draft, _): draft.id
+            }
+        }
+
+        var original: PlanItem {
+            switch self {
+            case .workLog(let request): request.original
+            case .parts(let draft, _): draft.original
+            }
+        }
+    }
+
     struct Change: Identifiable {
         let id = UUID()
         let draftID: UUID
@@ -140,10 +161,23 @@ final class PlanTaskInspectorState: ObservableObject {
     @Published private(set) var draft: PlanTaskInspectorDraft?
     @Published private(set) var dirty = false
     @Published private(set) var pending: Change?
+    @Published private(set) var child: ChildEditor?
+    var protectsInput: Bool { dirty || child != nil }
     var item: PlanItem? { draft?.original }
 
+    func present(_ editor: ChildEditor) {
+        guard !protectsInput, pending == nil, editor.original == item else { return }
+        child = editor
+    }
+
+    func dismissChild(_ id: UUID, model: Workspace) {
+        guard child?.id == id else { return }
+        child = nil
+        refresh(model: model)
+    }
+
     func open(_ item: PlanItem, model: Workspace) {
-        guard pending == nil, let live = model.plans.items.first(where: {
+        guard child == nil, pending == nil, let live = model.plans.items.first(where: {
             $0.id == item.id && $0.reviewIdentity == item.reviewIdentity
         }) else {
             PlanWorkflow.log.notice("Ignored unavailable task inspector target")
@@ -158,7 +192,7 @@ final class PlanTaskInspectorState: ObservableObject {
     }
 
     func close() {
-        guard pending == nil else { return }
+        guard child == nil, pending == nil else { return }
         if dirty, let draft {
             pending = Change(draftID: draft.id, destination: nil)
         } else {
@@ -183,6 +217,7 @@ final class PlanTaskInspectorState: ObservableObject {
     }
 
     func reset() {
+        guard child == nil else { return }
         draft?.onChange = nil
         pending = nil
         draft = nil
@@ -190,13 +225,13 @@ final class PlanTaskInspectorState: ObservableObject {
     }
 
     func refresh(model: Workspace) {
-        guard let draft, !draft.dirty, pending == nil else { return }
+        guard child == nil, let draft, !draft.dirty, pending == nil else { return }
         guard let live = draft.current(in: model.plans) else { reset(); return }
         if live != draft.original { select(live, model: model) }
     }
 
     func save(_ editing: PlanTaskInspectorDraft, model: Workspace) throws -> PlanItem {
-        guard editing === draft, pending == nil, editing.dirty else { throw PlanArchivePolicy.stale }
+        guard child == nil, editing === draft, pending == nil, editing.dirty else { throw PlanArchivePolicy.stale }
         do {
             try editing.validate(in: model)
             let saved = try editing.form.persist(in: model, replacing: editing.original, picked: editing.picked)

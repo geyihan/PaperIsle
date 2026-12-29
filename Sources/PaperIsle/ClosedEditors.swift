@@ -47,10 +47,12 @@ struct ClosedEditors {
 }
 
 extension Workspace {
-    var canReopenEditor: Bool { !recentlyClosed.items.isEmpty && panel == nil && canSwitchEditor && drafts != nil }
+    var canReopenEditor: Bool {
+        !recentlyClosed.items.isEmpty && panel == nil && !plannerHomeLocked && canSwitchEditor && drafts != nil
+    }
 
     func reopenEditor() {
-        guard canReopenEditor, let drafts else { return }
+        guard canReopenEditor, !plannerHomeHasSheet, let drafts else { return }
         var state = tabState
         guard let session = recentlyClosed.reopen(in: &state, shelves: shelves, drafts: drafts.items) else {
             notify(ClosedEditors.unavailable)

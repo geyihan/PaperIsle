@@ -151,13 +151,14 @@ extension Workspace {
 
     func changeSidebarQuery(_ text: String) {
         showDirectory()
-        guard browsing, activeEditorID == nil else { return }
+        guard !showingPlannerHome, browsing, activeEditorID == nil else { return }
         query = text
     }
 
     func returnToLibrary() {
         guard panel == nil, canSwitchEditor else { return }
-        if libraryVisible { showDirectory() }
+        if showingPlannerHome { closePlannerHome() }
+        else if libraryVisible { showDirectory() }
         else { activateEditor(nil) }
     }
 

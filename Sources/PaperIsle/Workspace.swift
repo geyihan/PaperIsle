@@ -231,6 +231,7 @@ final class Workspace: ObservableObject {
         self?.recognitionDidChange()
     })
     var activeReader: Entry? {
+        guard !showingPlannerHome else { return nil }
         if let editor = activeEditor { return editor.reading?.resolve(in: shelves) }
         return browsing ? nil : selected
     }
@@ -289,7 +290,22 @@ final class Workspace: ObservableObject {
         if !browsing, selected != nil { selection.focus = enabled }
         if local.lastFocus != enabled { update { $0.lastFocus = enabled } }
     }
-    @Published var panel: Panel? { didSet { updateOmniRefresh() } }
+    @Published private var presentedPanel: Panel?
+    var panel: Panel? {
+        get { presentedPanel }
+        set {
+            if newValue != nil, showingPlannerHome {
+                guard !plannerHomeLocked else { return }
+                // Planner-related sheets share the same store and foreground refresh owner.
+                switch newValue {
+                case .planner, .companion, .taskLinks: finishPlannerHome()
+                default: break
+                }
+            }
+            presentedPanel = newValue
+            updateOmniRefresh()
+        }
+    }
     @Published var removal: Entry?
     @Published var errorMessage: String?
     @Published var inProgress = false { didSet { updateOmniRefresh() } }
@@ -534,6 +550,7 @@ final class Workspace: ObservableObject {
     }
 
     var readingDestination: EntryKey? {
+        guard !showingPlannerHome else { return nil }
         guard browsing else { return current }
         if showingRecent || showingOverview {
             let id = showingRecent ? recentLibraryID : scope.libraryID
@@ -546,7 +563,7 @@ final class Workspace: ObservableObject {
     }
 
     func choose(_ key: EntryKey) {
-        guard !busySearching, results.contains(where: { $0.id == key }) else { return }
+        guard !busySearching, results.contains(where: { $0.id == key }), closePlannerHome() else { return }
         if !browsing, key == current, searchHit(for: key)?.term.isEmpty == false {
             readingActions.send(.searchResult)
             return
@@ -640,7 +657,10 @@ final class Workspace: ObservableObject {
 
     func openURL(_ url: URL) {
         guard let target = ReadingDestination(url) else { errorMessage = "纸屿链接格式无效。"; return }
-        guard panel == nil else { errorMessage = "请先结束当前操作，再打开回链。"; return }
+        guard panel == nil, !plannerHomeLocked, !plannerHomeHasSheet else {
+            errorMessage = "请先结束当前操作，再打开回链。"
+            return
+        }
         if !started || (inProgress && shelves.isEmpty) {
             if case .companion = pending { notify(OmniCompanionRequest.busy); return }
             if case .companion = target, pending != nil { notify(OmniCompanionRequest.busy); return }
@@ -663,14 +683,18 @@ final class Workspace: ObservableObject {
         search(prefer: key)
     }
 
+    // User commands must leave an embedded planner form in place. A planner
+    // report explicitly handed to openEditor has its own validation.
+    var canStartDocument: Bool { !inProgress && panel == nil && !plannerHomeLocked }
+
     func newDocument(files: [URL] = []) {
-        guard !inProgress, panel == nil else { return }
+        guard canStartDocument, !plannerHomeHasSheet else { return }
         guard let destination = commandDestination.creation else { rejectInvalidDestination(); return }
         newDocument(at: destination, files: files)
     }
 
     func newDocument(at destination: CommandDestination.Creation, files: [URL]) {
-        guard !inProgress, panel == nil, destination.shelf.mode.writable else { return }
+        guard canStartDocument, !plannerHomeHasSheet, destination.shelf.mode.writable else { return }
         guard files.count <= Policy.maxFiles else { errorMessage = "一次最多导入 \(Policy.maxFiles) 个文件。"; return }
         guard files.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath && Policy.extensions.contains($0.pathExtension.lowercased()) })
         else { errorMessage = AttachmentFormat.supported; return }
@@ -1277,6 +1301,7 @@ extension Workspace {
     }
 
     func chooseTag(_ tag: String) {
+        guard closePlannerHome() else { return }
         selection.focus = false
         selection.browsing = true
         filters.tag = filters.tag == tag ? nil : tag

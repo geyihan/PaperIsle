@@ -84,7 +84,10 @@ extension Workspace {
                 }
             }
             editors.tabState = next
-            if next.selection != nil { selection.search.cancelAutoOpen() }
+            if next.selection != nil {
+                finishPlannerHome()
+                selection.search.cancelAutoOpen()
+            }
             if reference != nil { reconcileReference(previous: previous) }
             if editors.libraryEditing == nil, let key = next.firstVisit(after: previous), containsDocument(key) {
                 update { $0.recordVisit(key) }

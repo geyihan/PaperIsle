@@ -144,7 +144,7 @@ private struct BranchRow: View {
     }
 
     var body: some View {
-        let selected = key == model.scope
+        let selected = !model.showingPlannerHome && key == model.scope
         let profile = line?.folder.profile
         let baseSymbol = line == nil ? shelf.mode.placeSymbol : (profile?.icon ?? .folder).rawValue
         let icon = model.placeIcon(key, defaultSymbol: baseSymbol, defaultTint: profile?.color.ink ?? (selected ? Ink.accent : Ink.secondary))
@@ -246,7 +246,7 @@ struct TagSidebar: View {
                 }
                 LazyVStack(spacing: SidebarLayout.rowSpacing) {
                     ForEach(tags.filter { tags.count <= Self.searchThreshold || query.clean.isEmpty || $0.name.localizedCaseInsensitiveContains(query.clean) }) { item in
-                        let active = model.filters.tag == item.name
+                        let active = !model.showingPlannerHome && model.filters.tag == item.name
                         Button { model.chooseTag(item.name) } label: {
                             SidebarLabel(title: item.name, symbol: "number", active: active, count: item.count)
                         }.buttonStyle(.plain).help("在当前范围筛选，数字为库内总篇数")

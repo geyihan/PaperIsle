@@ -25,7 +25,8 @@ private struct QuadrantTagPicker: View {
                         get: { selected.map { [$0] } ?? [] },
                         set: { change($0.first); open = false }),
                         single: true, limit: TaskFacetSelection.projectLimit, close: { open = false },
-                        filters: .init(all: "解除绑定", unassigned: nil, onlyUnassigned: false, selectUnassigned: {}))
+                        filters: .init(all: "解除绑定", unassigned: nil, onlyUnassigned: false, selectUnassigned: {}),
+                        source: .todayTags)
                 }
             if let selected {
                 if let reason = directory.issue(selected) {

@@ -38,8 +38,10 @@ struct PlanQuadrantDirectory: Sendable {
             return !item.missing && (catalog != nil || item.origin != .omniFocus)
                 && work.includes(item) && (customer?.includes(item) ?? true)
         }
-        let scoped = try PlanTagTree.directory(for: visible, catalog: catalog, customer: customer, work: work)
+        // Bindings are global. A tag can exist before its first task, while
+        // task visibility and ordinary filter facets stay scoped.
         let tags = catalog?.tags ?? []
+        _ = try OmniCatalog.tagPaths(tags)
         let parentPaths = Set(tags.compactMap { $0.path.count > 1 ? Array($0.path.dropLast()) : nil })
         let remoteIDs = Set(tags.map(\.id))
         guard (catalog?.droppedTagIDs ?? []).isSubset(of: remoteIDs),
@@ -50,11 +52,7 @@ struct PlanQuadrantDirectory: Sendable {
         let blocked = Set(tags.lazy.filter { dropped.contains($0.id) }.map(\.path))
         var inactive = Set<String>()
         var directory = [String: PlanFacet]()
-        var allowed = Set(scoped.map(\.id))
         let existing = Set(visible.lazy.flatMap(\.tags).map(\.id))
-        allowed.formUnion(existing.intersection(remoteIDs))
-        // Reuse explicitly bound IDs even when the group currently has no in-scope tasks.
-        allowed.formUnion(preferences.quadrantConfig?.managed ?? [])
         var pathIDs = [[String]: String]()
         for tag in tags {
             try Task.checkCancellation()
@@ -62,12 +60,8 @@ struct PlanQuadrantDirectory: Sendable {
                 inactive.insert(tag.id)
             }
             pathIDs[tag.path] = tag.id
-            if allowed.contains(tag.id) {
-                directory[tag.id] = tag
-            }
+            directory[tag.id] = tag
         }
-        let parents = Set(tags.filter { allowed.contains($0.id) }.map { Array($0.path.dropLast()) })
-        for tag in tags where parents.contains(tag.path) { directory[tag.id] = tag }
         let reserved = preferences.effectiveCapacity.milestoneTagID
         if let reserved { inactive.insert(reserved) }
         let localDefaults = try PlanQuadrant.allCases.map { try PlanFacet.local($0.title) }
@@ -81,7 +75,7 @@ struct PlanQuadrantDirectory: Sendable {
         for tag in (preferences.quadrantLocalTags ?? []) + localDefaults where !remoteIDs.contains(tag.id) {
             directory[tag.id] = tag
         }
-        let available = tags.filter { directory[$0.id] != nil && !inactive.contains($0.id) }
+        let available = tags.filter { !inactive.contains($0.id) }
         var childMap = [String: [PlanFacet]]()
         for tag in available {
             if let parent = pathIDs[Array(tag.path.dropLast())] { childMap[parent, default: []].append(tag) }

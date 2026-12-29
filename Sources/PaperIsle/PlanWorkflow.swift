@@ -138,7 +138,11 @@ extension Workspace {
 
     func showPlans(seed: PlanItem? = nil, startToday: Bool = false, inspecting: Bool = false) {
         guard !inProgress, !startToday || seed == nil else { return }
-        guard panel == nil else { return }
+        guard panel == nil, !plannerHomeLocked else { return }
+        if showingPlannerHome, seed == nil, !inspecting {
+            openPlannerHome(startToday ? .today : .calendar)
+            return
+        }
         plans.reload()
         if inspecting {
             guard let seed, plans.issue == nil, plans.items.contains(seed) else {
@@ -173,6 +177,8 @@ extension Workspace {
                 target = ClippingTarget(checklist: row)
             }
         }
+        guard !planner.homeDraft else { throw PlanArchivePolicy.stale }
+        finishPlannerHome()
         panel = nil
         navigate(key)
         clippingTarget = target

@@ -62,6 +62,13 @@ struct PlanTaskInspector: View {
     // Keep the pending request in the state until the matching action consumes it.
     @UIState private var confirmation: PlanTaskInspectorState.Change?
 
+    private var childEditor: Binding<PlanTaskInspectorState.ChildEditor?> {
+        let id = state.child?.id
+        return Binding(get: { state.child }, set: { @MainActor next in
+            if next == nil, let id { state.dismissChild(id, model: model) }
+        })
+    }
+
     var body: some View {
         if let draft = state.draft {
             InspectorFields(model: model, store: model.plans, state: state, draft: draft,
@@ -69,6 +76,15 @@ struct PlanTaskInspector: View {
                 .id(draft.id)
                 .frame(width: Self.width)
                 .background(Ink.sheet)
+                .sheet(item: childEditor) { editor in
+                    switch editor {
+                    case .workLog(let request):
+                        WorkLogSheet(store: model.plans, request: request, saved: saved, active: { model.focusSession })
+                    case .parts(let draft, let target):
+                        SegmentRescheduleSheet(store: model.plans, omniEnabled: model.omniEnabled,
+                                               saved: saved, draft: draft, target: target).id(draft.id)
+                    }
+                }
                 .onChange(of: state.pending?.id, initial: true) { _, _ in confirmation = state.pending }
                 .alert(item: $confirmation) { change in
                     Alert(title: Text(UI.discard), message: Text(UI.confirm),
@@ -258,7 +274,7 @@ private struct InspectorFields: View {
             row(UI.finished) { Text(completed.formatted(TaskPanelLayout.date)) }
         }
         Toggle(UI.extra, isOn: $draft.form.item.extra).toggleStyle(.checkbox).help(UI.extraHelp).font(.callout)
-        PlanWorkLogView(store: store, item: draft.original, saved: saved, active: { model.focusSession }).disabled(blocked)
+        PlanWorkLogView(store: store, item: draft.original, present: state.present).disabled(blocked)
         if item.isUnfinished, item.scheduleParts == nil {
             HStack(spacing: MistLayout.interval) {
                 if draft.original.isUnfinished, let suggest {
@@ -289,7 +305,7 @@ private struct InspectorFields: View {
         if historyFull {
             Text(PlanArchivePolicy.historyFull.message).font(.caption).foregroundStyle(Ink.secondary)
         }
-        PlanPartsEditor(store: store, item: draft.original, omniEnabled: model.omniEnabled, saved: saved)
+        PlanPartsEditor(store: store, item: draft.original, showEditor: state.present)
             .disabled(blocked)
         if let parts = item.scheduleParts {
             if !item.isUnfinished {

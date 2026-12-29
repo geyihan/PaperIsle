@@ -1,11 +1,18 @@
+import AppKit
 import Foundation
 import Observation
+import OSLog
 
 /// Window visibility is separate from the lifetime of the background reader.
 /// Creating a workspace (or inspecting its refresh policy) must not load the plan archive.
 @MainActor @Observable
 final class WorkspacePlanner {
     var visible = false
+    // Ephemeral navigation only. Neither field belongs to a library or the plan archive.
+    var homeSection: PlanCenter.Section?
+    var homeDraft = false
+    var homeDialog = false
+    @ObservationIgnored weak var hostWindow: NSWindow?
     var inspectionID: UUID?
     var editing = false
     var focusSession: FocusSessionState?
@@ -48,6 +55,50 @@ final class WorkspacePlanner {
 }
 
 extension Workspace {
+    var plannerHomeSection: PlanCenter.Section? { planner.homeSection }
+    var showingPlannerHome: Bool { plannerHomeSection != nil }
+    // Inspect the actual window at command time. A nested sheet may have its
+    // own presentation state and still need to handle commands within it.
+    var plannerHomeHasSheet: Bool { showingPlannerHome && planner.hostWindow?.attachedSheet != nil }
+    var plannerHomeLocked: Bool {
+        showingPlannerHome && (editingPlan || planner.homeDraft || planner.homeDialog || omniWrites.busy)
+    }
+    var presentingPlanner: Bool {
+        if case .planner = panel { return true }
+        return showingPlannerHome && panel == nil
+    }
+
+    func openPlannerHome(_ section: PlanCenter.Section) {
+        guard panel == nil, !inProgress, !plannerHomeLocked, canSwitchEditor,
+              writingReader?.writing == nil, !omniWrites.busy else { return }
+        if !showingPlannerHome {
+            guard !plannerVisible, leaveEditorForBrowsing() else { return }
+            selection.search.cancelAutoOpen()
+            plans.reload()
+            planner.inspectionID = nil
+            PlanWorkflow.log.debug("Opened planner in library workspace")
+        }
+        planner.homeSection = section
+        preferencesWindow.mainPanelOpened()
+    }
+
+    @discardableResult func closePlannerHome() -> Bool {
+        guard showingPlannerHome else { return true }
+        guard !plannerHomeLocked, canSwitchEditor else { return false }
+        finishPlannerHome()
+        return true
+    }
+
+    // A confirmed action inside a planner sheet can hand off to a document
+    // even though that same sheet prevents unrelated sidebar navigation.
+    func finishPlannerHome() {
+        guard showingPlannerHome else { return }
+        planner.homeSection = nil
+        planner.homeDraft = false
+        planner.homeDialog = false
+        PlanWorkflow.log.debug("Left planner in library workspace")
+    }
+
     var plans: PlanStore { planner.plans }
     var taskLinks: TaskLinkStore { planner.taskLinks }
     var omniWrites: OmniWriteback { planner.omniWrites }

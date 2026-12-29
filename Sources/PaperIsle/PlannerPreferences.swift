@@ -81,6 +81,14 @@ struct PlannerPreferences: View {
 
     var body: some View {
         PreferencesBlock(Route.title) {
+            VStack(alignment: .leading, spacing: MistLayout.gap) {
+                Text(PlannerHomeLink.settingsTitle).font(.headline)
+                Text(PlannerHomeLink.settingsHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: PlannerLayout.gap) { PlannerHomeOptions() }.toggleStyle(.checkbox)
+            }
+            Divider()
             Picker(PlanProjectDisplay.label, selection: $model.appearance.projectDisplay) {
                 ForEach(PlanProjectDisplay.allCases, id: \.self) { Text($0.title).tag($0) }
             }.fixedSize()
@@ -108,7 +116,7 @@ struct PlannerPreferences: View {
             editor(snapshot).paperPanel(model.appearance.style)
         }
         ActionSettings(model: model, waiting: false)
-        Button(PreferencesPage.open) { model.showPlans() }
+        Button(PreferencesPage.open) { model.openPlannerHome(.calendar) }
             .disabled(pending != nil)
     }
 

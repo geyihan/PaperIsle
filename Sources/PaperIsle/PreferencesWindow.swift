@@ -70,7 +70,7 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
 
 extension Workspace {
     var canShowPreferences: Bool {
-        panel == nil && !inProgress && !editingPlan && !omniWrites.busy
+        panel == nil && !inProgress && !editingPlan && !plannerHomeLocked && !omniWrites.busy
     }
 
     func showPreferences(_ page: PreferencesPage? = nil) {

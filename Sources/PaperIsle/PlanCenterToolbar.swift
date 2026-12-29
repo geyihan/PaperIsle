@@ -26,10 +26,12 @@ extension PlanCenter {
 
     var projectHeader: some View {
         HStack(spacing: Layout.gap) {
-            Button { section = .calendar; clearFeedback() } label: {
-                Label(Layout.back, systemImage: Layout.backIcon).navigationTarget()
-            }.buttonStyle(.plain).foregroundStyle(Ink.accent)
-            Divider().frame(height: Layout.Plain.compactTitle)
+            if !embedded || viewingGantt || viewingProjects {
+                Button { section = .calendar; clearFeedback() } label: {
+                    Label(Layout.back, systemImage: Layout.backIcon).navigationTarget()
+                }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                Divider().frame(height: Layout.Plain.compactTitle)
+            }
             Text(sectionTitle)
                 .font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             Spacer()
@@ -52,7 +54,9 @@ extension PlanCenter {
                 }
                 .themedPrimary()
             }
-            if plain { closeButton.paperAction(primary: false) } else { closeButton }
+            if !embedded {
+                if plain { closeButton.paperAction(primary: false) } else { closeButton }
+            }
         }
         .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight).background(Ink.sheet)
     }
@@ -198,10 +202,10 @@ extension PlanCenter {
             .controlSize(.large).disabled(importing || store.issue != nil)
             if plain {
                 createButton.paperAction().fixedSize()
-                closeButton.paperAction(primary: false).fixedSize()
+                if !embedded { closeButton.paperAction(primary: false).fixedSize() }
             } else {
                 createButton.buttonStyle(.borderedProminent).controlSize(.large)
-                closeButton.controlSize(.large)
+                if !embedded { closeButton.controlSize(.large) }
             }
         }
         .padding(.horizontal, Layout.margin)

@@ -223,7 +223,7 @@ struct Preferences: View {
             HStack {
                 Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
                 Spacer()
-                Button(PreferencesPage.open) { workspace.showPlans() }
+                Button(PreferencesPage.open) { workspace.openPlannerHome(.calendar) }
             }
         case .omniFocus, .appleIntelligence:
             ExtensionSettings(model: workspace, item: page == .omniFocus ? .omniFocus : .appleIntelligence)
@@ -231,7 +231,7 @@ struct Preferences: View {
             HStack {
                 Text(PreferencesPage.local).font(.callout).foregroundStyle(Ink.secondary)
                 Spacer()
-                if page == .omniFocus && workspace.omniEnabled { Button(PreferencesPage.open) { workspace.showPlans() } }
+                if page == .omniFocus && workspace.omniEnabled { Button(PreferencesPage.open) { workspace.openPlannerHome(.calendar) } }
             }
         case .libraries: libraries
         default:

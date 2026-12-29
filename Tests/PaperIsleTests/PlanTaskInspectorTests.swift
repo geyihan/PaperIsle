@@ -84,6 +84,40 @@ struct PlanTaskInspectorTests {
         }
     }
 
+    @Test("实际用时和分段编辑期间保留表单，关闭后再读更新，过期关闭不能影响新表单")
+    func protectChildEditors() async throws {
+        try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in
+            let state = PlanTaskInspectorState()
+            let item = PlanItem(title: Fixture.local), other = PlanItem(title: Fixture.other)
+            try model.plans.save(item, replacing: nil)
+            try model.plans.save(other, replacing: nil)
+            state.open(item, model: model)
+            let owner = try #require(state.draft)
+            let log = WorkLogRequest(item)
+            state.present(.workLog(WorkLogRequest(other)))
+            #expect(!state.protectsInput)
+            state.present(.workLog(log))
+            state.open(other, model: model)
+            state.close()
+            state.reset()
+            #expect(state.protectsInput && !state.dirty && state.child?.id == log.id)
+            state.dismissChild(log.id, model: model)
+            #expect(!state.protectsInput && state.draft === owner)
+            let parts = try PlanPartsEditorDraft(item, version: model.plans.generation,
+                                                 settings: model.plans.preferences.effectiveCapacity)
+            state.present(.parts(parts, nil))
+            state.dismissChild(log.id, model: model)
+            var updated = item
+            updated.note = Fixture.reason
+            try model.plans.save(updated, replacing: item)
+            state.refresh(model: model)
+            #expect(state.child?.id == parts.id && state.draft === owner && state.item == item)
+            state.dismissChild(parts.id, model: model)
+            #expect(!state.protectsInput && state.item == updated && state.draft !== owner)
+            #expect(model.plans.items.count == [item, other].count)
+        }
+    }
+
     @Test("保存时按日期和截止校验，返回含原计划日、改期历史和完成时间的正式记录")
     func validatedCommit() async throws {
         try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in

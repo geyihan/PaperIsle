@@ -130,6 +130,7 @@ extension Workspace {
     func forgetVisit(_ key: EntryKey) { update { $0.visits?.removeAll { $0.key == key } } }
 
     func beginSearch(global: Bool = false) {
+        guard !plannerHomeLocked else { return }
         if global {
             let previous = query
             setScope(.all)

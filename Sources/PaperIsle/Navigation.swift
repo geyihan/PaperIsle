@@ -28,7 +28,7 @@ enum PlainSidebarLayout {
     static let badgeLimit = 99
     static let more = "更多选项"
     static let moreSymbol = "ellipsis"
-    static let moreHelp = "草稿箱、我的摘录、模板中心、订阅更新和回收站"
+    static let moreHelp = "主页侧栏、计划视图、草稿箱、摘录、模板、订阅和回收站"
     static let separator = " · "
 }
 
@@ -118,6 +118,8 @@ struct SidebarLabel: View {
 
 struct Sidebar: View {
     @ObservedObject var model: Workspace
+    @AppStorage(PlannerHomeLink.storageKey) private var rawPins = PlannerHomePins.default.encoded
+    private var pins: PlannerHomePins { PlannerHomePins(encoded: rawPins) }
     @FocusState private var searching: Bool
     @Environment(\.paperStyle) private var paperStyle
     private var plain: Bool { paperStyle == .plain }
@@ -190,14 +192,17 @@ struct Sidebar: View {
                     row(.all, icon: .recent)
                     row(.saved, icon: .saved)
                     if !plain { draftButton }
-                    Button { model.showPlans() } label: {
-                        navigationLabel(.plans)
-                    }.buttonStyle(.plain).disabled(model.inProgress).help(PlanPolicy.help)
-                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.plans)) }
-                    Button { model.showPlans(startToday: true) } label: {
-                        navigationLabel(.today)
-                    }.buttonStyle(.plain).disabled(model.inProgress).help(OmniTodayUI.hint)
-                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.today)) }
+                    ForEach(pins.items) { link in
+                        plannerRow(link.icon, section: link.section, help: link.help)
+                    }
+                    plannerRow(.today, section: .today, help: OmniTodayUI.hint)
+                    if !plain {
+                        Menu { plannerMenu } label: {
+                            SidebarLabel(title: PlainSidebarLayout.more, symbol: PlainSidebarLayout.moreSymbol)
+                        }
+                        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+                        .help(PlannerHomeLink.settingsHint).accessibilityLabel(PlainSidebarLayout.more)
+                    }
                     if plain { moreMenu } else { otherButtons }
                     PinnedFolders(model: model)
                     HeaderLabel(title: "知识库") {
@@ -247,6 +252,9 @@ struct Sidebar: View {
         return Menu {
             draftButton
             otherButtons
+            Divider()
+            plannerMenu
+            Divider()
             Button(QuestionUI.command) { model.showLibraryQuestion() }
                 .disabled(!model.canAskLibrary)
             Button(CitationUI.command) { model.showCitationReview() }
@@ -303,9 +311,32 @@ struct Sidebar: View {
                             count: count, emphasizedCount: emphasized, iconTint: appearance.tint, activity: activity)
     }
 
+    private func plannerRow(_ icon: SidebarIcon, section: PlanCenter.Section, help: String) -> some View {
+        let active = model.plannerHomeSection == section
+        return Button { model.openPlannerHome(section) } label: {
+            navigationLabel(icon, active: active)
+        }
+        .buttonStyle(.plain).disabled(model.inProgress).help(help)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .contextMenu {
+            PlaceIconButton(model: model, target: .sidebar(icon))
+            Divider()
+            Menu(PlannerHomeLink.settingsTitle) { PlannerHomeOptions() }
+        }
+    }
+
+    @ViewBuilder private var plannerMenu: some View {
+        ForEach(pins.unpinned) { link in
+            Button { model.openPlannerHome(link.section) } label: {
+                Label(link.title, systemImage: model.navigationIcon(link.icon).symbol)
+            }.disabled(model.inProgress)
+        }
+        Menu(PlannerHomeLink.settingsTitle) { PlannerHomeOptions() }
+    }
+
     private func row(_ value: Scope, icon: SidebarIcon) -> some View {
         let recent = icon == .recent
-        let active = model.scope == value && model.showingRecent == recent
+        let active = !model.showingPlannerHome && model.scope == value && model.showingRecent == recent
         return Button { if recent { model.showRecent() } else { model.setScope(value) } } label: {
             navigationLabel(icon, active: active)
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
@@ -314,7 +345,7 @@ struct Sidebar: View {
 
     private func smartRow(_ rule: SmartRule) -> some View {
         let key = Scope.smart(rule.id)
-        let active = model.scope == key && !model.showingRecent
+        let active = !model.showingPlannerHome && model.scope == key && !model.showingRecent
         let appearance = model.placeIcon(key, defaultSymbol: PlaceIconCatalog.smart, defaultTint: active ? Ink.accent : Ink.secondary)
         return Button { model.setScope(key) } label: {
             SidebarLabel(title: rule.name, symbol: appearance.symbol, active: active, iconTint: appearance.tint)
@@ -337,7 +368,7 @@ private struct PinnedFolders: View {
             HeaderLabel(title: "置顶") { EmptyView() }
             ForEach(visible, id: \.self) { key in
                 if let lib = key.libraryID, let id = key.folderID, let folder = model.indexes[lib]?.byID[id] {
-                    let active = model.scope == key
+                    let active = !model.showingPlannerHome && model.scope == key
                     let icon = model.placeIcon(key, defaultSymbol: FolderPageLayout.pin,
                                                defaultTint: folder.profile?.color.ink ?? (active ? Ink.accent : Ink.secondary))
                     Button { model.openFolder(key) } label: {

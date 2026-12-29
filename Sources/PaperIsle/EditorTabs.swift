@@ -201,12 +201,13 @@ extension Workspace {
     }
 
     var canSwitchEditor: Bool {
-        editorActionsIdle && activeEditor?.pendingInput != true && markedResponder == nil
+        editorActionsIdle && !planner.homeDraft && activeEditor?.pendingInput != true && markedResponder == nil
     }
 
     // The sidebar stays live during in-place editing. A field editor can
     // still own the only copy of a cell value or an IME composition.
     func leaveEditorForBrowsing() -> Bool {
+        guard closePlannerHome() else { return false }
         guard let activeEditor else { return true }
         guard !activeEditor.pendingInput, markedResponder == nil else {
             notify(MarkdownPolicy.composition.localizedDescription)
@@ -287,9 +288,10 @@ extension Workspace {
             editors.libraryEditing = nil
             return
         }
-        guard id != activeEditorID else { return }
+        guard id != activeEditorID || showingPlannerHome else { return }
         guard panel == nil, canSwitchEditor,
-              id == nil || editorTabs.contains(where: { $0.id == id }) else { NSSound.beep(); return }
+              id == nil || editorTabs.contains(where: { $0.id == id }),
+              closePlannerHome() else { NSSound.beep(); return }
         tabState.select(id)
     }
 

@@ -150,6 +150,36 @@ struct QuadrantSafetyTests {
         #expect(index.suggestions.isEmpty)
     }
 
+    @Test("从完整快照绑定未使用标签，重启后只保留可见任务，不改外部任务与范围")
+    func unusedTagsRoundTrip() async throws {
+        try await isolated { store, home in
+            let data = wire(metadata: metadata, tasks: true)
+            let snap = try await OmniPlanReader { data }.readSnapshot()
+            try store.mergeSnapshot(snap, links: [])
+            let excluded = try PlanFacet.local("范围外的项目")
+            let hidden = try PlanFacet.local("范围外的本机标签")
+            try store.save(PlanItem(title: hidden.name, project: excluded, tags: [hidden]), replacing: nil)
+            let original = store.items
+            var preferences = store.preferences
+            preferences.workScope = .init(excludedProjects: [excluded.id])
+            try store.configure(preferences)
+            let index = try directory(store)
+            let candidate = try #require(index.suggestions.first)
+            #expect(!index.choices.contains(hidden))
+            #expect(candidate.tagIDs.count == PlanQuadrant.allCases.count)
+            try store.updateQuadrantConfig(candidate, directory: index, version: store.generation)
+
+            let reopened = PlanStore(home: home)
+            #expect(reopened.preferences.quadrantConfig == candidate)
+            #expect(reopened.preferences.workScope == preferences.workScope)
+            #expect(reopened.items == original)
+            let page = try PlanQuadrantProjection.build(items: reopened.items, preferences: reopened.preferences,
+                filter: .init(), catalog: reopened.catalog, config: candidate)
+            let visible = page.buckets.values.flatMap { $0 } + page.unassigned
+            #expect(visible.map(\.item) == original.filter { $0.origin == .omniFocus })
+        }
+    }
+
     @Test func remoteProposalChangesTagsOnly() async throws {
         try await isolated { store, _ in
             let data = wire(metadata: metadata, tasks: true)

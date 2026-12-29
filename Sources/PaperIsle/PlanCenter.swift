@@ -54,7 +54,18 @@ struct PlanCenter: View {
                              pending: writes.pendingCompletion, requiresRefresh: sync.requiresRefresh, items: store.items)
     }
     var importing: Bool { sync.reading != nil }
-    @UIState var section: Section
+    let embedded: Bool
+    @UIState private var sheetSection: Section
+    // The sidebar and toolbar drive the same section. Do not recreate the
+    // planner or run its close/refresh lifecycle for an in-place change.
+    var section: Section {
+        get { embedded ? (model.plannerHomeSection ?? sheetSection) : sheetSection }
+        nonmutating set {
+            if embedded {
+                if model.showingPlannerHome { model.planner.homeSection = newValue }
+            } else { sheetSection = newValue }
+        }
+    }
     @UIState var todayFilter = OmniTodayIndex.Filter()
     @UIState var todayScope = OmniTodayScope.all
     @AppStorage(PlanCreationUI.showOriginsKey) var showOrigins = false
@@ -119,7 +130,7 @@ struct PlanCenter: View {
     var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants && !viewingTaskBoard }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
-         startToday: Bool = false,
+         startToday: Bool = false, embedded: Bool = false,
          completionWriter: OmniTaskWriter = OmniTaskWriter(), completionReader: OmniPlanReader = OmniPlanReader()) {
         self.model = model
         self.store = model.plans
@@ -130,7 +141,8 @@ struct PlanCenter: View {
         self.completionReader = completionReader
         self.seed = seed
         self.size = size ?? Layout.size
-        let target = model.planner.companionEntry
+        self.embedded = embedded
+        let target = embedded ? nil : model.planner.companionEntry
         let jump = seed == nil && !startToday && model.companionEnabled && target?.request.version == model.plans.generation ? target : nil
         _companionStart = State(initialValue: jump)
         _initialProjectID = State(initialValue: jump?.gantt == false ? jump?.project : nil)
@@ -144,7 +156,7 @@ struct PlanCenter: View {
         _filter = State(initialValue: filter)
         _todayFilter = State(initialValue: .init(customer: filter.customer))
         let normal: Section = startToday && seed == nil ? .today : .calendar
-        _section = State(initialValue: jump.map { $0.gantt ? .gantt : .projects } ?? normal)
+        _sheetSection = State(initialValue: jump.map { $0.gantt ? .gantt : .projects } ?? normal)
     }
 
     var request: PlanRequest {
@@ -194,7 +206,7 @@ struct PlanCenter: View {
         return rendered == request
     }
     private var busyOutsideDialog: Bool {
-        if calendarSyncTarget != nil || smartSlot != nil || weekReflection || inspector.dirty ||
+        if calendarSyncTarget != nil || smartSlot != nil || weekReflection || inspector.protectsInput ||
             pendingTimeCheck != nil || meetingConfirmation != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
         if viewingGantt && ganttSheetPresented { return true }
@@ -207,6 +219,13 @@ struct PlanCenter: View {
         if busyOutsideDialog { return true }
         if case .syncDetails = dialog { return false }
         return dialog != nil
+    }
+
+    // Some sheets intentionally allow sync, but no sheet should be replaced
+    // by an unrelated navigation command or incoming URL.
+    private var hasHomeDialog: Bool {
+        dialog != nil || capacityPopover || awaitItem != nil || quickRescheduleTarget != nil ||
+            confirmSync || associationFailed || inspector.pending != nil || reportDraft?.automatic == true
     }
 
     var showsCalendarSync: Bool {
@@ -260,10 +279,11 @@ struct PlanCenter: View {
     // Never let an incoming URL close a planner. This runs only for an
     // explicitly requested departure after a successful, verified switch.
     static func finishForCompanion(in model: Workspace, dialog: PlanDialog?, pending: Bool) -> Bool {
-        guard case .perspectives = dialog, case .planner = model.panel, !pending,
+        guard case .perspectives = dialog, model.presentingPlanner, !pending,
               model.companionEnabled, model.canSwitchEditor, model.writingReader?.writing == nil,
               model.focusSession == nil, !model.omniWrites.busy, model.omniRefresh.reading == nil,
               !model.omniRefresh.requiresRefresh, model.plans.issue == nil else { return false }
+        model.finishPlannerHome()
         model.panel = nil
         return true
     }
@@ -444,6 +464,7 @@ struct PlanCenter: View {
             quickMoveToast = nil
         }
         .onChange(of: section) { _, current in
+            if embedded { clearFeedback() }
             if !inspector.dirty { inspector.reset() }
             pendingTimeCheck = nil
             weekBreakdown = nil
@@ -493,6 +514,12 @@ struct PlanCenter: View {
                 if filter.source == .omniFocus { filter.source = nil }
                 if inspector.item?.origin == .omniFocus { inspector.close() }
             }
+        }
+        .onChange(of: entering || inspector.protectsInput || pendingTimeCheck != nil, initial: true) { _, pending in
+            if embedded && model.showingPlannerHome { model.planner.homeDraft = pending }
+        }
+        .onChange(of: hasHomeDialog, initial: true) { _, active in
+            if embedded && model.showingPlannerHome { model.planner.homeDialog = active }
         }
         .onChange(of: blocksSync) { _, blocked in
             model.editingPlan = blocked
