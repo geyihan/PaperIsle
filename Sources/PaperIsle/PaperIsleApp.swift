@@ -114,10 +114,8 @@ struct PaperIsleApp: App {
                 Button(PlanPolicy.groupLabel + "…") { model.showPlans() }
                     .keyboardShortcut(KeyEquivalent(PlanPolicy.key), modifiers: Workbench.modifiers)
                     .disabled(model.panel != nil || model.inProgress)
-                if model.omniEnabled {
-                    Button(OmniTodayUI.title) { model.showPlans(startToday: true) }
-                        .disabled(model.panel != nil || model.inProgress)
-                }
+                Button(OmniTodayUI.shortTitle) { model.showPlans(startToday: true) }
+                    .disabled(model.panel != nil || model.inProgress)
                 Button(SidebarAction.refresh) { model.refresh() }.keyboardShortcut("r")
                     .disabled(model.panel != nil || model.inProgress)
                 Button(TopicUI.entry) { model.showTopic() }

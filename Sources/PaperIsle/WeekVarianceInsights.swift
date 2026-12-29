@@ -13,6 +13,7 @@ extension WeekVariance {
         static let maximumFindings = 3, repeatedChanges = 2
         static let unknown = "未记录", noEstimate = "未估时", notApplicable = "—"
         static let none = "暂无可比时长", current = "当前排期", original = "原计划"
+        static let confirmed = "确认计划"
         static let notCaptured = "没有这周的原计划，按当前排期计算。"
         static let effortNote = "按实际发生时间归周，含未完成任务。未记录的用时不按零计算。"
         static let estimateNote = "只比较本周完成的独立任务，使用整项累计实耗，可能包含其他周及未归日的旧记录。"
@@ -37,10 +38,10 @@ extension WeekVariance {
         static func duration(_ seconds: Int) -> String { PlanWorkFormat.duration(seconds) }
         static func effort(_ seconds: Int) -> String { seconds > .zero ? duration(seconds) : unknown }
         static func time(_ minutes: Int?) -> String { minutes.map(PlanTimeModel.formatMinutes) ?? noEstimate }
-        static func baseline(_ date: Date, zone: String?) -> String {
+        static func baseline(_ date: Date, zone: String?, confirmed: Bool = false) -> String {
             let value = date.formatted(.dateTime.month().day().hour().minute())
             let local = zone == TimeZone.current.identifier ? "" : "（本机时间）"
-            return "首次留存 \(value)\(local)"
+            return (confirmed ? "已确认 " : "首次留存 ") + value + local
         }
         static func status(_ row: Row) -> String {
             switch row.outcome {
@@ -58,8 +59,11 @@ extension WeekVariance {
         }
     }
 
-    var basis: String { hasBaseline ? Copy.original : Copy.current }
-    var stamp: String { capturedAt.map { Copy.baseline($0, zone: zone) } ?? Copy.notCaptured }
+    var basis: String { isConfirmed ? Copy.confirmed : (hasBaseline ? Copy.original : Copy.current) }
+    var stamp: String {
+        guard let capturedAt else { return Copy.notCaptured }
+        return Copy.baseline(capturedAt, zone: zone, confirmed: isConfirmed)
+    }
     var knownMinutes: String {
         if minutes > .zero { return PlanTimeModel.formatMinutes(minutes) }
         return missing > .zero ? Copy.noEstimate : Copy.notApplicable

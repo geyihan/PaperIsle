@@ -194,12 +194,10 @@ struct Sidebar: View {
                         navigationLabel(.plans)
                     }.buttonStyle(.plain).disabled(model.inProgress).help(PlanPolicy.help)
                         .contextMenu { PlaceIconButton(model: model, target: .sidebar(.plans)) }
-                    if model.omniEnabled {
-                        Button { model.showPlans(startToday: true) } label: {
-                            navigationLabel(.today)
-                        }.buttonStyle(.plain).disabled(model.inProgress).help(OmniTodayUI.hint)
-                            .contextMenu { PlaceIconButton(model: model, target: .sidebar(.today)) }
-                    }
+                    Button { model.showPlans(startToday: true) } label: {
+                        navigationLabel(.today)
+                    }.buttonStyle(.plain).disabled(model.inProgress).help(OmniTodayUI.hint)
+                        .contextMenu { PlaceIconButton(model: model, target: .sidebar(.today)) }
                     if plain { moreMenu } else { otherButtons }
                     PinnedFolders(model: model)
                     HeaderLabel(title: "知识库") {

@@ -52,6 +52,7 @@ struct PlanCalendarSnapshot: Sendable {
     let carryover: [PlanItem]
     let urgent: [PlanItem]
     let backlog: [PlanItem]
+    let backlogRemainders: [UUID: PlanRemainder]
 
     init(request: PlanRequest, items: [PlanItem], preferences: PlanPreferences, libraries: [UUID: String],
          catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result,
@@ -116,6 +117,7 @@ struct PlanCalendarSnapshot: Sendable {
         }
         timeline = layouts
         try Task.checkCancellation()
+        var next = page.nextExecutionChange
         if filter.scope == .week {
             let start = filter.interval.start
             // Keep pins removable after a move in the unrestricted calendar. Once
@@ -124,17 +126,23 @@ struct PlanCalendarSnapshot: Sendable {
             let scoped = page.workScope.active || filter.customer != nil || filter.source != nil ||
                 !filter.selected.isEmpty || filter.hideUnavailable
             focus = WeekFocusModel.resolved(for: start, preferences: preferences, items: scoped ? page.rows : items)
-            backlog = try WeekBacklogModel.items(in: items, weekStart: start, today: request.today,
+            let listing = try WeekBacklogModel.listing(in: items, weekStart: start,
+                today: request.backlog == .partial ? now : request.today,
                 filter: request.backlog, catalog: catalog, preferences: preferences,
                 planFilter: filter, timeIndex: page.timeIndex)
+            backlog = listing.items
+            backlogRemainders = listing.remainders
+            if let boundary = listing.nextChange, boundary > now, boundary < (next ?? .distantFuture) {
+                next = boundary
+            }
         } else {
             focus = []
             backlog = []
+            backlogRemainders = [:]
         }
         // Unrestricted pins may follow a task out of this week. Refresh its badge
         // independently without adding it back to this week's counts or reports.
         var activePins = Set<UUID>()
-        var next = page.nextExecutionChange
         for pin in focus {
             let state = PlanExecution(pin, at: now, catalog: catalog, settings: preferences.effectiveCapacity)
             if state.status == .doing { activePins.insert(pin.id) }

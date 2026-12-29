@@ -25,6 +25,8 @@ struct PlanSchedulePart: Codable, Equatable, Identifiable, Sendable {
         self.schedulePinned = schedulePinned
     }
 
+    func uses(_ zone: TimeZone) -> Bool { sourceZone == zone.identifier }
+
     private var endMinute: Int? {
         guard (try? clock.validate()) != nil, Self.minutesRange.contains(minutes),
               minutes <= PlanClock.minutesPerDay - clock.totalMinutes else { return nil }

@@ -104,7 +104,7 @@ struct PlanCenter: View {
         filter.scope == .week && inspector.item == nil && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
     }
     var viewingProjects: Bool { section == .projects && model.omniEnabled }
-    var viewingToday: Bool { section == .today && model.omniEnabled }
+    var viewingToday: Bool { section == .today }
     @UIState var quadrantUndo: PlanQuadrantMove.Undo?
     @UIState var quadrantInsertion: PlanQuadrant?
     @UIState var quadrantSettingsRevision = UUID()
@@ -143,7 +143,7 @@ struct PlanCenter: View {
         }
         _filter = State(initialValue: filter)
         _todayFilter = State(initialValue: .init(customer: filter.customer))
-        let normal: Section = startToday && seed == nil && model.omniEnabled ? .today : .calendar
+        let normal: Section = startToday && seed == nil ? .today : .calendar
         _section = State(initialValue: jump.map { $0.gantt ? .gantt : .projects } ?? normal)
     }
 
@@ -296,7 +296,8 @@ struct PlanCenter: View {
                           completion: completion,
                           edit: edit, toggle: toggle, write: compose, locate: locate,
                           read: { confirmSync = true }, open: openInOmni, reveal: reveal,
-                          workspace: model, createdOutside: { creationOutside() })
+                          workspace: model, createdOutside: { creationOutside() },
+                          origin: filter.source, showTimeline: showTodayTimeline)
                 .disabled(importing)
         } else if viewingProjects {
             OmniProjectsView(model: model, store: store, edit: edit, read: { confirmSync = true }, write: compose,
@@ -469,7 +470,7 @@ struct PlanCenter: View {
             if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
-                if !viewingGantt && !viewingQuadrants && !viewingTaskBoard { section = .calendar }
+                if section == .projects { section = .calendar }
                 todayFilter = .init()
                 todayScope = .all
                 revealTask = nil
@@ -503,7 +504,7 @@ struct PlanCenter: View {
             model.editingPlan = false
         }
         .sheet(isPresented: $weekReflection) {
-            WeekReflectionView(store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in
+            WeekReflectionView(model: model, store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in
                 guard weekReflection, scope == filter, !entering, !importing, !writes.busy,
                       !inspector.dirty, inspector.pending == nil, pendingTimeCheck == nil,
                       dialog == nil, store.issue == nil, store.items.contains(item) else { return false }

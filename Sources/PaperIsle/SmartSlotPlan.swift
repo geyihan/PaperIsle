@@ -80,7 +80,8 @@ struct SmartSlotPlan: Sendable {
          enabled: Bool, readable: Bool, items: [PlanItem], catalog: OmniCatalog?,
          preferences: PlanPreferences, dependencies: [PlanDependency], archive: GanttLagArchive,
          includeWeekends: Bool = false, options: SmartSlotOptions = .init(),
-         checkedLags: GanttLagArchive.Snapshot? = nil, exactReservation: Bool = false) throws {
+         checkedLags: GanttLagArchive.Snapshot? = nil, exactReservation: Bool = false,
+         excludingStored: Set<UUID> = []) throws {
         try Task.checkCancellation()
         let range = try request.range(now: now)
         guard items.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies else {
@@ -136,7 +137,7 @@ struct SmartSlotPlan: Sendable {
         let window = try Self.constrained(limits, item: item, records: records, catalog: catalog,
                                           dependencies: dependencies, lags: lags, preferences: preferences)
         let occupied = try board.occupiedTasks(excluding: item.id, items: items, catalog: catalog,
-                                               preferences: preferences)
+                                               preferences: preferences, excludingStored: excludingStored)
         let plan = try GanttSlotPlan(range: range, now: now, settings: settings, feed: feed,
             enabled: enabled, readable: readable, scheduled: occupied, catalog: catalog,
             includeWeekends: includeWeekends, meetingBudget: .civilDay)

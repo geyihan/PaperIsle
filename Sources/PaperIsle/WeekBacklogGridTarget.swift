@@ -18,6 +18,7 @@ struct WeekGridDropTarget: ViewModifier {
     let calendarVisible: Bool
     let source: PlanItem?
     let partID: UUID?
+    let remainder: PlanRemainder?
     let bounds: GanttDateBounds?
     let catalog: OmniCatalog?
     let settings: PlanCapacitySettings
@@ -44,7 +45,7 @@ struct WeekGridDropTarget: ViewModifier {
     private func marker(_ item: PlanItem, minute: Int) -> some View {
         let slot = bounds.flatMap {
             try? WeekGridDrop(item: item, day: day, minute: minute, catalog: catalog, settings: settings,
-                              bounds: $0, partID: partID)
+                              bounds: $0, partID: partID, remainder: remainder)
         }
         let warning = slot?.warning(for: item, snapshot: snapshot, calendarVisible: calendarVisible, settings: settings)
         let color = slot == nil ? Color.red : (warning == nil ? Ink.accent : PlanCalendarLayout.amber)

@@ -59,6 +59,8 @@ struct WeekVariance: Sendable {
     }
 
     let capturedAt: Date?
+    let isConfirmed: Bool
+    let initialCapture: Date?
     let zone: String?
     let cutoff: Date
     let ongoing: Bool
@@ -84,6 +86,8 @@ struct WeekVariance: Sendable {
         let saved = history.baseline(for: start, calendar: period.calendar)
         if let saved, saved.capturedAt > period.now { throw WeekBaselinePolicy.stale }
         capturedAt = saved?.capturedAt
+        isConfirmed = saved?.isConfirmed == true
+        initialCapture = saved?.confirmation?.automatic?.capturedAt
         zone = saved?.zone
         cutoff = min(period.end, period.now)
         ongoing = period.now < period.end
@@ -94,10 +98,8 @@ struct WeekVariance: Sendable {
         for entry in saved?.entries ?? [] { originals[entry.id] = entry }
         // Completion weeks are half-open. A capture at precisely 00:00 next
         // Monday must never become the first estimate for the preceding week.
-        let weekKey = WeekPolicy.key(start, calendar: period.calendar)
-        let eligible = WeekBaselineArchive.History(weeks: history.weeks.filter {
-            $0.week <= weekKey && $0.capturedAt < period.end
-        })
+        // A next-week plan confirmed on Sunday already contains observations.
+        let eligible = history.prior(to: period.end)
         let earliest = eligible.firstEntries(through: cutoff)
 
         var groups = [String: Project](), visible = [PlanItem](), seen = Set<UUID>()

@@ -492,6 +492,11 @@ final class PlanStore: ObservableObject {
         weekRecorder?.capture(self)
     }
 
+    func weekConfirmationTime(omniEnabled: Bool) throws -> Date {
+        guard let weekRecorder else { throw WeekBaselinePolicy.confirmationStale }
+        return try weekRecorder.now(omniEnabled: omniEnabled)
+    }
+
     private func readArchive() throws -> (Archive, Data?) {
         let bytes = try File(home: home).read()
         return (try decodeArchive(bytes), bytes)
@@ -1809,7 +1814,8 @@ extension PlanStore {
     /// A fully recomputed preview is required. Only scheduling fields may differ
     /// from the exact occurrence in the store, even for OmniFocus and Markdown.
     func commitSmartBatch(_ plan: SmartBatchPlan, refreshed: SmartBatchPlan,
-                          calendarRevision: UUID, now: Date = .now) throws -> Int {
+                          calendarRevision: UUID, now: Date = .now,
+                          validateSource: () throws -> Void = {}) throws -> Int {
         let version = plan.request.version
         try checkRevision(version)
         let updates = try plan.updates(refreshed: refreshed, now: now)
@@ -1823,9 +1829,24 @@ extension PlanStore {
         guard originals.count == updates.count else { throw Config.stale }
         for task in updates {
             guard let original = originals[task.id], original.isUnfinished,
-                  original.scheduleParts == nil, original.schedulePinned != true,
+                  original.schedulePinned != true,
                   task.planned != nil, task.plannedClock != nil,
                   changed.updateValue(task, forKey: task.id) == nil else { throw Config.stale }
+            if let existing = original.scheduleParts {
+                // An addition must preserve every prior reservation, including
+                // its identity, pin, and the first part mirrored to Calendar.
+                guard let remaining = plan.request.remaining[original.id],
+                      let parts = task.scheduleParts, parts.first == existing.first,
+                      parts.count > existing.count, existing.allSatisfy(parts.contains),
+                      let row = plan.rows.first(where: { $0.id == original.id }) else { throw Config.stale }
+                let added = try parts.filter { !existing.contains($0) }.map { try $0.interval() }
+                let projection = try PlanRemainder(item: original, now: now)
+                guard !projection.active, added == row.slots,
+                      remaining > projection.futureMinutes,
+                      row.minutes == remaining - projection.futureMinutes else { throw Config.stale }
+            } else if plan.request.remaining[original.id] != nil {
+                throw Config.stale
+            }
             var allowed = original
             allowed.planned = task.planned
             allowed.plannedClock = task.plannedClock
@@ -1855,6 +1876,8 @@ extension PlanStore {
                 guard plan.request.zone == .current else { throw Config.stale }
                 if let receipts = plan.receipts { try calendar.check(receipts) }
                 else if plan.usedCalendar { throw BatchPolicy.calendarChanged }
+                // A different window can confirm a week without changing plans.json.
+                try validateSource()
             }
         }
         if plan.usedCalendar { try calendar.withExclusiveSync(commit) }

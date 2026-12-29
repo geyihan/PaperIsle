@@ -137,7 +137,7 @@ extension Workspace {
     }
 
     func showPlans(seed: PlanItem? = nil, startToday: Bool = false, inspecting: Bool = false) {
-        guard !inProgress, !startToday || (omniEnabled && seed == nil) else { return }
+        guard !inProgress, !startToday || seed == nil else { return }
         guard panel == nil else { return }
         plans.reload()
         if inspecting {

@@ -77,9 +77,15 @@ struct SmartBatchCapacity: View {
 
 struct SmartBatchTaskRow: View {
     private enum UI {
+        static let remaining = "仍需", gap = "补排 ", future = "未来已排 "
+        static let remote = "已有投入。勾选后按整项估时改期，保留实际用时。"
+        static let explicit = "勾选后填写仍需分钟数"
+        static let existing = "保留原有分段及实际用时"
+        static let minuteHelp = "含未来已排，系统只安排差额"
         static let edit = "本次时长", restore = "恢复", unit = "分钟"
         static let noDate = "未排期", estimate = "估时 ", spent = "已用 ", defaultTime = "默认 "
         static let hint = "只设本次排期时长。可按估时减去已用整分钟预填，确认后不修改原估时。"
+        static let details = "打开详情，调整估时、暂缓或取消任务"
         static let invalid = "请输入有效时长"
         static let separator = PlanCalendarLayout.separator
         static let inputLimit = String(PlanCapacitySettings.estimatedRange.upperBound).count + 1
@@ -90,6 +96,8 @@ struct SmartBatchTaskRow: View {
         static func minutes(_ title: String) -> String { "「\(title)」本次时长，单位分钟" }
     }
 
+    let input: SmartBatchInput
+    var inspect: ((PlanItem) -> Void)? = nil
     let item: PlanItem
     let row: SmartBatchPlan.Row?
     @Binding var draft: SmartBatchPanelDraft
@@ -98,20 +106,36 @@ struct SmartBatchTaskRow: View {
 
     private var selected: Bool { draft.selected.contains(item.id) }
     private var available: Bool { selected || draft.selected.count < SmartBatchRequest.maximumCount }
+    private var projection: PlanRemainder? {
+        guard input.usesRemainder, item.origin != .omniFocus else { return nil }
+        return try? PlanRemainder(item: item, now: input.reference)
+    }
 
     var body: some View {
+        let exclusion = input.exclusion(item)
+        let detail = detail
         HStack(alignment: .top, spacing: MistLayout.interval) {
             Toggle(isOn: Binding(get: { selected }, set: { draft.select(item.id, checked: $0) })) {
                 Text(verbatim: UI.checked(item.title))
             }
-            .toggleStyle(.checkbox).labelsHidden().disabled(!available)
+            .toggleStyle(.checkbox).labelsHidden().disabled(!available || exclusion != nil)
             VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
-                Text(verbatim: item.title).font(.callout.weight(.medium))
-                    .lineLimit(PlanCalendarLayout.projectLines).help(item.title)
+                if let inspect {
+                    Button { inspect(item) } label: { title }.buttonStyle(.plain)
+                        .foregroundStyle(Ink.accent).help(UI.details)
+                } else {
+                    title.help(item.title)
+                }
                 Text(verbatim: detail).foregroundStyle(Ink.secondary)
                     .lineLimit(PlanCalendarLayout.projectLines).help(detail)
-                if selected, item.origin != .omniFocus {
+                if let exclusion {
+                    Text(exclusion).foregroundStyle(Ink.secondary)
+                } else if input.usesRemainder, item.origin == .omniFocus, item.actualSeconds > .zero {
+                    Text(UI.remote).foregroundStyle(PlanCalendarLayout.amber)
+                } else if selected, item.origin != .omniFocus {
                     editor
+                } else if !selected, input.usesRemainder, !input.initialSelection(item) {
+                    Text(UI.explicit).foregroundStyle(Ink.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,6 +162,11 @@ struct SmartBatchTaskRow: View {
         .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
     }
 
+    private var title: some View {
+        Text(verbatim: item.title).font(.callout.weight(.medium))
+            .lineLimit(PlanCalendarLayout.projectLines)
+    }
+
     private var detail: String {
         var notes = [item.origin.label]
         if let date = item.planned {
@@ -150,24 +179,37 @@ struct SmartBatchTaskRow: View {
             notes.append(UI.defaultTime + PlanTimeModel.formatMinutes(settings.defaultBlockMinutes))
         }
         if item.actualSeconds > .zero { notes.append(UI.spent + PlanWorkFormat.duration(item.actualSeconds)) }
+        if let projection, item.scheduleParts != nil {
+            notes.append(UI.future + PlanTimeModel.formatMinutes(projection.futureMinutes))
+        }
         return notes.joined(separator: UI.separator)
     }
 
     @ViewBuilder private var editor: some View {
-        if let text = draft.durations[item.id] {
+        let remainder = projection
+        let needsConfirmation = remainder != nil && (item.scheduleParts != nil || item.actualSeconds > .zero)
+        let suggested = remainder?.remainingMinutes.flatMap { $0 > .zero ? String($0) : nil } ?? ""
+        if draft.durations[item.id] != nil || needsConfirmation {
+            let text = draft.durations[item.id] ?? suggested
+            let value = SmartBatchPanelDraft.minutes(text, for: item, allowingParts: input.usesRemainder)
             HStack(spacing: MistLayout.gap) {
-                Text(UI.edit)
+                Text(needsConfirmation ? UI.remaining : UI.edit).help(needsConfirmation ? UI.minuteHelp : UI.hint)
                 TextField(UI.unit, text: Binding(
-                    get: { draft.durations[item.id] ?? "" },
+                    get: { draft.durations[item.id] ?? suggested },
                     set: { draft.durations[item.id] = String($0.prefix(UI.inputLimit)) }
                 ))
                 .accessibilityLabel(UI.minutes(item.title))
                 .frame(width: PlannerLayout.fieldWidth)
                 Text(UI.unit)
-                Button(UI.restore) { draft.durations.removeValue(forKey: item.id) }
-                    .buttonStyle(.plain).foregroundStyle(Ink.accent)
-                if SmartBatchPanelDraft.minutes(text, for: item) == nil {
+                if draft.durations[item.id] != nil {
+                    Button(UI.restore) { draft.durations.removeValue(forKey: item.id) }
+                        .buttonStyle(.plain).foregroundStyle(Ink.accent)
+                }
+                if value == nil {
                     Text(UI.invalid).foregroundStyle(PlanCalendarLayout.amber)
+                } else if let value, let remainder, item.scheduleParts != nil {
+                    Text(UI.gap + PlanTimeModel.formatMinutes(max(.zero, value - remainder.futureMinutes)))
+                        .monospacedDigit().foregroundStyle(Ink.accent).help(UI.existing)
                 }
             }
         } else {

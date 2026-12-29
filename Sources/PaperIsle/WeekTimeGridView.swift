@@ -105,6 +105,8 @@ struct WeekTimeGridView: View {
     var catalog: OmniCatalog? = nil
     var backlogSession: UUID? = nil
     var backlogItems: [PlanItem] = []
+    var backlogRemainders: [UUID: PlanRemainder] = [:]
+    var previewRemainder: ((PlanItem, Date) -> Void)? = nil
     var activeBacklogItem: PlanItem? = nil
     var onDropFinished: () -> Void = {}
     var onDropProblem: (String) -> Void = { _ in }
@@ -259,6 +261,17 @@ struct WeekTimeGridView: View {
         finishDrag()
         delivery = .idle
         do {
+            if let payload = drop.payload, payload.sessionID == backlogSession,
+               let shown = backlogRemainders[payload.taskID] {
+                guard let previewRemainder else { throw WeekGridDrop.stale }
+                let target = try WeekGridDrop.resolveRemainder(drop, gridSession: dragSession,
+                    backlogSession: backlogSession, backlogItems: backlogItems, visibleDates: dates,
+                    items: allItems, version: storeGeneration, access: dragAccess, settings: settings,
+                    displayed: shown, now: .now)
+                PlanArchivePolicy.log.debug("Week grid remainder preview requested")
+                previewRemainder(target.item, target.start)
+                return
+            }
             var visibleBlocks = Set<DayTimelineBlock.GridID>()
             if drop.payload?.partID != nil {
                 for day in dates {
@@ -547,6 +560,7 @@ struct WeekTimeGridView: View {
             .contentShape(Rectangle())
             .modifier(WeekGridDropTarget(day: day.date, snapshot: snapshot, calendarVisible: calendarVisible,
                 source: dragSource, partID: activeBacklogItem == nil ? activeGridPart : nil,
+                remainder: activeBacklogItem.flatMap { backlogRemainders[$0.id] },
                 bounds: dragBounds, catalog: catalog, settings: settings, session: dragSession,
                 hourHeight: hourHeight, delivery: $delivery))
         }

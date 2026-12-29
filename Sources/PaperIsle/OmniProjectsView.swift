@@ -837,7 +837,8 @@ struct OmniProjectsView: View {
         if item.status == .cancelled { return item.status.label }
         if item.status == .done { return item.completed.map { $0.formatted(Desktop.dateFormat) + UI.end } ?? item.status.label }
         if let group = row.todayGroup, group == .overdue || group == .dueToday, let due = item.due {
-            let deadline = group.label + OmniTodayUI.separator + due.formatted(OmniTodayUI.dateTime)
+            let format = PlanDeadline.isDateOnly(item) ? Desktop.dateFormat : OmniTodayUI.dateTime
+            let deadline = group.label + OmniTodayUI.separator + due.formatted(format)
             return [deadline, row.schedule?.label].compactMap { $0 }.joined(separator: UI.lineBreak)
         }
         let due = item.due.map { $0.formatted(Desktop.dateFormat) + UI.due }

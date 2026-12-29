@@ -75,7 +75,7 @@ struct SmartPlannerRenderTests {
             let rows = VStack(spacing: MistLayout.gap) {
                 SmartBatchCapacity(days: plan.days, includeWeekends: draft.weekends)
                 ForEach(plan.rows) { row in
-                    SmartBatchTaskRow(item: row.item, row: row, draft: .constant(draft),
+                    SmartBatchTaskRow(input: input, item: row.item, row: row, draft: .constant(draft),
                                       catalog: nil, settings: store.preferences.effectiveCapacity)
                 }
             }

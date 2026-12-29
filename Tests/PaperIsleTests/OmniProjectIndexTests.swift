@@ -108,7 +108,18 @@ struct OmniProjectIndexTests {
         #expect(all.rows.dropFirst(2).allSatisfy { !$0.editable && !$0.canAddChild })
         #expect(all.total == 3 && all.finished == 1)
         #expect(all.progress?.map(\.total) == [3, 0] && all.progress?.map(\.finished) == [1, 0])
-        #expect(all.counts[.all] == 5 && all.counts[.pending] == 3 && all.counts[.overdue] == 1)
+        // A local midnight represents the entire due date, unlike an external instant.
+        let tomorrow = try WeekPolicy.decode(Sample.next)
+        #expect(all.counts[.all] == 5 && all.counts[.pending] == 3 && all.counts[.overdue] == .zero)
+        #expect(own.todayGroup == .dueToday && all.nextRefresh == tomorrow)
+        let late = try index.page(selection: folder, scope: .overdue, collapsed: [], now: tomorrow)
+        #expect(late.rows.map(\.id) == [local.id] && late.counts[.overdue] == 1)
+        let todayIndex = try OmniTodayIndex(catalog: catalog, items: items)
+        let selection = OmniTodayIndex.Filter(folderID: Sample.customer.id, sources: .all)
+        let today = try todayIndex.page(now: now, filter: selection)
+        #expect(today.rows(in: .dueToday).map(\.id) == [local.id] && today.nextRefresh == tomorrow)
+        let nextDay = try todayIndex.page(now: tomorrow, filter: selection)
+        #expect(nextDay.rows(in: .overdue).map(\.id) == [local.id])
         #expect(all.counts[.completed] == 1 && all.counts[.week] == 4 && all.counts[.cancelled] == 1)
         for scope in Index.Scope.folder {
             let page = try index.page(selection: folder, scope: scope, collapsed: [parent.id], now: now)
@@ -117,7 +128,7 @@ struct OmniProjectIndexTests {
             switch scope {
             case .all: #expect(ids == [parent.id, local.id, done.id, extra.id])
             case .pending: #expect(ids == [local.id, parent.id, child.id])
-            case .overdue: #expect(ids == [local.id])
+            case .overdue: #expect(ids.isEmpty)
             case .completed: #expect(ids == [done.id])
             case .week: #expect(ids == [parent.id, child.id, local.id, done.id])
             case .cancelled: #expect(ids == [cancelled.id])

@@ -36,8 +36,20 @@ struct OmniFacetList: Sendable {
         return Option(project, duplicate: duplicate).label
     }
 
-    init(_ options: [PlanFacet], labels: [String: String] = [:]) throws {
-        guard options.count <= PlanPolicy.maxRemote else { throw PlanArchivePolicy.invalidSync }
+    enum Source: Sendable {
+        case directory, todayProjects, todayTags
+
+        var maximum: Int {
+            switch self {
+            case .directory: PlanPolicy.maxRemote
+            case .todayProjects: PlanPolicy.maxRemote + PlanPolicy.maxItems
+            case .todayTags: OmniCatalog.maxTags + PlanPolicy.maxItems * PlanPolicy.maxTags
+            }
+        }
+    }
+
+    init(_ options: [PlanFacet], labels: [String: String] = [:], source: Source = .directory) throws {
+        guard options.count <= source.maximum else { throw PlanArchivePolicy.invalidSync }
         var ids = Set<String>(), seen = Set<String>(), repeated = Set<String>()
         for option in options {
             try Task.checkCancellation()
@@ -123,6 +135,7 @@ struct OmniFacetPopover: View {
     let limit: Int
     let close: () -> Void
     var filters: FilterOptions? = nil
+    var source: OmniFacetList.Source = .directory
     var labels: [String: String] = [:]
     var requireProject = false
     @UIState private var query = ""
@@ -211,9 +224,9 @@ struct OmniFacetPopover: View {
     private func search(_ term: String) async {
         rows = nil
         issue = nil
-        let previous = index, options = options, labels = labels
+        let previous = index, options = options, labels = labels, source = source
         let worker = Task.detached(priority: .userInitiated) {
-            let list = try previous ?? OmniFacetList(options, labels: labels)
+            let list = try previous ?? OmniFacetList(options, labels: labels, source: source)
             return try (list, list.matches(term))
         }
         do {

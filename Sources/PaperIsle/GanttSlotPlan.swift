@@ -28,13 +28,13 @@ struct GanttSlotPlan: Sendable {
          feed: CalendarBusyFeed.Result, enabled: Bool, readable: Bool,
          scheduled: [PlanItem], catalog: OmniCatalog?, calendar: Calendar = PlanPolicy.calendar,
          includeWeekends: Bool = false, meetingBudget: MeetingBudget = .workingHours,
-         capacityOnly: Bool = false) throws {
+         capacityOnly: Bool = false, extendingTaskID: UUID? = nil) throws {
         try settings.validate()
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(range.start)
         try PlanPolicy.validateDate(range.end)
         guard range.duration > 0, scheduled.count <= PlanPolicy.maxItems,
-              !capacityOnly || meetingBudget == .civilDay,
+              !capacityOnly || (meetingBudget == .civilDay && extendingTaskID == nil),
               !enabled || (readable && feed.status == .ready && feed.spans.count <= Self.maxEvents)
         else { throw PlanPolicy.invalid }
         self.calendar = calendar
@@ -64,7 +64,11 @@ struct GanttSlotPlan: Sendable {
                     let day = calendar.startOfDay(for: part.day)
                     guard day >= first, day < last else { continue }
                     let interval = try part.interval(calendar: calendar)
-                    if counted.insert(day).inserted { counts[day, default: .zero] += 1 }
+                    // Adding a segment to an already occupied day does not need
+                    // a second task place. Always retain its minutes and clock.
+                    if task.id != extendingTaskID, counted.insert(day).inserted {
+                        counts[day, default: .zero] += 1
+                    }
                     loads[day, default: .zero] += part.minutes
                     if meetingBudget == .civilDay {
                         startDayEstimates[day, default: .zero] += part.minutes

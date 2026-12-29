@@ -2,11 +2,36 @@ import Foundation
 import IsleCore
 import OSLog
 
+/// With the extension disabled, a validated saved directory can rule out
+/// historical occurrences, closed projects and duplicated parent blocks.
+/// It cannot contribute a schedule, a duration or any task to the visible set.
+enum PlannerOfflineOccupancy {
+    static func excluded(items: [PlanItem], catalog: OmniCatalog?) throws -> Set<UUID> {
+        guard let catalog else { return [] }
+        guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+        try catalog.validate(items: items)
+        let groups = WeekBaseline.Groups(items: items, catalog: catalog)
+        var excluded = Set<UUID>(), parents = Set<String>()
+        for item in items where item.origin == .omniFocus && item.isUnfinished {
+            try Task.checkCancellation()
+            guard groups.includes(item) else { excluded.insert(item.id); continue }
+            if let id = item.remoteID, let parent = catalog.parents[id],
+               item.planned != nil, item.plannedClock != nil, item.milestone != true {
+                parents.insert(parent)
+            }
+        }
+        for item in items where item.origin == .omniFocus {
+            if let key = item.remoteID, parents.contains(key) { excluded.insert(item.id) }
+        }
+        return excluded
+    }
+}
+
 extension TaskBoardScope {
     /// The board authorizes the task being moved. Occupancy also includes
     /// scheduled groups until an open child has its own date, as in DayCapacityEngine.
     func occupiedTasks(excluding source: UUID?, items: [PlanItem], catalog: OmniCatalog?,
-                       preferences: PlanPreferences) throws -> [PlanItem] {
+                       preferences: PlanPreferences, excludingStored: Set<UUID> = []) throws -> [PlanItem] {
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         let directory = enabled ? catalog : nil
         let work = try preferences.workScope.resolve(catalog: directory)
@@ -36,7 +61,9 @@ extension TaskBoardScope {
             // With the extension off the grid still shows locally timed copies
             // and suppresses their calendar mirrors. Reserve only that explicit
             // clock, without using a remote clock or making the task editable.
-            if directory == nil { return item.plannedClock != nil && item.milestone != true }
+            if directory == nil {
+                return item.plannedClock != nil && item.milestone != true && !excludingStored.contains(item.id)
+            }
             guard remoteGroups.contains(key) else { return false }
             let status = item.project.flatMap { statuses[$0.id] }
             return status != .done && status != .dropped

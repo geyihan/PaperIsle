@@ -27,6 +27,7 @@ struct WeekVariancePanel: View {
         static let recorded = "记录投入", saved = "原排时长", unknown = "不可比"
         static let archived = "整项估时优先用首次留存值。带 * 的任务使用当前估时。"
         static let hint = "投入含计划外任务。带 * 表示部分记录缺失。周未结束、缺原计划或记录不全时，暂不计算差额。"
+        static let confirmed = "确认时安排"
         static let current = "当前已排", marked = " *", ongoing = "截至当前", gap = "投入差额"
         static func progress(_ finished: Int, _ planned: Int) -> String {
             planned == .zero ? Copy.notApplicable : "\(finished) / \(planned)"
@@ -59,7 +60,7 @@ struct WeekVariancePanel: View {
             HStack(spacing: Style.dayTop) {
                 metric(value.basis + UI.completion, UI.progress(value.finished, value.planned))
                 Divider().frame(height: UI.metricHeight)
-                metric(value.hasBaseline ? UI.saved : UI.current, value.knownMinutes)
+                metric(value.isConfirmed ? UI.confirmed : (value.hasBaseline ? UI.saved : UI.current), value.knownMinutes)
                 Divider().frame(height: UI.metricHeight)
                 metric(UI.recorded, Copy.effort(value.seconds))
             }
@@ -67,6 +68,7 @@ struct WeekVariancePanel: View {
             .background(Ink.paper, in: RoundedRectangle(cornerRadius: Style.radius))
             HStack {
                 Text(warning ?? value.stamp)
+                    .help(value.initialCapture.map { Copy.baseline($0, zone: value.zone) } ?? value.stamp)
                 Spacer()
                 if value.outside > .zero { Text(value.outsideText) }
             }.font(.callout).foregroundStyle(warning == nil ? Ink.secondary : Style.amber)

@@ -13,6 +13,7 @@ struct WeekPlanSummary: View {
     var selection: WeekPlanBreakdown?
     var onSelect: ((WeekPlanBreakdown?) -> Void)?
     var reflect: (() -> Void)?
+    var confirmation: WeekConfirmationContext?
 
     private typealias Style = WeekPlanStyle
     private enum Layout {
@@ -102,6 +103,14 @@ struct WeekPlanSummary: View {
                           suffix: stats.total > .zero ? "/ \(stats.total) 项" : nil,
                           rate: stats.total > .zero ? stats.rate : nil, size: Layout.mainSize)
                     WeekPlanTrack(fraction: stats.fraction).padding(.vertical, Layout.trackInset)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let confirmation, let active = PlanPolicy.calendar.dateInterval(of: .weekOfYear, for: today),
+                   start == active.start || start == active.end {
+                    WeekConfirmationButton(store: confirmation.store, start: start,
+                                           omniEnabled: confirmation.omniEnabled)
+                        .id(start)
                 }
             }
             HStack(spacing: Layout.legendGap) {

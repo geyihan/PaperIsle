@@ -20,6 +20,8 @@ struct SmartBatchPanel: View {
         static let automatic = "Apple 日历沿用现有同步设置，分段仅同步首段。"
         static let pause: Duration = .milliseconds(250)
         static let noteLines = 2
+        static let selectAvailable = "选择可预排项"
+        static let gapHelp = "仍需包含未来已排，只补差额。未估时或已超时可勾选后填写。"
         static let selectAll = "全选", clear = "取消全选"
         static let firstGroup = "选择前 \(SmartBatchRequest.maximumCount) 项"
         static let limited = "每批最多 \(SmartBatchRequest.maximumCount) 项"
@@ -54,6 +56,8 @@ struct SmartBatchPanel: View {
     @ObservedObject private var store: PlanStore
     @ObservedObject private var sync: OmniRefreshController
     private let input: SmartBatchInput
+    private let validateSource: () throws -> Void
+    private let inspect: ((PlanItem) -> Void)?
     private let cancel: () -> Void
     private let finish: (String) -> Void
     @UIState private var draft: SmartBatchPanelDraft
@@ -64,14 +68,17 @@ struct SmartBatchPanel: View {
     @UIState private var confirming = false
 
     init(model: Workspace, store: PlanStore, input: SmartBatchInput,
+         validateSource: @escaping () throws -> Void = {}, inspect: ((PlanItem) -> Void)? = nil,
          cancel: @escaping () -> Void, finish: @escaping (String) -> Void) {
         self.model = model
         self.store = store
         self.sync = model.omniRefresh
         self.input = input
+        self.validateSource = validateSource
+        self.inspect = inspect
         self.cancel = cancel
         self.finish = finish
-        _draft = State(initialValue: SmartBatchPanelDraft(items: input.items))
+        _draft = State(initialValue: SmartBatchPanelDraft(input: input))
     }
 
     private var live: Bool {
@@ -126,13 +133,13 @@ struct SmartBatchPanel: View {
     private var content: some View {
         let shown = current
         let all = input.items.count <= SmartBatchRequest.maximumCount
-        let select = all ? UI.selectAll : UI.firstGroup
+        let select = all ? (input.usesRemainder ? UI.selectAvailable : UI.selectAll) : UI.firstGroup
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
                 Button(draft.selected.isEmpty ? select : UI.clear) {
-                    let items = draft.selected.isEmpty ? Array(input.items.prefix(SmartBatchRequest.maximumCount)) : []
                     let weekends = draft.weekends
-                    draft = SmartBatchPanelDraft(items: items)
+                    draft = draft.selected.isEmpty ? SmartBatchPanelDraft(input: input, selectFirst: true)
+                        : SmartBatchPanelDraft(items: [])
                     draft.weekends = weekends
                 }
                 .buttonStyle(.plain).foregroundStyle(Ink.accent)
@@ -168,7 +175,7 @@ struct SmartBatchPanel: View {
                         SmartBatchCapacity(days: previousDays, includeWeekends: draft.weekends).hidden()
                     }
                     ForEach(input.items) { item in
-                        SmartBatchTaskRow(item: item, row: shown?.rows[item.id], draft: $draft,
+                        SmartBatchTaskRow(input: input, inspect: inspect, item: item, row: shown?.rows[item.id], draft: $draft,
                                           catalog: input.omniEnabled ? store.catalog : nil,
                                           settings: store.preferences.effectiveCapacity)
                     }
@@ -185,7 +192,7 @@ struct SmartBatchPanel: View {
                 Text(UI.checking)
             } else {
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
-                    Text(UI.project)
+                    Text(input.usesRemainder ? UI.gapHelp : UI.project)
                     Text(UI.local)
                     Text(UI.automatic)
                 }
@@ -222,6 +229,7 @@ struct SmartBatchPanel: View {
     }
 
     private func search(token: UUID, checking prior: Preview? = nil) async throws -> Preview {
+        try validateSource()
         let state = CalendarState()
         guard live, !pendingRemote, token == refresh, !model.inProgress, !model.omniWrites.busy, sync.reading == nil,
               prior == nil || (prior?.calendar == state && prior?.draft == draft) else {
@@ -231,7 +239,8 @@ struct SmartBatchPanel: View {
         let check = store.reviewRevisionCheck()
         let previous = prior?.plan.lags
         let original = prior?.plan.request
-        let items = store.items, catalog = input.omniEnabled ? store.catalog : nil
+        let items = store.items, constraints = store.catalog
+        let catalog = input.omniEnabled ? constraints : nil
         let preferences = store.preferences, dependencies = store.dependencies
         let snapshot = draft
         let worker = Task.detached(priority: .userInitiated) { [input] in
@@ -249,12 +258,13 @@ struct SmartBatchPanel: View {
                                                            work: preferences.workScope)?.read()
             }
             let now = Date.now
+            try input.checkTime(for: request, at: now)
             let range = try request.range(now: now)
             let feed = state.settings.enabled ? CalendarBusyFeed.query(range) : .init(status: .off)
             let result = try SmartBatchPlan(request: request, now: now, feed: feed, enabled: state.settings.enabled,
                 readable: state.readable, items: items, catalog: catalog, preferences: preferences,
                 dependencies: dependencies, archive: archive, includeWeekends: snapshot.weekends,
-                projectOptions: options)
+                projectOptions: options, constraintCatalog: constraints)
             try Task.checkCancellation()
             try archive.check(result.lags)
             try check()
@@ -265,6 +275,7 @@ struct SmartBatchPanel: View {
         try Task.checkCancellation()
         guard live, !pendingRemote, !model.inProgress, !model.omniWrites.busy, sync.reading == nil,
               token == refresh, draft == snapshot, state == CalendarState() else { throw Problem(UI.changed) }
+        try validateSource()
         if plan.usedCalendar { try model.calendarSync.checkBatchReceipts(plan.receipts) }
         var rows = [UUID: SmartBatchPlan.Row]()
         for row in plan.rows {
@@ -287,10 +298,14 @@ struct SmartBatchPanel: View {
             try Task.checkCancellation()
             guard confirming, live, token == refresh, fresh.calendar == CalendarState(),
                   !model.calendarSync.busy else { throw Problem(UI.changed) }
+            try validateSource()
             let count: Int
             do {
                 count = try store.commitSmartBatch(displayed.plan, refreshed: fresh.plan,
-                                                   calendarRevision: model.calendarSync.receiptRevision)
+                                                   calendarRevision: model.calendarSync.receiptRevision) {
+                    try input.checkTime(for: displayed.plan.request, at: .now)
+                    try validateSource()
+                }
             } catch {
                 preview = fresh
                 issue = (error as? Problem)?.message ?? UI.unavailable

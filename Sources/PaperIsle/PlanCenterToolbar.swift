@@ -8,7 +8,7 @@ extension PlanCenter {
         if viewingTaskBoard { return TaskBoardUI.title }
         if viewingQuadrants { return PlanQuadrantUI.title }
         if viewingGantt { return GanttUI.title }
-        if viewingToday { return todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
+        if viewingToday { return activeCustomer == nil || todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
         return projectEntry == nil ? Layout.projectTitle : CustomerUI.workspace
     }
 
@@ -36,21 +36,43 @@ extension PlanCenter {
             if viewingProjects, projectEntry != nil { workloadButton }
             workButton
             if viewingToday || viewingGantt || viewingQuadrants || viewingTaskBoard { folderButton }
-            if (viewingGantt || viewingQuadrants || viewingTaskBoard) && filter.customer == nil { sourceMenu }
-            if viewingToday, store.catalog?.supportsWriting == true, !sync.requiresRefresh {
-                Button(action: createOmniTask) {
-                    Label(OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
+            if (viewingGantt || viewingQuadrants || viewingTaskBoard || viewingToday) && filter.customer == nil { sourceMenu }
+            if viewingToday {
+                let external = activeCustomer != nil || filter.source == .omniFocus
+                let markdown = activeCustomer == nil && filter.source == .markdown
+                Button { createToday(detailed: false) } label: {
+                    Label(markdown ? OmniTodayUI.addLocal : OmniTodayUI.newTask, systemImage: OmniTodayUI.add)
                 }
-                .disabled(importing || store.issue != nil)
-                .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
+                .disabled(importing || store.issue != nil || (external &&
+                    (!model.omniEnabled || store.catalog?.supportsWriting != true || sync.requiresRefresh)))
+                .help(external ? (activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
+                    : (markdown ? OmniTodayUI.markdownCreation : OmniTodayUI.localCreation))
                 .contextMenu {
-                    Button(InlinePlanUI.detail) { compose(todayFilter.newTask(at: .now), detailed: true) }
+                    Button(InlinePlanUI.detail) { createToday(detailed: true) }
                 }
                 .themedPrimary()
             }
             if plain { closeButton.paperAction(primary: false) } else { closeButton }
         }
         .padding(.horizontal, Layout.margin).frame(height: Layout.topHeight).background(Ink.sheet)
+    }
+
+    private func createToday(detailed: Bool) {
+        guard viewingToday, !entering, !importing, !writes.busy, store.issue == nil else { return }
+        if activeCustomer != nil || filter.source == .omniFocus {
+            guard model.omniEnabled, store.catalog?.supportsWriting == true, !sync.requiresRefresh else { return }
+            compose(todayFilter.newTask(at: .now), detailed: detailed)
+        } else {
+            create(todayFilter.localRequest(version: store.generation, at: .now), detailed: detailed)
+        }
+    }
+
+    func showTodayTimeline() {
+        guard viewingToday, !entering, !importing, !writes.busy, !inspector.dirty, dialog == nil else { return }
+        clearFeedback()
+        section = .calendar
+        filter.scope = .day
+        showDayTimeline(PlanPolicy.calendar.startOfDay(for: .now))
     }
 
     func manageWork() {

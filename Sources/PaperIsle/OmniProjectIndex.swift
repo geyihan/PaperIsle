@@ -394,7 +394,7 @@ struct OmniProjectIndex: Sendable {
                 row.todayGroup = group
                 if pending { counts[.pending, default: .zero] += 1 }
                 if group == .overdue { counts[.overdue, default: .zero] += 1 }
-                if group == .dueToday, let due = item.due {
+                if group == .dueToday, let due = item.due, !PlanDeadline.isDateOnly(item) {
                     nextRefresh = min(nextRefresh, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
                 }
             }

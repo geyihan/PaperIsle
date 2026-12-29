@@ -145,7 +145,8 @@ extension PlanCenter {
                             dayCapacities: page.dayCapacities, runningIDs: page.runningIDs, today: request.today,
                             conflicts: snapshot.weekConflicts,
                             selection: request.activeBreakdown, onSelect: selectWeekBreakdown,
-                            reflect: { weekReflection = true })
+                            reflect: { weekReflection = true },
+                            confirmation: WeekConfirmationContext(store: store, omniEnabled: model.omniEnabled))
                 .disabled(entering || rendered != request)
                 .padding(.bottom, compact ? .zero : max(.zero, WeekPlanStyle.sectionGap - Layout.gap))
         } else if filter.scope != .unscheduled {
@@ -163,6 +164,30 @@ extension PlanCenter {
         PlanArchivePolicy.log.debug("Week breakdown filter changed, active \(selection != nil, privacy: .public)")
     }
 
+    private func previewBacklog(_ selection: [PlanItem], placement: Date? = nil) {
+        guard viewingCalendar, backlogVisible, !entering, rendered == request, dialog == nil, !importing,
+              !writes.busy, !completing, store.issue == nil, let page = calendarPage else { return }
+        perform {
+            let supplement = backlogFilter == .partial
+            guard placement == nil || (supplement && weekMode == PlanRequest.weekGrid),
+                  !selection.isEmpty, selection.count <= SmartBatchRequest.maximumCount,
+                  Set(selection.map(\.id)).count == selection.count else { throw WeekGridDrop.stale }
+            let now = Date.now
+            let visible = page.matching(backlogQuery)
+            for item in selection {
+                guard visible.contains(item) else { throw WeekGridDrop.stale }
+                if supplement {
+                    let current = try PlanRemainder(item: item, now: now)
+                    guard page.backlogRemainders[item.id] == current, page.access.canSchedule(item),
+                          WeekBacklogModel.canAppend(item, remainder: current) else { throw WeekGridDrop.stale }
+                } else if !SmartBatchInput.movable(item) { throw WeekGridDrop.stale }
+            }
+            dialog = .smartBatch(SmartBatchInput(source: supplement ? .remainder : .backlog,
+                day: filter.interval.start, version: store.generation, omniEnabled: model.omniEnabled,
+                items: selection, placement: placement, now: now))
+        }
+    }
+
     private func calendarColumns(_ snapshot: PlanCalendarSnapshot, weekStart: Date, backlogItems: [PlanItem]) -> some View {
         let grid = filter.scope == .week && weekMode == PlanRequest.weekGrid
         let defaultMinutes = store.preferences.effectiveCapacity.defaultBlockMinutes
@@ -170,14 +195,9 @@ extension PlanCenter {
             let calendar = weekSurface(snapshot, today: time.date, weekStart: weekStart, grid: grid, backlogItems: backlogItems)
             if backlogVisible {
                 let rail = WeekBacklogRail(
-                    presentBatch: { selection in
-                        guard !entering, rendered == request, dialog == nil, !importing,
-                              !writes.busy, !completing, !selection.isEmpty,
-                              selection.count <= SmartBatchRequest.maximumCount else { return }
-                        dialog = .smartBatch(SmartBatchInput(source: .backlog, day: weekStart, version: store.generation,
-                                                           omniEnabled: model.omniEnabled, items: selection))
-                    },
-                    items: backlogItems, filter: $backlogFilter, query: $backlogQuery,
+                    presentBatch: { previewBacklog($0) },
+                    items: backlogItems, remainders: snapshot.backlogRemainders,
+                    filter: $backlogFilter, query: $backlogQuery,
                     today: time.date, catalog: model.omniEnabled ? store.catalog : nil, timeIndex: snapshot.projection.timeIndex,
                     dragAccess: snapshot.access, dragSession: dragSession,
                     storeGeneration: store.generation, onDragStart: { activeDraggedItem = $0 },
@@ -222,7 +242,10 @@ extension PlanCenter {
                 meetingWorkspace: calendarVisible && snapshot.calendar.status == .ready ? model : nil,
                 calendarVisible: calendarVisible, keyboardFocus: focusedTaskID,
                 catalog: model.omniEnabled ? store.catalog : nil, backlogSession: dragSession,
-                backlogItems: backlogVisible ? backlogItems : [], activeBacklogItem: activeDraggedItem,
+                backlogItems: backlogVisible ? backlogItems : [],
+                backlogRemainders: backlogVisible ? snapshot.backlogRemainders : [:],
+                previewRemainder: { previewBacklog([$0], placement: $1) },
+                activeBacklogItem: activeDraggedItem,
                 onDropFinished: { activeDraggedItem = nil }, onDropProblem: { problem = $0 },
                 runningIDs: snapshot.projection.runningIDs,
                 togglePin: toggleGridPin, suggestBlock: suggestAlternative

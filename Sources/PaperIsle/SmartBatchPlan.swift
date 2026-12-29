@@ -14,12 +14,20 @@ struct SmartBatchRequest: Identifiable, Equatable, Sendable {
     var endExclusive: Date? = nil
     var minutes: [UUID: Int] = [:]
     let zone = TimeZone.current
+    /// Includes future reservations. Never reuse the whole-task duration override for a split task.
+    var remaining: [UUID: Int] = [:]
+    /// A drop is an exact single-task reservation, not a hint for another time.
+    var placement: Date? = nil
+    private static let dropCount = 1
+    private static let invalidDrop = Problem("仅可将一项分段任务补排到当前范围内尚未开始的整分钟时刻。")
 
     func range(now: Date) throws -> DateInterval {
         try Task.checkCancellation()
         guard !selected.isEmpty, selected.count <= Self.maximumCount else { throw Self.selection }
-        guard minutes.count <= selected.count,
-              minutes.allSatisfy({ selected.contains($0.key) && PlanCapacitySettings.estimatedRange.contains($0.value) })
+        guard minutes.count <= selected.count, remaining.count <= selected.count,
+              minutes.allSatisfy({ selected.contains($0.key) && PlanCapacitySettings.estimatedRange.contains($0.value) }),
+              remaining.allSatisfy({ selected.contains($0.key) && minutes[$0.key] == nil &&
+                  PlanCapacitySettings.estimatedRange.contains($0.value) })
         else { throw PlanPolicy.invalid }
         try PlanPolicy.validateDate(now)
         try PlanPolicy.validateDate(day)
@@ -34,6 +42,13 @@ struct SmartBatchRequest: Identifiable, Equatable, Sendable {
         guard first < end else { throw PlanPolicy.invalid }
         try PlanPolicy.validateDate(first)
         try PlanPolicy.validateDate(end)
+        if let placement {
+            try PlanPolicy.validateDate(placement)
+            guard selected.count == Self.dropCount, remaining.count == Self.dropCount,
+                  placement >= max(first, now), placement < end,
+                  PlanClock(date: placement, in: zone)?.exactDate(on: placement, in: zone) == placement
+            else { throw Self.invalidDrop }
+        }
         return DateInterval(start: first, end: end)
     }
 }
@@ -88,7 +103,7 @@ struct SmartBatchPlan: Sendable {
     init(request: SmartBatchRequest, now: Date, feed: CalendarBusyFeed.Result, enabled: Bool, readable: Bool,
          items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences, dependencies: [PlanDependency],
          archive: GanttLagArchive, includeWeekends: Bool = false,
-         projectOptions: [String: SmartSlotOptions] = [:]) throws {
+         projectOptions: [String: SmartSlotOptions] = [:], constraintCatalog: OmniCatalog? = nil) throws {
         let range = try request.range(now: now)
         guard items.count <= PlanPolicy.maxItems, dependencies.count <= PlanPolicy.maxDependencies,
               projectOptions.count <= request.selected.count
@@ -97,7 +112,8 @@ struct SmartBatchPlan: Sendable {
         let scope = try preferences.workScope.resolve(catalog: catalog)
         guard !scope.unavailable else { throw PlanWorkScope.unavailable }
         let busy = try Self.checkedFeed(feed, range: range, enabled: enabled, readable: readable)
-        let selected = try Self.candidates(request, in: items, catalog: catalog, preferences: preferences)
+        let selected = try Self.candidates(request, in: items, catalog: catalog, preferences: preferences, now: now)
+        let excluded = try PlannerOfflineOccupancy.excluded(items: items, catalog: catalog == nil ? constraintCatalog : nil)
         let projects = Set(selected.compactMap { items[$0.index].project?.id })
         for (key, options) in projectOptions {
             guard projects.contains(key) else { throw PlanPolicy.invalid }
@@ -116,13 +132,24 @@ struct SmartBatchPlan: Sendable {
             let minutes = request.minutes[item.id]
             do {
                 guard item.schedulePinned != true else { throw Rule.pinned }
-                guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
                 if let deadline = candidate.deadline, deadline <= max(now, range.start) { throw Rule.expired }
+                var options = item.project.flatMap { projectOptions[$0.id] } ?? SmartSlotOptions()
+                if let remainder = candidate.remainder {
+                    let (slots, updated) = try remainder.propose(
+                        range: range, now: now, feed: busy, enabled: enabled,
+                        readable: readable, items: projected, catalog: catalog, preferences: preferences,
+                        dependencies: dependencies, includeWeekends: includeWeekends, options: options,
+                        checkedLags: lags, placement: request.placement, excludingStored: excluded)
+                    projected[candidate.index] = updated
+                    changes.append(updated)
+                    rows.append(Row(item: item, slots: slots, reason: nil, usedDefault: false))
+                    continue
+                }
+                guard item.scheduleParts == nil else { throw PlanArchivePolicy.editParts }
                 if let block = try MeetingSchedule.interval(for: item, catalog: catalog, settings: preferences.effectiveCapacity),
                    block.start <= now, now < block.end { throw Rule.active }
                 let single = SmartSlotRequest(item: item, day: request.day, version: request.version,
                                               minutes: minutes, endExclusive: range.end)
-                var options = item.project.flatMap { projectOptions[$0.id] } ?? SmartSlotOptions()
                 // Project preferences cannot enable splitting for a remote task
                 // or invent a duration for a task with no explicit estimate.
                 if options.mode == .split && (item.origin == .omniFocus || (minutes ?? item.estimatedMinutes) == nil) {
@@ -132,7 +159,7 @@ struct SmartBatchPlan: Sendable {
                 let plan = try SmartSlotPlan(request: single, now: now, feed: busy, enabled: enabled,
                     readable: readable, items: projected, catalog: catalog, preferences: preferences,
                     dependencies: dependencies, archive: archive, includeWeekends: includeWeekends,
-                    options: options, checkedLags: lags, exactReservation: exact)
+                    options: options, checkedLags: lags, exactReservation: exact, excludingStored: excluded)
                 let (row, updated) = try Self.reservation(plan, item: item, exact: exact, now: now)
                 projected[candidate.index] = updated
                 changes.append(updated)
@@ -143,7 +170,8 @@ struct SmartBatchPlan: Sendable {
         }
         try Task.checkCancellation()
         self.days = try Self.summaries(range: range, before: items, after: projected, version: request.version,
-            now: now, catalog: catalog, preferences: preferences, dependencies: dependencies, busy: busy)
+            now: now, catalog: catalog, preferences: preferences, dependencies: dependencies, busy: busy,
+            excludingStored: excluded)
         try archive.check(lags)
         if let receipts { try calendarStore.check(receipts) }
         guard request.zone == .current else { throw Rule.stale }
@@ -190,6 +218,7 @@ private extension SmartBatchPlan {
         let priority: Int
         let flagged: Bool
         let minutes: Int
+        let remainder: RemainingReservation?
         let id: UUID
 
         static func precedes(_ lhs: Self, _ rhs: Self) -> Bool {
@@ -204,7 +233,7 @@ private extension SmartBatchPlan {
     }
 
     static func candidates(_ request: SmartBatchRequest, in items: [PlanItem], catalog: OmniCatalog?,
-                           preferences: PlanPreferences) throws -> [Candidate] {
+                           preferences: PlanPreferences, now: Date) throws -> [Candidate] {
         var records = [UUID: PlanItem](), identities = Set<UUID>()
         for item in items {
             try Task.checkCancellation()
@@ -232,10 +261,13 @@ private extension SmartBatchPlan {
             }
             let quadrant = preferences.quadrantConfig?.classify(item.tags).quadrant
             let rank = quadrant.flatMap { PlanQuadrant.allCases.firstIndex(of: $0) } ?? PlanQuadrant.allCases.count
-            let minutes = override ?? PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+            let remainder = try request.remaining[item.id].map {
+                try RemainingReservation(item: item, remaining: $0, now: now)
+            }
+            let minutes = remainder?.minutes ?? override ?? PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
                 ?? preferences.effectiveCapacity.defaultBlockMinutes
             candidates.append(Candidate(index: index, deadline: deadlines.min(), priority: rank,
-                flagged: PlanTimeModel.isFlagged(item, catalog: catalog), minutes: minutes, id: item.id))
+                flagged: PlanTimeModel.isFlagged(item, catalog: catalog), minutes: minutes, remainder: remainder, id: item.id))
         }
         guard candidates.count == request.selected.count else { throw PlanArchivePolicy.stale }
         return candidates.sorted(by: Candidate.precedes)
@@ -296,7 +328,8 @@ private extension SmartBatchPlan {
 
     static func summaries(range: DateInterval, before: [PlanItem], after: [PlanItem], version: UUID,
                           now: Date, catalog: OmniCatalog?, preferences: PlanPreferences,
-                          dependencies: [PlanDependency], busy: CalendarBusyFeed.Result) throws -> [Day] {
+                          dependencies: [PlanDependency], busy: CalendarBusyFeed.Result,
+                          excludingStored: Set<UUID>) throws -> [Day] {
         // Pending dependencies and tasks hidden by the UI still reserve time.
         // Scope membership is unchanged. Parent occupancy is recomputed from
         // each schedule, including a child's first independent reservation.
@@ -304,7 +337,7 @@ private extension SmartBatchPlan {
             preferences: preferences, dependencies: dependencies, now: now)
         func capacity(_ source: [PlanItem]) throws -> [DayCapacitySummary] {
             let occupied = try board.occupiedTasks(excluding: nil, items: source, catalog: catalog,
-                                                   preferences: preferences)
+                                                   preferences: preferences, excludingStored: excludingStored)
             let enabled = busy.status == .ready
             return try GanttSlotPlan(range: range, now: now, settings: preferences.effectiveCapacity, feed: busy,
                 enabled: enabled, readable: enabled, scheduled: occupied, catalog: catalog,

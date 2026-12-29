@@ -150,7 +150,7 @@ extension PlanCenter {
                     Label(Layout.projects, systemImage: Layout.projectIcon)
                 }.fixedSize().disabled(importing || store.issue != nil).help(Layout.projectTitle)
             }
-            if model.omniEnabled && viewingCalendar {
+            if viewingCalendar {
                 Button { clearFeedback(); section = .today } label: {
                     Label(OmniTodayUI.shortTitle, systemImage: OmniTodayUI.icon)
                 }.fixedSize().disabled(importing || store.issue != nil).help(OmniTodayUI.hint)
@@ -182,8 +182,8 @@ extension PlanCenter {
             } else if viewingGantt {
                 Text(GanttUI.hint).help(GanttUI.progressHint)
             } else if viewingToday {
-                let includesInbox = todayFilter.folderID == nil && store.preferences.workScope.includedFolders.isEmpty
-                Text(includesInbox ? OmniTodayUI.footer : CustomerUI.todayHint).help(OmniTodayUI.hint)
+                Text(activeCustomer == nil ? OmniTodayUI.footer : CustomerUI.todayHint)
+                    .lineLimit(1).help(OmniTodayUI.hint)
             } else if filter.scope == .review {
                 Text("按最初计划日复盘 · 任务详情保留改期日期与原因")
             } else if request.weekBreakdown != nil {
@@ -231,7 +231,9 @@ extension PlanCenter {
                 .accessibilityLabel(Layout.Work.undo).help(Layout.Work.undo)
                 .disabled(importing || writes.busy || store.issue != nil)
             }
-            if viewingToday { workReportButtons }
+            if viewingToday, model.omniEnabled, activeCustomer != nil || filter.source == .omniFocus {
+                workReportButtons
+            }
             if model.omniEnabled {
                 Button { dialog = .syncDetails } label: {
                     if let date = store.lastSync, !compact, !importing, !viewingCalendar || size.width > Layout.base.width {
@@ -312,7 +314,7 @@ extension PlanCenter {
                         .help(SOPPreviewSheet.UI.hint)
                     Button(SOPRecoverySheet.UI.title) { dialog = .sopRecovery(materialCustomer) }
                     if viewingToday || viewingCalendar {
-                        Button(viewingToday ? OmniTodayUI.newTask : OmniTodayUI.newOther, action: createOmniTask)
+                        Button(OmniTodayUI.newOther, action: createOmniTask)
                             .disabled(store.issue != nil || sync.requiresRefresh || store.catalog?.supportsWriting != true)
                             .help(activeCustomer == nil ? OmniTodayUI.createHint : PlanCreationUI.chooseWithin)
                     }

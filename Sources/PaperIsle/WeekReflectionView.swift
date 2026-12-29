@@ -14,6 +14,8 @@ struct WeekReflectionView: View {
         static let empty = "暂无记录", emptySymbol = "calendar"
         static let privacy = "本机分析 · 仅复制统计和不含名称的提示"
         static let busy = "暂时无法打开任务，已保留未保存的修改。"
+        static let next = "安排到下周", nextIcon = "calendar.badge.plus"
+        static let nextHelp = "按当前筛选核对未完成任务，分段任务只补缺少的时长"
         static let copied = "已复制复盘", failed = "复制失败"
     }
 
@@ -25,6 +27,7 @@ struct WeekReflectionView: View {
         let zone = TimeZone.current
     }
 
+    @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
     let filter: PlanFilter
     let omniEnabled: Bool
@@ -38,6 +41,8 @@ struct WeekReflectionView: View {
     @UIState private var archiveSnapshot: WeekBaselineArchive.Snapshot?
     @UIState private var warning: String?
     @UIState private var consent = CustomerReportConsent()
+    @UIState private var checkLinks: (@Sendable () throws -> Void)?
+    @UIState private var handoff: SmartBatchInput?
     @UIState private var previewID = UUID()
 
     private var canCopy: Bool {
@@ -49,6 +54,36 @@ struct WeekReflectionView: View {
     }
 
     var body: some View {
+        Group {
+            if let handoff, let key = loaded, key == query, report != nil {
+                SmartBatchPanel(model: model, store: store, input: handoff, validateSource: {
+                    guard self.handoff?.id == handoff.id, let snapshot = archiveSnapshot,
+                          PlanPolicy.calendar.isDate(handoff.reference, inSameDayAs: .now),
+                          model.omniEnabled == key.omniEnabled else { throw WeekContinuation.changed }
+                    try check(key, snapshot: snapshot)
+                }, inspect: { item in
+                    open(item.reviewIdentity)
+                }, cancel: { self.handoff = nil }, finish: { _ in dismiss() })
+                .id(handoff.id)
+            } else {
+                review
+            }
+        }
+        .frame(width: UI.width, height: UI.height)
+        .foregroundStyle(Ink.primary)
+        .background(Ink.sheet)
+        .task(id: query) { await load(query) }
+        .task(id: loaded) { await monitorBaseline() }
+        .task(id: query) { await monitorLinks(query) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refresh = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refresh = UUID() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in refresh = UUID() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            refresh = UUID()
+        }
+    }
+
+    private var review: some View {
         VStack(spacing: .zero) {
             HStack {
                 Text(Copy.title).font(.title2.bold())
@@ -82,26 +117,36 @@ struct WeekReflectionView: View {
             HStack {
                 Text(notice ?? UI.privacy).font(.callout).foregroundStyle(Ink.secondary)
                 Spacer()
-                Button(UI.copy, action: copy).buttonStyle(.borderedProminent)
+                if loaded == query, report?.analysis.empty == false, archiveSnapshot != nil,
+                   let target = PlanPolicy.calendar.dateInterval(of: .weekOfYear, for: filter.interval.end),
+                   target.end > Date.now {
+                    Button(UI.next, systemImage: UI.nextIcon, action: prepareNextWeek)
+                        .help(UI.nextHelp).buttonStyle(.borderedProminent)
+                }
+                Button(UI.copy, action: copy)
                     .disabled(!canCopy)
             }
             .padding(Style.dayTop)
         }
-        .frame(width: UI.width, height: UI.height)
-        .foregroundStyle(Ink.primary)
-        .background(Ink.sheet)
-        .task(id: query) { await load(query) }
-        .task(id: loaded) { await monitorBaseline() }
-        .task(id: query) { await monitorLinks(query) }
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refresh = UUID() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refresh = UUID() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in refresh = UUID() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            refresh = UUID()
+    }
+
+    private func prepareNextWeek() {
+        guard let key = loaded, key == query, let report, let archiveSnapshot else { return }
+        do {
+            try check(key, snapshot: archiveSnapshot)
+        } catch { expire(); return }
+        do {
+            handoff = try WeekContinuation.input(analysis: report.analysis, focus: key.filter.focus,
+                items: store.items, version: key.generation, omniEnabled: key.omniEnabled, now: .now, catalog: store.catalog)
+            notice = nil
+            PlanArchivePolicy.log.debug("Weekly continuation preview opened")
+        } catch {
+            notice = (error as? Problem)?.message ?? UI.unavailable
         }
     }
 
     private func expire() {
+        handoff = nil
         problem = PlanArchivePolicy.stale.message
         notice = nil
         report = nil
@@ -128,12 +173,13 @@ struct WeekReflectionView: View {
     private func check(_ key: Query, snapshot: WeekBaselineArchive.Snapshot?) throws {
         guard key == query else { throw PlanArchivePolicy.stale }
         try store.checkRevision(key.generation)
-        if store.preferences.group == .library { try store.taskLinks.checkRevision() }
+        try checkLinks?()
         if let snapshot { try WeekBaselineArchive(home: store.reportHome).check(snapshot) }
     }
 
     private func load(_ request: Query) async {
         guard request == query else { return }
+        handoff = nil
         previewID = UUID()
         notice = nil
         report = nil
@@ -143,6 +189,7 @@ struct WeekReflectionView: View {
         problem = request.issue
         guard request.issue == nil else { loaded = request; return }
         store.captureWeekIfNeeded()
+        checkLinks = store.preferences.group == .library ? store.taskLinks.reviewRevisionCheck() : nil
         let constraints = store.catalog
         let catalog = request.omniEnabled ? constraints : nil
         let archive = WeekBaselineArchive(home: store.reportHome)
@@ -173,6 +220,7 @@ struct WeekReflectionView: View {
         } catch {
             guard !Task.isCancelled, request == query else { return }
             problem = error.localizedDescription
+            handoff = nil
             report = nil
             loaded = request
             PlanArchivePolicy.log.error("Weekly reflection unavailable")

@@ -5,7 +5,8 @@ import IsleCore
 /// authoritative for write permissions, including parents and past occurrences.
 struct OmniTodayIndex: Sendable {
     enum Group: String, CaseIterable, Identifiable, Sendable {
-        case overdue = "已逾期", dueToday = "今日截止", planned = "今日计划", completed = "今日完成"
+        case overdue = "已逾期", dueToday = "今日截止", running = "进行中"
+        case planned = "今日计划", carryover = "上次未完成", completed = "今日完成"
         var id: Self { self }
         var label: String { rawValue }
     }
@@ -49,9 +50,12 @@ struct OmniTodayIndex: Sendable {
         let parentTitle: String?
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
+        var canInspect = true
+        var running = false
+        var todaySeconds = Int.zero
         var plannedTime: Date? { schedule?.time }
         var planned: Date? { plannedTime ?? schedule?.day }
-        var canOpenOmniFocus: Bool { item.origin == .omniFocus && !item.missing && item.remoteID != nil }
+        var canOpenOmniFocus: Bool { canInspect && item.origin == .omniFocus && !item.missing && item.remoteID != nil }
 
         // Preserve the stored task for editing and optimistic comparisons.
         // A renamed project is a display change, never a local archive edit.
@@ -65,8 +69,10 @@ struct OmniTodayIndex: Sendable {
             switch lhs.group {
             case .overdue, .dueToday:
                 (lhs.item.due ?? .distantFuture) < (rhs.item.due ?? .distantFuture)
-            case .planned:
+            case .running, .planned:
                 (lhs.plannedTime ?? .distantFuture) < (rhs.plannedTime ?? .distantFuture)
+            case .carryover:
+                (lhs.planned ?? .distantPast) > (rhs.planned ?? .distantPast)
             case .completed:
                 (lhs.item.completed ?? .distantPast) > (rhs.item.completed ?? .distantPast)
             }
@@ -126,7 +132,7 @@ struct OmniTodayIndex: Sendable {
         var tagUnavailable: Bool { selection.tagUnavailable }
         var unavailable: Bool { selection.unavailable }
         var completed: Int { rows(in: .completed).count }
-        var pending: Int { rows(in: .overdue).count + rows(in: .dueToday).count + rows(in: .planned).count }
+        var pending: Int { Group.allCases.reduce(.zero) { $0 + ($1 == .completed ? .zero : rows(in: $1).count) } }
         var projects: [PlanFacet] { selection.projects }
         var tags: [PlanFacet] { selection.tags }
 
@@ -150,10 +156,10 @@ struct OmniTodayIndex: Sendable {
         let options: [PlanFacet]
         let labels: [String: String]
 
-        init(_ facets: [PlanFacet]) throws {
+        init(_ facets: [PlanFacet], source: OmniFacetList.Source = .directory) throws {
             // Existing picker validation rejects duplicate IDs and disambiguates
             // identical display paths without changing the source names.
-            let list = try OmniFacetList(facets)
+            let list = try OmniFacetList(facets, source: source)
             labels = Dictionary(uniqueKeysWithValues: list.entries.map { ($0.id, $0.label) })
             options = try facets.sorted { lhs, rhs in
                 try Task.checkCancellation()
@@ -195,6 +201,7 @@ struct OmniTodayIndex: Sendable {
         let parentTitle: String?
         let hasChildren: Bool
         let schedule: OmniPlanSchedule?
+        var canInspect = true
 
         func row(in group: Group, day: DateInterval) -> Row {
             var displayed = schedule
@@ -203,7 +210,7 @@ struct OmniTodayIndex: Sendable {
                                  instant: try? part.interval().start)
             }
             return Row(item: item, project: project, group: group, parentTitle: parentTitle,
-                       hasChildren: hasChildren, schedule: displayed)
+                       hasChildren: hasChildren, schedule: displayed, canInspect: canInspect)
         }
     }
 
@@ -215,7 +222,7 @@ struct OmniTodayIndex: Sendable {
             return .completed
         }
         if let due = item.due {
-            if due < now { return .overdue }
+            if PlanDeadline.hasPassed(item, at: now) { return .overdue }
             if due < day.end { return .dueToday }
         }
         if let parts = item.scheduleParts {
@@ -261,6 +268,7 @@ struct OmniTodayIndex: Sendable {
             parents[id] = parent
         }
         let groups = Set(parents.values)
+        let restrictions = WeekBaseline.Groups(items: items, catalog: catalog)
         var legacyTags = [PlanFacet](), legacyPaths = [String: [String]]()
         var rows = try catalog.taskIDs.compactMap { id -> Entry? in
             try Task.checkCancellation()
@@ -279,8 +287,10 @@ struct OmniTodayIndex: Sendable {
                 }
             }
             let title = parents[id].flatMap { positions[$0] }.map { items[$0].title }
-            return Entry(item: items[offset], project: items[offset].project, parentTitle: title,
-                         hasChildren: groups.contains(id), schedule: schedules[items[offset]])
+            let item = items[offset]
+            return Entry(item: item, project: item.project, parentTitle: title,
+                         hasChildren: groups.contains(id), schedule: schedules[item],
+                         canInspect: restrictions.includes(item) && restrictions.canInspect(item))
         }
         projects = try Choices(folders.projects)
         tags = try Choices(catalog.tags ?? legacyTags)
@@ -320,6 +330,13 @@ struct OmniTodayIndex: Sendable {
             scoped = projects
             folderLabel = nil
         }
+        return try Self.makeSelection(filter: filter, scoped: scoped, tags: tags, workScoped: workScoped,
+                                      allowsInbox: allowsInbox, folderLabel: folderLabel, owners: owners)
+    }
+
+    private static func makeSelection(filter: Filter, scoped: Choices, tags: Choices,
+                                      workScoped: Bool, allowsInbox: Bool, folderLabel: String? = nil,
+                                      owners: [String: String]? = nil) throws -> Selection {
         let folderUnavailable = filter.folderID != nil && folderLabel == nil
         var projectUnavailable = false, tagUnavailable = false
         switch filter.project {
@@ -375,7 +392,7 @@ struct OmniTodayIndex: Sendable {
             let item = entry.item
             guard selection.includesSource(item) else { continue }
             guard let group = Self.group(for: item, schedule: entry.schedule, at: now, day: day) else { continue }
-            if group == .dueToday, let due = item.due {
+            if group == .dueToday, let due = item.due, !PlanDeadline.isDateOnly(item) {
                 next = min(next, due.addingTimeInterval(Self.afterDeadline))
             }
             guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
@@ -387,5 +404,145 @@ struct OmniTodayIndex: Sendable {
             groups[group]?.sort(by: Row.earlier)
         }
         return Page(groups: groups, selection: selection, nextRefresh: next)
+    }
+}
+
+extension OmniTodayIndex {
+    /// The personal list can include local-only projects and unassigned tasks.
+    /// It is deliberately not an OmniTodayIndex: a mixed snapshot must never
+    /// become input to the folder/owner-based work-report APIs.
+    struct Personal: Sendable {
+        private let rows: [Entry]
+        private let projects: Choices
+        private let tags: Choices
+        private let workScoped: Bool
+        private let allowsInbox: Bool
+        private let catalog: OmniCatalog?
+        private let capacity: PlanCapacitySettings
+
+        init(items: [PlanItem], catalog: OmniCatalog?, enabled: Bool, preferences: PlanPreferences,
+             origin: PlanOrigin?) throws {
+            try Task.checkCancellation()
+            guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
+            try preferences.validate()
+            let directory = enabled ? catalog : nil
+            self.catalog = directory
+            capacity = preferences.effectiveCapacity
+            try directory?.validate(items: items)
+            let work = try preferences.workScope.resolve(catalog: directory)
+            guard !work.unavailable else { throw PlanWorkScope.unavailable }
+            workScoped = work.active
+            allowsInbox = work.allowsProject(nil)
+            let inherited = try directory.map { try OmniPlanSchedules(validated: $0, items: items) }
+            let restrictions = WeekBaseline.Groups(items: items, catalog: directory)
+            var ids = Set<UUID>(), executions = Set<UUID>()
+            var visible = [PlanItem]()
+            var local = [UUID: String](), remote = [String: String]()
+            var localParents = Set<UUID>()
+            let remoteParents = Set(directory?.parents.values.map { $0 } ?? [])
+            for item in items {
+                try Task.checkCancellation()
+                guard ids.insert(item.id).inserted, executions.insert(item.reviewIdentity).inserted
+                else { throw PlanArchivePolicy.invalidSync }
+                guard !item.missing, item.status.countsAsWork, work.includes(item),
+                      origin == nil || origin == item.origin else { continue }
+                if item.origin == .omniFocus {
+                    guard directory != nil, let key = item.remoteID, restrictions.includes(item) else { continue }
+                    remote[key] = item.title
+                } else {
+                    local[item.id] = item.title
+                    if let parent = item.localParentID { localParents.insert(parent) }
+                }
+                try item.validate()
+                visible.append(item)
+            }
+            try PlanWorkLog.validate(visible)
+            let current = try directory?.projectFacets().filter { work.allowsProject($0.id) } ?? []
+            let projectOptions = PlanWorkflow.facets(visible, group: .project, catalogProjects: current)
+            let tagOptions = PlanWorkflow.facets(visible, group: .tag, catalogTags: directory?.tags ?? [])
+            projects = try Choices(projectOptions, source: .todayProjects)
+            tags = try Choices(tagOptions, source: .todayTags)
+            let names = Dictionary(uniqueKeysWithValues: projectOptions.map { ($0.id, $0) })
+            rows = try visible.map { item in
+                try Task.checkCancellation()
+                var schedule = inherited?[item]
+                if let day = item.planned, let clock = item.plannedClock {
+                    schedule = .own(day: day, external: day, instant: clock.exactDate(on: day))
+                } else if item.origin != .omniFocus, let day = item.planned {
+                    schedule = .own(day: day, external: nil, instant: nil)
+                }
+                let parent = item.remoteID.flatMap { directory?.parents[$0] }.flatMap { remote[$0] }
+                    ?? item.localParentID.flatMap { local[$0] }
+                let hasChildren = item.remoteID.map { remoteParents.contains($0) } ?? localParents.contains(item.id)
+                return Entry(item: item, project: item.project.flatMap { names[$0.id] }, parentTitle: parent,
+                             hasChildren: hasChildren, schedule: schedule, canInspect: restrictions.canInspect(item))
+            }
+        }
+
+        func page(now: Date, filter: Filter = .init()) throws -> Page {
+            try Task.checkCancellation()
+            try PlanPolicy.validateDate(now)
+            try PlanPolicy.checkInput(filter.query, Policy.query, limit: PlannerLayout.filterLimit)
+            guard filter.folderID == nil, filter.sources == .omni else { throw OmniFolderIndex.unavailable }
+            let selection = try OmniTodayIndex.makeSelection(filter: filter, scoped: projects, tags: tags,
+                                                              workScoped: workScoped, allowsInbox: allowsInbox)
+            let period = TaskBoardPeriod(focus: now)
+            try period.validate()
+            let day = period.interval
+            var groups = [Group: [Row]](), next = day.end
+            for entry in rows {
+                try Task.checkCancellation()
+                let item = entry.item
+                guard selection.matches(item, parentTitle: entry.parentTitle) else { continue }
+                let execution = PlanExecution(item, at: now, catalog: catalog, settings: capacity)
+                if let change = execution.nextChange, change > now { next = min(next, change) }
+                if let completed = item.completed, completed > now {
+                    next = min(next, completed)
+                    continue
+                }
+                let todaySeconds = period.actualSeconds(for: item, now: now)
+                guard let group = group(entry, execution: execution.status, workedToday: todaySeconds > .zero,
+                                        now: now, day: day) else { continue }
+                if group == .dueToday, let due = item.due, !PlanDeadline.isDateOnly(item) {
+                    next = min(next, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
+                }
+                var row = entry.row(in: group, day: day)
+                row.running = execution.status == .doing
+                row.todaySeconds = todaySeconds
+                groups[group, default: []].append(row)
+            }
+            for group in Group.allCases {
+                try Task.checkCancellation()
+                groups[group]?.sort(by: Row.earlier)
+            }
+            return Page(groups: groups, selection: selection, nextRefresh: next)
+        }
+
+        private func group(_ entry: Entry, execution: PlanStatus, workedToday: Bool,
+                           now: Date, day: DateInterval) -> Group? {
+            let item = entry.item
+            if item.status == .done {
+                return OmniTodayIndex.group(for: item, schedule: entry.schedule, at: now, day: day)
+            }
+            if PlanDeadline.hasPassed(item, at: now) { return .overdue }
+            if let due = item.due, due < day.end { return .dueToday }
+            var planned = OmniTodayIndex.group(for: item, schedule: entry.schedule, at: now, day: day) == .planned
+            var last = item.lastScheduledDay ?? entry.schedule?.day
+            // An explicit civil-day duration occupies every covered day. An
+            // estimate alone must not extend the reservation into tomorrow.
+            if item.scheduleParts == nil, let duration = item.durationDays,
+               duration > PlanCapacitySettings.durationDaysRange.lowerBound, let start = last,
+               let span = GanttScheduleSpan.resolve(for: item, planned: start, catalog: catalog, settings: capacity) {
+                planned = span.covers(day: day.start)
+                last = span.estimatedEnd
+            }
+            // A future part already covers the next session. An earlier
+            // reservation or yesterday's work alone must not bring it back.
+            if !planned, !workedToday, let last, last >= day.end { return nil }
+            if execution == .doing { return .running }
+            if planned { return .planned }
+            if let last, last < day.start { return .carryover }
+            return nil
+        }
     }
 }

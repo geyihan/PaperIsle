@@ -16,6 +16,7 @@ extension PlanCenter {
 
     func insert(_ anchor: PlanItem, kind: PlanInsertion, quadrant: PlanQuadrant?) {
         guard !associationFailed else { return }
+        guard canEditToday(anchor) else { problem = OmniTodayUI.readOnly; return }
         guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
               insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
         if viewingQuadrants { quadrantInsertion = quadrant }
@@ -172,7 +173,13 @@ extension PlanCenter {
         let remote = item.origin == .omniFocus
         feedback = remote ? PlanCreationUI.synced : PlanCreationUI.saved
         PlanWorkflow.log.info("Created task, external=\(remote), linked=\(item.key != nil)")
-        if viewingProjects || viewingToday {
+        if viewingToday && activeCustomer == nil {
+            if let source = filter.source, source != item.origin {
+                feedback = source == .markdown && item.origin == .local ? OmniTodayUI.createdLocal : PlanCreationUI.outside
+                return
+            }
+            createdToday = item.id
+        } else if viewingProjects || viewingToday {
             let sources = viewingToday ? todayFilter.sources : projectSources
             guard sources.includes(item.origin) else { feedback = PlanCreationUI.localOnly; return }
             if viewingToday { createdToday = item.id }
@@ -201,6 +208,10 @@ extension PlanCenter {
 
     func compose(_ target: OmniEditTarget, detailed: Bool) {
         guard !entering else { return }
+        if case .edit(let item) = target, !canEditToday(item) {
+            problem = OmniTodayUI.readOnly
+            return
+        }
         switch target {
         case .create(let project):
             create(.init(version: store.generation, day: nil, projectID: project, preferOmni: true), detailed: detailed)
@@ -238,13 +249,25 @@ extension PlanCenter {
         }
     }
 
+    // The directory can change after the row was rendered. Check it again
+    // before opening the local editor or requesting an external completion.
+    private func canEditToday(_ item: PlanItem) -> Bool {
+        guard viewingToday, item.origin == .omniFocus else { return true }
+        guard model.omniEnabled, let catalog = store.catalog, let key = item.remoteID,
+              !item.missing, catalog.taskIDs.contains(key), store.items.contains(item) else { return false }
+        let restrictions = WeekBaseline.Groups(items: store.items, catalog: catalog)
+        return restrictions.includes(item) && restrictions.canInspect(item)
+    }
+
     func edit(_ item: PlanItem) {
         guard !entering, !importing, !writes.busy, dialog == nil, pendingTimeCheck == nil else { return }
+        guard canEditToday(item) else { problem = OmniTodayUI.readOnly; return }
         clearFeedback()
         inspector.open(item, model: model)
     }
 
     func toggle(_ item: PlanItem) {
+        guard canEditToday(item) else { problem = OmniTodayUI.readOnly; return }
         let mark = PlanCalendarMark(item: item, today: .now,
                                     completion: item.origin == .omniFocus ? completion : .disabled)
         guard let target = mark.toggleTarget else {

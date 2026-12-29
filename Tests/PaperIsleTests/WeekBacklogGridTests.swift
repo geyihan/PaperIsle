@@ -36,6 +36,10 @@ struct WeekBacklogGridTests {
         for filter in WeekBacklogModel.Filter.allCases {
             let matches = try WeekBacklogModel.items(in: items, weekStart: day, today: day, filter: filter,
                 catalog: nil, preferences: .init(), planFilter: .init(scope: .week, focus: day))
+            if filter == .partial {
+                #expect(matches.isEmpty)
+                continue
+            }
             let item = try #require(matches.first)
             #expect(item == (filter == .overdue ? reading : practice))
             let change = try #require(try resolve(receipt(item), items: items, backlog: matches))
