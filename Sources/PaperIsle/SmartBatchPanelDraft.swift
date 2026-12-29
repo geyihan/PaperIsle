@@ -8,6 +8,7 @@ struct SmartBatchInput: Identifiable, Sendable {
         case backlog = "批量智能排期"
         case evening = "智能顺延"
         case remainder = "补排剩余时长"
+        case nextSession = "安排下次"
         case nextWeek = "安排到下周"
     }
 
@@ -22,10 +23,12 @@ struct SmartBatchInput: Identifiable, Sendable {
 
     let placement: Date?
     let reference: Date
-    var usesRemainder: Bool { source == .remainder || source == .nextWeek }
+    let settings: PlanCapacitySettings
+    var usesRemainder: Bool { source == .remainder || source == .nextWeek || source == .nextSession }
 
     init(source: Source, day: Date, version: UUID, omniEnabled: Bool, items: [PlanItem],
-         placement: Date? = nil, now: Date = .now) {
+         placement: Date? = nil, now: Date = .now, settings: PlanCapacitySettings = .init()) {
+        self.settings = settings
         self.placement = placement
         self.reference = now
         self.source = source
@@ -39,6 +42,7 @@ struct SmartBatchInput: Identifiable, Sendable {
     enum Note {
         static let otherZone = "原排期时区不同，请在原时区核对后补排"
         static let fixed = "整项排期已固定"
+        static let remainingLimit = Problem("本次安排不能超过扣除实际用时后的剩余估时。")
         static let existing = "已安排到下周或更晚，保留原排期"
         static let started = "此段进行中，结束后再核对"
         static let preserved = "未来时段已覆盖剩余估时"
@@ -54,6 +58,12 @@ struct SmartBatchInput: Identifiable, Sendable {
     func exclusion(_ item: PlanItem) -> String? {
         guard item.isUnfinished, item.origin != .omniFocus || omniEnabled else { return Note.unavailable }
         if item.schedulePinned == true { return Note.fixed }
+        if source == .nextSession {
+            guard item.origin != .omniFocus, item.scheduleParts == nil, item.actualSeconds > .zero,
+                  let step = PlanNextStep(item: item, now: reference, settings: settings), step.action == .schedule else {
+                return Note.unavailable
+            }
+        }
         if item.scheduleParts != nil {
             guard usesRemainder, item.origin != .omniFocus else { return Note.unavailable }
             if let first = item.scheduleParts?.first, !first.uses(zone) { return Note.otherZone }
@@ -175,6 +185,9 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
                 guard let amount = task.remainingMinutes, amount > .zero else { throw SmartBatchInput.Note.needsMinutes }
                 value = amount
             }
+            if input.source == .nextSession, let value,
+               let remaining = try PlanRemainder(item: item, now: input.reference).remainingMinutes,
+               value > remaining { throw SmartBatchInput.Note.remainingLimit }
             if item.scheduleParts != nil {
                 guard let value else { throw SmartBatchInput.Note.needsMinutes }
                 confirmations[item.id] = value

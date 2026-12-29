@@ -11,6 +11,10 @@ import Testing
 struct PlannerHomeRenderTests {
     private enum Sample {
         static let project = "示例项目", learning = "个人学习"
+        static let longTerm = "每周练习口语", estimate = 180, minutes = 30
+        static let practice = PlanClock(hour: 10, minute: .zero)
+        static let review = PlanClock(hour: 17, minute: .zero)
+        static let previous = -8, tomorrow = 1
         static let tasks: [(String, String, PlanQuadrant, PlanStatus)] = [
             ("整理评审意见", project, .q1, .todo),
             ("复习课程笔记", learning, .q2, .doing),
@@ -18,7 +22,7 @@ struct PlannerHomeRenderTests {
         ]
         static let timeout = Duration.seconds(10), step = Duration.milliseconds(10)
         static let export = ProcessInfo.processInfo.environment["PAPERISLE_HOME_PREVIEW"] == "1"
-        static let settle = Duration.milliseconds(600), folder = ".build/home97"
+        static let settle = Duration.milliseconds(600), folder = ".build/review098"
         static let board = "task-board.png", narrow = "task-board-minimum.png"
         static let quadrants = "quadrants.png", calendar = "calendar.png", today = "today.png"
     }
@@ -37,11 +41,26 @@ struct PlannerHomeRenderTests {
             try store.configure(directory.binding(directory.defaults, to: store.preferences))
             let day = PlanPolicy.calendar.startOfDay(for: .now)
             for (title, project, quadrant, status) in Sample.tasks {
-                let task = PlanItem(title: title, status: status, planned: day,
+                var task = PlanItem(title: title, status: status, planned: day,
                                     completed: status == .done ? day : nil,
                                     project: try .local(project), tags: [try .local(quadrant.title)])
+                if quadrant == .q2 && status == .doing {
+                    let next = try #require(PlanPolicy.calendar.date(byAdding: .day, value: Sample.tomorrow, to: day))
+                    task.estimatedMinutes = Sample.estimate
+                    try task.setScheduleParts([
+                        .init(day: day, clock: Sample.practice, minutes: Sample.minutes),
+                        .init(day: next, clock: Sample.review, minutes: Sample.minutes)
+                    ])
+                    let earlier = try #require(PlanPolicy.calendar.date(byAdding: .day, value: Sample.previous, to: day))
+                    let session = try PlanSchedulePart(day: earlier, clock: Sample.practice, minutes: Sample.minutes).interval()
+                    try task.recordWork(.init(kind: .manual, spans: [.init(start: session.start, end: session.end)]))
+                }
                 try store.save(task, replacing: nil)
             }
+            var future = PlanItem(title: Sample.longTerm, project: try .local(Sample.learning),
+                                  tags: [try .local(PlanQuadrant.q2.title)])
+            future.estimatedMinutes = Sample.minutes
+            try store.save(future, replacing: nil)
             let items = store.items, preferences = store.preferences
             let suite = UUID().uuidString
             let defaults = try #require(UserDefaults(suiteName: suite))

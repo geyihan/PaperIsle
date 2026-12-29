@@ -58,7 +58,7 @@ struct PlanQuadrantSection: Identifiable, Sendable {
                 if !without.isEmpty { result.append(try make(id: "none", title: "无项目", rows: without, completed: false)) }
             case .dueDate:
                 let cal = PlanPolicy.calendar
-                let buckets = Dictionary(grouping: active) { $0.item.due.map(cal.startOfDay(for:)) }
+                let buckets = Dictionary(grouping: active) { $0.effectiveDue.map(cal.startOfDay(for:)) }
                 for day in buckets.keys.compactMap({ $0 }).sorted() {
                     try Task.checkCancellation()
                     if let group = buckets[day] {
@@ -132,6 +132,7 @@ struct PlanQuadrantPage: Sendable {
         let query: String
         let railQuery: String
         var pending = false
+        var period: TaskBoardPeriod? = nil
     }
     struct Card: Sendable {
         let sections: [PlanQuadrantSection]
@@ -149,6 +150,7 @@ struct PlanQuadrantPage: Sendable {
     let cards: [PlanQuadrant: Card]
     let rail: Card
     let rows: [UUID: PlanItem]
+    private let rowOffsets: [UUID: Int]
     let grades: [UUID: PlanQuadrant]
     let fallbacks: [UUID: PlanQuadrant]
     let completion: OmniCompletionAccess
@@ -165,6 +167,7 @@ struct PlanQuadrantPage: Sendable {
         try PlanPolicy.checkInput(input.railQuery, "未分级搜索", limit: PlanPolicy.maxTitle)
         let config = input.config ?? .init()
         try config.validate()
+        try input.period?.validate()
         // A rail search only changes the unassigned rows. Never reuse an index across
         // a generation, permission, work scope, time zone or customer change.
         let cached = previous.flatMap { $0.input.request == request && $0.input.pending == pending ? $0 : nil }
@@ -172,38 +175,43 @@ struct PlanQuadrantPage: Sendable {
                                                                    catalog: catalog, filter: filter)
         let result: PlanQuadrantProjection
         let sameBuckets = cached?.input.config == input.config && cached?.input.query == input.query
+            && cached?.input.period == input.period
         if let cached, sameBuckets {
             result = cached.projection
         } else {
             result = try PlanQuadrantProjection.build(items: items, preferences: preferences, filter: filter,
                 catalog: catalog, dependencies: dependencies, config: config, query: input.query, today: request.today,
-                omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay)
+                omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period)
         }
         projection = result
         self.input = input
         directory = index
         var display = [PlanQuadrant: Card](), lookup = [UUID: PlanItem](), graded = [UUID: PlanQuadrant]()
         var following = [UUID: PlanQuadrant]()
+        var offsets = [UUID: Int]()
         for q in PlanQuadrant.allCases {
             let bucket = result.buckets[q] ?? []
             if sameBuckets, let card = cached?.cards[q] { display[q] = card }
             else { display[q] = try Card(bucket, labels: result.projectLabels, mode: config.groupMode) }
-            for row in bucket {
+            for (offset, row) in bucket.enumerated() {
+                offsets[row.id] = offset
                 lookup[row.id] = row.item
                 graded[row.id] = q
                 if let fallback = row.fallback { following[row.id] = fallback }
             }
         }
         let text = input.railQuery.clean
-        let ungraded = try text.isEmpty ? result.unassigned : result.unassigned.filter {
+        var ungraded = [PlanQuadrantProjection.Row]()
+        for (offset, row) in result.unassigned.enumerated() {
             try Task.checkCancellation()
-            return $0.item.title.localizedCaseInsensitiveContains(text)
-        }
-        rail = try Card(ungraded, labels: result.projectLabels, mode: config.groupMode, unassigned: true)
-        for row in ungraded {
+            guard text.isEmpty || row.item.title.localizedCaseInsensitiveContains(text) else { continue }
+            ungraded.append(row)
+            offsets[row.id] = offset
             lookup[row.id] = row.item
             if let fallback = row.fallback { following[row.id] = fallback }
         }
+        rail = try Card(ungraded, labels: result.projectLabels, mode: config.groupMode, unassigned: true)
+        rowOffsets = offsets
         fallbacks = following
         rows = lookup
         grades = graded
@@ -218,6 +226,14 @@ struct PlanQuadrantPage: Sendable {
                 let id = filter.selected.first, let tag = index.byID[id] {
             selectedLabel = "标签 · " + tag.fullName
         } else { selectedLabel = "\(preferences.group.label)筛选 · \(filter.selected.count)" }
+    }
+
+    /// Offsets refer to the original projection, but only include visible rail matches.
+    func row(for id: UUID) -> PlanQuadrantProjection.Row? {
+        guard let offset = rowOffsets[id] else { return nil }
+        let bucket = grades[id].flatMap { projection.buckets[$0] } ?? projection.unassigned
+        guard bucket.indices.contains(offset), bucket[offset].id == id else { return nil }
+        return bucket[offset]
     }
 
     func resolve(_ payload: PlanDragPayload, session: UUID, version: UUID) throws -> PlanItem {

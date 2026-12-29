@@ -30,7 +30,8 @@ struct PlanExecution: Equatable, Sendable {
     private static func nextInterval(for item: PlanItem, after now: Date, catalog: OmniCatalog?,
                                      settings: PlanCapacitySettings) -> DateInterval? {
         if let parts = item.scheduleParts {
-            guard parts.count <= PlanSchedulePart.maximumCount else { return nil }
+            guard parts.count <= PlanSchedulePart.maximumCount,
+                  parts.first?.uses(PlanPolicy.calendar.timeZone) == true else { return nil }
             for part in parts {
                 if let interval = try? part.interval(), interval.end > now { return interval }
             }

@@ -22,9 +22,9 @@ struct PlanCenter: View {
     @UIState var inlinePreparation: UUID?
     var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
     var supportsInline: Bool {
-        viewingProjects || viewingToday || viewingQuadrants || (viewingCalendar && request.supportsInline)
+        viewingProjects || viewingToday || viewingQuadrants || viewingTaskBoard || (viewingCalendar && request.supportsInline)
     }
-    private var inlineAccess: InlineTaskAccess? {
+    var inlineAccess: InlineTaskAccess? {
         inlineEntry.map { InlineTaskAccess(entry: $0, submit: submitInline, cancel: cancelInline) }
     }
     @UIState var workUndo: PlanWorkScope.Undo?
@@ -93,7 +93,7 @@ struct PlanCenter: View {
     @UIState var capacityPopover = false
     @UIState var calendarFirst = false
     @AppStorage(CalendarBusyFeed.preference) var includeCalendar = false
-    @UIState private var calendarRevision = UUID()
+    @UIState var calendarRevision = UUID()
     @UIState private var calendarSyncTarget: CalendarSyncTarget?
     private struct CalendarSyncTarget: Identifiable {
         let id = UUID()
@@ -116,10 +116,11 @@ struct PlanCenter: View {
     }
     var viewingProjects: Bool { section == .projects && model.omniEnabled }
     var viewingToday: Bool { section == .today }
+    @UIState var boardSession = PlannerBoardSession()
     @UIState var quadrantUndo: PlanQuadrantMove.Undo?
     @UIState var quadrantInsertion: PlanQuadrant?
     @UIState var quadrantSettingsRevision = UUID()
-    @UIState private var boardSheetPresented = false
+    @UIState var boardSheetPresented = false
     @UIState private var ganttSheetPresented = false
     var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
@@ -295,10 +296,7 @@ struct PlanCenter: View {
                 Button("重新载入") { store.reload() }
             }
         } else if viewingTaskBoard {
-            TaskBoardView(model: model, store: store, filter: filter,
-                          clearSelection: { filter.selected.removeAll() }, edit: edit, reader: completionReader,
-                          sheetChanged: { boardSheetPresented = $0 }, inspector: inspector)
-                .disabled(importing || writes.busy || entering)
+            linkedTaskBoard
         } else if viewingQuadrants {
             quadrantBoard.disabled(importing)
         } else if viewingGantt {
@@ -346,7 +344,7 @@ struct PlanCenter: View {
         }
     }
 
-    private var plannerContent: some View {
+    private var plannerSurface: some View {
         VStack(spacing: .zero) {
             Group {
                 if viewingCalendar { header } else { projectHeader }
@@ -406,6 +404,10 @@ struct PlanCenter: View {
         .interactiveDismissDisabled(completing || entering || inspector.dirty)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
+    }
+
+    private var plannerLifecycle: some View {
+        plannerSurface
         .onReceive(CalendarBusyFeed.changes) { change in
             store.captureWeekIfNeeded()
             if change.name == CalendarBusyFeed.refresh || includeCalendar || rendered?.zone != .current ||
@@ -420,13 +422,18 @@ struct PlanCenter: View {
         .task(id: viewingCalendar ? request : nil) {
             if viewingCalendar { await observeCalendar(request) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if viewingTaskBoard || viewingQuadrants { refreshBoardDates() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in
             store.captureWeekIfNeeded()
             if viewingCalendar { calendarRevision = UUID() }
+            if viewingTaskBoard || viewingQuadrants { refreshBoardDates() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             store.captureWeekIfNeeded()
             if viewingCalendar { calendarRevision = UUID() }
+            if viewingTaskBoard || viewingQuadrants { refreshBoardDates() }
         }
         .onAppear {
             store.captureWeekIfNeeded()
@@ -474,7 +481,14 @@ struct PlanCenter: View {
             if current != .taskBoard { boardSheetPresented = false }
             if current != .projects { initialProjectID = nil }
             if current != .gantt { ganttSheetPresented = false }
-            if current != .quadrants { quadrantUndo = nil; quadrantInsertion = nil }
+            if current != .quadrants && current != .taskBoard { quadrantUndo = nil }
+            if current != .quadrants { quadrantInsertion = nil }
+            if current != .taskBoard {
+                boardSession.creation = nil
+                boardSession.created = nil
+                boardSession.continuing = false
+            }
+            boardSession.refreshDates(now: .now, zone: .current)
             dragSession = UUID()
             if current != .gantt {
                 ganttZoom = .day
@@ -530,6 +544,10 @@ struct PlanCenter: View {
             sync.plannerClosed()
             model.editingPlan = false
         }
+    }
+
+    private var plannerContent: some View {
+        plannerLifecycle
         .sheet(isPresented: $weekReflection) {
             WeekReflectionView(model: model, store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in
                 guard weekReflection, scope == filter, !entering, !importing, !writes.busy,

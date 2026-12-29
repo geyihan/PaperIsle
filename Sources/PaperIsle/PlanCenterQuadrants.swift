@@ -12,6 +12,7 @@ enum PlanQuadrantUI {
     static let settings = "配置四象限标签", unassigned = "未分级"
     static let newGroup = "在 OmniFocus 新建四象限标签组…"
     static let local = "创建本机四象限标签"
+    static func splitCount(_ total: Int) -> String { "分段 × \(total)" }
     static let inherited = "随上级", subtask = "子任务"
     static let inheritedHint = "沿用上级任务分级", subtaskHint = "隶属上级任务的子任务"
     static let remove = "移出四象限", clearToParent = "清除自身分级，跟随上级"
@@ -39,12 +40,15 @@ struct PlanQuadrantRowActions {
                 Text(text).lineLimit(1).truncationMode(.tail).help(note).accessibilityLabel(note)
             }
             Text(item.origin.label).lineLimit(1).help(item.origin.label)
-            if let due = item.due {
+            if let due = row.effectiveDue {
                 Text(due.formatted(Desktop.dateFormat) + " 截止")
                     .foregroundStyle(due < page.input.request.today && item.status != .done ? Color.red : Ink.secondary)
                     .fixedSize()
             }
-            if let day = item.planned {
+            if let parts = item.scheduleParts, let first = parts.first {
+                Text(first.uses(PlanPolicy.calendar.timeZone) ? PlanQuadrantUI.splitCount(parts.count) :
+                    PlannerCardUI.checkZone).lineLimit(TaskBoardUI.single)
+            } else if let day = item.planned {
                 Text(day.formatted(Desktop.dateFormat) + " 计划").lineLimit(1)
             }
             if !tags.isEmpty { Text(verbatim: tags).lineLimit(1).help(tags) }
@@ -52,7 +56,7 @@ struct PlanQuadrantRowActions {
         }.foregroundStyle(Ink.secondary).font(.caption)
     }
 
-    @ViewBuilder private var choices: some View {
+    @ViewBuilder var choices: some View {
         if let unavailable { Text(unavailable) }
         else {
             if conflict, let source {
@@ -111,31 +115,25 @@ extension PlanCenter {
                     try store.updateQuadrantConfig(config, directory: page.directory, version: request.version)
                 }
             },
-            create: { page, q in
+            create: { page, q, day in
                 guard request == page.input.request, !entering else { return }
                 quadrantInsertion = q
-                create(.init(version: store.generation, day: nil, filter: filter, quadrant: q))
-            }, row: { page, row, source in
-                AnyView(quadrantRow(page, row: row, source: source))
-            }, move: moveQuadrant, createdID: createdID, checkCreated: creationVisibility)
-            .safeAreaInset(edge: .bottom) {
-                if let toast = quickMoveToast {
-                    WeekQuickMoveToast(message: toast.message, canEditReason: toast.canEditReason,
-                        onUndo: undoQuickMove, onUpdateReason: updateQuickMoveReason,
-                        onDismiss: { quickMoveToast = nil })
-                }
-            }
+                create(.init(version: store.generation, day: day, filter: filter, quadrant: q))
+            }, row: { page, row, source, index in
+                AnyView(quadrantRow(page, row: row, source: source, index: index))
+            }, move: moveQuadrant, createdID: createdID, checkCreated: creationVisibility,
+            session: boardSession, rules: model.planner.actions.values.rules, dateChanged: refreshBoardDates)
     }
 
     @ViewBuilder private func quadrantRow(_ page: PlanQuadrantPage, row: PlanQuadrantProjection.Row,
-                                          source: PlanQuadrant?) -> some View {
+                                          source: PlanQuadrant?, index: PlannerLaneIndex?) -> some View {
         let item = row.item
         let payload = PlanDragPayload(sessionID: dragSession, storeGeneration: page.input.request.version,
                                       taskID: item.id, fromBacklog: source == nil)
         let reason = quadrantRestriction(item, page)
         let options = PlanQuadrantRowActions(item: item, row: row, source: source, conflict: row.conflict, page: page,
             unavailable: reason, move: { _ = moveQuadrant(page, payload, $0) })
-        let content = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
+        let task = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
             review: false, edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
             omniEnabled: model.omniEnabled, completion: page.completion, justCreated: item.id == createdID,
             availability: row.availability, isWeeklyFocus: page.focus.contains(item.id),
@@ -154,6 +152,28 @@ extension PlanCenter {
                 insert(anchor, kind: kind, quadrant: source)
             })
             .disabled(entering)
+        let content = VStack(alignment: .leading, spacing: MistLayout.compact) {
+            task
+            if let index, let card = index.card(for: item), let title = index.title(for: card) {
+                HStack(alignment: .firstTextBaseline, spacing: MistLayout.interval) {
+                    Button { locateBoard(page, card: card, index: index) } label: {
+                        Label(title, systemImage: TaskBoardUI.icon).lineLimit(TaskBoardUI.single)
+                    }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(Ink.accent)
+                    .help(PlannerCardUI.locateBoard).disabled(entering)
+                    if source == .q2, let step = card.nextStep(now: index.scope.now,
+                        catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity) {
+                        let allowed = card.allowsNextStep && index.access.canSchedule(item) &&
+                            row.availability.isAvailable && !entering && (item.origin != .omniFocus || !sync.requiresRefresh)
+                        PlanNextStepView(step: step, showProgress: false, showReminder: true,
+                            perform: allowed ? { advance(card, $0, index.scope.version) } : nil)
+                    }
+                }
+                .padding(.leading, PlanCalendarLayout.statusSize + PlanCalendarLayout.taskGap)
+                .padding(.bottom, MistLayout.gap)
+            }
+        }
+        .background(boardSession.quadrants.target?.matches(item) == true ? Ink.chrome : Color.clear)
         if reason == nil && !entering {
             content.draggable(PlanQuadrantTransfer(quadrantTask: payload)) {
                 Text(verbatim: item.title).lineLimit(1).padding(MistLayout.gap)
@@ -161,7 +181,7 @@ extension PlanCenter {
         } else { content }
     }
 
-    private func quadrantRestriction(_ item: PlanItem, _ page: PlanQuadrantPage) -> String? {
+    func quadrantRestriction(_ item: PlanItem, _ page: PlanQuadrantPage) -> String? {
         if item.origin == .omniFocus {
             guard let id = item.remoteID, model.omniEnabled else { return OmniWritePolicy.unavailable.message }
             if page.protected.contains(id) { return OmniWritePolicy.protectedTitle.message }
@@ -171,10 +191,18 @@ extension PlanCenter {
         return nil
     }
 
-    private func moveQuadrant(_ page: PlanQuadrantPage, _ payload: PlanDragPayload, _ target: PlanQuadrant?) -> Bool {
-        guard viewingQuadrants, !entering, !importing, !writes.busy, dialog == nil, !model.inProgress else { return false }
+    func moveQuadrant(_ page: PlanQuadrantPage, _ payload: PlanDragPayload, _ target: PlanQuadrant?) -> Bool {
+        changePriority(page, payload, target, from: .quadrants)
+    }
+
+    func changePriority(_ page: PlanQuadrantPage, _ payload: PlanDragPayload, _ target: PlanQuadrant?,
+                        from origin: Section) -> Bool {
+        guard section == origin, viewingQuadrants || viewingTaskBoard, !inspector.protectsInput,
+              !entering, !importing, !writes.busy, dialog == nil, !model.inProgress else { return false }
         do {
-            guard request == page.input.request else { throw PlanArchivePolicy.stale }
+            guard request == page.input.request, page.input.pending == sync.requiresRefresh else {
+                throw PlanArchivePolicy.stale
+            }
             let item = try page.resolve(payload, session: dragSession, version: store.generation)
             if let reason = quadrantRestriction(item, page) { throw Problem(reason) }
             let fallback = target == nil ? page.fallbacks[item.id] : nil

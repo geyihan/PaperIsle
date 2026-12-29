@@ -23,19 +23,23 @@ struct TaskBoardCardDetail {
 
     let schedule: String?
     let slots: String?
+    let actual: String?
     let time: String?
     let date: String?
 
     init(_ card: TaskBoardScope.Card, metrics: TaskBoardPeriod.Metrics, period: TaskBoardPeriod) {
         let item = card.item
         let parts = item.scheduleParts ?? []
-        let actual = metrics.actualSeconds > .zero || item.workLog != nil ? Copy.actual(metrics.actualSeconds) : nil
+        actual = metrics.actualSeconds > .zero || item.workLog != nil ? Copy.actual(metrics.actualSeconds) : nil
         let fields = [actual, card.estimatedMinutes.map(Copy.estimate)].compactMap { $0 }
         time = fields.isEmpty ? nil : fields.joined(separator: Copy.separator)
         date = card.finished ? item.completed?.formatted(Desktop.dateFormat.year()) : card.deadline.map(Copy.due)
         guard !card.finished else { schedule = nil; slots = nil; return }
 
-        if let index = metrics.firstPartIndex, parts.indices.contains(index) {
+        if let first = parts.first, !first.uses(PlanPolicy.calendar.timeZone) {
+            schedule = PlannerCardUI.checkZone
+            slots = nil
+        } else if let index = metrics.firstPartIndex, parts.indices.contains(index) {
             let matched = parts.filter { period.contains($0.day) }
             slots = matched.map {
                 $0.day.formatted(Desktop.dateFormat) + Copy.separator + $0.clock.label + Copy.range + $0.endLabel

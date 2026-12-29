@@ -14,6 +14,7 @@ enum TaskBoardUI {
         CGFloat(TaskBoardLane.allCases.count + single) - MistLayout.interval
     static let settingsWidth: CGFloat = 530, nameWidth: CGFloat = 122
     static let defaultLimit = 5, titleLines = 3, single = 1
+    static let priorityTint = 0.12
     static let maxMatches = 40
     static let bindingWidth: CGFloat = 396, bindingHeight: CGFloat = 245
     static let delay = Duration.milliseconds(140)
@@ -84,6 +85,8 @@ struct TaskBoardView: View {
         let rules: ActionRules
         let zone: TimeZone
         let clock: Date
+        var context: PlanRequest? = nil
+        var pending = false
     }
     struct Request: Equatable, Sendable {
         let input: Input
@@ -96,6 +99,7 @@ struct TaskBoardView: View {
         func keepsLayout(for next: Self) -> Bool {
             input.version == next.input.version && input.enabled == next.input.enabled &&
                 input.filter == next.input.filter && input.rules == next.input.rules &&
+                input.context == next.input.context && input.pending == next.input.pending &&
                 input.zone == next.input.zone && query == next.query && period == next.period
         }
     }
@@ -105,12 +109,14 @@ struct TaskBoardView: View {
         let scope: TaskBoardScope
         let snapshot: TaskBoardArchive.Snapshot
         let projection: TaskBoardProjection
+        var priorities: PlanQuadrantPage? = nil
+        var completion: OmniCompletionAccess = .disabled
 
         @MainActor
         func hidesSelection(_ inspector: PlanTaskInspectorState?, current: Request, showDone: Bool) -> Bool {
             // Only a confirmed result can retire an inspector. In particular,
             // a heartbeat at midnight must never discard local edits.
-            guard request == current, let inspector, !inspector.dirty, inspector.pending == nil,
+            guard request == current, let inspector, !inspector.protectsInput, inspector.pending == nil,
                   let selected = inspector.item else { return false }
             let key = selected.reviewIdentity
             guard let row = scope.cards[key], row.item.id == selected.id, !row.isHistorical, !row.closedProject,
@@ -128,7 +134,9 @@ struct TaskBoardView: View {
     var sheetChanged: (Bool) -> Void = { _ in }
     var inspector: PlanTaskInspectorState? = nil
     @UIState var period = TaskBoardPeriod()
-    @UIState private var query = ""
+    @UIState var query = ""
+    var links: PlannerBoardActions? = nil
+    @UIState private var externalCompletion: Completion?
     @UIState private var reload = UUID()
     @UIState private var clock = Date()
     @UIState private var clockZone = TimeZone.current
@@ -142,10 +150,27 @@ struct TaskBoardView: View {
     @UIState private var tagResult: String?
     @UIState private var choices = TaskBoardTags()
 
+    struct Completion: Identifiable {
+        let id: UUID
+        let item: PlanItem
+    }
+
+    private var doneBinding: Binding<Bool> {
+        Binding(get: {
+            if let target = links?.session.board.target, let row = page?.scope.cards[target.execution],
+               target.matches(row.item), row.finished { return true }
+            return showDone
+        }, set: { visible in
+            links?.session.board.target = nil
+            showDone = visible
+        })
+    }
+
     var archive: TaskBoardArchive { .init(home: store.reportHome) }
     var request: Request {
         Request(input: Input(version: store.generation, enabled: model.omniEnabled, filter: filter,
-                             rules: model.planner.actions.values.rules, zone: .current, clock: clock),
+                             rules: model.planner.actions.values.rules, zone: .current, clock: clock,
+                             context: links?.request, pending: links?.pending ?? false),
                 query: query, reload: reload, period: period)
     }
 
@@ -154,7 +179,7 @@ struct TaskBoardView: View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             TaskBoardToolbar(period: $period,
                              summary: page?.request.keepsLayout(for: current) == true ? page?.projection.summary : nil,
-                             showDone: $showDone,
+                             showDone: doneBinding,
                              doingTitle: page?.projection.lanes.first { $0.id == .doing }?.column.title
                                 ?? TaskBoardLane.doing.name)
             HStack {
@@ -163,6 +188,14 @@ struct TaskBoardView: View {
                 if !query.isEmpty {
                     Button("清空搜索", systemImage: "xmark.circle") { query = "" }.labelStyle(.iconOnly)
                 }
+                if let session = links?.session, session.previousBoard != nil {
+                    Button(PlannerCardUI.restoreFilter) {
+                        session.restoreBoard()
+                        session.refreshDates(now: .now, zone: .current)
+                        period = session.board.period
+                        query = session.board.query
+                    }
+                }
                 if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
                 Spacer()
                 if let undo, let page, page.request == current, page.projection.displayed.contains(undo.instance) {
@@ -170,7 +203,7 @@ struct TaskBoardView: View {
                         restore(undo, page: page)
                     }.labelStyle(.iconOnly).help("撤销上次看板移动")
                 }
-                Toggle(UI.doneToggle, isOn: $showDone)
+                Toggle(UI.doneToggle, isOn: doneBinding)
                 Button("列设置…", systemImage: "slider.horizontal.3") {
                     choices = TaskBoardTags(catalog: model.omniEnabled ? store.catalog : nil,
                                             preferences: store.preferences, rules: current.input.rules)
@@ -188,7 +221,7 @@ struct TaskBoardView: View {
             if let page, page.request.keepsLayout(for: current) {
                 if page.projection.displayed.isEmpty {
                     Text(UI.empty).foregroundStyle(Ink.secondary)
-                } else if !showDone && page.projection.onlyFinished {
+                } else if !doneBinding.wrappedValue && page.projection.onlyFinished {
                     Button(UI.revealDone(page.projection.done.count)) { showDone = true }
                         .buttonStyle(.link)
                 }
@@ -230,14 +263,40 @@ struct TaskBoardView: View {
         // A just-saved completion or work span can be newer than the last
         // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
         .onChange(of: store.generation) { _, _ in refreshClock() }
-        .onChange(of: page?.hidesSelection(inspector, current: current, showDone: showDone)) { _, hidden in
+        .onChange(of: page?.hidesSelection(inspector, current: current, showDone: doneBinding.wrappedValue)) { _, hidden in
             if hidden == true { inspector?.close() }
         }
-        .onChange(of: configuration != nil || proposal != nil) { _, presented in
+        .onChange(of: period) { _, value in
+            guard let session = links?.session else { return }
+            if session.board.period != value { session.board.target = nil }
+            session.board.period = value
+            session.board.time = clock
+            session.board.zone = clockZone
+        }
+        .onChange(of: query) { _, value in
+            guard let session = links?.session else { return }
+            if session.board.query != value { session.board.target = nil }
+            session.board.query = value
+        }
+        .onChange(of: configuration != nil || proposal != nil || externalCompletion != nil) { _, presented in
             sheetChanged(presented)
             if !presented { refreshClock() }
         }
         .onDisappear { sheetChanged(false) }
+        .alert(item: $externalCompletion) { candidate in
+            let item = candidate.item
+            let title = item.status == .done ? PlannerCardUI.reopenExternal : PlannerCardUI.finishExternal
+            let hint = page?.completion.hint(item) ?? PlannerCardUI.checkOriginal
+            return Alert(title: Text(title), message: Text(verbatim: item.title + PlanReport.Format.paragraph + hint),
+                         primaryButton: .default(Text(PlannerCardUI.confirm)) {
+                guard let page, page.id == candidate.id, page.scope.cards[item.reviewIdentity]?.item == item,
+                      let links, !links.pending, page.completion.allows(item) else {
+                    problem = TaskBoardPolicy.stale.localizedDescription
+                    return
+                }
+                checked(page) { links.toggle(item) }
+            }, secondaryButton: .cancel())
+        }
         .sheet(item: $configuration) { captured in
             if captured.request == current, page?.id == captured.id {
                 TaskBoardSettings(state: captured.snapshot.state, choices: choices) { state in
@@ -281,6 +340,7 @@ struct TaskBoardView: View {
         }
         .onChange(of: model.omniEnabled) { _, _ in
             configuration = nil
+            externalCompletion = nil
             proposal = nil
             choices = .init()
             tagResult = nil
@@ -288,9 +348,9 @@ struct TaskBoardView: View {
     }
 
     private func refreshClock() {
-        guard configuration == nil, proposal == nil else { return }
+        guard configuration == nil, proposal == nil, externalCompletion == nil else { return }
         let now = Date(), zone = TimeZone.current
-        let updated = period.refreshed(from: clock, zone: clockZone, to: now, zone: zone)
+        let updated = period.refreshed(from: links?.session.previousBoard == nil || links?.session.board.target == nil ? clock : .distantPast, zone: clockZone, to: now, zone: zone)
         if updated != period { period = updated }
         clockZone = zone
         clock = now
@@ -308,6 +368,7 @@ struct TaskBoardView: View {
         let catalog = value.input.enabled ? store.catalog : nil
         let cached = page?.request.input == value.input ? page?.scope : nil
         let debounce = !value.query.isEmpty && page?.request.query != value.query
+        let previous = page?.priorities
         let file = archive
         let task = Task.detached(priority: .userInitiated) {
             if debounce { try await Task.sleep(for: UI.delay) }
@@ -317,7 +378,28 @@ struct TaskBoardView: View {
                 rules: value.input.rules, filter: value.input.filter, now: value.input.clock, includeCompletedHistory: true)
             let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
                                                       period: value.period)
-            return Page(request: value, scope: scope, snapshot: snapshot, projection: projection)
+            var priorities: PlanQuadrantPage?
+            if let context = value.input.context, var config = prefs.quadrantConfig {
+                // The menu describes this execution independently of the other
+                // view's date, availability and search. Retain the work scope.
+                config.horizon = .allActive
+                config.showCompleted = true
+                config.hideUnavailable = false
+                config.showUnassignedRail = true
+                let input = PlanQuadrantPage.Input(request: context, config: config, query: "",
+                                                   railQuery: "", pending: value.input.pending)
+                if previous?.input == input { priorities = previous }
+                else {
+                    priorities = try? PlanQuadrantPage(input: input, items: items, preferences: prefs,
+                        catalog: catalog, dependencies: dependencies, pending: input.pending, previous: previous)
+                }
+                try Task.checkCancellation()
+                if priorities == nil { PlanArchivePolicy.log.error("Board priorities unavailable") }
+            }
+            let access = priorities?.completion ?? OmniCompletionAccess(enabled: value.input.enabled,
+                catalog: catalog, requiresRefresh: value.input.pending, items: items)
+            return Page(request: value, scope: scope, snapshot: snapshot, projection: projection,
+                        priorities: priorities, completion: access)
         }
         do {
             let result = try await withTaskCancellationHandler(operation: { try await task.value },
@@ -327,6 +409,7 @@ struct TaskBoardView: View {
                 undo.after != result.snapshot.state { self.undo = nil }
             page = result
             problem = nil
+            revealCreation(result)
         } catch {
             if !Task.isCancelled && value == request {
                 PlanArchivePolicy.log.error("Board projection failed, unit=\(value.period.unit.rawValue)")
@@ -338,6 +421,7 @@ struct TaskBoardView: View {
 
     private func columns(_ page: Page) -> some View {
         GeometryReader { geometry in
+            let showDone = doneBinding.wrappedValue
             let width = UI.columnWidth(viewport: geometry.size.width, showDone: showDone)
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -352,6 +436,13 @@ struct TaskBoardView: View {
                                 .id(TaskBoardPolicy.finished)
                         }
                     }
+                }
+                .onChange(of: visibleTarget(page), initial: true) { _, key in
+                    guard let key else { return }
+                    let lane = key.lane
+                    links?.session.board.top[lane] = key.execution
+                    if let lane { proxy.scrollTo(lane, anchor: .center) }
+                    else { proxy.scrollTo(TaskBoardPolicy.finished, anchor: .trailing) }
                 }
                 .onChange(of: showDone, initial: true) { previous, visible in
                     if visible && (!previous || page.projection.onlyFinished || page.request.period.subset == .done) {
@@ -371,7 +462,17 @@ struct TaskBoardView: View {
                 Text(verbatim: title).font(.headline).lineLimit(UI.single).help(title)
                 Spacer()
                 Text(ids.count.formatted()).monospacedDigit().foregroundStyle(Ink.secondary)
-            }.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+                if let links, let lane, filter.source != .markdown {
+                    Button(PlannerCardUI.newTask, systemImage: PlannerCardUI.add) {
+                        checked(page) {
+                            links.create(period.focus, period.unit != .day,
+                                         .init(lane: lane.id, revision: page.snapshot.state.revision))
+                        }
+                    }
+                    .buttonStyle(.plain).labelStyle(.iconOnly).disabled(lane.full)
+                    .help(PlannerCardUI.newTask)
+                }
+            }.accessibilityElement(children: .contain).accessibilityAddTraits(.isHeader)
             if let lane {
                 Text(lane.column.limit.map { "范围内 \(lane.all.count) / \($0) · 在制上限" } ?? "范围内 \(lane.all.count) · 无上限")
                     .font(.caption).foregroundStyle(lane.full ? Color.orange : Ink.secondary)
@@ -394,8 +495,11 @@ struct TaskBoardView: View {
                             } else { card(row, page: page, lane: nil, inset: inset) }
                         }
                     }
-                }
+                }.scrollTargetLayout()
             }
+            .scrollPosition(id: Binding<UUID?>(get: { links?.session.board.top[lane?.id] },
+                set: { if links?.session.board.top[lane?.id] != $0 { links?.session.board.top[lane?.id] = $0 } }),
+                anchor: .top)
         }
         .padding(inset)
         .background(Ink.chrome, in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
@@ -473,56 +577,168 @@ struct TaskBoardView: View {
         }
     }
 
+    // An insertion can be projected in the automatic lane before its requested
+    // lane is saved. Scroll again if the same execution changes columns.
+    struct ScrollTarget: Equatable {
+        let execution: UUID
+        let lane: TaskBoardLane?
+    }
+
+    private func visibleTarget(_ page: Page) -> ScrollTarget? {
+        guard let target = links?.session.board.target,
+              let card = page.scope.cards[target.execution], target.matches(card.item),
+              page.projection.displayed.contains(card.id) else { return nil }
+        return ScrollTarget(execution: card.id, lane: page.projection.location[card.id])
+    }
+
+    private func revealCreation(_ page: Page) {
+        guard let session = links?.session, let target = session.created else { return }
+        let creation = session.creation
+        session.created = nil
+        session.creation = nil
+        guard let row = page.scope.cards[target.execution], target.matches(row.item),
+              page.scope.visible.contains(target.execution), !row.closedProject, !row.isHistorical else {
+            tagResult = PlanCreationUI.outside
+            return
+        }
+        guard page.projection.displayed.contains(target.execution) else {
+            do {
+                try session.locateOnBoard(row, now: page.scope.now)
+                session.created = target
+                session.creation = creation
+                period = session.board.period
+                query = session.board.query
+            } catch { tagResult = PlanCreationUI.unlocated }
+            return
+        }
+        session.board.target = target
+        let more = session.continuing
+        session.continuing = false
+        guard let creation, !row.finished, creation.revision == page.snapshot.state.revision,
+              let destination = page.projection.lanes.first(where: { $0.id == creation.lane }) else {
+            if creation != nil { tagResult = PlannerCardUI.destination }
+            return
+        }
+        var next = creation
+        var count = destination.all.count
+        if page.projection.location[row.id] != creation.lane {
+            guard !destination.full else { tagResult = PlannerCardUI.destination; return }
+            guard move([.init(boardSession: page.id, instance: row.id)], page: page, lane: creation.lane,
+                       before: nil), let saved = undo?.after else { return }
+            next = .init(lane: creation.lane, revision: saved.revision)
+            count += UI.single
+        }
+        guard more else { return }
+        guard destination.column.limit.map({ count < $0 }) ?? true else {
+            tagResult = InlinePlanUI.noNext
+            return
+        }
+        links?.continueAfter(row.item, next)
+    }
+
+    private func checked(_ page: Page, action: () -> Void) {
+        do {
+            try check(page)
+            guard inspector?.protectsInput != true, inspector?.pending == nil else { throw TaskBoardPolicy.stale }
+            action()
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func restoreAutomatic(_ row: TaskBoardScope.Card, page: Page) {
+        do {
+            try check(page)
+            guard page.scope.nextChange.map({ $0 > .now }) ?? true,
+                  let target = page.projection.automaticTargets[row.id] else {
+                refreshClock()
+                throw TaskBoardPolicy.stale
+            }
+            let state = try page.projection.restoringAutomatic(row.id)
+            let saved = try archive.save(state, replacing: page.snapshot, store: store, version: page.scope.version)
+            undo = .init(instance: row.id, version: page.scope.version, enabled: page.scope.enabled,
+                         before: page.snapshot.state, after: saved.state)
+            period.revealMove(to: target)
+            reload = UUID()
+        } catch { problem = error.localizedDescription }
+    }
+
+    @ViewBuilder private func priority(_ row: TaskBoardScope.Card, page: Page) -> some View {
+        if let links, !row.isHistorical && !row.closedProject {
+            if let priorities = page.priorities, let info = priorities.row(for: row.item.id), info.item == row.item {
+                let actions = links.priority(priorities, info)
+                let grade = actions.source
+                Menu {
+                    Button(PlannerCardUI.locateQuadrant) {
+                        checked(page) { links.openPriority(row.item, priorities) }
+                    }
+                    Divider()
+                    actions.choices
+                } label: {
+                    HStack(spacing: MistLayout.compact) {
+                        if info.conflict { Image(systemName: PlannerCardUI.unavailableSymbol).foregroundStyle(.orange) }
+                        Text(grade?.numeral ?? PlannerCardUI.noPriority).fontWeight(.semibold)
+                            .foregroundStyle(grade?.tint ?? Ink.secondary)
+                            .padding(.horizontal, MistLayout.gap).padding(.vertical, MistLayout.compact)
+                            .background((grade?.tint ?? Ink.secondary).opacity(UI.priorityTint), in: Capsule())
+                        if info.inherited { Text(PlanQuadrantUI.inherited) }
+                    }
+                }
+                .menuStyle(.borderlessButton).fixedSize().font(.caption)
+                .help(grade?.title ?? PlannerCardUI.priority)
+                .accessibilityLabel(grade?.title ?? PlannerCardUI.noPriority)
+            } else if store.preferences.quadrantConfig == nil {
+                Button(PlannerCardUI.setup) { checked(page) { links.openPriority(row.item, nil) } }
+                    .buttonStyle(.link).font(.caption)
+            } else {
+                Image(systemName: PlannerCardUI.unavailableSymbol).help(PlannerCardUI.priorityMissing)
+            }
+        }
+    }
+
+    @ViewBuilder private func progress(_ row: TaskBoardScope.Card, page: Page) -> some View {
+        if let step = row.nextStep(now: page.scope.now, catalog: page.scope.enabled ? store.catalog : nil,
+                                    settings: store.preferences.effectiveCapacity) {
+            let allowed = links != nil && row.allowsNextStep && (row.item.origin != .omniFocus || !page.request.input.pending)
+            PlanNextStepView(step: step, showProgress: true, showReminder: false,
+                             perform: allowed ? { action in
+                checked(page) { links?.advance(row, action, page.scope.version) }
+            } : nil)
+        } else if let estimate = row.estimatedMinutes {
+            Text(PlannerCardUI.amount + PlanTimeModel.formatMinutes(estimate))
+                .font(.caption).foregroundStyle(Ink.secondary)
+        }
+    }
+
     private func card(_ row: TaskBoardScope.Card, page: Page, lane: TaskBoardProjection.Lane?, inset: CGFloat) -> some View {
         let detail = page.projection.metrics[row.id].map {
             TaskBoardCardDetail(row, metrics: $0, period: page.request.period)
         }
-        return VStack(alignment: .leading, spacing: MistLayout.gap) {
-            HStack(alignment: .top) {
-                let title = Text(verbatim: row.item.title).lineLimit(UI.titleLines).multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                if row.isHistorical || row.closedProject {
-                    title.help(row.isHistorical ? OmniCompletionAccess.history.message : UI.closedHint)
-                } else {
-                    Button {
-                        do { try check(page); edit(row.item) }
-                        catch { problem = error.localizedDescription }
-                    } label: { title }
-                        .buttonStyle(.plain).help(row.item.title)
-                }
+        let editable = !row.isHistorical && !row.closedProject
+        let pinned = page.projection.automaticTargets[row.id] != nil
+        let mark = PlanCalendarMark(item: row.item, today: page.scope.now, completion: page.completion)
+        let toggle: (() -> Void)? = editable && mark.canToggle && links != nil ? {
+            checked(page) {
+                if row.item.origin == .omniFocus { externalCompletion = .init(id: page.id, item: row.item) }
+                else { links?.toggle(row.item) }
+            }
+        } : nil
+        return TaskBoardCardFace(row: row, detail: detail, inset: inset, pinned: pinned,
+            highlighted: visibleTarget(page)?.execution == row.id,
+            edit: editable ? { checked(page) { edit(row.item) } } : nil, toggle: toggle,
+            reschedule: editable && !row.finished && links != nil ? { checked(page) { links?.reschedule(row.item) } } : nil,
+            restore: pinned ? { restoreAutomatic(row, page: page) } : nil,
+            priority: { priority(row, page: page) },
+            actions: {
                 if let lane {
-                    Menu("移动卡片", systemImage: "ellipsis.circle") {
+                    Menu(PlannerCardUI.actionMenu, systemImage: "ellipsis.circle") {
                         operations(row.id, page: page, lane: lane)
                     }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().labelStyle(.iconOnly)
                 }
-            }
-            if let parent = row.parent {
-                Label(parent, systemImage: "arrow.turn.down.right").lineLimit(UI.single)
-                    .font(.caption).foregroundStyle(Ink.secondary)
-            }
-            Text(verbatim: row.item.project?.fullName ?? row.item.origin.label)
-                .font(.caption).foregroundStyle(Ink.secondary).lineLimit(UI.single)
-            if let schedule = detail?.schedule {
-                Text(verbatim: schedule).font(.caption).monospacedDigit()
-                    .help(detail?.slots ?? schedule)
-            }
-            if let time = detail?.time {
-                Text(verbatim: time).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
-            }
-            HStack(spacing: MistLayout.compact) {
-                if row.isHistorical { Text(OmniCompletionAccess.Marker.past.rawValue) }
-                else { Text(row.finished ? TaskBoardPolicy.finished : row.action?.boardLabel ?? PlanPolicy.unknown) }
-                Spacer(minLength: .zero)
-                if let date = detail?.date { Text(verbatim: date) }
-            }.font(.caption).foregroundStyle(Ink.accent)
-        }
-        .padding(inset)
-        .background(Ink.sheet, in: RoundedRectangle(cornerRadius: MistLayout.gap))
-        .overlay(RoundedRectangle(cornerRadius: MistLayout.gap).stroke(Ink.edge).allowsHitTesting(false))
+            },
+            progress: { progress(row, page: page) })
     }
 }
 
-private extension ActionState {
+extension ActionState {
     var boardLabel: String {
         switch self {
         case .ready: "可执行"

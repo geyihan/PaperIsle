@@ -80,7 +80,7 @@ extension PlanCenter {
 
     func quadrantConfirmation(_ move: PlanQuadrantMove, draft: OmniEditDraft) -> some View {
         PlanQuadrantConfirmation(move: move) {
-            guard !model.inProgress, !entering, !importing, !writes.busy, viewingQuadrants,
+            guard !model.inProgress, !entering, !importing, !writes.busy, viewingQuadrants || viewingTaskBoard,
                   case .quadrantMove = dialog else { throw OmniWritePolicy.busy }
             guard !sync.requiresRefresh else { throw OmniWritePolicy.pending }
             // Submit exactly the previewed edit. apply rechecks disk revision,

@@ -14,38 +14,57 @@ struct PlanQuadrantView: View {
     let clearSelection: () -> Void
     let settings: (PlanQuadrantPage, Bool) -> Void
     let save: (PlanQuadrantPage, PlanQuadrantConfig) -> Void
-    let create: (PlanQuadrantPage, PlanQuadrant) -> Void
-    let row: (PlanQuadrantPage, PlanQuadrantProjection.Row, PlanQuadrant?) -> AnyView
+    let create: (PlanQuadrantPage, PlanQuadrant, Date?) -> Void
+    let row: (PlanQuadrantPage, PlanQuadrantProjection.Row, PlanQuadrant?, PlannerLaneIndex?) -> AnyView
     let move: (PlanQuadrantPage, PlanDragPayload, PlanQuadrant?) -> Bool
     let createdID: UUID?
     let checkCreated: (UUID, Bool) -> Void
+    @Bindable var session: PlannerBoardSession
+    let rules: ActionRules
+    let dateChanged: () -> Void
     @Environment(\.inlineTask) private var inline
     @UIState private var loaded: PlanQuadrantPage?
     @UIState private var problem: String?
-    @UIState private var query = ""
-    @UIState private var railQuery = ""
-    @UIState private var selected: PlanQuadrant = .q1
-    @UIState private var railOpen = false
-    @UIState private var display: PlanQuadrantConfig?
-    @UIState private var positions = [PlanQuadrant?: PlanQuadrantCard.Position]()
+    @UIState private var lanes: LaneResult?
+    @UIState private var laneRevision = UUID()
+    @UIState private var targetMissing = false
+
+    private struct LaneInput: Equatable, Sendable {
+        let request: PlanRequest
+        let rules: ActionRules
+        let revision: UUID
+        let home: URL
+    }
+    private struct LaneResult: Identifiable, Sendable {
+        let id = UUID()
+        let input: LaneInput
+        let index: PlannerLaneIndex?
+    }
+    private var laneInput: LaneInput? {
+        guard config != nil else { return nil }
+        return LaneInput(request: request, rules: rules, revision: laneRevision, home: store.reportHome)
+    }
+    private var currentLanes: LaneResult? { lanes?.input == laneInput ? lanes : nil }
 
     private var config: PlanQuadrantConfig? {
         guard let saved = store.preferences.quadrantConfig else { return nil }
-        guard let display, saved.tagIDs == display.tagIDs, saved.parentTagID == display.parentTagID else { return saved }
+        guard let display = session.quadrants.display, saved.tagIDs == display.tagIDs,
+              saved.parentTagID == display.parentTagID else { return saved }
         return display
     }
 
     private var input: PlanQuadrantPage.Input {
-        .init(request: request, config: config, query: query,
-              railQuery: railQuery, pending: requiresRefresh)
+        .init(request: request, config: config, query: session.quadrants.query,
+              railQuery: session.quadrants.railQuery, pending: requiresRefresh, period: session.quadrants.period)
     }
 
     var body: some View {
-        VStack(spacing: MistLayout.interval) {
+        let key = laneInput
+        return VStack(spacing: MistLayout.interval) {
             HStack(spacing: MistLayout.interval) {
-                PlanChoiceSearch(text: $query, prompt: "搜索任务、项目或标签").frame(maxWidth: UI.railWidth)
+                PlanChoiceSearch(text: $session.quadrants.query, prompt: "搜索任务、项目或标签").frame(maxWidth: UI.railWidth)
                 if config?.showUnassignedRail == true {
-                    PlanChoiceSearch(text: $railQuery, prompt: "搜索未分级").frame(maxWidth: UI.choiceWidth)
+                    PlanChoiceSearch(text: $session.quadrants.railQuery, prompt: "搜索未分级").frame(maxWidth: UI.choiceWidth)
                 }
                 if let page = loaded, page.input == input {
                     if let label = page.selectedLabel {
@@ -62,7 +81,26 @@ struct PlanQuadrantView: View {
             }.disabled(entering)
             if let page = loaded, page.input == input {
                 if page.input.config == nil { onboarding(page) }
-                else { board(page) }
+                else {
+                    HStack(spacing: MistLayout.gap) {
+                        QuadrantPeriodBar(period: $session.quadrants.period, horizon: preference(\.horizon, page),
+                                          today: request.today)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if session.previousQuadrants != nil {
+                            Button(PlannerCardUI.restoreFilter) {
+                                targetMissing = false
+                                session.restoreQuadrants()
+                                session.refreshDates(now: .now, zone: .current)
+                            }.fixedSize()
+                        }
+                    }.disabled(entering)
+                    if targetMissing {
+                        Text(PlannerCardUI.unavailable).font(.caption).foregroundStyle(Ink.secondary)
+                    } else if let currentLanes, currentLanes.index == nil {
+                        Text(PlannerCardUI.boardMissing).font(.caption).foregroundStyle(Ink.secondary)
+                    }
+                    board(page)
+                }
             } else if let problem {
                 BlankState(symbol: "exclamationmark.circle", title: "无法显示四象限", detail: problem)
                 if !request.filter.selected.isEmpty { Button("清除筛选", action: clearSelection) }
@@ -72,13 +110,119 @@ struct PlanQuadrantView: View {
         .padding(.vertical, MistLayout.interval)
         .background(Ink.wash)
         .task(id: input) { await load(input) }
-        .onChange(of: settingsRevision) { _, _ in
-            display = nil
-            railQuery = ""
-        }
+        .task(id: key) { await updateLanes(key) }
+        .task(id: currentLanes?.id) { await observeLanes(currentLanes) }
+        .onChange(of: settingsRevision) { _, _ in resetDisplay() }
+        .onChange(of: store.preferences.quadrantConfig) { _, _ in resetDisplay() }
         .onChange(of: entering) { _, current in
-            if current, let insertion { selected = insertion; railOpen = false }
+            if current, let insertion {
+                session.quadrants.selected = insertion
+                session.quadrants.railOpen = false
+            }
         }
+        .onChange(of: createdID) { _, id in
+            if id != nil, let loaded, loaded.input == input { locate(in: loaded) }
+        }
+    }
+
+    private func resetDisplay() {
+        // A saved configuration supersedes any temporary drill-down, including
+        // the suspended display. Its tag bindings must never be restored later.
+        session.restoreQuadrants()
+        session.quadrants.display = nil
+        session.quadrants.period = nil
+        session.quadrants.railQuery = ""
+        session.quadrants.railOpen = false
+        session.quadrants.target = nil
+        targetMissing = false
+    }
+
+    /// Column positions and availability span the whole work scope. Searching,
+    /// changing the date or collapsing a group never rebuilds that scope.
+    private func updateLanes(_ key: LaneInput?) async {
+        guard let key else { lanes = nil; return }
+        let request = key.request
+        let items = store.items, preferences = store.preferences, dependencies = store.dependencies
+        let catalog = request.omniEnabled ? store.catalog : nil
+        let archive = TaskBoardArchive(home: key.home)
+        while !Task.isCancelled, laneInput == key {
+            let now = Date()
+            guard request.zone == TimeZone.current, request.today == PlanPolicy.calendar.startOfDay(for: now) else {
+                dateChanged()
+                return
+            }
+            let job = Task.detached(priority: .utility) {
+                let scope = try TaskBoardScope(items: items, catalog: catalog, version: request.version,
+                    enabled: request.omniEnabled, preferences: preferences, dependencies: dependencies,
+                    rules: key.rules, filter: request.filter, now: now)
+                try Task.checkCancellation()
+                return try PlannerLaneIndex(archive: archive, scope: scope, catalog: catalog, items: items)
+            }
+            let result: PlannerLaneIndex?
+            do {
+                result = try await withTaskCancellationHandler(operation: { try await job.value },
+                                                                onCancel: { job.cancel() })
+            } catch is CancellationError { return }
+            catch {
+                PlanWorkflow.log.error("Quadrant board index unavailable")
+                result = nil
+            }
+            guard !Task.isCancelled, laneInput == key else { return }
+            lanes = LaneResult(input: key, index: result)
+            let heartbeat = now.addingTimeInterval(ActionRules.Limits.tick)
+            let midnight = PlanPolicy.calendar.dateInterval(of: .day, for: now)?.end
+            let next = min(heartbeat, result?.scope.nextChange ?? heartbeat, midnight ?? heartbeat)
+            let delay = max(PlannerCardUI.minimumRefresh, next.timeIntervalSinceNow)
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+        }
+    }
+
+    private func observeLanes(_ captured: LaneResult?) async {
+        guard let captured, let index = captured.index else { return }
+        let archive = TaskBoardArchive(home: captured.input.home)
+        do {
+            try await LocalArchiveFile<TaskBoardPolicy>.monitor(home: archive.home,
+                allowMissing: index.snapshot.state.revision == nil) { try archive.check(index.snapshot) }
+        } catch {
+            guard !Task.isCancelled, currentLanes?.id == captured.id else { return }
+            // A failed observer is retried on the next normal tick. Only a
+            // changed baseline should trigger another immediate disk read.
+            do { try archive.check(index.snapshot) }
+            catch { laneRevision = UUID() }
+        }
+    }
+
+    private func locate(in page: PlanQuadrantPage) {
+        guard let expected = session.quadrants.target, createdID == nil || createdID == expected.id else { return }
+        let id = expected.id, grade = page.grades[id]
+        let visible = page.rows[id].map(expected.matches) == true && (grade != nil || page.config.showUnassignedRail)
+        if session.quadrants.positions.values.contains(where: { $0.revealed == expected }) {
+            // A filter change may hide the row temporarily. A different
+            // execution under the same ID must never inherit its scroll target.
+            if let row = page.rows[id], !expected.matches(row) {
+                session.quadrants.target = nil
+                session.quadrants.positions = session.quadrants.positions.mapValues { value in
+                    var position = value
+                    if position.top == id { position.top = nil }
+                    if position.revealed == expected { position.revealed = nil }
+                    return position
+                }
+            }
+        } else if visible {
+            if let grade { session.quadrants.selected = grade }
+            session.quadrants.railOpen = grade == nil
+            let card = grade.flatMap { page.cards[$0] } ?? page.rail
+            var position = session.quadrants.positions[grade] ?? .init()
+            position.reveal(id, in: card)
+            position.revealed = expected
+            session.quadrants.positions[grade] = position
+            targetMissing = false
+        } else {
+            session.quadrants.target = nil
+            targetMissing = createdID == nil
+        }
+        if createdID == id { checkCreated(id, visible) }
     }
 
     private func load(_ key: PlanQuadrantPage.Input) async {
@@ -98,19 +242,7 @@ struct PlanQuadrantView: View {
             let page = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
             guard !Task.isCancelled, key == input else { return }
             loaded = page
-            if let createdID {
-                let grade = page.grades[createdID]
-                let visible = page.rows[createdID] != nil && (grade != nil || page.config.showUnassignedRail)
-                if visible {
-                    if let grade { selected = grade }
-                    railOpen = grade == nil
-                    let card = grade.flatMap { page.cards[$0] } ?? page.rail
-                    var position = positions[grade] ?? .init()
-                    position.reveal(createdID, in: card)
-                    positions[grade] = position
-                }
-                checkCreated(createdID, visible)
-            }
+            locate(in: page)
             PlanWorkflow.log.debug("Quadrants projected, visible=\(page.rows.count), unassigned=\(page.rail.count)")
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, key == input else { return }
@@ -153,26 +285,23 @@ struct PlanQuadrantView: View {
 
     private func preference<T>(_ path: WritableKeyPath<PlanQuadrantConfig, T>, _ page: PlanQuadrantPage) -> Binding<T> {
         Binding(get: { page.config[keyPath: path] }, set: { value in
-            var next = page.config
+            guard store.generation == page.input.request.version, var next = config else { return }
             next[keyPath: path] = value
-            display = next
+            session.quadrants.display = next
         })
     }
 
     @ViewBuilder private func options(_ page: PlanQuadrantPage) -> some View {
         Button {
             let show = preference(\.showUnassignedRail, page)
-            if show.wrappedValue { railQuery = ""; railOpen = false }
-            else { railOpen = true }
+            if show.wrappedValue { session.quadrants.railQuery = "" }
+            session.quadrants.railOpen = !show.wrappedValue
             show.wrappedValue.toggle()
         } label: {
             Label(UI.unassigned + " \(page.rail.count)", systemImage: "sidebar.right")
                 .foregroundStyle(page.config.showUnassignedRail ? Ink.accent : Ink.secondary)
         }.buttonStyle(.plain).fixedSize()
         Menu {
-            Picker("日期范围", selection: preference(\.horizon, page)) {
-                ForEach(PlanQuadrantHorizon.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
             Picker("分组方式", selection: preference(\.groupMode, page)) {
                 ForEach(PlanQuadrantGroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -181,12 +310,14 @@ struct PlanQuadrantView: View {
             Divider()
             Button(UI.settings) { settings(page, false) }
         } label: {
-            Label(page.config.horizon.rawValue, systemImage: "ellipsis.circle")
-        }.fixedSize().help("日期范围、分组和显示选项")
+            Label(PlanQuadrantCard.Labels.display, systemImage: "ellipsis.circle")
+        }.fixedSize().help(PlanQuadrantCard.Labels.display)
     }
 
     private func board(_ page: PlanQuadrantPage) -> some View {
-        GeometryReader { area in
+        let selected = session.quadrants.selected
+        let railOpen = session.quadrants.railOpen
+        return GeometryReader { area in
             let compact = area.size.width < UI.width || area.size.height < UI.height
             let showRail = page.config.showUnassignedRail
             let separate = showRail && area.size.width >= UI.width + UI.railWidth && !compact
@@ -196,14 +327,14 @@ struct PlanQuadrantView: View {
                     HStack {
                         if compact {
                             Picker(UI.title, selection: Binding(get: { selected }, set: {
-                                selected = $0
-                                railOpen = false
+                                session.quadrants.selected = $0
+                                session.quadrants.railOpen = false
                             })) {
                                 ForEach(PlanQuadrant.allCases) { q in Text(q.numeral).tag(q).help(q.title) }
                             }.labelsHidden().pickerStyle(.segmented)
                         }
                         if showRail {
-                            Button(railOpen ? "返回四象限" : "查看未分级") { railOpen.toggle() }
+                            Button(railOpen ? "返回四象限" : "查看未分级") { session.quadrants.railOpen.toggle() }
                         }
                     }.disabled(entering)
                 }
@@ -236,15 +367,26 @@ struct PlanQuadrantView: View {
         let issue = q == nil ? nil : page.directory.issue(id)
         let requiresRemote = request.filter.source == .omniFocus || request.filter.customer?.sources == .omni
         let remoteOK = !requiresRemote || (!requiresRefresh && id.map(page.directory.remote.contains) == true)
+        let day = page.input.period?.focus ?? page.input.request.today
+        let index = currentLanes?.index
+        let horizon = page.config.horizon
+        let target = session.quadrants.target
         PlanQuadrantCard(quadrant: q, sections: data.sections, count: data.count, issue: issue,
             canCreate: q != nil && !entering && request.filter.source != .markdown && remoteOK,
-            showInline: q != nil && insertion == q, create: { if let q { create(page, q) } },
+            showInline: q != nil && insertion == q, create: { if let q, input == page.input { create(page, q, nil) } },
             configure: { if !entering { settings(page, false) } },
             drop: { payload in input == page.input && move(page, payload, q) },
-            taskRow: { row(page, $0, q) }, position: Binding(
-                get: { positions[q] ?? .init() },
-                set: { positions[q] = $0 }
-            ), dateFiltered: page.config.horizon != .allActive && page.config.horizon != .noDate)
+            taskRow: { row(page, $0, q, index) }, position: Binding(
+                get: { session.quadrants.positions[q] ?? .init() },
+                set: { position in
+                    guard input == page.input, target == session.quadrants.target,
+                          session.quadrants.positions[q] != position else { return }
+                    session.quadrants.positions[q] = position
+                }
+            ), dateFiltered: page.input.period != nil || (horizon != .allActive && horizon != .noDate),
+            undatedOnly: page.input.period == nil && horizon == .noDate,
+            createDated: { if let q, input == page.input { create(page, q, day) } },
+            dateTitle: PlanQuadrantCard.Labels.schedule(day, today: page.input.request.today))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

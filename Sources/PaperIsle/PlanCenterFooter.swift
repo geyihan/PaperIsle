@@ -212,7 +212,7 @@ extension PlanCenter {
                 }
             }
             Spacer(minLength: .zero)
-            if viewingQuadrants, let undo = quadrantUndo, undo.version == store.generation {
+            if viewingQuadrants || viewingTaskBoard, let undo = quadrantUndo, undo.version == store.generation {
                 Button("撤销换标") {
                     perform {
                         try undo.restore(in: store)

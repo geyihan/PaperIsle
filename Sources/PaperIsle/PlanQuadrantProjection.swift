@@ -15,13 +15,6 @@ extension PlanQuadrantHorizon {
             return start..<end
         }
     }
-
-    func includes(_ item: PlanItem, window: Range<Date>?) -> Bool {
-        if let window {
-            return item.planned.map { window.contains($0) } == true || item.due.map { window.contains($0) } == true
-        }
-        return self == .allActive || (self == .noDate && item.planned == nil && item.due == nil)
-    }
 }
 
 /// Independent of calendar pagination. Build the hierarchy and dependency indexes
@@ -32,6 +25,7 @@ struct PlanQuadrantProjection: Sendable {
         let conflict: Bool
         let parentOnly: Bool
         let availability: PlanAvailability
+        let effectiveDue: Date?
         var parentID: UUID? = nil
         var fallback: PlanQuadrant? = nil
         var inherited = false
@@ -59,13 +53,13 @@ struct PlanQuadrantProjection: Sendable {
             if task.status == .done {
                 order = .completed
                 date = task.completed ?? .distantPast
-            } else if let due = task.due, due < soon {
+            } else if let due = row.effectiveDue, due < soon {
                 order = due < today ? .overdue : .imminent
                 date = due
             } else if let planned = task.planned {
                 order = .scheduled
                 date = planned
-            } else if let due = task.due {
+            } else if let due = row.effectiveDue {
                 order = .deadline
                 date = due
             } else {
@@ -88,18 +82,26 @@ struct PlanQuadrantProjection: Sendable {
     static func build(items: [PlanItem], preferences: PlanPreferences, filter: PlanFilter, catalog: OmniCatalog?,
                       dependencies: [PlanDependency] = [], config: PlanQuadrantConfig, query: String = "",
                       today: Date = .now, omniEnabled: Bool = true,
-                      projectDisplay: PlanProjectDisplay = .automatic) throws -> Self {
+                      projectDisplay: PlanProjectDisplay = .automatic,
+                      period: TaskBoardPeriod? = nil, now: Date = .now) throws -> Self {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try config.validate()
         try PlanPolicy.validateDate(today)
+        try period?.validate()
+        try PlanPolicy.validateDate(now)
         try PlanPolicy.checkInput(query, "四象限搜索", limit: PlanPolicy.maxTitle)
         let term = query.clean
         let cal = PlanPolicy.calendar
         let day = cal.startOfDay(for: today)
         guard let tomorrow = cal.dateInterval(of: .day, for: day)?.end,
               let soon = cal.dateInterval(of: .day, for: tomorrow)?.end else { throw PlanPolicy.invalid }
-        let window = try config.horizon.window(on: day, calendar: cal)
+        // Paging is ephemeral. The saved horizon still applies when no cursor is supplied.
+        let dateInterval = try period?.interval ?? config.horizon.window(on: day, calendar: cal).map {
+            DateInterval(start: $0.lowerBound, end: $0.upperBound)
+        }
+        let needsSchedule = dateInterval != nil || config.horizon == .noDate
+        if dateInterval != nil { try PlanWorkLog.validate(items) }
         let source = omniEnabled ? catalog : nil
         let selected = try filter.validatedSelection(preferences: preferences)
         let work = try preferences.workScope.resolve(catalog: source)
@@ -115,6 +117,29 @@ struct PlanQuadrantProjection: Sendable {
         }
         let access = OmniCompletionAccess(enabled: omniEnabled, catalog: source, items: items)
         let timing = PlanTimeIndex(items: items, catalog: source, dependencies: dependencies)
+        // The board and quadrants share effective deadlines. A leaf-only action
+        // index must never decide which parent rows are visible in quadrants.
+        // Even without a date filter, an earlier parent/project deadline
+        // affects ordering and grouping. Flat local lists only have own dates.
+        let needsGraph = !work.unavailable && (hasHierarchy || source != nil) &&
+            (needsSchedule || (hasHierarchy && items.contains { $0.due != nil }) ||
+             source?.projects.contains { $0.dueDate != nil } == true ||
+             source?.taskMeta?.values.contains { $0.effectiveDueDate != nil } == true)
+        let graph = needsGraph ? try ActionSnapshot(items: items, catalog: source, preferences: preferences,
+                                                    dependencies: dependencies, now: now) : nil
+        let settings = preferences.effectiveCapacity
+        func matchesHorizon(_ item: PlanItem, deadline: Date?) -> Bool {
+            guard needsSchedule else { return true }
+            let schedule = tree?.schedules[item]
+            let inheritedDay = schedule?.inherited == true ? schedule?.day : nil
+            guard let dateInterval else {
+                return item.planned == nil && inheritedDay == nil && item.scheduleParts == nil && deadline == nil
+            }
+            let explicitEnd = TaskBoardPeriod.explicitEnd(for: item, schedule: schedule, catalog: source,
+                                                          settings: settings)
+            return TaskBoardPeriod.metrics(in: dateInterval, for: item, inheritedDay: inheritedDay,
+                                           explicitEnd: explicitEnd, deadline: deadline, now: now).inPeriod
+        }
         let currentProjects = try source?.projectFacets() ?? []
         let byProject = Dictionary(currentProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var byTag = [String: PlanFacet]()
@@ -174,8 +199,10 @@ struct PlanQuadrantProjection: Sendable {
                 guard seen.insert(item.id).inserted else { throw PlanPolicy.invalid }
                 guard isEligible(item) else { continue }
             }
-            guard config.showCompleted || item.status != .done,
-                  config.horizon.includes(item, window: window) else { continue }
+            guard config.showCompleted || item.status != .done else { continue }
+            if needsSchedule, graph == nil, item.scheduleParts != nil { try item.validateStoredParts() }
+            let deadline = graph?.actions[item.id]?.due ?? item.due
+            guard matchesHorizon(item, deadline: deadline) else { continue }
             guard PlanProjection.matchesGroup(item, preferences: preferences, selected: selected, tagParents: parents)
                 else { continue }
             let current = item.project.map { byProject[$0.id] ?? $0 }
@@ -192,7 +219,7 @@ struct PlanQuadrantProjection: Sendable {
             let inherited = match.quadrant == nil && !match.parentOnly && relation.fallback != nil
             let effective = inherited ? relation.fallback : match.quadrant
             let row = Row(item: item, conflict: match.conflict, parentOnly: match.parentOnly, availability: state,
-                parentID: relation.id, fallback: relation.fallback, inherited: inherited)
+                effectiveDue: deadline, parentID: relation.id, fallback: relation.fallback, inherited: inherited)
             lanes[effective, default: []].append(Ranked(row, at: position, today: day, soon: soon))
         }
         let labels = try PlanProjectLabels(projects: Array(projects.values), display: projectDisplay)

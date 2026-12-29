@@ -27,6 +27,21 @@ struct PlanSchedulePart: Codable, Equatable, Identifiable, Sendable {
 
     func uses(_ zone: TimeZone) -> Bool { sourceZone == zone.identifier }
 
+    /// Keep a floating reservation on its saved civil date when travelling.
+    /// Only display this date. A clock from another zone needs review before use.
+    func displayDay(in calendar: Calendar) -> Date? {
+        guard (try? PlanPolicy.validateDate(day)) != nil else { return nil }
+        if uses(calendar.timeZone) { return day }
+        guard sourceZone.utf8.count <= PlanPolicy.maxFacet, let source = TimeZone(identifier: sourceZone)
+        else { return nil }
+        var original = calendar
+        original.timeZone = source
+        let components = original.dateComponents([.year, .month, .day], from: day)
+        guard let result = calendar.date(from: components),
+              calendar.dateComponents([.year, .month, .day], from: result) == components else { return nil }
+        return result
+    }
+
     private var endMinute: Int? {
         guard (try? clock.validate()) != nil, Self.minutesRange.contains(minutes),
               minutes <= PlanClock.minutesPerDay - clock.totalMinutes else { return nil }

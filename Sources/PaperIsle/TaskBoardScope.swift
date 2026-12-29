@@ -108,14 +108,8 @@ struct TaskBoardScope: Sendable {
                 nextChange = min(nextChange ?? change, change)
             }
             let schedule = schedules[item]
-            let explicitEnd: Date?
-            if item.scheduleParts == nil, let days = item.durationDays,
-               days > PlanCapacitySettings.durationDaysRange.lowerBound, let start = item.planned ?? schedule?.day {
-                explicitEnd = GanttScheduleSpan.resolve(for: item, planned: start, catalog: directory,
-                                                        settings: settings)?.estimatedEnd
-            } else {
-                explicitEnd = nil
-            }
+            let explicitEnd = TaskBoardPeriod.explicitEnd(for: item, schedule: schedule, catalog: directory,
+                                                          settings: settings)
             let card = Card(item: item, parent: parent, action: action?.state,
                             deadline: action?.due ?? item.due, execution: execution.status,
                             schedule: schedule, explicitEnd: explicitEnd,

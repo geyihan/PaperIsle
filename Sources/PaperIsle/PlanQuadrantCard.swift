@@ -22,6 +22,16 @@ extension PlanQuadrant {
 }
 
 struct PlanQuadrantCard: View {
+    enum Labels {
+        static let display = "分组与显示"
+        static let hiddenUndated = "无日期任务会被当前日期范围隐藏。"
+        static let hiddenDated = "安排日期后，任务将不再显示在「无日期」中。"
+        static func schedule(_ day: Date, today: Date) -> String {
+            if PlanPolicy.calendar.isDate(day, inSameDayAs: today) { return PlannerCardUI.scheduleToday }
+            return "安排在 \(day.formatted(Desktop.dateFormat.year()))"
+        }
+    }
+
     private enum Layout {
         static let badge: CGFloat = 22
         static let header: CGFloat = 38
@@ -47,10 +57,11 @@ struct PlanQuadrantCard: View {
     let configure: () -> Void
     let drop: (PlanDragPayload) -> Bool
     let taskRow: (PlanQuadrantProjection.Row) -> AnyView
-    struct Position {
+    struct Position: Equatable {
         var toggled = Set<String>()
         var folded = Set<UUID>()
         var top: UUID?
+        var revealed: PlannerCardTarget?
 
         mutating func reveal(_ id: UUID, in card: PlanQuadrantPage.Card) {
             for section in card.sections {
@@ -71,6 +82,9 @@ struct PlanQuadrantCard: View {
     }
     @Binding var position: Position
     var dateFiltered = false
+    var undatedOnly = false
+    var createDated: (() -> Void)?
+    var dateTitle = PlannerCardUI.scheduleToday
     @UIState private var targeted = false
 
     private var title: String { quadrant?.title ?? PlanQuadrantUI.unassigned }
@@ -128,7 +142,8 @@ struct PlanQuadrantCard: View {
                 }.buttonStyle(.plain).padding(.bottom, MistLayout.gap)
             }
             if showInline, let inline {
-                if dateFiltered { Text("无日期任务会被当前日期范围隐藏。").font(.caption).foregroundStyle(Ink.secondary) }
+                DateHint(entry: inline.entry, dateFiltered: dateFiltered, undatedOnly: undatedOnly)
+                    .font(.caption).foregroundStyle(Ink.secondary)
                 InlineTaskRow(inline, compact: true).id(inline.entry.id)
             }
             if sections.isEmpty {
@@ -177,6 +192,22 @@ struct PlanQuadrantCard: View {
 
     @Environment(\.inlineTask) private var inline
 
+    private struct DateHint: View {
+        @ObservedObject var entry: InlineTaskEntry
+        let dateFiltered: Bool
+        let undatedOnly: Bool
+
+        var body: some View {
+            let dated = entry.draft.planned != nil || entry.draft.due != nil
+            if dateFiltered && !dated { Text(Labels.hiddenUndated) }
+            else if undatedOnly && dated { Text(Labels.hiddenDated) }
+        }
+    }
+
+    private var addIcon: some View {
+        Image(systemName: PlannerCardUI.add).frame(width: Layout.icon, height: Layout.icon)
+    }
+
     private var heading: some View {
         HStack(spacing: MistLayout.gap) {
             if let quadrant {
@@ -188,9 +219,19 @@ struct PlanQuadrantCard: View {
             Text(String(count)).monospacedDigit().foregroundStyle(Ink.secondary)
             Spacer(minLength: .zero)
             if quadrant != nil {
-                Button(action: create) { Image(systemName: "plus").frame(width: Layout.icon, height: Layout.icon) }
-                    .disabled(!canCreate || issue != nil || inline != nil)
-                    .accessibilityLabel("新建" + title + "任务").help("新建" + title + "任务")
+                Group {
+                    if let createDated {
+                        Menu {
+                            Button(dateTitle, action: createDated)
+                            Button(PlannerCardUI.onlyGrade, action: create)
+                        } label: { addIcon }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    } else {
+                        Button(action: create) { addIcon }
+                    }
+                }
+                .disabled(!canCreate || issue != nil || inline != nil)
+                .accessibilityLabel("新建" + title + "任务").help("新建" + title + "任务")
             }
             Button(action: configure) {
                 Image(systemName: "ellipsis").frame(width: Layout.icon, height: Layout.icon)

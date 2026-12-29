@@ -14,6 +14,9 @@ struct TaskBoardProjection: Sendable {
     let lanes: [Lane]
     let done: [UUID]
     let location: [UUID:TaskBoardLane]
+    // Only visible manual positions can be released. A pin remains a pin
+    // when its current column happens to match the inferred status.
+    let automaticTargets: [UUID: TaskBoardLane]
     let displayed: Set<UUID>
     let summary: TaskBoardPeriod.Summary
     let metrics: [UUID: TaskBoardPeriod.Metrics]
@@ -44,14 +47,19 @@ struct TaskBoardProjection: Sendable {
         var summary = TaskBoardPeriod.Summary(), metrics = [UUID: TaskBoardPeriod.Metrics]()
         var placement = [UUID:TaskBoardLane]()
         var grouped = [TaskBoardLane:[UUID]]()
+        var pinned = [UUID: TaskBoardLane]()
+        var targets = [UUID: TaskBoardLane]()
         // Explicit positions come first, including a manual return to queue.
         // A reopened execution regains its position, a new occurrence does not.
         for column in state.columns {
             try Task.checkCancellation()
             let automatic = Set(column.followsStatus ?? [])
             for id in column.positions {
-                guard let card = scope.cards[id], !card.finished,
-                      !automatic.contains(id) || Self.inferred(card) == column.id else { continue }
+                guard let card = scope.cards[id], !card.finished else { continue }
+                let inferred = Self.inferred(card)
+                let isAutomatic = automatic.contains(id)
+                guard !isAutomatic || inferred == column.id else { continue }
+                if !isAutomatic { pinned[id] = inferred }
                 placement[id] = column.id
                 grouped[column.id, default: []].append(id)
             }
@@ -75,6 +83,7 @@ struct TaskBoardProjection: Sendable {
             }
             guard shown.insert(id).inserted else { throw PlanArchivePolicy.invalidSync }
             if card.finished { completed.append(id) }
+            else if let target = pinned[id] { targets[id] = target }
         }
         if let period {
             for group in scope.loggedParents {
@@ -100,6 +109,7 @@ struct TaskBoardProjection: Sendable {
         externalVersion = scope.enabled ? scope.version : nil
         done = completed
         location = placement
+        automaticTargets = targets
         displayed = shown
         self.summary = summary
         self.metrics = metrics
@@ -144,6 +154,25 @@ struct TaskBoardProjection: Sendable {
         result.columns[index].followsStatus = positions.filter { !pinned.contains($0) }
         result = result.retaining(retained)
         try result.validate()
+        return result
+    }
+
+    func restoringAutomatic(_ id: UUID) throws -> TaskBoardState {
+        guard let lane = automaticTargets[id] else { throw TaskBoardPolicy.stale }
+        _ = try destination(for: id, lane: lane)
+        guard let from = location[id],
+              let index = state.columns.firstIndex(where: { $0.id == from }) else { throw TaskBoardPolicy.stale }
+        var result = state
+        if from == lane {
+            // Keep the user's sort order while following future changes.
+            var automatic = result.columns[index].followsStatus ?? []
+            automatic.append(id)
+            result.columns[index].followsStatus = automatic
+        } else {
+            result.columns[index].positions.removeAll { $0 == id }
+        }
+        try result.validate()
+        PlanArchivePolicy.log.debug("Automatic board placement prepared, changed lane=\(from != lane, privacy: .public)")
         return result
     }
 

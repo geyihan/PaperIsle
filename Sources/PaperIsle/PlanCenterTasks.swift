@@ -22,7 +22,7 @@ extension PlanCenter {
         if viewingQuadrants { quadrantInsertion = quadrant }
         if supportsInline && dialog == nil {
             startInline(.init(version: store.generation, day: anchor.planned,
-                              filter: viewingCalendar || viewingQuadrants ? filter : PlanFilter(),
+                              filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
                               insertion: LocalInsertion(anchor: anchor, kind: kind)))
         } else if anchor.origin == .omniFocus {
             compose(kind == .child ? .child(anchor) : .sibling(anchor))
@@ -33,8 +33,13 @@ extension PlanCenter {
         }
     }
 
-    func create(_ request: PlanCreationRequest, detailed: Bool = false) {
+    func create(_ request: PlanCreationRequest, detailed: Bool = false,
+                placement: PlannerBoardSession.Creation? = nil) {
         guard !entering else { return }
+        if viewingTaskBoard {
+            boardSession.creation = placement
+            boardSession.continuing = false
+        }
         if supportsInline && !detailed && request.seed == nil && dialog == nil {
             startInline(request)
             return
@@ -78,6 +83,13 @@ extension PlanCenter {
         }
     }
 
+    func continueBoardCreation(_ item: PlanItem, placement: PlannerBoardSession.Creation) {
+        guard viewingTaskBoard, !entering, dialog == nil, store.items.contains(item) else { return }
+        boardSession.creation = placement
+        startInline(.init(version: store.generation, day: item.planned, filter: filter,
+                          insertion: LocalInsertion(anchor: item, kind: .sibling)), continuing: true)
+    }
+
     func cancelInline(_ entry: InlineTaskEntry) {
         guard inlineEntry === entry, !entry.busy else { return }
         inlineEntry = nil
@@ -116,13 +128,15 @@ extension PlanCenter {
                 finishCreation(saved, nil)
                 // A read-back can reorder rows or move one outside the active filter.
                 // Follow the confirmed identity only. Never submit the previous draft again.
-                if more && viewingQuadrants, draft.anchor == nil, let quadrantInsertion {
-                    startInline(.init(version: store.generation, day: nil, filter: filter,
+                if viewingTaskBoard {
+                    boardSession.continuing = more
+                } else if more && viewingQuadrants, draft.anchor == nil, let quadrantInsertion {
+                    startInline(.init(version: store.generation, day: saved.planned, filter: filter,
                                       projectID: saved.project?.id, preferOmni: draft.useOmni,
                                       quadrant: quadrantInsertion), continuing: true)
                 } else if more && (createdID == saved.id || createdToday == saved.id) {
                     startInline(.init(version: store.generation, day: saved.planned,
-                                      filter: viewingCalendar || viewingQuadrants ? filter : PlanFilter(),
+                                      filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
                                       insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
                 }
             } catch {
@@ -184,7 +198,10 @@ extension PlanCenter {
             guard sources.includes(item.origin) else { feedback = PlanCreationUI.localOnly; return }
             if viewingToday { createdToday = item.id }
             else { createdID = item.id }
+        } else if viewingTaskBoard {
+            boardSession.created = PlannerCardTarget(item)
         } else if viewingGantt || viewingQuadrants {
+            if viewingQuadrants { boardSession.quadrants.target = PlannerCardTarget(item) }
             createdID = item.id
         } else {
             do {

@@ -1,0 +1,134 @@
+import SwiftUI
+import IsleCore
+
+private enum BoardFaceUI {
+    static let complete = "标记完成", reopen = "重新打开", schedule = "安排时间"
+    static let empty = "circle", started = "circle.lefthalf.filled", checked = "checkmark.circle.fill", parent = "arrow.turn.down.right"
+    static let calendar = "calendar", pin = "pin.fill"
+    static let selectedStroke: CGFloat = 2
+    static let badgePriority: Double = 1
+}
+
+extension TaskBoardScope.Card {
+    var readOnlyHint: String? {
+        if isHistorical { return OmniCompletionAccess.history.message }
+        return closedProject ? TaskBoardUI.closedHint : nil
+    }
+}
+
+/// Independent button targets keep the title, completion and scheduling actions
+/// accessible without intercepting the surrounding card's drag or drop.
+struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
+    private typealias UI = BoardFaceUI
+    let row: TaskBoardScope.Card
+    let detail: TaskBoardCardDetail?
+    let inset: CGFloat
+    let pinned: Bool
+    let highlighted: Bool
+    let edit: (() -> Void)?
+    let toggle: (() -> Void)?
+    let reschedule: (() -> Void)?
+    let restore: (() -> Void)?
+    @ViewBuilder let priority: () -> Priority
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let progress: () -> Progress
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: MistLayout.gap)
+        let project = row.item.project?.fullName ?? row.item.origin.label
+        VStack(alignment: .leading, spacing: MistLayout.gap) {
+            HStack(alignment: .top, spacing: MistLayout.gap) {
+                completion
+                title
+                actions()
+            }
+            if let parent = row.parent {
+                Label { Text(verbatim: parent) } icon: { Image(systemName: UI.parent) }
+                    .font(.caption).lineLimit(TaskBoardUI.single).foregroundStyle(Ink.secondary).help(parent)
+            }
+            HStack(spacing: MistLayout.gap) {
+                Text(verbatim: project).font(.caption).foregroundStyle(Ink.secondary)
+                    .lineLimit(TaskBoardUI.single).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading).help(project)
+                priority().layoutPriority(UI.badgePriority)
+            }
+            schedule
+            progress()
+            if let actual = detail?.actual {
+                Text(verbatim: actual).font(.caption).monospacedDigit().foregroundStyle(Ink.secondary)
+            }
+            footer
+        }
+        .disabled(row.readOnlyHint != nil)
+        .padding(inset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.sheet, in: shape)
+        .overlay(shape.strokeBorder(highlighted ? Ink.accent : Ink.edge,
+                                    lineWidth: highlighted ? UI.selectedStroke : MistLayout.separator)
+            .allowsHitTesting(false))
+    }
+
+    private var mark: some View {
+        let active = row.execution == .doing
+        return Image(systemName: row.finished ? UI.checked : (active ? UI.started : UI.empty))
+            .foregroundStyle(row.finished ? Ink.completion : (active ? Ink.accent : Ink.secondary))
+            .font(.body.weight(.medium)).contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var completion: some View {
+        if let toggle, row.readOnlyHint == nil {
+            let action = row.finished ? UI.reopen : UI.complete
+            Button(action: toggle) { mark }.buttonStyle(.plain).help(action)
+                .accessibilityLabel(action).accessibilityValue(Text(verbatim: row.item.title))
+        } else {
+            mark.accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var title: some View {
+        let text = Text(verbatim: row.item.title).font(.body.weight(.medium))
+            .strikethrough(row.finished)
+            .foregroundStyle(row.finished ? Ink.secondary : Ink.primary)
+            .lineLimit(TaskBoardUI.titleLines).multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        if let edit, row.readOnlyHint == nil {
+            Button(action: edit) { text }.buttonStyle(.plain).help(row.item.title)
+        } else {
+            text.help(row.readOnlyHint ?? row.item.title)
+        }
+    }
+
+    @ViewBuilder private var schedule: some View {
+        if !row.finished {
+            if let reschedule, row.readOnlyHint == nil {
+                let label = detail?.schedule ?? UI.schedule
+                Button(action: reschedule) {
+                    HStack(alignment: .firstTextBaseline, spacing: MistLayout.gap) {
+                        Image(systemName: UI.calendar)
+                        Text(verbatim: label).monospacedDigit().multilineTextAlignment(.leading)
+                    }.font(.caption).foregroundStyle(Ink.accent)
+                }.buttonStyle(.plain).help(detail?.slots ?? label)
+            } else if let label = detail?.schedule {
+                Text(verbatim: label).font(.caption).monospacedDigit().help(detail?.slots ?? label)
+            }
+        }
+    }
+
+    private var footer: some View {
+        let status = row.isHistorical ? OmniCompletionAccess.Marker.past.rawValue :
+            (row.finished ? TaskBoardPolicy.finished : row.action?.boardLabel ?? PlanPolicy.unknown)
+        return VStack(alignment: .leading, spacing: MistLayout.compact) {
+            HStack(spacing: MistLayout.gap) {
+                Text(verbatim: status).foregroundStyle(row.finished ? Ink.completion : Ink.accent)
+                Spacer(minLength: .zero)
+                if pinned, let restore, row.readOnlyHint == nil {
+                    Button(action: restore) {
+                        Label(PlannerCardUI.manual, systemImage: UI.pin)
+                    }.buttonStyle(.plain).foregroundStyle(Ink.secondary)
+                        .help(PlannerCardUI.restore).accessibilityLabel(PlannerCardUI.restore)
+                }
+            }
+            if let date = detail?.date { Text(verbatim: date).foregroundStyle(Ink.secondary) }
+        }.font(.caption)
+    }
+}
