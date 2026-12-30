@@ -47,7 +47,11 @@ struct PlaceIconPreferences: Codable, Equatable, Sendable {
 
     func encode(to encoder: Encoder) throws {
         var rows = encoder.unkeyedContainer()
-        for (target, style) in items { try rows.encode(Item(target: target, style: style)) }
+        // Dictionary iteration is intentionally ordered for stable settings
+        // snapshots and reproducible support exports.
+        for (target, style) in items.sorted(by: { String(describing: $0.key) < String(describing: $1.key) }) {
+            try rows.encode(Item(target: target, style: style))
+        }
     }
 
     func style(in target: PlaceIconTarget) -> PlaceIconStyle {

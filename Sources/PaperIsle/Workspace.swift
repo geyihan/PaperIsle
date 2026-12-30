@@ -202,6 +202,13 @@ final class Workspace: ObservableObject {
 
     private(set) lazy var calendarSync = CalendarSyncController(model: self)
     var calendarWorkspaceReady: Bool { settingsPhase == .ready }
+    var settingsReadinessCode: SettingsDiagnosticReadiness {
+        switch settingsPhase {
+        case .loading: .loading
+        case .ready: .ready
+        case .invalid: .invalid
+        }
+    }
 
     private(set) lazy var planner = WorkspacePlanner(home: files.home, read: { [weak self] trigger in
         guard let self else { throw CancellationError() }
@@ -647,6 +654,37 @@ final class Workspace: ObservableObject {
         // unrelated presentation or navigation settings.
         try articleVisits.saveSettings(state, replacing: local, to: files.settings)
         local = state
+    }
+
+    func makeSettingsSnapshot() throws -> Data {
+        guard settingsPhase == .ready else { throw Problem(SettingsSnapshotPolicy.Message.settingsLoading) }
+        guard !inProgress else { throw Problem(SettingsSnapshotPolicy.Message.workspaceBusyExport) }
+        let data = try SettingsSnapshot(state: local).encoded()
+        _ = try SettingsSnapshot.decodeValidated(data, against: local)
+        Desktop.log.info("Settings snapshot exported, bytes=\(data.count, privacy: .public)")
+        return data
+    }
+
+    func previewSettingsSnapshot(_ data: Data) throws -> SettingsSnapshotPreview {
+        guard settingsPhase == .ready else { throw Problem(SettingsSnapshotPolicy.Message.settingsLoading) }
+        guard !inProgress else { throw Problem(SettingsSnapshotPolicy.Message.workspaceBusyPreview) }
+        return try SettingsSnapshot.decodeValidated(data, against: local).preview(against: local)
+    }
+
+    @discardableResult
+    func applySettingsSnapshot(_ data: Data) throws -> SettingsSnapshotPreview {
+        guard settingsPhase == .ready else { throw Problem(SettingsSnapshotPolicy.Message.settingsLoading) }
+        guard !inProgress else { throw Problem(SettingsSnapshotPolicy.Message.workspaceBusyApply) }
+        let snapshot = try SettingsSnapshot.decodeValidated(data, against: local)
+        let preview = snapshot.preview(against: local)
+        let candidate = snapshot.applying(to: local)
+        try persist(candidate)
+        Desktop.log.info("Settings snapshot applied, changed sections=\(preview.changedCount, privacy: .public)")
+        return preview
+    }
+
+    func settingsDiagnostics() -> SettingsDiagnosticReport {
+        SettingsDiagnosticReport(workspace: self)
     }
 
     func reloadFolderOrder(in scope: Scope) {

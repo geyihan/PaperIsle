@@ -1,0 +1,87 @@
+name: macOS checks
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_candidate:
+        description: '构建并核对未发布的 release 候选包'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain and test harness
+        run: |
+          swift --version
+          python3 -I -B Scripts/test_checks.py
+          python3 -I -B Scripts/test_distribution_policy.py
+          python3 -I -B Scripts/test_distribution.py
+      - name: Strict concurrency
+        timeout-minutes: 15
+        run: python3 -I -B Scripts/check_concurrency.py
+      - name: Swift tests
+        timeout-minutes: 32
+        run: Scripts/test.sh
+      - name: Settings snapshot regression
+        timeout-minutes: 8
+        run: swift test --filter SettingsSnapshotTests
+      - name: Build debug application and example
+        timeout-minutes: 10
+        run: Scripts/package.sh debug
+      - name: MCP protocol smoke test
+        timeout-minutes: 3
+        run: |
+          app="$(plutil -extract CFBundleName raw Config/Info.plist)"
+          helper="$(plutil -extract PaperIsleMCPExecutable raw Config/Info.plist)"
+          bundle="$PWD/.build/$app-debug.app/Contents"
+          python3 -I -B Scripts/test_mcp.py "$bundle/Helpers/$helper" "$bundle/Resources/ExampleLibrary"
+
+  release-candidate:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_candidate == true) || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Release policy and candidate build
+        run: |
+          python3 -I -B Scripts/test_distribution_policy.py
+          python3 -I -B Scripts/test_distribution.py
+          Scripts/package.sh release
+          python3 -I -B Scripts/release.py > .build/release-notes.txt
+      - name: Candidate MCP smoke test
+        run: |
+          app="$(plutil -extract CFBundleName raw Config/Info.plist)"
+          exe="$(plutil -extract CFBundleExecutable raw Config/Info.plist)"
+          helper="$(plutil -extract PaperIsleMCPExecutable raw Config/Info.plist)"
+          bundle="$PWD/dist/$app.app/Contents"
+          test -x "$bundle/MacOS/$exe"
+          test -x "$bundle/Helpers/$helper"
+          python3 -I -B Scripts/test_mcp.py "$bundle/Helpers/$helper" "$bundle/Resources/ExampleLibrary"
+      - name: Upload candidate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperisle-release-candidate
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*-MCP.json
+            .build/release-notes.txt

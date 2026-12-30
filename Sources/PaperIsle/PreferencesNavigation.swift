@@ -38,7 +38,8 @@ enum PreferencesLayout {
             let count = CGFloat(PreferencesPage.allCases.count)
             guard available.isFinite, available > .zero, count > .zero else { return compactRowHeight }
             let height = (available + rowSpacing) / count - rowSpacing
-            return min(rowHeight, max(compactRowHeight, height.rounded(.down)))
+            let minimum = min(compactRowHeight, height)
+            return min(rowHeight, max(minimum, height.rounded(.down)))
         }
 
         static func subtitle(_ value: Any?) -> String {
@@ -82,7 +83,7 @@ enum PreferencesGroup: String, CaseIterable {
 }
 
 enum PreferencesPage: String, CaseIterable, Identifiable {
-    case general, appearance, reading, libraries, planner, backup, omniFocus, appleCalendar, appleIntelligence, mcp
+    case general, appearance, reading, libraries, planner, backup, omniFocus, appleCalendar, appleIntelligence, mcp, diagnostics
     static let title = "设置"
     static let local = "扩展开关只对这台 Mac 生效，不随知识库共享。"
     static let open = "打开计划中心"
@@ -97,6 +98,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .planner: (.workspace, "计划中心", "calendar", "任务 每日容量与工作时段 默认时段 按星期调整 日历 标签显示 四象限 项目显示 负荷 今日聚焦 项目检查 停滞 积压 改期")
         case .backup: (.workspace, "备份与恢复", "clock.arrow.circlepath", "恢复 还原 知识库")
         case .mcp: (.privacy, "MCP 访问", "lock.shield", "授权 客户端 助手 权限")
+        case .diagnostics: (.privacy, "诊断与快照", "stethoscope", "诊断 安全快照 导出 导入 设置状态")
         case .omniFocus: (.extensions, BuiltInExtension.omniFocus.title, BuiltInExtension.omniFocus.symbol,
                           "后台 同步 计划 刷新 工时 计时 客户工时 插件 安装 纸屿伴侣 在纸屿中查看 快捷指令")
         case .appleCalendar: (.extensions, AppleCalendarUI.title, AppleCalendarUI.icon,
@@ -123,6 +125,7 @@ enum PreferencesPage: String, CaseIterable, Identifiable {
         case .omniFocus: [Label.sync, Label.refresh, Label.tools, Label.plugins, Label.install, Label.privacy, "等待回复设置", "项目回顾"]
         case .appleCalendar: [AppleCalendarUI.grid, AppleCalendarUI.toggle, AppleCalendarUI.choose, AppleCalendarUI.enable]
         case .appleIntelligence: [Label.capabilities, "系统写作工具", "设备端模型", "重新检测"]
+        case .diagnostics: ["设置诊断", "安全快照", "导出设置", "导入设置", "恢复设置"]
         }
     }
 

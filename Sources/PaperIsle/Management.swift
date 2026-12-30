@@ -170,6 +170,7 @@ extension PreferencesPage {
         case .appleCalendar: "在时间轴和周视图中查看日历安排，按需同步任务。"
         case .appleIntelligence: "润色选区、总结文档，或在日报和周报中使用系统写作工具。"
         case .mcp: "按客户端管理知识库和资料的访问范围。"
+        case .diagnostics: "查看设置状态，导出或导入不包含隐私数据的安全快照。"
         }
     }
 }
@@ -290,6 +291,8 @@ struct Preferences: View {
                     Button(MCPPanel.menu) { workspace.panel = .mcp }.buttonStyle(PreferencesActionStyle())
                 }
             }
+        case .diagnostics:
+            SettingsDiagnosticsView()
         case .appleCalendar:
             AppleCalendarSettings()
             extensionFooter
