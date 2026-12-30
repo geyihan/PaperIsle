@@ -25,7 +25,7 @@ enum PlannerSettingsRoute: String, CaseIterable, Identifiable, Sendable {
     enum Editor: Sendable {
         case capacity
         case tags(PlanTagTree)
-        case quadrants(PlanQuadrantPage.Input, PlanQuadrantDirectory)
+        case quadrants(PlanQuadrantPage.Input, PlanQuadrantDirectory, PlanQuadrantRulePreviewContext)
     }
 
     struct Snapshot: Identifiable, Sendable {
@@ -46,7 +46,7 @@ enum PlannerSettingsRoute: String, CaseIterable, Identifiable, Sendable {
         let store = model.plans
         store.reload()
         guard store.issue == nil else { throw PlanArchivePolicy.stale }
-        let prefs = store.preferences, items = store.items
+        let prefs = store.preferences, items = store.items, dependencies = store.dependencies
         let enabled = model.omniEnabled
         let catalog = enabled ? store.catalog : nil
         let version = store.generation
@@ -70,7 +70,10 @@ enum PlannerSettingsRoute: String, CaseIterable, Identifiable, Sendable {
                 guard try !prefs.workScope.resolve(catalog: catalog).unavailable else { throw PlanWorkScope.unavailable }
                 let directory = try PlanQuadrantDirectory(items: items, preferences: prefs, catalog: catalog,
                                                             filter: request.filter)
-                return .quadrants(input, directory)
+                let preview = PlanQuadrantRulePreviewContext(items: items, preferences: prefs, catalog: catalog,
+                    dependencies: dependencies, filter: request.filter, query: input.query, today: request.today,
+                    omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period)
+                return .quadrants(input, directory, preview)
             }
         }
         let editor = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
@@ -140,8 +143,8 @@ struct PlannerPreferences: View {
             PlanCapacityPopover(store: store, version: snapshot.id) { ready = nil }
         case .tags(let tree):
             PlanTagSettings(store: store, tree: tree, version: snapshot.id)
-        case .quadrants(let input, let directory):
-            PlanQuadrantConfigSheet(input: input, directory: directory, save: { value in
+        case .quadrants(let input, let directory, let preview):
+            PlanQuadrantConfigSheet(input: input, directory: directory, previewContext: preview, save: { value in
                 try snapshot.check(model)
                 try store.updateQuadrantConfig(value, directory: directory, version: snapshot.id)
                 ready = nil

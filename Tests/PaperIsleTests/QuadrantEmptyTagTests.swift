@@ -154,6 +154,21 @@ struct QuadrantEmptyTagTests {
         }
     }
 
+    @Test("规则重要性标签必须来自当前目录")
+    func classificationTagsMustBeCurrentDirectoryEntries() throws {
+        let catalog = makeCatalog(tags: [parent, one, two, tag])
+        let preferences = scopedPreferences()
+        let directory = try PlanQuadrantDirectory(items: [], preferences: preferences, catalog: catalog,
+                                                   filter: PlanFilter(customer: .init(folderID: "folder")))
+        let config = PlanQuadrantConfig(
+            tagIDs: [.q1: one.id],
+            classification: .init(mode: .deadline, importantTagIDs: ["deleted-tag"], urgentWithinDays: 2))
+
+        #expect(throws: (any Error).self) {
+            _ = try directory.binding(config, to: preferences)
+        }
+    }
+
     @Test("非法目录结构会被拒绝")
     func invalidCatalogStructuresThrow() throws {
         let invalidCatalogs = [

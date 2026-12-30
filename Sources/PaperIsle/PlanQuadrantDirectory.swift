@@ -136,6 +136,9 @@ struct PlanQuadrantDirectory: Sendable {
         next.quadrantLocalTags = nil
         if let config {
             try config.validate()
+            for id in config.classification.importantTagIDs {
+                _ = try checked(id)
+            }
             if let parent = config.parentTagID, !groups.contains(where: { $0.id == parent }) {
                 throw OmniWritePolicy.invalidChoice
             }

@@ -15,7 +15,7 @@ struct PlannerPreferencesTests {
         let tags = try await PlannerSettingsRoute.tags.prepare(model)
         let quadrants = try await PlannerSettingsRoute.quadrants.prepare(model)
         guard case .capacity = snapshot.editor, case .tags = tags.editor,
-              case .quadrants(let input, _) = quadrants.editor else {
+              case .quadrants(let input, _, _) = quadrants.editor else {
             Issue.record("计划设置入口不对应"); return
         }
         #expect(!input.request.omniEnabled && !input.request.calendarEnabled)
@@ -44,7 +44,7 @@ struct PlannerPreferencesTests {
         let original = store.generation
         let tags = try await PlannerSettingsRoute.tags.prepare(model)
         let quad = try await PlannerSettingsRoute.quadrants.prepare(model)
-        guard case .tags(let tree) = tags.editor, case .quadrants(_, let directory) = quad.editor else {
+        guard case .tags(let tree) = tags.editor, case .quadrants(_, let directory, _) = quad.editor else {
             Issue.record("目录类型不符"); return
         }
         #expect(tree.tags == [local])

@@ -158,6 +158,7 @@ struct PlanQuadrantPage: Sendable {
     let focus: Set<UUID>
     let week: Date
     let selectedLabel: String?
+    let previewContext: PlanQuadrantRulePreviewContext
     var config: PlanQuadrantConfig { input.config ?? .init() }
 
     init(input: Input, items: [PlanItem], preferences: PlanPreferences, catalog: OmniCatalog?,
@@ -185,6 +186,9 @@ struct PlanQuadrantPage: Sendable {
         }
         projection = result
         self.input = input
+        previewContext = PlanQuadrantRulePreviewContext(items: items, preferences: preferences, catalog: catalog,
+            dependencies: dependencies, filter: filter, query: input.query, today: request.today,
+            omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period)
         directory = index
         var display = [PlanQuadrant: Card](), lookup = [UUID: PlanItem](), graded = [UUID: PlanQuadrant]()
         var following = [UUID: PlanQuadrant]()
@@ -233,6 +237,26 @@ struct PlanQuadrantPage: Sendable {
     func parentCaption(for row: PlanQuadrantProjection.Row) -> String? {
         guard row.depth == .zero, let parent = row.parentID else { return nil }
         return rows[parent]?.title
+    }
+
+    func parentCaption(for row: PlanQuadrantProjection.Row, source: PlanQuadrant?) -> String? {
+        guard let context = parentContext(for: row) else { return parentCaption(for: row) }
+        let path = context.path.joined(separator: " › ")
+        guard !path.isEmpty else { return nil }
+        if !context.isVisible { return "上级任务 · \(path)（当前筛选外）" }
+        if let quadrant = context.quadrant, quadrant != source {
+            return "上级任务 · \(path)（\(quadrant.numeral) 象限）"
+        }
+        return "上级任务 · \(path)"
+    }
+
+    /// Returns a safe breadcrumb for a visible child whose parent is hidden by
+    /// the current display filter. The projection only creates this context for
+    /// parents that passed the same source, customer, work-scope and validity
+    /// checks as the child.
+    func parentContext(for row: PlanQuadrantProjection.Row) -> PlanQuadrantProjection.ParentContext? {
+        guard row.depth == .zero else { return nil }
+        return row.parentContext
     }
 
     /// Offsets refer to the original projection, but only include visible rail matches.

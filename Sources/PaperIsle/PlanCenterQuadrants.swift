@@ -198,7 +198,7 @@ extension PlanCenter {
         }
         .background(boardSession.quadrants.target?.matches(item) == true ? Ink.chrome : Color.clear)
         VStack(alignment: .leading, spacing: .zero) {
-            if let title = page.parentCaption(for: row) { PlannerParentCaption(title: title) }
+            if let title = page.parentCaption(for: row, source: source) { PlannerParentCaption(title: title) }
             if reason == nil && !entering {
                 content.draggable(PlanQuadrantTransfer(quadrantTask: payload)) {
                     Text(verbatim: item.title).lineLimit(1).padding(MistLayout.gap)

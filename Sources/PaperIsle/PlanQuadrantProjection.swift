@@ -20,6 +20,14 @@ extension PlanQuadrantHorizon {
 /// Independent of calendar pagination. Build the hierarchy and dependency indexes
 /// once per request, even when a filtered view hides a task's ancestors.
 struct PlanQuadrantProjection: Sendable {
+    struct ParentContext: Sendable, Hashable {
+        let id: UUID
+        let title: String
+        let path: [String]
+        let quadrant: PlanQuadrant?
+        let isVisible: Bool
+    }
+
     struct Row: Identifiable, Sendable {
         let item: PlanItem
         let conflict: Bool
@@ -31,6 +39,7 @@ struct PlanQuadrantProjection: Sendable {
         var inherited = false
         var depth = Int.zero
         var hasChildren = false
+        var parentContext: ParentContext?
         var id: UUID { item.id }
     }
 
@@ -157,15 +166,29 @@ struct PlanQuadrantProjection: Sendable {
             }
             return true
         }
+        func classify(_ item: PlanItem) -> Classification {
+            if config.classification.mode == .tags {
+                return config.classify(item.tags)
+            }
+            let effectiveDue = graph?.actions[item.id]?.due ?? item.due
+            return (config.classification.classify(item: item, catalog: source, today: day,
+                                                   effectiveDue: effectiveDue), false, false)
+        }
         var seen = Set<UUID>()
         var classifications = [UUID: Classification]()
+        var itemsByID = [UUID: PlanItem]()
+        itemsByID.reserveCapacity(items.count)
+        for item in items {
+            try Task.checkCancellation()
+            guard itemsByID.updateValue(item, forKey: item.id) == nil else { throw PlanPolicy.invalid }
+        }
         if tree != nil {
             classifications.reserveCapacity(items.count)
             for item in items {
                 try Task.checkCancellation()
                 guard seen.insert(item.id).inserted else { throw PlanPolicy.invalid }
                 guard isEligible(item) else { continue }
-                classifications[item.id] = config.classify(item.tags)
+                classifications[item.id] = classify(item)
             }
         }
         func resolveParent(of item: PlanItem, using tree: OmniTaskTree) -> (id: UUID?, fallback: PlanQuadrant?) {
@@ -213,14 +236,51 @@ struct PlanQuadrantProjection: Sendable {
                 projectStatuses: timing.statuses, blockedByDependency: timing.blocked, calendar: cal)
             if config.hideUnavailable && item.status != .done && !state.isAvailable { continue }
             if let current { projects[current.id] = current }
-            let match = indexed ?? config.classify(item.tags)
+            let match = indexed ?? classify(item)
             var relation: (id: UUID?, fallback: PlanQuadrant?) = (nil, nil)
             if let tree { relation = resolveParent(of: item, using: tree) }
             let inherited = match.quadrant == nil && !match.parentOnly && relation.fallback != nil
             let effective = inherited ? relation.fallback : match.quadrant
             let row = Row(item: item, conflict: match.conflict, parentOnly: match.parentOnly, availability: state,
-                effectiveDue: deadline, parentID: relation.id, fallback: relation.fallback, inherited: inherited)
+                effectiveDue: deadline, parentID: relation.id, fallback: relation.fallback, inherited: inherited,
+                parentContext: nil)
             lanes[effective, default: []].append(Ranked(row, at: position, today: day, soon: soon))
+        }
+        // Keep a safe parent breadcrumb even when a display-only filter hides the
+        // parent. Parents excluded by work scope, source, customer, cancellation,
+        // or missing data never enter classifications and therefore cannot leak a
+        // title or influence the child hierarchy.
+        var effectiveQuadrants = [UUID: PlanQuadrant?]()
+        var visibleIDs = Set<UUID>()
+        for (quadrant, ranked) in lanes {
+            for entry in ranked {
+                visibleIDs.insert(entry.row.id)
+                effectiveQuadrants[entry.row.id] = quadrant
+            }
+        }
+        if let tree {
+            for key in lanes.keys {
+                guard let ranked = lanes[key] else { continue }
+                lanes[key] = ranked.map { entry in
+                    var row = entry.row
+                    if let parentID = row.parentID, classifications[parentID] != nil,
+                       let parent = itemsByID[parentID] {
+                        var path = [String]()
+                        var cursor: PlanItem? = parent
+                        var visited = Set<UUID>()
+                        while let current = cursor,
+                              classifications[current.id] != nil,
+                              visited.insert(current.id).inserted {
+                            path.insert(current.title, at: 0)
+                            cursor = tree.parent(of: current)
+                        }
+                        row.parentContext = ParentContext(id: parent.id, title: parent.title, path: path,
+                            quadrant: effectiveQuadrants[parent.id] ?? classifications[parent.id]?.quadrant,
+                            isVisible: visibleIDs.contains(parent.id))
+                    }
+                    return Ranked(row, at: entry.index, today: day, soon: soon)
+                }
+            }
         }
         let labels = try PlanProjectLabels(projects: Array(projects.values), display: projectDisplay)
         func ordered(_ q: PlanQuadrant?) throws -> [Row] {

@@ -86,6 +86,65 @@ enum PlanQuadrantHorizon: String, Codable, CaseIterable, Sendable {
     case noDate = "无日期"
 }
 
+/// Controls how a quadrant is calculated. The legacy tag mode remains the
+/// default so archives written before 1.0.4 keep their existing meaning.
+enum PlanQuadrantClassificationMode: String, Codable, CaseIterable, Sendable {
+    case tags = "标签映射"
+    case deadline = "标签重要性与截止日"
+    case flaggedDeadline = "旗标重要性与截止日"
+
+    var title: String { rawValue }
+    var hint: String {
+        switch self {
+        case .tags: "按四个象限标签分类，兼容现有 OmniFocus 写回。"
+        case .deadline: "重要性使用配置标签，紧急性由截止日窗口计算。规则只影响显示，写回仍使用已绑定标签。"
+        case .flaggedDeadline: "重要性使用 OmniFocus 旗标或配置标签，紧急性由截止日窗口计算。规则只影响显示，写回仍使用已绑定标签。"
+        }
+    }
+}
+
+/// Rules used by non-legacy quadrant projections. IDs are stable task facet
+/// identifiers. The projection still returns PlanQuadrant and never mutates a
+/// task merely because a rule view classified it.
+struct PlanQuadrantRuleConfig: Codable, Hashable, Sendable {
+    static let defaultUrgentWithinDays = 2
+    static let urgentWindow = 1...PlanPolicy.maxYear - PlanPolicy.minYear
+
+    var mode: PlanQuadrantClassificationMode = .tags
+    var importantTagIDs: [String] = []
+    var urgentWithinDays: Int = defaultUrgentWithinDays
+
+    var hint: String { mode.hint }
+
+    func classify(item: PlanItem, catalog: OmniCatalog?, today: Date, effectiveDue: Date? = nil) -> PlanQuadrant {
+        guard mode != .tags else { return .q4 }
+        let calendar = PlanPolicy.calendar
+        let start = calendar.startOfDay(for: today)
+        let urgentEnd = calendar.date(byAdding: .day, value: urgentWithinDays + 1, to: start)
+        let urgent = (effectiveDue ?? item.due).map { due in
+            due < start || (urgentEnd.map { due < $0 } ?? false)
+        } ?? false
+        let taggedImportant = !importantTagIDs.isEmpty && item.tags.contains { importantTagIDs.contains($0.id) }
+        let important = taggedImportant || (mode == .flaggedDeadline && PlanTimeModel.isFlagged(item, catalog: catalog))
+        switch (important, urgent) {
+        case (true, true): return .q1
+        case (true, false): return .q2
+        case (false, true): return .q3
+        case (false, false): return .q4
+        }
+    }
+
+    func validate() throws {
+        guard importantTagIDs.count <= PlanPolicy.maxTags,
+              Set(importantTagIDs).count == importantTagIDs.count,
+              importantTagIDs.allSatisfy(TaskLinkPolicy.validID),
+              Self.urgentWindow.contains(urgentWithinDays) else { throw PlanPolicy.invalid }
+        if mode == .tags {
+            guard importantTagIDs.isEmpty else { throw PlanPolicy.invalid }
+        }
+    }
+}
+
 struct PlanQuadrantConfig: Codable, Hashable, Sendable {
     var parentTagID: String?
     var tagIDs: [PlanQuadrant: String] = [:]
@@ -94,6 +153,39 @@ struct PlanQuadrantConfig: Codable, Hashable, Sendable {
     var showCompleted = true
     var hideUnavailable = false
     var showUnassignedRail = false
+    /// Missing in pre-1.0.4 archives. Decoding defaults to the legacy tag mode.
+    var classification = PlanQuadrantRuleConfig()
+
+    init(parentTagID: String? = nil, tagIDs: [PlanQuadrant: String] = [:],
+         groupMode: PlanQuadrantGroupMode = .project, horizon: PlanQuadrantHorizon = .allActive,
+         showCompleted: Bool = true, hideUnavailable: Bool = false,
+         showUnassignedRail: Bool = false, classification: PlanQuadrantRuleConfig = .init()) {
+        self.parentTagID = parentTagID
+        self.tagIDs = tagIDs
+        self.groupMode = groupMode
+        self.horizon = horizon
+        self.showCompleted = showCompleted
+        self.hideUnavailable = hideUnavailable
+        self.showUnassignedRail = showUnassignedRail
+        self.classification = classification
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case parentTagID, tagIDs, groupMode, horizon, showCompleted, hideUnavailable, showUnassignedRail,
+             classification
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        parentTagID = try container.decodeIfPresent(String.self, forKey: .parentTagID)
+        tagIDs = try container.decodeIfPresent([PlanQuadrant: String].self, forKey: .tagIDs) ?? [:]
+        groupMode = try container.decodeIfPresent(PlanQuadrantGroupMode.self, forKey: .groupMode) ?? .project
+        horizon = try container.decodeIfPresent(PlanQuadrantHorizon.self, forKey: .horizon) ?? .allActive
+        showCompleted = try container.decodeIfPresent(Bool.self, forKey: .showCompleted) ?? true
+        hideUnavailable = try container.decodeIfPresent(Bool.self, forKey: .hideUnavailable) ?? false
+        showUnassignedRail = try container.decodeIfPresent(Bool.self, forKey: .showUnassignedRail) ?? false
+        classification = try container.decodeIfPresent(PlanQuadrantRuleConfig.self, forKey: .classification) ?? .init()
+    }
 
     func validate() throws {
         var seen = Set<String>()
@@ -104,6 +196,7 @@ struct PlanQuadrantConfig: Codable, Hashable, Sendable {
         for id in tagIDs.values {
             guard TaskLinkPolicy.validID(id), seen.insert(id).inserted else { throw PlanPolicy.invalid }
         }
+        try classification.validate()
     }
 
     func classify(_ tags: [PlanFacet]) -> (quadrant: PlanQuadrant?, conflict: Bool, parentOnly: Bool) {
