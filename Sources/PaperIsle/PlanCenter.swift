@@ -135,6 +135,8 @@ struct PlanCenter: View {
     @UIState var timelineTaskIDs = Set<UUID>()
     @UIState var quickRescheduleTarget: PlanItem?
     @UIState var quickMoveToast: (token: PlanStore.QuickMoveUndo, message: String, canEditReason: Bool)?
+    @UIState var smartViews = [PlannerSmartView]()
+    @UIState var smartViewEditor: PlannerSmartViewEditor?
     var isWideForBacklog: Bool { size.width >= WeekBacklogModel.wideThreshold }
     var backlogVisible: Bool {
         filter.scope == .week && inspector.item == nil && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
@@ -469,6 +471,7 @@ struct PlanCenter: View {
         }
         .onAppear {
             restorePageStateIfNeeded()
+            loadSmartViews()
             store.captureWeekIfNeeded()
             model.planner.companionEntry = nil
             model.editingPlan = blocksSync
@@ -592,6 +595,11 @@ struct PlanCenter: View {
         .sheet(isPresented: $weeklyGoals) {
             ProjectWeeklyGoalPanel(store: store, start: filter.interval.start, omniEnabled: model.omniEnabled)
                 .paperTint()
+        }
+        .sheet(item: $smartViewEditor) { editor in
+            PlannerSmartViewSheet(view: editor.view) { view in
+                saveSmartView(view, replacing: editor.originalID)
+            }.paperTint()
         }
         .sheet(isPresented: $weekReflection) {
             WeekReflectionView(model: model, store: store, filter: filter, omniEnabled: model.omniEnabled) { item, scope in

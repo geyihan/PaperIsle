@@ -54,6 +54,7 @@ extension PlanCenter {
                 }
                 .themedPrimary()
             }
+            smartViewMenu
             if !embedded {
                 if plain { closeButton.paperAction(primary: false) } else { closeButton }
             }
@@ -179,6 +180,7 @@ extension PlanCenter {
                 ForEach(PlanScope.allCases) { Text($0.rawValue).tag($0) }
             }.navigationSegments()
                 .frame(width: compactHeader ? Layout.compactPicker : Layout.pickerWidth)
+            smartViewMenu
             Group {
                 if compactHeader {
                     Menu {
