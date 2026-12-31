@@ -34,8 +34,12 @@ enum TaskBoardUI {
     static let clearSearch = "清除搜索"
     static let clearFilter = "清除分组筛选"
     static let selectedCount = "已选"
+    static let selectAllKey: KeyEquivalent = "a"
     static let completeSelected = "完成所选"
     static let clearSelected = "清除选择"
+    static let selectAll = "全选可见任务"
+    static let invertSelected = "反选可见任务"
+    static let batchActions = "批量操作"
     static let moveSelected = "移动所选"
     static let undoMove = "撤销上次移动"
     static func revealDone(_ count: Int) -> String { "显示已隐藏的 \(count) 项已完成任务" }
@@ -223,7 +227,7 @@ struct TaskBoardView: View {
     @UIState private var choices = TaskBoardTags()
     @UIState private var folds = TaskBoardFolds()
     @UIState private var revealAfterMove: UUID?
-    @UIState private var selectedCardIDs = Set<UUID>()
+    @UIState private var boardSelection = TaskBoardSelection()
     @UIState private var dropLane: TaskBoardLane?
     @UIState private var lastDropScroll = Date.distantPast
     @FocusState private var focusedCardID: UUID?
@@ -233,6 +237,8 @@ struct TaskBoardView: View {
         get { TaskBoardSortPreset.resolve(sortRaw) }
         nonmutating set { sortRaw = newValue.rawValue }
     }
+
+    private var selectedCardIDs: Set<UUID> { boardSelection.ids }
 
     struct Completion: Identifiable {
         let id: UUID
@@ -284,26 +290,31 @@ struct TaskBoardView: View {
                 if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
                 if !selectedCardIDs.isEmpty {
                     Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
-                    Button(UI.completeSelected) {
-                        if let page { completeSelected(page: page) }
-                    }
-                    if let page, page.request == current {
-                        Menu(UI.moveSelected) {
+                    Menu(UI.batchActions) {
+                        Button(UI.completeSelected) {
+                            if let page { completeSelected(page: page) }
+                        }.disabled(page.map { !canCompleteSelected(page: $0) } ?? true)
+                        if let page, page.request == current {
+                            Divider()
                             ForEach(page.projection.lanes) { lane in
                                 Button("移到「\(lane.column.title)」") {
                                     moveSelected(page: page, lane: lane.id)
-                                }.disabled(lane.full)
+                                }.disabled(!canMoveSelected(page: page, lane: lane.id))
                             }
                         }
+                        Divider()
+                        Button(UI.invertSelected) { invertVisibleSelection(page: page) }
+                        Button(UI.clearSelected, action: clearBoardSelection)
                     }
-                    Button(UI.clearSelected) { selectedCardIDs.removeAll() }
+                } else if let page, page.request == current, !selectableCardIDs(page).isEmpty {
+                    Button(UI.selectAll) { selectAllVisible(page: page) }
                 }
                 Spacer()
                 Menu(UI.sortTitle) {
                     ForEach(TaskBoardSortPreset.allCases) { preset in
                         Button {
                             sortPreset = preset
-                            selectedCardIDs.removeAll()
+                            clearBoardSelection()
                         } label: {
                             if sortPreset == preset { Label(preset.rawValue, systemImage: "checkmark") }
                             else { Text(preset.rawValue) }
@@ -377,7 +388,7 @@ struct TaskBoardView: View {
         // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
         .onChange(of: store.generation) { _, _ in refreshClock() }
         .onChange(of: page?.id) { _, _ in
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
             dropLane = nil
             if let focusedCardID, page?.projection.displayed.contains(focusedCardID) != true {
                 self.focusedCardID = nil
@@ -389,7 +400,7 @@ struct TaskBoardView: View {
         }
         .onChange(of: period) { _, value in
             folds = TaskBoardFolds()
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
             guard let session = links?.session else { return }
             if session.board.period != value { session.board.target = nil }
             session.board.period = value
@@ -398,14 +409,14 @@ struct TaskBoardView: View {
         }
         .onChange(of: query) { _, value in
             folds = TaskBoardFolds()
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
             guard let session = links?.session else { return }
             if session.board.query != value { session.board.target = nil }
             session.board.query = value
         }
         .onChange(of: filter) { _, _ in
             folds = TaskBoardFolds()
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
         }
         .onChange(of: configuration != nil || proposal != nil || externalCompletion != nil) { _, presented in
             sheetChanged(presented)
@@ -755,48 +766,158 @@ struct TaskBoardView: View {
         }
     }
 
-    private func orderedCardIDs(_ page: Page) -> [UUID] {
-        page.projection.lanes.flatMap(\.shown) + page.projection.done
-    }
-
     private func handleCardKey(_ press: KeyPress, row: TaskBoardScope.Card, page: Page) -> KeyPress.Result {
         guard page.request == request else { return .ignored }
+        if press.characters.lowercased() == "a", press.modifiers == .command {
+            selectAllVisible(page: page)
+            return .handled
+        }
         switch press.key {
         case .escape:
-            focusedCardID = nil
+            if selectedCardIDs.isEmpty { focusedCardID = nil }
+            else { clearBoardSelection() }
             return .handled
         case .return where press.modifiers.isEmpty:
             guard !row.isHistorical, !row.closedProject else { return .ignored }
             checked(page) { edit(row.item) }
             return .handled
-        case .space where press.modifiers == .shift:
-            toggleSelection(row, page: page)
-            return .handled
-        case .space where press.modifiers.isEmpty:
-            guard !row.isHistorical, !row.closedProject else { return .ignored }
+        case .space:
+            if press.modifiers.contains(.shift) {
+                applyKeyboardSelection(to: row.id, page: page, intent: .extend)
+                return .handled
+            }
+            if press.modifiers.contains(.command) {
+                applyKeyboardSelection(to: row.id, page: page, intent: .toggle)
+                return .handled
+            }
+            guard press.modifiers.isEmpty, !row.isHistorical, !row.closedProject else { return .ignored }
             checked(page) {
                 if row.item.origin == .omniFocus { externalCompletion = .init(id: page.id, item: row.item) }
                 else { links?.toggle(row.item) }
             }
             return .handled
-        case .upArrow, .leftArrow, .downArrow, .rightArrow:
-            guard press.modifiers.isEmpty else { return .ignored }
-            let ids = orderedCardIDs(page)
-            guard let current = ids.firstIndex(of: row.id), !ids.isEmpty else { return .ignored }
-            let delta = press.key == .upArrow || press.key == .leftArrow ? -1 : 1
-            let next = min(max(current + delta, .zero), ids.count - 1)
-            guard next != current else { return .handled }
-            focusedCardID = ids[next]
+        case .upArrow, .leftArrow, .downArrow, .rightArrow, .home, .end:
+            guard press.modifiers.isEmpty || press.modifiers == .shift else { return .ignored }
+            let direction: TaskBoardKeyboardDirection
+            switch press.key {
+            case .upArrow: direction = .up
+            case .downArrow: direction = .down
+            case .leftArrow: direction = .left
+            case .rightArrow: direction = .right
+            case .home: direction = .home
+            case .end: direction = .end
+            default: return .ignored
+            }
+            moveKeyboard(row.id, page: page, direction: direction, extending: press.modifiers == .shift)
             return .handled
         default:
             return .ignored
         }
     }
 
+    private func keyboardLayout(_ page: Page) throws -> TaskBoardKeyboardLayout {
+        var lanes = page.projection.lanes.map {
+            TaskBoardKeyboardLane(id: .lane($0.id), cards: $0.shown)
+        }
+        if doneBinding.wrappedValue {
+            lanes.append(TaskBoardKeyboardLane(id: .completed, cards: page.projection.done))
+        }
+        return try TaskBoardKeyboardLayout(lanes: lanes)
+    }
+
+    private func focusCard(_ id: UUID, page: Page) {
+        focusedCardID = id
+        let lane = page.projection.location[id]
+        if links?.session.board.top[lane] != id {
+            links?.session.board.top[lane] = id
+        }
+    }
+
+    private func applyKeyboardSelection(to id: UUID, page: Page,
+                                        intent: TaskBoardSelection.Intent) {
+        do {
+            let order = selectableCardIDs(page)
+            guard order.contains(id) else { return }
+            boardSelection = try boardSelection.applying(id, ordered: order, intent: intent)
+            focusCard(id, page: page)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func moveKeyboard(_ id: UUID, page: Page, direction: TaskBoardKeyboardDirection,
+                              extending: Bool) {
+        do {
+            let layout = try keyboardLayout(page)
+            let anchor = boardSelection.anchor ?? id
+            let cursor = try layout.cursor(anchor: anchor, focus: id, selected: selectedCardIDs)
+            let next = try layout.moved(cursor, direction: direction, extending: extending)
+            focusCard(next.focus, page: page)
+            let selectable = Set(selectableCardIDs(page))
+            if extending {
+                let selected = next.selected.intersection(selectable)
+                guard !selected.isEmpty else {
+                    clearBoardSelection()
+                    return
+                }
+                let anchor = selectable.contains(next.anchor) ? next.anchor : selected.first!
+                boardSelection = TaskBoardSelection(ids: selected, anchor: anchor)
+            } else if selectable.contains(next.focus) {
+                boardSelection = try TaskBoardSelection().applying(next.focus,
+                                                                    ordered: selectableCardIDs(page),
+                                                                    intent: .replace)
+            } else {
+                clearBoardSelection()
+            }
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func clearBoardSelection() {
+        boardSelection = boardSelection.clearing()
+    }
+
+    private func selectableCardIDs(_ page: Page) -> [UUID] {
+        page.projection.lanes.flatMap(\.shown).filter { id in
+            guard let card = page.scope.cards[id] else { return false }
+            return !card.isHistorical && !card.closedProject
+        }
+    }
+
+    private func selectAllVisible(page: Page?) {
+        guard let page, page.request == request else { return }
+        let ids = selectableCardIDs(page)
+        guard !ids.isEmpty else { return }
+        do {
+            boardSelection = try TaskBoardSelection().applying(ids[0], ordered: ids, intent: .replace)
+            boardSelection = try boardSelection.applying(ids[ids.count - 1], ordered: ids, intent: .extend)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func invertVisibleSelection(page: Page?) {
+        guard let page, page.request == request else { return }
+        let ids = selectableCardIDs(page)
+        guard !ids.isEmpty else { return }
+        var next = boardSelection
+        for id in ids {
+            do { next = try next.applying(id, ordered: ids, intent: .toggle) }
+            catch { problem = error.localizedDescription; return }
+        }
+        boardSelection = next
+    }
+
+    private func pointerSelectionIntent() -> TaskBoardSelection.Intent {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.shift) { return .extend }
+        if modifiers.contains(.command) { return .toggle }
+        return .replace
+    }
+
     private func toggleSelection(_ row: TaskBoardScope.Card, page: Page) {
-        guard page.request == request, page.projection.displayed.contains(row.id) else { return }
-        if selectedCardIDs.contains(row.id) { selectedCardIDs.remove(row.id) }
-        else { selectedCardIDs.insert(row.id) }
+        guard page.request == request else { return }
+        let order = selectableCardIDs(page)
+        guard order.contains(row.id) else { return }
+        do {
+            boardSelection = try boardSelection.applying(row.id, ordered: order,
+                                                         intent: pointerSelectionIntent())
+        } catch { problem = error.localizedDescription }
     }
 
     private func completeSelected(page: Page) {
@@ -804,12 +925,10 @@ struct TaskBoardView: View {
         guard !ids.isEmpty, page.request == request, canMutate() else { return }
         do {
             try check(page)
-            let rows = ids.compactMap { page.scope.cards[$0] }
-            guard rows.count == ids.count,
-                  rows.allSatisfy({ !$0.isHistorical && !$0.closedProject && !$0.finished && $0.item.origin == .local })
-            else { throw TaskBoardPolicy.stale }
+            let plan = try TaskBoardBatchPlan.complete(Array(ids), projection: page.projection, scope: page.scope)
             var updates: [(before: PlanItem, after: PlanItem, reason: String)] = []
-            for row in rows {
+            for id in plan.ids {
+                guard let row = page.scope.cards[id] else { throw TaskBoardPolicy.stale }
                 guard let current = store.items.first(where: { $0.reviewIdentity == row.id }) else {
                     throw TaskBoardPolicy.stale
                 }
@@ -819,11 +938,23 @@ struct TaskBoardView: View {
                 updates.append((before: current, after: next, reason: ""))
             }
             try store.commitBatch(updates, version: page.scope.version)
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
             reload = UUID()
         } catch {
             problem = error.localizedDescription
         }
+    }
+
+    private func canCompleteSelected(page: Page) -> Bool {
+        page.request == request && canMutate() &&
+            (try? TaskBoardBatchPlan.complete(Array(selectedCardIDs), projection: page.projection,
+                                              scope: page.scope)) != nil
+    }
+
+    private func canMoveSelected(page: Page, lane: TaskBoardLane) -> Bool {
+        page.request == request && sortPreset == .manual && canMutate() &&
+            (try? TaskBoardBatchPlan.move(Array(selectedCardIDs), to: lane,
+                                          projection: page.projection, scope: page.scope)) != nil
     }
 
     @ViewBuilder private func branch(_ entry: TaskBoardOutline.Row, page: Page, lane: TaskBoardProjection.Lane?,
@@ -872,11 +1003,9 @@ struct TaskBoardView: View {
             guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
             let id = try TaskBoardTransfer.resolve(values, on: page.id)
             try check(page)
-            let ids = selectedCardIDs.contains(id) ? selectedCardIDs : [id]
-            let ordered = ids.sorted { lhs, rhs in
-                let order = page.projection.lanes.flatMap(\.shown) + page.projection.done
-                return (order.firstIndex(of: lhs) ?? .max) < (order.firstIndex(of: rhs) ?? .max)
-            }
+            let ids = selectedCardIDs.contains(id) ? Array(selectedCardIDs) : [id]
+            let plan = try TaskBoardBatchPlan.move(ids, to: lane, projection: page.projection, scope: page.scope)
+            let ordered = plan.ids
             let next = try moving(ordered, page: page, lane: lane, before: before,
                                   onGroup: ordered.count == 1 ? onGroup : nil)
             guard next != page.snapshot.state else { return false }
@@ -884,7 +1013,7 @@ struct TaskBoardView: View {
             undo = .init(instances: ordered, version: page.scope.version, enabled: page.scope.enabled,
                          before: page.snapshot.state, after: saved.state, waitingTag: page.scope.waitingTag)
             revealAfterMove = id
-            selectedCardIDs.removeAll()
+            clearBoardSelection()
             period.revealMove(to: lane)
             reload = UUID()
             return true
@@ -892,8 +1021,31 @@ struct TaskBoardView: View {
     }
 
     private func moveSelected(page: Page, lane: TaskBoardLane) {
-        guard let id = selectedCardIDs.first else { return }
-        _ = move([TaskBoardTransfer(boardSession: page.id, instance: id)], page: page, lane: lane, before: nil)
+        guard page.request == request, !selectedCardIDs.isEmpty else { return }
+        do {
+            try check(page)
+            let plan = try TaskBoardBatchPlan.move(Array(selectedCardIDs), to: lane,
+                                                   projection: page.projection, scope: page.scope)
+            try saveBatchMove(plan, page: page, lane: lane)
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func saveBatchMove(_ plan: TaskBoardBatchPlan, page: Page, lane: TaskBoardLane) throws {
+        guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
+        var state = page.snapshot.state
+        for id in plan.ids {
+            let projection = try TaskBoardProjection(scope: page.scope, state: state, query: query,
+                                                     period: period)
+            state = try projection.moving(id, to: lane, before: nil)
+        }
+        guard state != page.snapshot.state else { return }
+        let saved = try archive.save(state, replacing: page.snapshot, store: store, version: page.scope.version)
+        undo = .init(instances: plan.ids, version: page.scope.version, enabled: page.scope.enabled,
+                     before: page.snapshot.state, after: saved.state, waitingTag: page.scope.waitingTag)
+        revealAfterMove = plan.ids.first
+        clearBoardSelection()
+        period.revealMove(to: lane)
+        reload = UUID()
     }
 
     private func moving(_ ids: [UUID], page: Page, lane: TaskBoardLane, before: UUID?,
@@ -1140,7 +1292,7 @@ struct TaskBoardView: View {
             .focusable()
             .focusEffectDisabled()
             .focused($focusedCardID, equals: row.id)
-            .onKeyPress(keys: [.return, .space, .escape, .upArrow, .downArrow, .leftArrow, .rightArrow], phases: .down) { press in
+            .onKeyPress(keys: [.return, .space, .escape, .upArrow, .downArrow, .leftArrow, .rightArrow, .home, .end, UI.selectAllKey], phases: .down) { press in
                 handleCardKey(press, row: row, page: page)
             }
     }
