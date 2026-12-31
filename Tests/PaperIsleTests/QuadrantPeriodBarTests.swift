@@ -42,6 +42,7 @@ struct QuadrantPeriodBarTests {
         #expect(cursor.choice == .day && cursor.current?.subset == .period)
         let january = try #require(cursor.selecting(.month))
         #expect(january.period == TaskBoardPeriod(unit: .month, focus: newYear))
+        #expect(!january.usesSavedHorizon)
         let december = try #require(january.shifted(Fixture.previous))
         #expect(december.current?.contains(today) == true)
         #expect(december.current?.contains(newYear) == false)
@@ -49,6 +50,7 @@ struct QuadrantPeriodBarTests {
         for option: Cursor.Choice in [.all, .undated, .upcoming] {
             let next = try #require(january.selecting(option))
             #expect(next.choice == option && next.period == nil && next.current == nil)
+            #expect(next.usesSavedHorizon)
             #expect(next.shifted(Fixture.previous) == nil)
             #expect(next.reset?.horizon == .today)
         }

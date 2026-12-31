@@ -8,6 +8,21 @@ struct TaskBoardViewTests {
         static let completed = "复核本周记录", active = "今日学习", note = "保留未保存输入"
     }
 
+    @Test func emptyStateSeparatesFiltersHiddenCompletedAndNoTasks() {
+        #expect(TaskBoardUI.emptyState(query: "搜索词", hasFilter: false, showDone: true,
+                                       displayedEmpty: true, onlyFinished: false, doneCount: 0)
+                == .filtered(hasQuery: true, hasFilter: false))
+        #expect(TaskBoardUI.emptyState(query: "", hasFilter: true, showDone: true,
+                                       displayedEmpty: true, onlyFinished: false, doneCount: 0)
+                == .filtered(hasQuery: false, hasFilter: true))
+        #expect(TaskBoardUI.emptyState(query: "", hasFilter: false, showDone: false,
+                                       displayedEmpty: false, onlyFinished: true, doneCount: 3)
+                == .onlyFinishedHidden(3))
+        #expect(TaskBoardUI.emptyState(query: "", hasFilter: false, showDone: true,
+                                       displayedEmpty: true, onlyFinished: false, doneCount: 0)
+                == .empty)
+    }
+
     @MainActor @Test("仅新快照收起不可见任务的详情，不丢弃草稿")
     func inspectorFollowsFilter() async throws {
         try await WorkspaceTestStartup.run(prepare: { files in

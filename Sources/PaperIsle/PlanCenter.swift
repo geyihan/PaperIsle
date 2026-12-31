@@ -421,6 +421,9 @@ struct PlanCenter: View {
             if let check = pendingTimeCheck { await checkTimeProposal(check) }
         }
         .onChange(of: entering) { _, active in
+            let scope = viewingTaskBoard ? "board" : (viewingQuadrants ? "quadrants" : "other")
+            let preparing = inlinePreparation != nil
+            PlanWorkflow.log.debug("Inline draft boundary changed, active=\(active, privacy: .public), preparing=\(preparing, privacy: .public), view=\(scope, privacy: .public)")
             if active, !inspector.dirty { inspector.reset() }
         }
         .task(id: viewingCalendar ? request : nil) {
@@ -580,11 +583,16 @@ struct PlanCenter: View {
                 Divider()
                 VStack(alignment: .leading, spacing: MistLayout.compact) {
                     QuickRescheduleMenuContent(item: target, today: .now) { day, reason in
+                        guard !entering else {
+                            PlanWorkflow.log.debug("Blocked quick reschedule during inline draft")
+                            return
+                        }
                         quickRescheduleTarget = nil
                         handleQuickReschedule(target, to: day, reason: reason)
                     }
                 }
                 .buttonStyle(.plain)
+                .disabled(entering)
                 Divider()
                 HStack {
                     Spacer()

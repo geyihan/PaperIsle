@@ -153,7 +153,11 @@ struct PlanQuadrantConfigSheet: View {
         self.catalog = catalog
         self.save = save
         self.submit = submit
-        _draft = SwiftUI.State(initialValue: input.config ?? directory.suggestions.first ?? .init())
+        var initial = input.config ?? directory.suggestions.first ?? .init()
+        if input.config == nil {
+            initial.horizon = PlanQuadrantConfig.newSetupHorizon
+        }
+        _draft = SwiftUI.State(initialValue: initial)
         _creating = .init(initialValue: createGroup && !localOnly)
     }
 
@@ -267,7 +271,7 @@ struct PlanQuadrantConfigSheet: View {
                 Picker("分组", selection: $draft.groupMode) {
                     ForEach(PlanQuadrantGroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                Picker("日期范围", selection: $draft.horizon) {
+                Picker(PlanQuadrantUI.defaultHorizon, selection: $draft.horizon) {
                     ForEach(PlanQuadrantHorizon.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
             }

@@ -5,6 +5,18 @@ import Testing
 
 @Suite("四象限规则配置契约")
 struct PlanQuadrantRuleConfigTests {
+    @Test func newConfigsDefaultToTodayAndLegacyMissingHorizonStaysAllActive() throws {
+        var newSetup = PlanQuadrantConfig()
+        newSetup.horizon = PlanQuadrantConfig.newSetupHorizon
+        #expect(newSetup.horizon == .today)
+        let legacy = try JSONDecoder().decode(PlanQuadrantConfig.self, from: Data("{}".utf8))
+        #expect(legacy.horizon == .allActive)
+
+        let explicit = try JSONDecoder().decode(PlanQuadrantConfig.self,
+            from: Data(#"{"horizon":"无日期"}"#.utf8))
+        #expect(explicit.horizon == .noDate)
+    }
+
     @Test func legacyArchiveDefaultsToTagClassification() throws {
         var archive = try #require(JSONSerialization.jsonObject(
             with: JSONEncoder().encode(PlanQuadrantConfig(parentTagID: "parent", tagIDs: [.q1: "one"]))
@@ -21,6 +33,7 @@ struct PlanQuadrantRuleConfigTests {
         let config = PlanQuadrantConfig(
             parentTagID: "parent",
             tagIDs: [.q1: "one", .q2: "two", .q3: "three", .q4: "four"],
+            horizon: .nextSevenDays,
             classification: .init(mode: .deadline, importantTagIDs: ["important"], urgentWithinDays: 3))
         try config.validate()
         let restored = try JSONDecoder().decode(PlanQuadrantConfig.self, from: JSONEncoder().encode(config))

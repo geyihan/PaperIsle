@@ -19,6 +19,15 @@ enum PlanQuadrantUI {
     static let width: CGFloat = 720, height: CGFloat = 364, railWidth: CGFloat = 268
     static let sheet: CGFloat = 530, sheetHeight: CGFloat = 510, choiceWidth: CGFloat = 134
     static let settle = Duration.milliseconds(160)
+    static let defaultHorizon = "默认日期范围"
+    static let draftBorderOpacity = 0.35
+
+    /// Existing reservations are useful context in every quadrant. The
+    /// planning action remains limited to the second quadrant, where the
+    /// long-term task workflow is exposed.
+    static func showsNextStep(_ source: PlanQuadrant?, _ step: PlanNextStep) -> Bool {
+        source == .q2 || step.nextStart != nil || step.active || step.needsScheduleReview
+    }
 }
 
 @MainActor
@@ -31,6 +40,7 @@ struct PlanQuadrantRowActions {
     let unavailable: String?
     let move: (PlanQuadrant?) -> Void
     var continueTask: (() -> Void)? = nil
+    var entering: Bool = false
 
     var details: some View {
         let tags = item.tags.filter { !page.config.managed.contains($0.id) }.map(\.name).joined(separator: "、")
@@ -61,42 +71,56 @@ struct PlanQuadrantRowActions {
         if let unavailable { Text(unavailable) }
         else {
             if conflict, let source {
-                Button("清理冲突，保留" + source.numeral) { move(source) }
-                    .disabled(page.directory.issue(page.config.tagIDs[source]) != nil)
+                Button("清理冲突，保留" + source.numeral) {
+                    guard !entering else { return }
+                    move(source)
+                }
+                .disabled(entering || page.directory.issue(page.config.tagIDs[source]) != nil)
                 Divider()
             }
             ForEach(PlanQuadrant.allCases) { q in
                 let id = page.config.tagIDs[q]
                 let invalid = page.directory.issue(id) != nil
                 let localOnly = item.origin == .omniFocus && !(id.map(page.directory.remote.contains) ?? false)
-                Button(q.numeral + "  " + q.title + (localOnly && !invalid ? "（仅本机）" : "")) { move(q) }
-                    .disabled(invalid || localOnly)
+                Button(q.numeral + "  " + q.title + (localOnly && !invalid ? "（仅本机）" : "")) {
+                    guard !entering else { return }
+                    move(q)
+                }
+                .disabled(entering || invalid || localOnly)
             }
-            Button(row.fallback != nil ? PlanQuadrantUI.clearToParent : PlanQuadrantUI.remove) { move(nil) }
-                .disabled(!item.tags.contains { page.config.managed.contains($0.id) })
+            Button(row.fallback != nil ? PlanQuadrantUI.clearToParent : PlanQuadrantUI.remove) {
+                guard !entering else { return }
+                move(nil)
+            }
+            .disabled(entering || !item.tags.contains { page.config.managed.contains($0.id) })
         }
     }
     @ViewBuilder private var progress: some View {
         if let continueTask, item.isUnfinished {
-            Button(ProgressEntryUI.label(item), action: continueTask)
+            Button(ProgressEntryUI.label(item)) {
+                guard !entering else { return }
+                continueTask()
+            }
+            .disabled(entering)
             Divider()
         }
     }
     @ViewBuilder var context: some View {
         progress
-        Menu("移至象限") { choices }
+        Menu("移至象限") { choices }.disabled(entering)
     }
     var menu: some View {
         Menu {
             progress
             choices
             Divider()
-            PlanInsertionButtons(item: item)
+            PlanInsertionButtons(item: item).disabled(entering)
         } label: {
             Image(systemName: conflict ? "exclamationmark.triangle.fill" : "ellipsis.circle")
                 .foregroundStyle(conflict ? Color.orange : Ink.secondary)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .disabled(entering)
         .accessibilityLabel(conflict ? "含多优先级标签，移至象限" : "移至象限")
         .help(unavailable ?? (conflict ? "含多优先级标签，点击清理" : "移至象限"))
     }
@@ -117,9 +141,16 @@ extension PlanCenter {
     var quadrantBoard: some View {
         PlanQuadrantView(store: store, request: request, requiresRefresh: sync.requiresRefresh,
             canBuildGroup: canBuildGroup, insertion: quadrantInsertion, entering: entering,
+            preparing: inlinePreparation != nil,
             settingsRevision: quadrantSettingsRevision,
             clearSelection: { filter.selected.removeAll() },
-            settings: { page, create in dialog = .quadrantSettings(page, createGroup: create) },
+            settings: { page, create in
+                guard !entering, request == page.input.request else {
+                    if entering { PlanWorkflow.log.debug("Blocked quadrant settings during inline draft") }
+                    return
+                }
+                dialog = .quadrantSettings(page, createGroup: create)
+            },
             save: { page, config in
                 perform {
                     guard !entering, request == page.input.request else { throw PlanArchivePolicy.stale }
@@ -127,7 +158,10 @@ extension PlanCenter {
                 }
             },
             create: { page, q, day in
-                guard request == page.input.request, !entering else { return }
+                guard request == page.input.request, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked quadrant create during inline draft") }
+                    return
+                }
                 quadrantInsertion = q
                 create(.init(version: store.generation, day: day, filter: filter, quadrant: q))
             }, row: { page, row, source, index in
@@ -145,33 +179,65 @@ extension PlanCenter {
         let options = PlanQuadrantRowActions(item: item, row: row, source: source, conflict: row.conflict, page: page,
             unavailable: reason, move: { _ = moveQuadrant(page, payload, $0) },
             continueTask: item.origin == .omniFocus && sync.requiresRefresh ? nil : {
+                guard !entering else {
+                    PlanWorkflow.log.debug("Blocked quadrant continueTask during inline draft")
+                    return
+                }
                 guard viewingQuadrants, request == page.input.request, page.rows[item.id] == item else {
                     problem = PlanArchivePolicy.stale.message
                     return
                 }
                 openTaskProgress(item)
-            })
+            },
+            entering: entering)
         let boardCard = index?.card(for: item)
         let task = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,
             review: false, running: boardCard?.execution == .doing, phase: boardCard?.phase,
-            edit: { edit(item) }, toggle: { toggle(item) }, reveal: { reveal(item) },
+            edit: {
+                guard viewingQuadrants, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked quadrant edit during inline draft") }
+                    return
+                }
+                edit(item)
+            },
+            toggle: {
+                guard viewingQuadrants, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked quadrant toggle during inline draft") }
+                    return
+                }
+                toggle(item)
+            },
+            reveal: { reveal(item) },
             omniEnabled: model.omniEnabled, completion: page.completion, justCreated: item.id == createdID,
             availability: row.availability, isWeeklyFocus: page.focus.contains(item.id),
             toggleWeeklyFocus: {
-                guard viewingQuadrants, request == page.input.request, !entering, !importing,
+                guard !entering else {
+                    PlanWorkflow.log.debug("Blocked quadrant weekly focus toggle during inline draft")
+                    return
+                }
+                guard viewingQuadrants, request == page.input.request, !importing,
                       dialog == nil, store.items.contains(item) else { problem = PlanArchivePolicy.stale.message; return }
                 toggleWeeklyFocus(item, weekStart: page.week)
             },
-            quickReschedule: { handleQuickReschedule(item, to: $0, reason: $1) }, quadrant: options)
+            quickReschedule: { day, reason in
+                guard viewingQuadrants, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked quadrant quickReschedule during inline draft") }
+                    return
+                }
+                handleQuickReschedule(item, to: day, reason: reason)
+            }, quadrant: options)
             .padding(.vertical, MistLayout.buttonInset)
             .environment(\.planInsertion, PlanInsertionAction(external: insertionAction.external) { anchor, kind in
+                guard !entering else {
+                    PlanWorkflow.log.debug("Blocked quadrant insertion during inline draft")
+                    return
+                }
                 guard request == page.input.request, page.rows[anchor.id] == anchor else {
                     problem = PlanArchivePolicy.stale.message
                     return
                 }
                 insert(anchor, kind: kind, quadrant: source)
             })
-            .disabled(entering)
         let content = VStack(alignment: .leading, spacing: MistLayout.compact) {
             task
             if let index, let card = boardCard, let title = index.title(for: card) {
@@ -184,9 +250,10 @@ extension PlanCenter {
                     if title != card.phase.label, card.phase.hasReservationLabel || card.phase == .doing {
                         Text(card.phase.label).font(.caption).foregroundStyle(card.phase.color)
                     }
-                    if source == .q2, let step = card.nextStep(now: index.scope.now,
-                        catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity) {
-                        let allowed = card.allowsNextStep && index.access.canSchedule(item) &&
+                    if let step = card.nextStep(now: index.scope.now,
+                        catalog: model.omniEnabled ? store.catalog : nil, settings: store.preferences.effectiveCapacity),
+                       PlanQuadrantUI.showsNextStep(source, step) {
+                        let allowed = source == .q2 && card.allowsNextStep && index.access.canSchedule(item) &&
                             row.availability.isAvailable && !entering && (item.origin != .omniFocus || !sync.requiresRefresh)
                         PlanNextStepView(step: step, showProgress: false, showReminder: true,
                             perform: allowed ? { advance(card, $0, index.scope.version) } : nil)
@@ -224,7 +291,13 @@ extension PlanCenter {
     func changePriority(_ page: PlanQuadrantPage, _ payload: PlanDragPayload, _ target: PlanQuadrant?,
                         from origin: Section) -> Bool {
         guard section == origin, viewingQuadrants || viewingTaskBoard, !inspector.protectsInput,
-              !entering, !importing, !writes.busy, dialog == nil, !model.inProgress else { return false }
+              !entering, !importing, !writes.busy, dialog == nil, !model.inProgress else {
+            if entering {
+                let originName = origin == .taskBoard ? "board" : (origin == .quadrants ? "quadrants" : "other")
+                PlanWorkflow.log.debug("Blocked priority move during inline draft, origin=\(originName, privacy: .public)")
+            }
+            return false
+        }
         do {
             guard request == page.input.request, page.input.pending == sync.requiresRefresh else {
                 throw PlanArchivePolicy.stale

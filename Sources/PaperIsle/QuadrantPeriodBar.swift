@@ -55,6 +55,10 @@ struct QuadrantPeriodCursor: Equatable {
         return TaskBoardPeriod(unit: unit, focus: period?.focus ?? today)
     }
 
+    /// Explicit month and shifted dates are session-only. Relative choices use
+    /// the saved horizon when the planner is opened again.
+    var usesSavedHorizon: Bool { period == nil }
+
     func selecting(_ target: Choice, focus: Date? = nil) -> Self? {
         guard let unit = target.unit else {
             return Self(period: nil, horizon: target.horizon, today: today)
@@ -78,6 +82,7 @@ struct QuadrantPeriodBar: View {
     @Binding var period: TaskBoardPeriod?
     @Binding var horizon: PlanQuadrantHorizon
     let today: Date
+    var horizonChanged: ((PlanQuadrantHorizon) -> Void)? = nil
     private typealias Cursor = QuadrantPeriodCursor
 
     private enum UI {
@@ -142,7 +147,10 @@ struct QuadrantPeriodBar: View {
 
     private func apply(_ next: Cursor?) {
         guard let next, next != cursor else { return }
-        if next.horizon != horizon { horizon = next.horizon }
+        if next.horizon != horizon {
+            horizon = next.horizon
+            if next.usesSavedHorizon { horizonChanged?(next.horizon) }
+        }
         if next.period != period { period = next.period }
         PlanWorkflow.log.debug("Quadrant date filter changed, explicit period=\(next.period != nil, privacy: .public)")
     }

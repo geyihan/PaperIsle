@@ -24,8 +24,38 @@ enum TaskBoardUI {
     static let doneToggle = "显示已完成列"
     static let doneHint = "按实际完成日 · 不占在制名额"
     static let closedHint = "项目已完成，仅供查看。"
-    static let empty = "当前条件下没有可见任务"
+    static let empty = "当前暂无任务"
+    static let filteredEmpty = "当前筛选条件下没有可见任务"
+    static let onlyFinishedHidden = "当前任务均已完成，已完成列已隐藏"
+    static let clearSearch = "清除搜索"
+    static let clearFilter = "清除分组筛选"
     static func revealDone(_ count: Int) -> String { "显示已隐藏的 \(count) 项已完成任务" }
+
+    enum EmptyState: Equatable, Sendable {
+        case filtered(hasQuery: Bool, hasFilter: Bool)
+        case onlyFinishedHidden(Int)
+        case empty
+    }
+
+    static func emptyState(query: String, hasFilter: Bool, showDone: Bool,
+                           projection: TaskBoardProjection) -> EmptyState? {
+        emptyState(query: query, hasFilter: hasFilter, showDone: showDone,
+                   displayedEmpty: projection.displayed.isEmpty,
+                   onlyFinished: projection.onlyFinished,
+                   doneCount: projection.done.count)
+    }
+
+    static func emptyState(query: String, hasFilter: Bool, showDone: Bool,
+                           displayedEmpty: Bool, onlyFinished: Bool, doneCount: Int) -> EmptyState? {
+        if displayedEmpty {
+            let hasQuery = !query.isEmpty
+            return hasQuery || hasFilter ? .filtered(hasQuery: hasQuery, hasFilter: hasFilter) : .empty
+        }
+        if !showDone && onlyFinished && doneCount > .zero {
+            return .onlyFinishedHidden(doneCount)
+        }
+        return nil
+    }
 
     static func columnWidth(viewport: CGFloat, showDone: Bool) -> CGFloat {
         let count = CGFloat(TaskBoardLane.allCases.count + (showDone ? single : .zero))
@@ -225,11 +255,9 @@ struct TaskBoardView: View {
                 }
             }
             if let page, page.request.keepsLayout(for: current) {
-                if page.projection.displayed.isEmpty {
-                    Text(UI.empty).foregroundStyle(Ink.secondary)
-                } else if !doneBinding.wrappedValue && page.projection.onlyFinished {
-                    Button(UI.revealDone(page.projection.done.count)) { showDone = true }
-                        .buttonStyle(.link)
+                if let state = UI.emptyState(query: query, hasFilter: !filter.selected.isEmpty,
+                                             showDone: doneBinding.wrappedValue, projection: page.projection) {
+                    emptyBanner(state)
                 }
                 columns(page).disabled(page.request != current)
             } else if problem == nil {
@@ -431,6 +459,28 @@ struct TaskBoardView: View {
                 page = nil
                 problem = error.localizedDescription
             }
+        }
+    }
+
+    @ViewBuilder private func emptyBanner(_ state: UI.EmptyState) -> some View {
+        switch state {
+        case let .filtered(hasQuery, hasFilter):
+            HStack(spacing: MistLayout.gap) {
+                Text(UI.filteredEmpty).foregroundStyle(Ink.secondary)
+                if hasQuery {
+                    Button(UI.clearSearch) { query = "" }.buttonStyle(.link)
+                }
+                if hasFilter {
+                    Button(UI.clearFilter, action: clearSelection).buttonStyle(.link)
+                }
+            }
+        case let .onlyFinishedHidden(count):
+            HStack(spacing: MistLayout.gap) {
+                Text(UI.onlyFinishedHidden).foregroundStyle(Ink.secondary)
+                Button(UI.revealDone(count)) { showDone = true }.buttonStyle(.link)
+            }
+        case .empty:
+            Text(UI.empty).foregroundStyle(Ink.secondary)
         }
     }
 

@@ -10,6 +10,7 @@ struct PlanQuadrantView: View {
     let canBuildGroup: Bool
     let insertion: PlanQuadrant?
     let entering: Bool
+    let preparing: Bool
     let settingsRevision: UUID
     let clearSelection: () -> Void
     let settings: (PlanQuadrantPage, Bool) -> Void
@@ -76,15 +77,16 @@ struct PlanQuadrantView: View {
                     if page.input.config != nil { options(page) }
                     Button { settings(page, false) } label: {
                         Image(systemName: "slider.horizontal.3")
-                    }.help(UI.settings).accessibilityLabel(UI.settings)
+                    }.disabled(entering).help(UI.settings).accessibilityLabel(UI.settings)
                 } else { Spacer() }
-            }.disabled(entering)
+            }
             if let page = loaded, page.input == input {
                 if page.input.config == nil { onboarding(page) }
                 else {
                     HStack(spacing: MistLayout.gap) {
                         QuadrantPeriodBar(period: $session.quadrants.period, horizon: preference(\.horizon, page),
-                                          today: request.today)
+                                          today: request.today,
+                                          horizonChanged: { persistHorizon(page, $0) })
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if session.previousQuadrants != nil {
                             Button(PlannerCardUI.restoreFilter) {
@@ -93,8 +95,10 @@ struct PlanQuadrantView: View {
                                 session.refreshDates(now: .now, zone: .current)
                             }.fixedSize()
                         }
-                    }.disabled(entering)
-                    if targetMissing {
+                    }.disabled(preparing)
+                    if let problem {
+                        Text(problem).font(.caption).foregroundStyle(Ink.secondary)
+                    } else if targetMissing {
                         Text(PlannerCardUI.unavailable).font(.caption).foregroundStyle(Ink.secondary)
                     } else if let currentLanes, currentLanes.index == nil {
                         Text(PlannerCardUI.boardMissing).font(.caption).foregroundStyle(Ink.secondary)
@@ -113,7 +117,9 @@ struct PlanQuadrantView: View {
         .task(id: key) { await updateLanes(key) }
         .task(id: currentLanes?.id) { await observeLanes(currentLanes) }
         .onChange(of: settingsRevision) { _, _ in resetDisplay() }
-        .onChange(of: store.preferences.quadrantConfig) { _, _ in resetDisplay() }
+        .onChange(of: store.preferences.quadrantConfig) { previous, current in
+            handleSavedConfigChange(from: previous, to: current)
+        }
         .onChange(of: entering) { _, current in
             if current, let insertion {
                 session.quadrants.selected = insertion
@@ -123,6 +129,45 @@ struct PlanQuadrantView: View {
         .onChange(of: createdID) { _, id in
             if id != nil, let loaded, loaded.input == input { locate(in: loaded) }
         }
+    }
+
+    private var hasTemporaryDisplay: Bool {
+        guard let saved = store.preferences.quadrantConfig,
+              let display = session.quadrants.display,
+              saved.tagIDs == display.tagIDs,
+              saved.parentTagID == display.parentTagID else { return false }
+        return mergedDisplayConfig(from: display, onto: saved) != saved
+    }
+
+    private func mergedDisplayConfig(from display: PlanQuadrantConfig,
+                                     onto saved: PlanQuadrantConfig) -> PlanQuadrantConfig {
+        var next = saved
+        next.groupMode = display.groupMode
+        next.horizon = display.horizon
+        next.showCompleted = display.showCompleted
+        next.hideUnavailable = display.hideUnavailable
+        next.showUnassignedRail = display.showUnassignedRail
+        return next
+    }
+
+    private func isHorizonOnlyChange(from previous: PlanQuadrantConfig, to current: PlanQuadrantConfig) -> Bool {
+        guard previous.horizon != current.horizon else { return false }
+        var expected = previous
+        expected.horizon = current.horizon
+        return expected == current
+    }
+
+    private func handleSavedConfigChange(from previous: PlanQuadrantConfig?, to current: PlanQuadrantConfig?) {
+        if let previous, let current, isHorizonOnlyChange(from: previous, to: current),
+           var display = session.quadrants.display,
+           display.tagIDs == current.tagIDs, display.parentTagID == current.parentTagID {
+            display.horizon = current.horizon
+            session.quadrants.display = display == current ? nil : display
+            problem = nil
+            PlanWorkflow.log.debug("Quadrant horizon saved while keeping temporary display")
+            return
+        }
+        resetDisplay()
     }
 
     private func resetDisplay() {
@@ -135,6 +180,68 @@ struct PlanQuadrantView: View {
         session.quadrants.railOpen = false
         session.quadrants.target = nil
         targetMissing = false
+        problem = nil
+    }
+
+    private func canSaveDisplay(_ page: PlanQuadrantPage) -> Bool {
+        inline == nil && !entering && !preparing && loaded?.input == input && page.input == input
+            && store.generation == page.input.request.version && hasTemporaryDisplay
+    }
+
+    private func canRestoreDisplay(_ page: PlanQuadrantPage) -> Bool {
+        inline == nil && !entering && !preparing && loaded?.input == input && page.input == input
+            && hasTemporaryDisplay
+    }
+
+    private func saveDisplayDefault(_ page: PlanQuadrantPage) {
+        guard canSaveDisplay(page),
+              let saved = store.preferences.quadrantConfig,
+              let display = session.quadrants.display,
+              saved.tagIDs == display.tagIDs,
+              saved.parentTagID == display.parentTagID else {
+            PlanWorkflow.log.debug("Quadrant display default save skipped")
+            return
+        }
+        let next = mergedDisplayConfig(from: display, onto: saved)
+        guard next != saved else { return }
+        do {
+            try next.validate()
+        } catch {
+            problem = error.localizedDescription
+            PlanWorkflow.log.error("Quadrant display default validation failed: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        problem = nil
+        PlanWorkflow.log.info("Saving quadrant display defaults, group=\(next.groupMode.rawValue, privacy: .public), completed=\(next.showCompleted), hideUnavailable=\(next.hideUnavailable), rail=\(next.showUnassignedRail)")
+        save(page, next)
+    }
+
+    private func restoreDisplayDefault(_ page: PlanQuadrantPage) {
+        guard canRestoreDisplay(page) else { return }
+        session.quadrants.display = nil
+        if store.preferences.quadrantConfig?.showUnassignedRail != true {
+            session.quadrants.railQuery = ""
+            session.quadrants.railOpen = false
+        }
+        problem = nil
+        PlanWorkflow.log.info("Restored quadrant display to saved defaults")
+    }
+
+    private func persistHorizon(_ page: PlanQuadrantPage, _ horizon: PlanQuadrantHorizon) {
+        guard inline == nil, !entering, !preparing, loaded?.input == input, page.input == input,
+              store.generation == page.input.request.version,
+              var saved = store.preferences.quadrantConfig,
+              saved.horizon != horizon else { return }
+        saved.horizon = horizon
+        do {
+            try saved.validate()
+        } catch {
+            problem = error.localizedDescription
+            PlanWorkflow.log.error("Quadrant horizon validation failed: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        problem = nil
+        save(page, saved)
     }
 
     /// Column positions and availability span the whole work scope. Searching,
@@ -271,10 +378,18 @@ struct PlanQuadrantView: View {
                             }
                         }
                     }.padding().background(Ink.sheet, in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
-                    Button("确认绑定") { save(page, candidate) }.themedPrimary()
+                    Button("确认绑定") {
+                        var initial = candidate
+                        initial.horizon = PlanQuadrantConfig.newSetupHorizon
+                        save(page, initial)
+                    }.themedPrimary()
                 }
                 HStack {
-                    Button(UI.local) { save(page, page.directory.defaults) }
+                    Button(UI.local) {
+                        var initial = page.directory.defaults
+                        initial.horizon = PlanQuadrantConfig.newSetupHorizon
+                        save(page, initial)
+                    }
                     Button("手动选择或调整…") { settings(page, false) }
                 }
                 if canBuildGroup { Button(UI.newGroup) { settings(page, true) } }
@@ -285,9 +400,12 @@ struct PlanQuadrantView: View {
 
     private func preference<T>(_ path: WritableKeyPath<PlanQuadrantConfig, T>, _ page: PlanQuadrantPage) -> Binding<T> {
         Binding(get: { page.config[keyPath: path] }, set: { value in
-            guard store.generation == page.input.request.version, var next = config else { return }
+            guard store.generation == page.input.request.version,
+                  let saved = store.preferences.quadrantConfig,
+                  var next = config else { return }
             next[keyPath: path] = value
-            session.quadrants.display = next
+            session.quadrants.display = next == saved ? nil : next
+            problem = nil
         })
     }
 
@@ -308,9 +426,15 @@ struct PlanQuadrantView: View {
             Toggle("显示已完成", isOn: preference(\.showCompleted, page))
             Toggle("隐藏不可用任务", isOn: preference(\.hideUnavailable, page))
             Divider()
-            Button(UI.settings) { settings(page, false) }
+            Button(PlanQuadrantCard.Labels.saveDisplay) { saveDisplayDefault(page) }
+                .disabled(!canSaveDisplay(page))
+            Button(PlanQuadrantCard.Labels.restoreDisplay) { restoreDisplayDefault(page) }
+                .disabled(!canRestoreDisplay(page))
+            Divider()
+            Button(UI.settings) { settings(page, false) }.disabled(entering)
         } label: {
-            Label(PlanQuadrantCard.Labels.display, systemImage: "ellipsis.circle")
+            Label(PlanQuadrantCard.Labels.display,
+                  systemImage: hasTemporaryDisplay ? "ellipsis.circle.fill" : "ellipsis.circle")
         }.fixedSize().help(PlanQuadrantCard.Labels.display)
     }
 
@@ -322,7 +446,17 @@ struct PlanQuadrantView: View {
             let showRail = page.config.showUnassignedRail
             let separate = showRail && area.size.width >= UI.width + UI.railWidth && !compact
             VStack(spacing: MistLayout.interval) {
-                if let inline, insertion == nil { InlineTaskRow(inline, compact: true).id(inline.entry.id) }
+                if let inline {
+                    InlineTaskRow(inline, compact: area.size.width < UI.width)
+                        .id(inline.entry.id)
+                        .padding(.horizontal, PlannerLayout.gap)
+                        .padding(.vertical, MistLayout.gap)
+                        .background(Ink.sheet, in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: MistLayout.sidebarRadius)
+                                .strokeBorder(Ink.accent.opacity(UI.draftBorderOpacity), lineWidth: MistLayout.rim)
+                        }
+                }
                 if compact || showRail && !separate {
                     HStack {
                         if compact {
@@ -336,13 +470,13 @@ struct PlanQuadrantView: View {
                         if showRail {
                             Button(railOpen ? "返回四象限" : "查看未分级") { session.quadrants.railOpen.toggle() }
                         }
-                    }.disabled(entering)
+                    }.disabled(preparing)
                 }
                 HStack(spacing: PlannerLayout.gap) {
-                    if showRail && !separate && railOpen && !entering {
+                    if showRail && !separate && railOpen {
                         unassigned(page)
                     } else if compact {
-                        card(page, entering ? insertion ?? selected : selected).id(entering ? insertion ?? selected : selected)
+                        card(page, selected).id(selected)
                     } else {
                         VStack(spacing: PlannerLayout.gap) {
                             HStack(spacing: PlannerLayout.gap) { card(page, .q1); card(page, .q2) }
@@ -373,7 +507,7 @@ struct PlanQuadrantView: View {
         let target = session.quadrants.target
         PlanQuadrantCard(quadrant: q, sections: data.sections, count: data.count, issue: issue,
             canCreate: q != nil && !entering && request.filter.source != .markdown && remoteOK,
-            showInline: q != nil && insertion == q, create: { if let q, input == page.input { create(page, q, nil) } },
+            showInline: false, create: { if let q, input == page.input { create(page, q, nil) } },
             configure: { if !entering { settings(page, false) } },
             drop: { payload in input == page.input && move(page, payload, q) },
             taskRow: { row(page, $0, q, index) }, position: Binding(

@@ -27,29 +27,65 @@ extension PlanCenter {
 
     var linkedTaskBoard: some View {
         let actions = PlannerBoardActions(session: boardSession, request: request,
-            pending: sync.requiresRefresh, toggle: toggle, continueTask: openTaskProgress,
+            pending: sync.requiresRefresh,
+            toggle: { item in
+                guard viewingTaskBoard, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked board toggle during inline draft") }
+                    return
+                }
+                toggle(item)
+            },
+            continueTask: { item in
+                guard viewingTaskBoard, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked board continueTask during inline draft") }
+                    return
+                }
+                openTaskProgress(item)
+            },
             reschedule: { item in
-                guard viewingTaskBoard, !inspector.protectsInput, store.items.contains(item) else { return }
+                guard viewingTaskBoard, !entering, !inspector.protectsInput, store.items.contains(item) else {
+                    if entering { PlanWorkflow.log.debug("Blocked board reschedule during inline draft") }
+                    return
+                }
                 if item.scheduleParts != nil || item.schedulePinned == true {
                     edit(item)
                 } else { quickRescheduleTarget = item }
             },
             create: { day, detailed, placement in
-                guard viewingTaskBoard, !inspector.protectsInput, !entering, dialog == nil else { return }
+                guard viewingTaskBoard, !inspector.protectsInput, !entering, dialog == nil else {
+                    if entering { PlanWorkflow.log.debug("Blocked board create during inline draft") }
+                    return
+                }
                 create(.init(version: store.generation, day: day, filter: filter), detailed: detailed, placement: placement)
-            }, continueAfter: continueBoardCreation, openPriority: locatePriority, priority: boardPriority, advance: advance)
+            },
+            continueAfter: { item, placement in
+                guard viewingTaskBoard, !entering else {
+                    if entering { PlanWorkflow.log.debug("Blocked board continueAfter during inline draft") }
+                    return
+                }
+                continueBoardCreation(item, placement: placement)
+            },
+            openPriority: locatePriority, priority: boardPriority, advance: advance)
         return VStack(spacing: MistLayout.gap) {
             if let inline = inlineAccess {
                 InlineTaskRow(inline, compact: true).id(inline.entry.id)
                     .padding(.horizontal, PlannerLayout.margin)
             }
             TaskBoardView(model: model, store: store, filter: filter,
-                          clearSelection: { filter.selected.removeAll() }, edit: edit, reader: completionReader,
+                          clearSelection: { filter.selected.removeAll() },
+                          edit: { item in
+                              guard viewingTaskBoard, !entering else {
+                                  if entering { PlanWorkflow.log.debug("Blocked board edit during inline draft") }
+                                  return
+                              }
+                              edit(item)
+                          },
+                          reader: completionReader,
                           sheetChanged: { boardSheetPresented = $0 }, inspector: inspector,
                           period: boardSession.board.periodAtEntry(now: .now, zone: .current,
                               locating: boardSession.previousBoard != nil),
                           query: boardSession.board.query, links: actions)
-                .disabled(importing || writes.busy || entering)
+                .disabled(importing || writes.busy)
         }
     }
 
@@ -60,11 +96,16 @@ extension PlanCenter {
                                       taskID: item.id, fromBacklog: source == nil)
         return PlanQuadrantRowActions(item: item, row: row, source: source, conflict: row.conflict, page: page,
             unavailable: quadrantRestriction(item, page),
-            move: { _ = changePriority(page, payload, $0, from: .taskBoard) })
+            move: { _ = changePriority(page, payload, $0, from: .taskBoard) },
+            entering: entering)
     }
 
     private func locatePriority(_ item: PlanItem, _ page: PlanQuadrantPage?) {
-        guard viewingTaskBoard, !entering, !importing, !writes.busy, !inspector.protectsInput,
+        guard !entering else {
+            PlanWorkflow.log.debug("Blocked opening priority from board during inline draft")
+            return
+        }
+        guard viewingTaskBoard, !importing, !writes.busy, !inspector.protectsInput,
               dialog == nil, store.items.contains(item) else { return }
         if let page {
             guard page.input.request == request, page.rows[item.id] == item else {
@@ -113,8 +154,12 @@ extension PlanCenter {
                              afterSaving: Bool = false) {
         let now = Date(), item = card.item
         let catalog = model.omniEnabled ? store.catalog : nil
+        guard !entering else {
+            PlanWorkflow.log.debug("Blocked reservation preview during inline draft")
+            return
+        }
         guard !inspector.protectsInput, inspector.pending == nil,
-              !entering, !importing, !writes.busy, !calendarSync.busy, !model.inProgress, store.issue == nil,
+              !importing, !writes.busy, !calendarSync.busy, !model.inProgress, store.issue == nil,
               dialog == nil, smartSlot == nil, pendingTimeCheck == nil, version == store.generation,
               store.items.contains(item), item.origin != .omniFocus || (model.omniEnabled && !sync.requiresRefresh),
               GanttMove.Access(catalog: catalog, items: store.items).canSchedule(item),

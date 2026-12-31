@@ -146,10 +146,16 @@ struct PlanQuadrantRuleConfig: Codable, Hashable, Sendable {
 }
 
 struct PlanQuadrantConfig: Codable, Hashable, Sendable {
+    /// The model initializer remains broad so projections and decoded archives
+    /// keep their established semantics. New UI setup uses `newSetupHorizon`.
+    static let defaultHorizon: PlanQuadrantHorizon = .allActive
+    static let newSetupHorizon: PlanQuadrantHorizon = .today
+    static let legacyDecodedHorizon: PlanQuadrantHorizon = .allActive
+
     var parentTagID: String?
     var tagIDs: [PlanQuadrant: String] = [:]
     var groupMode: PlanQuadrantGroupMode = .project
-    var horizon: PlanQuadrantHorizon = .allActive
+    var horizon: PlanQuadrantHorizon = defaultHorizon
     var showCompleted = true
     var hideUnavailable = false
     var showUnassignedRail = false
@@ -157,7 +163,7 @@ struct PlanQuadrantConfig: Codable, Hashable, Sendable {
     var classification = PlanQuadrantRuleConfig()
 
     init(parentTagID: String? = nil, tagIDs: [PlanQuadrant: String] = [:],
-         groupMode: PlanQuadrantGroupMode = .project, horizon: PlanQuadrantHorizon = .allActive,
+         groupMode: PlanQuadrantGroupMode = .project, horizon: PlanQuadrantHorizon = defaultHorizon,
          showCompleted: Bool = true, hideUnavailable: Bool = false,
          showUnassignedRail: Bool = false, classification: PlanQuadrantRuleConfig = .init()) {
         self.parentTagID = parentTagID
@@ -180,7 +186,7 @@ struct PlanQuadrantConfig: Codable, Hashable, Sendable {
         parentTagID = try container.decodeIfPresent(String.self, forKey: .parentTagID)
         tagIDs = try container.decodeIfPresent([PlanQuadrant: String].self, forKey: .tagIDs) ?? [:]
         groupMode = try container.decodeIfPresent(PlanQuadrantGroupMode.self, forKey: .groupMode) ?? .project
-        horizon = try container.decodeIfPresent(PlanQuadrantHorizon.self, forKey: .horizon) ?? .allActive
+        horizon = try container.decodeIfPresent(PlanQuadrantHorizon.self, forKey: .horizon) ?? Self.legacyDecodedHorizon
         showCompleted = try container.decodeIfPresent(Bool.self, forKey: .showCompleted) ?? true
         hideUnavailable = try container.decodeIfPresent(Bool.self, forKey: .hideUnavailable) ?? false
         showUnassignedRail = try container.decodeIfPresent(Bool.self, forKey: .showUnassignedRail) ?? false

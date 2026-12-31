@@ -86,6 +86,17 @@ struct PlanNextStepTests {
         #expect(inherited.nextStart == next && inherited.action == nil && !inherited.unscheduled)
     }
 
+    @Test func quadrantShowsExistingReservationOutsideSecondQuadrant() throws {
+        let item = PlanItem(title: F.title, planned: day, plannedClock: F.clock, estimatedMinutes: F.half)
+        let step = try #require(PlanNextStep(item: item, now: start.addingTimeInterval(-F.second)))
+        #expect(PlanQuadrantUI.showsNextStep(.q1, step))
+        #expect(PlanQuadrantUI.showsNextStep(.q2, step))
+
+        let unscheduled = try #require(PlanNextStep(item: PlanItem(title: F.title), now: day))
+        #expect(!PlanQuadrantUI.showsNextStep(.q1, unscheduled))
+        #expect(PlanQuadrantUI.showsNextStep(.q2, unscheduled))
+    }
+
     @Test func exhaustedAndInvalidInputs() throws {
         var item = PlanItem(title: F.title, estimatedMinutes: F.half, actualMinutes: F.hour)
         let spent = try #require(PlanNextStep(item: item, now: day))

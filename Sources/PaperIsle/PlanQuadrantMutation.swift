@@ -145,7 +145,9 @@ extension PlanStore {
         }
         // A local disk error after a verified remote change must never repeat the command.
         do {
-            let config = (store.preferences.quadrantConfig ?? .init()).replacingBindings(with: binding)
+            let base = store.preferences.quadrantConfig
+                ?? PlanQuadrantConfig(horizon: PlanQuadrantConfig.newSetupHorizon)
+            let config = base.replacingBindings(with: binding)
             var next = store.preferences
             if let milestone = next.effectiveCapacity.milestoneTagID, binding.managed.contains(milestone) {
                 throw OmniWritePolicy.invalidChoice

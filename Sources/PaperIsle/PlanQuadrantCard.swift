@@ -24,6 +24,11 @@ extension PlanQuadrant {
 struct PlanQuadrantCard: View {
     enum Labels {
         static let display = "分组与显示"
+        static let saveDisplay = "保存当前显示为默认"
+        static let restoreDisplay = "恢复本次查看默认"
+        static let empty = "没有任务"
+        static let createTask = "新建任务"
+        static let openSettings = "打开显示设置"
         static let hiddenUndated = "无日期任务会被当前日期范围隐藏。"
         static let hiddenDated = "安排日期后，任务将不再显示在「无日期」中。"
         static func schedule(_ day: Date, today: Date) -> String {
@@ -147,7 +152,7 @@ struct PlanQuadrantCard: View {
                 InlineTaskRow(inline, compact: true).id(inline.entry.id)
             }
             if sections.isEmpty {
-                Text("没有任务").foregroundStyle(Ink.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyState
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: .zero, pinnedViews: [.sectionHeaders]) {
@@ -202,6 +207,30 @@ struct PlanQuadrantCard: View {
             if dateFiltered && !dated { Text(Labels.hiddenUndated) }
             else if undatedOnly && dated { Text(Labels.hiddenDated) }
         }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: MistLayout.gap) {
+            Text(Labels.empty).foregroundStyle(Ink.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: MistLayout.gap) { emptyActions }
+                VStack(spacing: MistLayout.gap) { emptyActions }
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var emptyActions: some View {
+        if quadrant != nil && canCreate && issue == nil {
+            Button(Labels.createTask, action: create)
+                .disabled(inline != nil)
+                .accessibilityLabel("新建" + title + "任务")
+        }
+        Button(Labels.openSettings, action: configure)
+            .disabled(inline != nil)
+            .accessibilityLabel(PlanQuadrantUI.settings)
     }
 
     private var addIcon: some View {

@@ -25,7 +25,7 @@ struct TaskBoardToolbar: View {
 
         static func hint(_ subset: TaskBoardPeriod.Subset, lane: String) -> String {
             switch subset {
-            case .period: "本期有排期、到期或投入的未完成任务，以及本期完成的任务。分段任务只计一次。"
+            case .period: "当前周期内有排期、到期或投入的未完成任务，以及本期完成的任务（不含无日期任务）。分段任务只计一次。"
             case .doing: "本期在「\(lane)」列的任务，包含手动移入的任务。"
             case .done: "按实际完成日期显示本期完成的任务。"
             case .overdue: "本期以前已过最后排期或截止日期、仍未完成的任务。"
@@ -155,7 +155,11 @@ struct TaskBoardToolbar: View {
             .overlay { Capsule().strokeBorder(selected ? Ink.primary : Ink.edge, lineWidth: MistLayout.separator) }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(count)
+        .accessibilityHint(hint(for: subset))
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(hint(for: subset))
     }
 }
