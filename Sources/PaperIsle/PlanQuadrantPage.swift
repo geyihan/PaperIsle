@@ -182,7 +182,8 @@ struct PlanQuadrantPage: Sendable {
         } else {
             result = try PlanQuadrantProjection.build(items: items, preferences: preferences, filter: filter,
                 catalog: catalog, dependencies: dependencies, config: config, query: input.query, today: request.today,
-                omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period)
+                omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period,
+                generation: request.version)
         }
         projection = result
         self.input = input

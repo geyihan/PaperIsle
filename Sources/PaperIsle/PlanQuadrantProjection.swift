@@ -92,7 +92,8 @@ struct PlanQuadrantProjection: Sendable {
                       dependencies: [PlanDependency] = [], config: PlanQuadrantConfig, query: String = "",
                       today: Date = .now, omniEnabled: Bool = true,
                       projectDisplay: PlanProjectDisplay = .automatic,
-                      period: TaskBoardPeriod? = nil, now: Date = .now) throws -> Self {
+                      period: TaskBoardPeriod? = nil, now: Date = .now,
+                      derivedSnapshot: PlanDerivedSnapshot? = nil, generation: UUID? = nil) throws -> Self {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try config.validate()
@@ -126,6 +127,14 @@ struct PlanQuadrantProjection: Sendable {
         }
         let access = OmniCompletionAccess(enabled: omniEnabled, catalog: source, items: items)
         let timing = PlanTimeIndex(items: items, catalog: source, dependencies: dependencies)
+        // Keep a single read-only semantic snapshot available to the quadrant
+        // adapter. The legacy indexes remain as a compatibility fallback for
+        // unavailable work scopes and older callers.
+        let derived = work.unavailable ? nil : try (derivedSnapshot ?? PlanDerivedSnapshot(
+            items: items, catalog: source, preferences: preferences,
+            dependencies: dependencies, now: now, generation: generation
+        ))
+        if let generation { try derived?.requireCompatible(with: generation) }
         // The board and quadrants share effective deadlines. A leaf-only action
         // index must never decide which parent rows are visible in quadrants.
         // Even without a date filter, an earlier parent/project deadline
@@ -170,7 +179,8 @@ struct PlanQuadrantProjection: Sendable {
             if config.classification.mode == .tags {
                 return config.classify(item.tags)
             }
-            let effectiveDue = graph?.actions[item.id]?.due ?? item.due
+            let effectiveDue = derived?.action(for: item.id)?.effectiveDue
+                ?? graph?.actions[item.id]?.due ?? item.due
             return (config.classification.classify(item: item, catalog: source, today: day,
                                                    effectiveDue: effectiveDue), false, false)
         }
@@ -224,7 +234,8 @@ struct PlanQuadrantProjection: Sendable {
             }
             guard config.showCompleted || item.status != .done else { continue }
             if needsSchedule, graph == nil, item.scheduleParts != nil { try item.validateStoredParts() }
-            let deadline = graph?.actions[item.id]?.due ?? item.due
+            let deadline = derived?.action(for: item.id)?.effectiveDue
+                ?? graph?.actions[item.id]?.due ?? item.due
             guard matchesHorizon(item, deadline: deadline) else { continue }
             guard PlanProjection.matchesGroup(item, preferences: preferences, selected: selected, tagParents: parents)
                 else { continue }
@@ -232,8 +243,9 @@ struct PlanQuadrantProjection: Sendable {
             if !term.isEmpty && !item.title.localizedStandardContains(term) &&
                 current?.fullName.localizedStandardContains(term) != true &&
                 !item.tags.contains(where: { (byTag[$0.id] ?? $0).fullName.localizedStandardContains(term) }) { continue }
-            let state = PlanTimeModel.availability(for: item, referenceDay: day, catalog: source,
-                projectStatuses: timing.statuses, blockedByDependency: timing.blocked, calendar: cal)
+            let state = derived?.availability(for: item.id, referenceDay: day, calendar: cal)
+                ?? PlanTimeModel.availability(for: item, referenceDay: day, catalog: source,
+                    projectStatuses: timing.statuses, blockedByDependency: timing.blocked, calendar: cal)
             if config.hideUnavailable && item.status != .done && !state.isAvailable { continue }
             if let current { projects[current.id] = current }
             let match = indexed ?? classify(item)

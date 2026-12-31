@@ -50,6 +50,7 @@ struct GanttProjection: Sendable {
         let depth: Int
         fileprivate(set) var hasChildren = false
         let planned: Date?
+        let effectiveDue: Date?
         let inherited: Bool
         let canMove: Bool
         let canMoveDue: Bool
@@ -60,12 +61,28 @@ struct GanttProjection: Sendable {
         let linkedDocumentCount: Int
         var id: UUID { item.id }
 
+        var effectiveDueDay: Date? { effectiveDue.map(PlanPolicy.calendar.startOfDay(for:)) }
+
+        var effectiveHasBuffer: Bool {
+            guard let dueDay = effectiveDueDay, let end = scheduleSpan?.estimatedEnd,
+                  !conflict, !isMilestone else { return false }
+            return PlanPolicy.calendar.compare(dueDay, to: end, toGranularity: .day) == .orderedDescending
+        }
+
+        var effectiveOverrunsDue: Bool {
+            guard let dueDay = effectiveDueDay, let end = scheduleSpan?.estimatedEnd,
+                  !conflict, !isMilestone else { return false }
+            return PlanPolicy.calendar.compare(end, to: dueDay, toGranularity: .day) == .orderedDescending
+        }
+
         fileprivate init(_ item: PlanItem, depth: Int, schedule: OmniPlanSchedule?, now: Date,
-                         access: GanttMove.Access, catalog: OmniCatalog?, settings: PlanCapacitySettings) {
+                         effectiveDue: Date?, access: GanttMove.Access, catalog: OmniCatalog?,
+                         settings: PlanCapacitySettings) {
             self.item = item
             self.depth = depth
             let effective = item.status == .done ? nil : schedule
             planned = effective?.day ?? item.planned
+            self.effectiveDue = effectiveDue
             inherited = effective?.inherited == true
             // A clipped or filtered subtree is not evidence that a task is a leaf.
             canMove = !inherited && access.canMove(item)
@@ -74,23 +91,23 @@ struct GanttProjection: Sendable {
             scheduleSpan = span
             isMilestone = span?.isMilestone == true
             linkedDocumentCount = item.documentKeys.count
-            if let planned, let due = item.due {
+            if let planned, let due = effectiveDue {
                 conflict = PlanPolicy.calendar.compare(due, to: planned, toGranularity: .day) == .orderedAscending
             } else { conflict = false }
-            overdue = item.status != .done && item.due.map { $0 < now } == true
+            overdue = item.status != .done && effectiveDue.map { $0 < now } == true
         }
 
         fileprivate func intersects(_ window: DateInterval) -> Bool {
             if let parts = item.scheduleParts {
                 // A gap between reservations is not a scheduled day.
-                return window.includesMarker(item.due) || parts.contains { window.includesMarker($0.day) }
+                return window.includesMarker(effectiveDue) || parts.contains { window.includesMarker($0.day) }
             }
             // The due day and estimated duration span both belong to the window.
             if let planned, !conflict {
-                let endEdge = [item.due, scheduleSpan?.estimatedEnd].compactMap { $0 }.max() ?? planned
+                let endEdge = [effectiveDue, scheduleSpan?.estimatedEnd].compactMap { $0 }.max() ?? planned
                 return planned < window.end && endEdge >= window.start
             }
-            return window.includesMarker(planned) || window.includesMarker(item.due)
+            return window.includesMarker(planned) || window.includesMarker(effectiveDue)
         }
     }
 
@@ -124,14 +141,15 @@ struct GanttProjection: Sendable {
                 if item.status == .done { finished += 1 }
             }
             let row = Row(item, depth: depth, schedule: context.tree.schedules[item], now: context.now,
+                          effectiveDue: context.derived.action(for: item.id)?.effectiveDue ?? item.due,
                           access: context.moves, catalog: context.catalog, settings: context.settings)
             let matches = row.intersects(context.interval)
-            if matches && !row.conflict, let first = row.planned ?? item.due {
-                let last = [item.due, row.scheduleSpan?.estimatedEnd, first].compactMap { $0 }.max() ?? first
+            if matches && !row.conflict, let first = row.planned ?? row.effectiveDue {
+                let last = [row.effectiveDue, row.scheduleSpan?.estimatedEnd, first].compactMap { $0 }.max() ?? first
                 summaryStart = min(summaryStart ?? first, first, last)
                 summaryEnd = max(summaryEnd ?? last, first, last)
             }
-            let undated = row.planned == nil && item.due == nil && item.completed == nil
+            let undated = row.planned == nil && row.effectiveDue == nil && item.completed == nil
             let visible = matches || undated || context.interval.includesMarker(item.completed)
             if children.isEmpty {
                 if visible { rows.append(row) }
@@ -158,6 +176,7 @@ struct GanttProjection: Sendable {
         let selected: Set<String>
         let customer: OmniFolderIndex.Resolution?
         let tagParents: [String: String]
+        let derived: PlanDerivedSnapshot
         let interval: DateInterval
         let now: Date
 
@@ -170,7 +189,9 @@ struct GanttProjection: Sendable {
 
     static func make(items: [PlanItem], catalog: OmniCatalog?, preferences: PlanPreferences,
                      filter: PlanFilter, interval: DateInterval, now: Date,
-                     projectDocuments: [String: [EntryKey]] = [:]) throws -> Self {
+                     projectDocuments: [String: [EntryKey]] = [:],
+                     dependencies: [PlanDependency] = [], generation: UUID? = nil,
+                     derivedSnapshot: PlanDerivedSnapshot? = nil) throws -> Self {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try PlanPolicy.validateDate(now)
@@ -182,6 +203,11 @@ struct GanttProjection: Sendable {
               interval.end <= upper else { throw PlanPolicy.invalid }
         let selected = try filter.validatedSelection(preferences: preferences)
         let work = try preferences.workScope.resolve(catalog: catalog)
+        let derived = try derivedSnapshot ?? PlanDerivedSnapshot(
+            items: items, catalog: catalog, preferences: preferences,
+            dependencies: dependencies, now: now, generation: generation
+        )
+        if let generation { try derived.requireCompatible(with: generation) }
         let customer = try filter.customerResolution(in: catalog, work: work)
         var identities = Set<UUID>(), remote = [String: Int]()
         for (offset, item) in items.enumerated() {
@@ -202,7 +228,8 @@ struct GanttProjection: Sendable {
         let context = Context(tree: tree, moves: GanttMove.Access(catalog: catalog, items: items),
                               catalog: catalog, settings: preferences.effectiveCapacity,
                               filter: filter, preferences: preferences, selected: selected,
-                              customer: customer, tagParents: tagParents, interval: interval, now: now)
+                              customer: customer, tagParents: tagParents, derived: derived,
+                              interval: interval, now: now)
         var groups = [String: Project]()
         func appendRoot(_ item: PlanItem) throws {
             // The validated hierarchy requires every descendant to have

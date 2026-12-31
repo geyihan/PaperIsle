@@ -300,6 +300,9 @@ struct PlanProjection: Sendable {
     let runningIDs: Set<UUID>
     let executionPhases: [UUID: PlanExecution.Phase]
     let nextExecutionChange: Date?
+    /// The validated semantic source used by this calendar projection.
+    let derived: PlanDerivedSnapshot
+    let effectiveDues: [UUID: Date]
 
     /// The Gantt chart and the calendar's post-save reveal must respect the
     /// same collapsed tag branches and unassigned buckets.
@@ -329,7 +332,8 @@ struct PlanProjection: Sendable {
                      libraries: [UUID: String] = [:], catalog: OmniCatalog? = nil,
                      projectDisplay: PlanProjectDisplay = .automatic,
                      dependencies: [PlanDependency] = [],
-                     busy: [CalendarBusySpan] = [], now: Date = .now) throws -> Self {
+                     busy: [CalendarBusySpan] = [], now: Date = .now,
+                     derivedSnapshot: PlanDerivedSnapshot? = nil) throws -> Self {
         try Task.checkCancellation()
         try PlanPolicy.validateDate(now)
         let selected = try filter.validatedSelection(preferences: preferences)
@@ -340,6 +344,19 @@ struct PlanProjection: Sendable {
         let localTree = (filter.source == nil || filter.source == .local) && snapshot.contains { $0.localParentID != nil }
         let useHierarchy = filter.scope != .month && (externalTree || localTree)
         let work = try preferences.workScope.resolve(catalog: catalog)
+        let derivedInput: [PlanItem]
+        if derivedSnapshot != nil {
+            derivedInput = snapshot
+        } else {
+            // Keep the legacy read-only projection boundary for an unscoped
+            // malformed archive. Report writing performs the final rejection.
+            var seenDerived = Set<UUID>()
+            derivedInput = snapshot.filter { seenDerived.insert($0.id).inserted }
+        }
+        let derived = try derivedSnapshot ?? PlanDerivedSnapshot(
+            items: derivedInput, catalog: catalog, preferences: preferences,
+            dependencies: dependencies, now: now
+        )
         let customer = try filter.customerResolution(in: catalog, work: work)
         // Validate the entire directory before reducing it. The hierarchy
         // below still needs every row to verify parent links and schedules.
@@ -522,11 +539,12 @@ struct PlanProjection: Sendable {
         for row in results where selected.isEmpty || !selected.isDisjoint(with: row.keys) {
             guard let first = row.dates.first else { continue }
             let refDay = filter.scope == .unscheduled ? referenceToday : first
-            let availability = PlanTimeModel.availability(
-                for: row.item, referenceDay: refDay, catalog: catalog,
-                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
-                calendar: cal
-            )
+            let availability = derived.availability(for: row.item.id, referenceDay: refDay, calendar: cal)
+                ?? PlanTimeModel.availability(
+                    for: row.item, referenceDay: refDay, catalog: catalog,
+                    projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                    calendar: cal
+                )
             availabilities[row.item.id] = availability
             if filter.hideUnavailable && filter.scope != .review &&
                 (row.item.status == .todo || row.item.status == .doing) && !availability.isAvailable {
@@ -537,7 +555,11 @@ struct PlanProjection: Sendable {
             for date in row.dates { byDay[date, default: []].append(row.item) }
         }
         let days = try filter.dates.map { date in
-            let assigned = (byDay[date] ?? []).sorted(by: ordered)
+            let assigned = (byDay[date] ?? []).sorted { left, right in
+                ordered(left, right) { item in
+                    derived.action(for: item.id)?.effectiveDue ?? item.due
+                }
+            }
             let outline = try hierarchy.map { try PlanCalendarOutline(items: assigned, tree: $0, context: context) }
             if let outline {
                 for row in outline.rows where availabilities[row.id] == nil {
@@ -578,6 +600,7 @@ struct PlanProjection: Sendable {
         }
         let buckets = grouping == .tag && preferences.hideEmpty
             ? chooserBuckets.filter { $0.count > .zero || selected.contains($0.id) } : chooserBuckets
+        let effectiveDues = derived.actions.compactMapValues(\.effectiveDue)
         return Self(days: days, buckets: buckets, chooserBuckets: chooserBuckets,
                     projectLabels: projectLabels, stats: PlanStats(all, runningIDs: runningIDs), count: results.count,
                     hiddenCancelled: hiddenCancelled, hiddenUnavailable: hiddenUnavailable,
@@ -587,13 +610,16 @@ struct PlanProjection: Sendable {
                     needsOmniMetaRefresh: needsOmniMetaRefresh,
                     customer: filter.customer, customerLabel: customer?.label, workScope: work,
                     workNeedsCatalog: preferences.workScope.requiresCatalog,
-                    runningIDs: runningIDs, executionPhases: executionPhases, nextExecutionChange: nextExecutionChange)
+                    runningIDs: runningIDs, executionPhases: executionPhases, nextExecutionChange: nextExecutionChange,
+                    derived: derived, effectiveDues: effectiveDues)
     }
 
-    private static func ordered(_ a: PlanItem, _ b: PlanItem) -> Bool {
+    private static func ordered(_ a: PlanItem, _ b: PlanItem,
+                                effectiveDue: (PlanItem) -> Date?) -> Bool {
         if a.extra != b.extra { return !a.extra }
         if a.status != b.status { return priority(a.status) < priority(b.status) }
-        if a.due != b.due { return (a.due ?? .distantFuture) < (b.due ?? .distantFuture) }
+        let leftDue = effectiveDue(a), rightDue = effectiveDue(b)
+        if leftDue != rightDue { return (leftDue ?? .distantFuture) < (rightDue ?? .distantFuture) }
         return a.title.localizedStandardCompare(b.title) == .orderedAscending
     }
 

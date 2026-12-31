@@ -51,7 +51,8 @@ struct TaskBoardScope: Sendable {
     init(items: [PlanItem], catalog: OmniCatalog?, version: UUID, enabled: Bool,
          preferences: PlanPreferences = .init(), dependencies: [PlanDependency] = [],
          rules: ActionRules = .init(), filter: PlanFilter = .init(), now: Date,
-         includeCompletedHistory: Bool = false) throws {
+         includeCompletedHistory: Bool = false,
+         derivedSnapshot: PlanDerivedSnapshot? = nil) throws {
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         try Task.checkCancellation()
         let directory = enabled ? catalog : nil
@@ -59,6 +60,11 @@ struct TaskBoardScope: Sendable {
         guard !work.unavailable else { throw PlanWorkScope.unavailable }
         try PlanDependencyValidator.validate(dependencies, items: items)
         try PlanWorkLog.validate(items)
+        let derived = try derivedSnapshot ?? PlanDerivedSnapshot(
+            items: items, catalog: directory, preferences: preferences,
+            dependencies: dependencies, now: now, generation: version
+        )
+        try derived.requireCompatible(with: version)
         let graph = try ActionSnapshot(items: items, catalog: directory, preferences: preferences,
                                        dependencies: dependencies, rules: rules, now: now)
         // Scope is independent of the displayed period. Hidden dates still
@@ -141,7 +147,8 @@ struct TaskBoardScope: Sendable {
             let explicitEnd = TaskBoardPeriod.explicitEnd(for: item, schedule: schedule, catalog: directory,
                                                           settings: settings)
             let card = Card(item: item, parent: parent, action: action?.state,
-                            deadline: action?.due ?? item.due, execution: execution.status, phase: execution.phase,
+                            deadline: derived.action(for: item.id)?.effectiveDue ?? action?.due ?? item.due,
+                            execution: execution.status, phase: execution.phase,
                             schedule: schedule, explicitEnd: explicitEnd,
                             estimatedMinutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: directory),
                             isHistorical: membership.historical, closedProject: membership.closed)

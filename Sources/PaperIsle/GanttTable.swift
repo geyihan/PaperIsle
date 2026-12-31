@@ -357,7 +357,7 @@ private struct GanttHostedRow: View {
                                         }
                                     }
                                     Text(subtitle(row)).font(.caption).lineLimit(1).monospacedDigit()
-                                        .foregroundStyle((row.overdue || row.conflict || row.scheduleSpan?.overrunsDue == true)
+                                        .foregroundStyle((row.overdue || row.conflict || row.effectiveOverrunsDue)
                                                          ? PlanCalendarLayout.amber : Ink.secondary)
                                 }
                             }
@@ -421,7 +421,7 @@ private struct GanttHostedRow: View {
         let state: String
         if row.isMilestone { state = "里程碑" }
         else if row.conflict { state = UI.conflict }
-        else if row.scheduleSpan?.overrunsDue == true { state = "预计超期" }
+        else if row.effectiveOverrunsDue { state = "预计超期" }
         else if row.overdue { state = UI.overdue }
         else { state = row.item.status.label }
         var dates = row.inherited ? UI.follows : ""
@@ -429,7 +429,7 @@ private struct GanttHostedRow: View {
         if let span = row.scheduleSpan, !span.isMilestone, span.durationDays > 1 {
             dates += " (\(span.durationDays)天)"
         }
-        if let due = row.item.due {
+        if let due = row.effectiveDue {
             if let planned = row.planned {
                 if !PlanPolicy.calendar.isDate(planned, inSameDayAs: due) {
                     dates += (row.conflict ? UI.separator + UI.due : UI.range) + UI.shortDate(due)
@@ -453,9 +453,9 @@ private struct GanttHostedRow: View {
         if row.conflict { fields.append(UI.conflictHelp) }
         if row.overdue { fields.append(UI.overdue) }
         if let date = row.planned { fields.append((row.inherited ? UI.follows : UI.plan) + PlanReport.Format.date(date)) }
-        if let date = row.item.due { fields.append(UI.due + PlanReport.Format.date(date, time: true)) }
+        if let date = row.effectiveDue { fields.append(UI.due + PlanReport.Format.date(date, time: true)) }
         if let date = row.item.completed { fields.append(UI.done + PlanReport.Format.date(date, time: true)) }
-        if row.planned == nil && row.item.due == nil { fields.append(UI.noDate) }
+        if row.planned == nil && row.effectiveDue == nil { fields.append(UI.noDate) }
         return fields.joined(separator: PlanReport.Format.newline)
     }
 }

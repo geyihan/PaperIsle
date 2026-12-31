@@ -4,6 +4,15 @@
 
 尚未交付的功能见[开发计划与历史待办](Roadmap.md)，包括[钉钉与飞书直连](Roadmap.md#钉钉与飞书日历)。下文记录各版本的交付范围和验证结果。
 
+## 1.0.5 共享计划派生语义（118）
+
+基线为 1.0.4（117）。本轮先冻结计划视图共用的只读派生语义，不改变计划存储格式、外部权限和写回范围。
+
+- **共享快照**　[PlanDerivedSnapshot](../Sources/PaperIsle/PlanDerivedSnapshot.swift)以一次已校验的任务、目录、偏好和依赖输入生成不可变结果。每个任务保留父链、有效截止日、可用性、依赖阻塞、项目标识和标签标识，并提供父子索引。构造前检查数量、重复标识、依赖图、目录一致性和父链循环，响应取消。
+- **四象限接入**　[PlanQuadrantProjection](../Sources/PaperIsle/PlanQuadrantProjection.swift)优先读取快照中的有效截止日和可用性，原有筛选、排序、父级上下文和写回校验保持不变。工作范围不可用时沿用兼容回退路径。
+- **看板、日历和甘特图接入**　[TaskBoardScope](../Sources/PaperIsle/TaskBoardScope.swift)、[PlanProjection](../Sources/PaperIsle/PlanProjection.swift)和[GanttProjection](../Sources/PaperIsle/GanttProjection.swift)接受同一只读快照。看板保留筛选后的父链，日历保留按分配日计算的可用性，甘特图保留原有依赖预览和写回校验。
+- **验证**　[共享快照测试](../Tests/PaperIsleTests/PlanDerivedSnapshotTests.swift)覆盖四视图有效截止日和任务标识契约、重复标识、循环关系、generation 失效、源数据不变以及 5,000、20,000 项构造基线。快照内部旧索引的重复扫描仍列入后续性能优化。
+
 ## 1.0.2 计划清单与设置中心（115）
 
 基线为 1.0.1（114）。[父子任务显示规则](Planner.md#在清单里查看父子任务) · [设置中心](Appearance.md#设置中心) · [发布复审](Checks.md#102-发布复审)

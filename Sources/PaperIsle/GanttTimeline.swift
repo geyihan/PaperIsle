@@ -110,7 +110,7 @@ struct GanttTimeline: View {
     private func task(_ row: GanttProjection.Row, in context: inout GraphicsContext, size: CGSize) {
         let span = row.scheduleSpan
         let plot = GanttPlot(period: period, size: size, planned: span?.startDay ?? row.planned,
-                             deadline: span?.estimatedEnd ?? row.item.due, completed: row.item.completed)
+                             deadline: span?.estimatedEnd ?? row.effectiveDue, completed: row.item.completed)
         func symbol(_ name: String, at point: CGPoint, color: Color, fontSize: CGFloat = UI.marker) {
             context.draw(Text(Image(systemName: name)).font(.system(size: fontSize, weight: .semibold))
                 .foregroundColor(color), at: point)
@@ -135,9 +135,9 @@ struct GanttTimeline: View {
         }
 
         let mid = size.height * UI.mid
-        let duePoint = dayX(row.item.due).map { CGPoint(x: $0, y: mid) }
+        let duePoint = dayX(row.effectiveDue).map { CGPoint(x: $0, y: mid) }
 
-        if row.isMilestone, let mPoint = dayX(span?.startDay ?? row.planned ?? row.item.due).map({ CGPoint(x: $0, y: mid) }) {
+        if row.isMilestone, let mPoint = dayX(span?.startDay ?? row.planned ?? row.effectiveDue).map({ CGPoint(x: $0, y: mid) }) {
             // Milestone: large solid 14 pt diamond + right label, no duration bar.
             symbol(UI.dueSymbol, at: mPoint, color: tone, fontSize: 14)
             caption(row.item.title, target: markBox(mPoint), width: size.width, allowInside: false, in: &context)
@@ -150,7 +150,7 @@ struct GanttTimeline: View {
             context.fill(block.path, with: .color(tone))
 
             // Draw diagonal amber-red overrun hatch beyond dueDay when estimatedEnd > dueDay.
-            if span.overrunsDue, let dueX = dayX(span.dueDay), dueX < block.rect.maxX {
+            if row.effectiveOverrunsDue, let dueX = dayX(row.effectiveDueDay), dueX < block.rect.maxX {
                 let overrunRect = CGRect(x: max(block.rect.minX, dueX), y: block.rect.minY,
                                          width: block.rect.maxX - max(block.rect.minX, dueX), height: block.rect.height)
                 context.clipToLayer { layer in
@@ -168,7 +168,7 @@ struct GanttTimeline: View {
             }
 
             // Draw dashed buffer line + due diamond when estimatedEnd < dueDay.
-            if span.hasBuffer, let duePt = duePoint, duePt.x > block.rect.maxX + 2 {
+            if row.effectiveHasBuffer, let duePt = duePoint, duePt.x > block.rect.maxX + 2 {
                 var dash = Path()
                 dash.move(to: CGPoint(x: block.rect.maxX + 2, y: mid))
                 dash.addLine(to: CGPoint(x: duePt.x - 6, y: mid))
@@ -177,7 +177,7 @@ struct GanttTimeline: View {
                 symbol(UI.dueSymbol, at: duePt, color: row.overdue ? PlanCalendarLayout.amber : tone, fontSize: 10)
             } else if let duePt = duePoint {
                 // Due diamond sits on or inside the bar end.
-                let color = (span.overrunsDue || row.overdue) ? GanttDragUI.invalid : Ink.sheet
+                let color = (row.effectiveOverrunsDue || row.overdue) ? GanttDragUI.invalid : Ink.sheet
                 symbol(UI.dueSymbol, at: duePt, color: color, fontSize: 10)
             }
 

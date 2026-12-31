@@ -312,7 +312,7 @@ enum GanttExportRenderer {
                         ctx.addPath(path)
                         ctx.fillPath()
 
-                        if span.hasBuffer, let dueDay = span.dueDay, let dPos = period.position(of: dueDay) {
+                        if row.effectiveHasBuffer, let dueDay = row.effectiveDueDay, let dPos = period.position(of: dueDay) {
                             let dx = plotX + dPos * plotW
                             ctx.saveGState()
                             ctx.setStrokeColor(inkSecondary)
@@ -323,10 +323,10 @@ enum GanttExportRenderer {
                             ctx.strokePath()
                             ctx.restoreGState()
                             drawDiamond(center: CGPoint(x: dx, y: rect.midY), radius: 4.5, color: tone, in: ctx)
-                        } else if span.overrunsDue, let dueDay = span.dueDay, let dPos = period.position(of: dueDay) {
+                        } else if row.effectiveOverrunsDue, let dueDay = row.effectiveDueDay, let dPos = period.position(of: dueDay) {
                             let dx = plotX + dPos * plotW
                             drawDiamond(center: CGPoint(x: dx, y: rect.midY), radius: 4.5, color: amberColor, in: ctx)
-                        } else if let dueDay = span.dueDay, let dPos = period.position(of: dueDay) {
+                        } else if let dueDay = row.effectiveDueDay, let dPos = period.position(of: dueDay) {
                             let dx = plotX + dPos * plotW
                             drawDiamond(center: CGPoint(x: dx, y: rect.midY), radius: 4.5, color: tone, in: ctx)
                         }

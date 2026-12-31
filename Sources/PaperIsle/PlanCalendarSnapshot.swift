@@ -60,12 +60,17 @@ struct PlanCalendarSnapshot: Sendable {
 
     init(request: PlanRequest, items: [PlanItem], preferences: PlanPreferences, libraries: [UUID: String],
          catalog: OmniCatalog?, dependencies: [PlanDependency], calendar feed: CalendarBusyFeed.Result,
-         now: Date = .now) throws {
+         now: Date = .now, derivedSnapshot: PlanDerivedSnapshot? = nil) throws {
         try Task.checkCancellation()
         guard items.count <= PlanPolicy.maxItems else { throw PlanArchivePolicy.full }
         guard Set(items.lazy.map(\.id)).count == items.count else { throw PlanArchivePolicy.invalidSync }
         let filter = request.filter
         try PlanPolicy.validateDate(filter.focus)
+        let derived = try derivedSnapshot ?? PlanDerivedSnapshot(
+            items: items, catalog: catalog, preferences: preferences,
+            dependencies: dependencies, now: now, generation: request.version
+        )
+        try derived.requireCompatible(with: request.version)
         // The toggle or permission can change while an earlier calendar read is in flight.
         let status: CalendarBusyFeed.Status = request.calendarEnabled ? feed.status : .off
         let visibleFeed = status.showsBusy ? feed : CalendarBusyFeed.Result(status: status)
@@ -73,7 +78,8 @@ struct PlanCalendarSnapshot: Sendable {
         self.calendar = calendar
         let page = try PlanProjection.make(items: items, preferences: preferences, filter: filter, libraries: libraries,
                                            catalog: catalog, projectDisplay: request.projectDisplay,
-                                           dependencies: dependencies, busy: calendar.spans, now: now)
+                                           dependencies: dependencies, busy: calendar.spans, now: now,
+                                           derivedSnapshot: derived)
         projection = page
         let conflicts = try WeekConflictSummary(request: request, rows: page.rows, items: items, preferences: preferences,
                                                 catalog: catalog, dependencies: dependencies, calendar: calendar)
@@ -146,7 +152,8 @@ struct PlanCalendarSnapshot: Sendable {
             if grid {
                 let data = DayTimelineLayout.build(date: day.date, items: day.items,
                     catalog: catalog, timeIndex: page.timeIndex,
-                    settings: preferences.effectiveCapacity, busy: calendar.spans)
+                    settings: preferences.effectiveCapacity, busy: calendar.spans,
+                    effectiveDues: page.effectiveDues, derivedSnapshot: page.derived)
                 layouts[day.date] = base.isEmpty ? data : data.orderingUntimed(by: assignments)
             }
         }

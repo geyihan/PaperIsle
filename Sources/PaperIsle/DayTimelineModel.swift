@@ -211,7 +211,9 @@ enum DayTimelineLayout {
         timeIndex: PlanTimeIndex? = nil,
         settings: PlanCapacitySettings = .init(),
         busy: [CalendarBusySpan] = [],
-        calendar: Calendar = PlanPolicy.calendar
+        calendar: Calendar = PlanPolicy.calendar,
+        effectiveDues: [UUID: Date] = [:],
+        derivedSnapshot: PlanDerivedSnapshot? = nil
     ) -> DayTimelineSnapshot {
         let dayStart = calendar.startOfDay(for: date)
         let dayInterval = calendar.dateInterval(of: .day, for: dayStart)
@@ -278,7 +280,7 @@ enum DayTimelineLayout {
         for item in items where !item.missing && item.status.countsAsWork {
             guard seenTasks.insert(item.id).inserted else { continue }
             func exceedsDue(start: Date, finish: Date) -> Bool {
-                guard let due = item.due else { return false }
+                guard let due = effectiveDues[item.id] ?? item.due else { return false }
                 let bound: Date
                 if item.origin != .omniFocus && due == calendar.startOfDay(for: due),
                    let civil = calendar.dateInterval(of: .day, for: due) {
@@ -286,11 +288,12 @@ enum DayTimelineLayout {
                 } else { bound = due }
                 return start >= bound || finish > bound
             }
-            let avail = PlanTimeModel.availability(
-                for: item, referenceDay: dayStart, catalog: catalog,
-                projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
-                calendar: calendar
-            )
+            let avail = derivedSnapshot?.availability(for: item.id, referenceDay: dayStart, calendar: calendar)
+                ?? PlanTimeModel.availability(
+                    for: item, referenceDay: dayStart, catalog: catalog,
+                    projectStatuses: projectStatuses, blockedByDependency: blockedByDep,
+                    calendar: calendar
+                )
             if let parts = item.scheduleParts {
                 // The task clock mirrors the first segment for compatibility.
                 // Never also project that clock or reserve the full estimate.

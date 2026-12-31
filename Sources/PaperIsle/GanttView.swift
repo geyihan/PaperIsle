@@ -775,14 +775,15 @@ struct GanttView: View {
             let period = try GanttPeriod(focus: input.filter.focus, zoom: input.zoom, now: now, timeZone: input.zone)
             let projection = try GanttProjection.make(items: items, catalog: catalog, preferences: preferences,
                                                       filter: input.filter, interval: period.interval, now: now,
-                                                      projectDocuments: projectDocs)
+                                                      projectDocuments: projectDocs, dependencies: dependencies,
+                                                      generation: input.version)
             let listing = try GanttListing(period: period, projection: projection, selection: input.selection,
                                            visibility: options)
             guard var refresh = PlanPolicy.calendar.dateInterval(of: .day, for: now)?.end else {
                 throw PlanPolicy.invalid
             }
-            for item in items where item.status != .done {
-                if let due = item.due, due >= now {
+            for row in projection.projects.flatMap(\.rows) where row.item.status != .done {
+                if let due = row.effectiveDue, due >= now {
                     refresh = min(refresh, due.addingTimeInterval(OmniTodayIndex.afterDeadline))
                 }
             }
