@@ -52,11 +52,16 @@ extension PlanCenter {
                 } else { quickRescheduleTarget = item }
             },
             create: { day, detailed, placement in
-                guard viewingTaskBoard, !inspector.protectsInput, !entering, dialog == nil else {
+                guard viewingTaskBoard, !inspector.protectsInput, inlineDraftContext.permits(.create), dialog == nil else {
                     if entering { PlanWorkflow.log.debug("Blocked board create during inline draft") }
                     return
                 }
-                create(.init(version: store.generation, day: day, filter: filter), detailed: detailed, placement: placement)
+                let request = PlanCreationRequest(version: store.generation, day: day, filter: filter)
+                if detailed {
+                    create(request, detailed: true, placement: placement)
+                } else if !beginInlineCreation(request, placement: placement) {
+                    PlanWorkflow.log.debug("Board inline creation was rejected")
+                }
             },
             continueAfter: { item, placement in
                 guard viewingTaskBoard, !entering else {
@@ -80,6 +85,7 @@ extension PlanCenter {
                               }
                               edit(item)
                           },
+                          canMutate: { inlineDraftContext.permits(.mutate) },
                           reader: completionReader,
                           sheetChanged: { boardSheetPresented = $0 }, inspector: inspector,
                           period: boardSession.board.periodAtEntry(now: .now, zone: .current,

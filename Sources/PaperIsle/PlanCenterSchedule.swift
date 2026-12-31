@@ -43,7 +43,7 @@ extension PlanCenter {
     }
 
     func handleQuickReschedule(_ item: PlanItem, to target: Date?, reason: String) {
-        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        guard canMutatePlanner, dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
         perform {
             let token = try store.quickMove(item, to: target, reason: reason, version: store.generation)
             let dest = target.map { $0.formatted(Desktop.dateFormat) } ?? "未排期"
@@ -134,7 +134,7 @@ extension PlanCenter {
     }
 
     func applyTimeProposal(_ proposal: DayTimelineTimeProposal) {
-        guard dialog == nil, !importing, !writes.busy, store.issue == nil,
+        guard canMutatePlanner, dialog == nil, !importing, !writes.busy, store.issue == nil,
               proposal.version == store.generation else { problem = PlanArchivePolicy.stale.message; return }
         if proposal.partID != nil || proposal.item.scheduleParts != nil || proposal.partMinutes != nil {
             applyGridPart(proposal)
@@ -192,6 +192,7 @@ extension PlanCenter {
     }
 
     func toggleWeeklyFocus(_ item: PlanItem, weekStart: Date) {
+        guard canMutatePlanner else { return }
         perform {
             let added = try store.toggleWeeklyFocus(item.id, weekStart: weekStart)
             feedback = added ? "已设为本周重点。" : "已取消本周重点。"
@@ -200,7 +201,7 @@ extension PlanCenter {
 
     func handleWeekDrop(_ payload: PlanDragPayload, targetDay: Date, access: GanttMove.Access) {
         activeDraggedItem = nil
-        guard dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
+        guard canMutatePlanner, dialog == nil, !importing, !writes.busy, store.issue == nil else { return }
         perform {
             guard let proposal = try WeekDragProposal.validate(
                 payload: payload, targetDay: targetDay, items: store.items,

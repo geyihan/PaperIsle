@@ -219,23 +219,18 @@ extension PlanCenter {
             }
             Spacer(minLength: .zero)
             if viewingQuadrants || viewingTaskBoard, let undo = quadrantUndo, undo.version == store.generation {
-                Button("撤销换标") {
+                PlannerUndoButton(title: "撤销换标", icon: "arrow.uturn.backward", disabled: importing || writes.busy) {
                     perform {
                         try undo.restore(in: store)
                         quadrantUndo = nil
                         feedback = "已恢复原标签。"
                     }
-                }.disabled(importing || writes.busy)
+                }
             }
             if workUndo?.version == store.generation {
-                Button(action: restoreWork) {
-                    ViewThatFits(in: .horizontal) {
-                        Label(Layout.Work.undo, systemImage: Layout.Work.undoIcon).fixedSize()
-                        Image(systemName: Layout.Work.undoIcon)
-                    }
-                }
-                .accessibilityLabel(Layout.Work.undo).help(Layout.Work.undo)
-                .disabled(importing || writes.busy || store.issue != nil)
+                PlannerUndoButton(title: Layout.Work.undo, icon: Layout.Work.undoIcon,
+                                  disabled: importing || writes.busy || store.issue != nil,
+                                  action: restoreWork)
             }
             if viewingToday, todayScope != .completed {
                 if (compact || compactHeader) && model.omniEnabled { recentTasks.labelStyle(.iconOnly) }

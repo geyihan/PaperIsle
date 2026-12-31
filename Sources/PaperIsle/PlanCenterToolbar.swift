@@ -14,7 +14,7 @@ extension PlanCenter {
 
     private var taskBoardButton: some View {
         Button {
-            guard !entering, !importing, !writes.busy, store.issue == nil, dialog == nil else { return }
+            guard !importing, !writes.busy, store.issue == nil, dialog == nil else { return }
             clearFeedback()
             section = .taskBoard
         } label: {
@@ -62,7 +62,7 @@ extension PlanCenter {
     }
 
     private func createToday(detailed: Bool) {
-        guard viewingToday, !entering, !importing, !writes.busy, store.issue == nil else { return }
+        guard viewingToday, canMutatePlanner, !importing, !writes.busy, store.issue == nil else { return }
         if activeCustomer != nil || filter.source == .omniFocus {
             guard model.omniEnabled, store.catalog?.supportsWriting == true, !sync.requiresRefresh else { return }
             compose(todayFilter.newTask(at: .now), detailed: detailed)
@@ -72,7 +72,7 @@ extension PlanCenter {
     }
 
     func showTodayTimeline() {
-        guard viewingToday, !entering, !importing, !writes.busy, !inspector.dirty, dialog == nil else { return }
+        guard viewingToday, !importing, !writes.busy, !inspector.dirty, dialog == nil else { return }
         clearFeedback()
         section = .calendar
         filter.scope = .day

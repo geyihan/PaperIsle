@@ -37,7 +37,8 @@ struct TaskBoardProjection: Sendable {
         return card.execution == .doing ? .doing : .queue
     }
 
-    init(scope: TaskBoardScope, state: TaskBoardState, query: String = "", period: TaskBoardPeriod? = nil) throws {
+    init(scope: TaskBoardScope, state: TaskBoardState, query: String = "", period: TaskBoardPeriod? = nil,
+         sort: TaskBoardSortPreset = .manual) throws {
         try Task.checkCancellation()
         try state.validate()
         try period?.validate()
@@ -117,10 +118,11 @@ struct TaskBoardProjection: Sendable {
             }
             PlanArchivePolicy.log.debug("Board projected, unit=\(period.unit.rawValue), subset=\(period.subset.rawValue), cards=\(shown.count), done=\(completed.count)")
         }
+        if sort != .manual { completed = Self.ordered(completed, sort: sort, scope: scope) }
         parents = scope.sortParents
         completedOutline = try TaskBoardOutline(ids: completed, parents: scope.parentLinks, titles: scope.parentTitles)
         lanes = try state.columns.map { column in
-            let all = grouped[column.id] ?? []
+            let all = Self.ordered(grouped[column.id] ?? [], sort: sort, scope: scope)
             let ids = all.filter(shown.contains)
             let outline = try TaskBoardOutline(ids: ids, parents: scope.parentLinks, titles: scope.parentTitles)
             let peers = Dictionary(grouping: ids) { scope.sortParents[$0] }
@@ -145,6 +147,28 @@ struct TaskBoardProjection: Sendable {
         self.metrics = metrics
         self.query = query
         self.state = state
+    }
+
+    private static func ordered(_ ids: [UUID], sort: TaskBoardSortPreset, scope: TaskBoardScope) -> [UUID] {
+        guard sort != .manual else { return ids }
+        let positions = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        func title(_ id: UUID) -> String { scope.cards[id]?.item.title ?? "" }
+        func estimate(_ id: UUID) -> Int { scope.cards[id]?.estimatedMinutes ?? Int.max }
+        func planned(_ id: UUID) -> Date { scope.cards[id]?.item.planned ?? .distantFuture }
+        return ids.sorted { lhs, rhs in
+            let result: ComparisonResult
+            switch sort {
+            case .manual: result = .orderedSame
+            case .title: result = title(lhs).localizedStandardCompare(title(rhs))
+            case .estimate:
+                let left = estimate(lhs), right = estimate(rhs)
+                result = left == right ? title(lhs).localizedStandardCompare(title(rhs)) : (left < right ? .orderedAscending : .orderedDescending)
+            case .planned:
+                let left = planned(lhs), right = planned(rhs)
+                result = left == right ? title(lhs).localizedStandardCompare(title(rhs)) : (left < right ? .orderedAscending : .orderedDescending)
+            }
+            return result == .orderedSame ? positions[lhs, default: .max] < positions[rhs, default: .max] : result == .orderedAscending
+        }
     }
 
     func siblings(of id: UUID, in lane: Lane) -> [UUID] {

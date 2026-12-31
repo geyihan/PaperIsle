@@ -4,6 +4,7 @@ import IsleCore
 private enum BoardFaceUI {
     static let complete = "标记完成", reopen = "重新打开", schedule = "安排时间"
     static let empty = "circle", started = "circle.lefthalf.filled", checked = "checkmark.circle.fill"
+    static let selected = "checkmark.circle.fill", unselected = "circle"
     static let calendar = "calendar", pin = "pin.fill"
     static let selectedStroke: CGFloat = 2
     static let badgePriority: Double = 1
@@ -25,6 +26,8 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
     let inset: CGFloat
     let pinned: Bool
     let highlighted: Bool
+    let selected: Bool
+    let select: (() -> Void)?
     let edit: (() -> Void)?
     let toggle: (() -> Void)?
     let reschedule: (() -> Void)?
@@ -32,12 +35,17 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
     @ViewBuilder let priority: () -> Priority
     @ViewBuilder let actions: () -> Actions
     @ViewBuilder let progress: () -> Progress
+    @UIState private var peekPresented = false
+    @UIState private var cardHovering = false
+    @UIState private var peekHovering = false
+    @UIState private var peekToken = UUID()
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: MistLayout.gap)
         let project = row.item.project?.fullName ?? row.item.origin.label
         VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(alignment: .top, spacing: MistLayout.gap) {
+                selection
                 completion
                 title
                 actions()
@@ -62,6 +70,24 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
         .overlay(shape.strokeBorder(highlighted ? Ink.accent : Ink.edge,
                                     lineWidth: highlighted ? UI.selectedStroke : MistLayout.separator)
             .allowsHitTesting(false))
+        .onHover { hovering in updatePeekHover(hovering, card: true) }
+        .popover(isPresented: $peekPresented, attachmentAnchor: .point(.leading), arrowEdge: .leading) {
+            TaskBoardCardPeek(row: row, detail: detail) { hovering in
+                updatePeekHover(hovering, card: false)
+            }
+        }
+    }
+
+    private func updatePeekHover(_ hovering: Bool, card: Bool) {
+        if card { cardHovering = hovering } else { peekHovering = hovering }
+        let token = UUID()
+        peekToken = token
+        let delay: Duration = hovering ? .milliseconds(260) : .milliseconds(160)
+        Task { @MainActor in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard peekToken == token else { return }
+            peekPresented = cardHovering || peekHovering
+        }
     }
 
     private var mark: some View {
@@ -78,6 +104,20 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
                 .accessibilityLabel(action).accessibilityValue(Text(verbatim: row.item.title))
         } else {
             mark.accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var selection: some View {
+        if let select {
+            Button(action: select) {
+                Image(systemName: selected ? UI.selected : UI.unselected)
+                    .foregroundStyle(selected ? Ink.accent : Ink.secondary)
+                    .font(.body.weight(.medium))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(selected ? "取消选择" : "选择任务")
+            .accessibilityLabel(selected ? "取消选择" : "选择任务")
         }
     }
 

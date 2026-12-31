@@ -23,12 +23,21 @@ enum TaskBoardUI {
     static let showDoneByDefault = true
     static let doneToggle = "显示已完成列"
     static let doneHint = "按实际完成日 · 不占在制名额"
+    static let estimatedLoad = "预计负载"
+    static let sortKey = "PaperIsle.taskBoard.sortPreset"
+    static let sortTitle = "排序"
+    static let sortManualHint = "手动排序才能拖拽"
     static let closedHint = "项目已完成，仅供查看。"
     static let empty = "当前暂无任务"
     static let filteredEmpty = "当前筛选条件下没有可见任务"
     static let onlyFinishedHidden = "当前任务均已完成，已完成列已隐藏"
     static let clearSearch = "清除搜索"
     static let clearFilter = "清除分组筛选"
+    static let selectedCount = "已选"
+    static let completeSelected = "完成所选"
+    static let clearSelected = "清除选择"
+    static let moveSelected = "移动所选"
+    static let undoMove = "撤销上次移动"
     static func revealDone(_ count: Int) -> String { "显示已隐藏的 \(count) 项已完成任务" }
 
     enum EmptyState: Equatable, Sendable {
@@ -86,7 +95,7 @@ struct TaskBoardTransfer: Codable, Transferable {
 }
 
 struct TaskBoardUndo {
-    let instance: UUID
+    let instances: [UUID]
     let version: UUID
     let enabled: Bool
     let before: TaskBoardState
@@ -94,11 +103,30 @@ struct TaskBoardUndo {
     // Waiting rules can change column occupancy without a plan revision.
     var waitingTag: String?
 
+    var instance: UUID? { instances.first }
+
+    init(instances: [UUID], version: UUID, enabled: Bool, before: TaskBoardState,
+         after: TaskBoardState, waitingTag: String? = nil) {
+        self.instances = instances
+        self.version = version
+        self.enabled = enabled
+        self.before = before
+        self.after = after
+        self.waitingTag = waitingTag
+    }
+
+    init(instance: UUID, version: UUID, enabled: Bool, before: TaskBoardState,
+         after: TaskBoardState, waitingTag: String? = nil) {
+        self.init(instances: [instance], version: version, enabled: enabled,
+                  before: before, after: after, waitingTag: waitingTag)
+    }
+
     func restoring(_ state: TaskBoardState, scope: TaskBoardScope,
                    projection: TaskBoardProjection) throws -> TaskBoardState {
         guard version == scope.version, enabled == scope.enabled, waitingTag == scope.waitingTag,
               state == after, after.revision != nil,
-              projection.displayed.contains(instance), projection.location[instance] != nil else {
+              !instances.isEmpty,
+              instances.allSatisfy({ projection.displayed.contains($0) && projection.location[$0] != nil }) else {
             throw TaskBoardPolicy.stale
         }
         var next = state
@@ -124,7 +152,17 @@ struct TaskBoardView: View {
         let input: Input
         let query: String
         let reload: UUID
-        var period = TaskBoardPeriod()
+        let sort: TaskBoardSortPreset
+        var period: TaskBoardPeriod
+
+        init(input: Input, query: String, reload: UUID, sort: TaskBoardSortPreset = .manual,
+             period: TaskBoardPeriod = .init()) {
+            self.input = input
+            self.query = query
+            self.reload = reload
+            self.sort = sort
+            self.period = period
+        }
 
         // Keep scroll positions through a minute tick or a local move. A
         // different scope, authorization, search or plan must hide old rows.
@@ -132,7 +170,7 @@ struct TaskBoardView: View {
             input.version == next.input.version && input.enabled == next.input.enabled &&
                 input.filter == next.input.filter && input.rules == next.input.rules &&
                 input.context == next.input.context && input.pending == next.input.pending &&
-                input.zone == next.input.zone && query == next.query && period == next.period
+                input.zone == next.input.zone && query == next.query && sort == next.sort && period == next.period
         }
     }
     struct Page: Identifiable, Sendable {
@@ -163,6 +201,7 @@ struct TaskBoardView: View {
     let filter: PlanFilter
     let clearSelection: () -> Void
     let edit: (PlanItem) -> Void
+    var canMutate: () -> Bool = { true }
     var reader = OmniPlanReader()
     var sheetChanged: (Bool) -> Void = { _ in }
     var inspector: PlanTaskInspectorState? = nil
@@ -184,6 +223,16 @@ struct TaskBoardView: View {
     @UIState private var choices = TaskBoardTags()
     @UIState private var folds = TaskBoardFolds()
     @UIState private var revealAfterMove: UUID?
+    @UIState private var selectedCardIDs = Set<UUID>()
+    @UIState private var dropLane: TaskBoardLane?
+    @UIState private var lastDropScroll = Date.distantPast
+    @FocusState private var focusedCardID: UUID?
+    @AppStorage(UI.sortKey) private var sortRaw = TaskBoardSortPreset.manual.rawValue
+
+    private var sortPreset: TaskBoardSortPreset {
+        get { TaskBoardSortPreset.resolve(sortRaw) }
+        nonmutating set { sortRaw = newValue.rawValue }
+    }
 
     struct Completion: Identifiable {
         let id: UUID
@@ -206,7 +255,7 @@ struct TaskBoardView: View {
         Request(input: Input(version: store.generation, enabled: model.omniEnabled, filter: filter,
                              rules: model.planner.actions.values.rules, zone: .current, clock: clock,
                              context: links?.request, pending: links?.pending ?? false),
-                query: query, reload: reload, period: period)
+                query: query, reload: reload, sort: sortPreset, period: period)
     }
 
     var body: some View {
@@ -233,11 +282,39 @@ struct TaskBoardView: View {
                     }
                 }
                 if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
+                if !selectedCardIDs.isEmpty {
+                    Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
+                    Button(UI.completeSelected) {
+                        if let page { completeSelected(page: page) }
+                    }
+                    if let page, page.request == current {
+                        Menu(UI.moveSelected) {
+                            ForEach(page.projection.lanes) { lane in
+                                Button("移到「\(lane.column.title)」") {
+                                    moveSelected(page: page, lane: lane.id)
+                                }.disabled(lane.full)
+                            }
+                        }
+                    }
+                    Button(UI.clearSelected) { selectedCardIDs.removeAll() }
+                }
                 Spacer()
-                if let undo, let page, page.request == current, page.projection.displayed.contains(undo.instance) {
-                    Button("撤销上次移动", systemImage: "arrow.uturn.backward") {
+                Menu(UI.sortTitle) {
+                    ForEach(TaskBoardSortPreset.allCases) { preset in
+                        Button {
+                            sortPreset = preset
+                            selectedCardIDs.removeAll()
+                        } label: {
+                            if sortPreset == preset { Label(preset.rawValue, systemImage: "checkmark") }
+                            else { Text(preset.rawValue) }
+                        }
+                    }
+                }
+                if let undo, let page, page.request == current,
+                   undo.instances.allSatisfy(page.projection.displayed.contains) {
+                    PlannerUndoButton(title: UI.undoMove, icon: "arrow.uturn.backward", disabled: false) {
                         restore(undo, page: page)
-                    }.labelStyle(.iconOnly).help("撤销上次看板移动")
+                    }
                 }
                 Toggle(UI.doneToggle, isOn: doneBinding)
                 Button("列设置…", systemImage: "slider.horizontal.3") {
@@ -247,7 +324,9 @@ struct TaskBoardView: View {
                 }
                     .disabled(page?.request != current)
             }
-            if let tagResult { Text(tagResult).font(.callout).foregroundStyle(Ink.secondary) }
+            if let tagResult {
+                PlannerToast(message: tagResult, onDismiss: { self.tagResult = nil })
+            }
             if let problem {
                 HStack {
                     Text(problem).foregroundStyle(.red).lineLimit(UI.titleLines)
@@ -297,12 +376,20 @@ struct TaskBoardView: View {
         // A just-saved completion or work span can be newer than the last
         // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
         .onChange(of: store.generation) { _, _ in refreshClock() }
+        .onChange(of: page?.id) { _, _ in
+            selectedCardIDs.removeAll()
+            dropLane = nil
+            if let focusedCardID, page?.projection.displayed.contains(focusedCardID) != true {
+                self.focusedCardID = nil
+            }
+        }
         .onChange(of: page?.hidesSelection(inspector, current: current, showDone: doneBinding.wrappedValue,
                                        folds: folds)) { _, hidden in
             if hidden == true { inspector?.close() }
         }
         .onChange(of: period) { _, value in
             folds = TaskBoardFolds()
+            selectedCardIDs.removeAll()
             guard let session = links?.session else { return }
             if session.board.period != value { session.board.target = nil }
             session.board.period = value
@@ -311,11 +398,15 @@ struct TaskBoardView: View {
         }
         .onChange(of: query) { _, value in
             folds = TaskBoardFolds()
+            selectedCardIDs.removeAll()
             guard let session = links?.session else { return }
             if session.board.query != value { session.board.target = nil }
             session.board.query = value
         }
-        .onChange(of: filter) { _, _ in folds = TaskBoardFolds() }
+        .onChange(of: filter) { _, _ in
+            folds = TaskBoardFolds()
+            selectedCardIDs.removeAll()
+        }
         .onChange(of: configuration != nil || proposal != nil || externalCompletion != nil) { _, presented in
             sheetChanged(presented)
             if !presented { refreshClock() }
@@ -396,7 +487,7 @@ struct TaskBoardView: View {
 
     func check(_ captured: Page) throws {
         guard page?.id == captured.id, captured.request == request, store.issue == nil,
-              !model.inProgress, !model.omniWrites.busy else { throw TaskBoardPolicy.stale }
+              !model.inProgress, !model.omniWrites.busy, canMutate() else { throw TaskBoardPolicy.stale }
         try store.checkRevision(captured.scope.version)
         try archive.check(captured.snapshot)
     }
@@ -415,7 +506,7 @@ struct TaskBoardView: View {
                 enabled: value.input.enabled, preferences: prefs, dependencies: dependencies,
                 rules: value.input.rules, filter: value.input.filter, now: value.input.clock, includeCompletedHistory: true)
             let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
-                                                      period: value.period)
+                                                      period: value.period, sort: value.sort)
             var priorities: PlanQuadrantPage?
             if let context = value.input.context, var config = prefs.quadrantConfig {
                 // The menu describes this execution independently of the other
@@ -492,11 +583,19 @@ struct TaskBoardView: View {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: MistLayout.interval) {
                         ForEach(page.projection.lanes) { lane in
-                            column(page, lane: lane, width: width)
+                            column(page, lane: lane, width: width, height: geometry.size.height,
+                                   horizontalScroll: { direction in
+                                       scrollColumns(direction, lane: lane.id, page: page, proxy: proxy,
+                                                     showDone: showDone)
+                                   })
                                 .frame(width: width, height: geometry.size.height)
                         }
                         if showDone {
-                            column(page, lane: nil, width: width)
+                            column(page, lane: nil, width: width, height: geometry.size.height,
+                                   horizontalScroll: { direction in
+                                       scrollColumns(direction, lane: nil, page: page, proxy: proxy,
+                                                     showDone: showDone)
+                                   })
                                 .frame(width: width, height: geometry.size.height)
                                 .id(TaskBoardPolicy.finished)
                         }
@@ -519,12 +618,15 @@ struct TaskBoardView: View {
         }
     }
 
-    private func column(_ page: Page, lane: TaskBoardProjection.Lane?, width: CGFloat) -> some View {
+    private func column(_ page: Page, lane: TaskBoardProjection.Lane?, width: CGFloat, height: CGFloat,
+                        horizontalScroll: @escaping (TaskBoardDropDirection) -> Void) -> some View {
         let ids = lane?.shown ?? page.projection.done
         let outline = lane?.outline ?? page.projection.completedOutline
         let collapsed = folds.collapsed(in: lane?.id)
+        let entries = outline.visible(collapsed: collapsed)
         let title = lane?.column.title ?? TaskBoardPolicy.finished
         let inset = width < UI.regularWidth ? MistLayout.gap : MistLayout.interval
+        let estimate = lane?.all.compactMap { page.scope.cards[$0]?.estimatedMinutes }.reduce(.zero, +) ?? .zero
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
                 Text(verbatim: title).font(.headline).lineLimit(UI.single).help(title)
@@ -542,52 +644,222 @@ struct TaskBoardView: View {
                 }
             }.accessibilityElement(children: .contain).accessibilityAddTraits(.isHeader)
             if let lane {
-                Text(lane.column.limit.map { "范围内 \(lane.all.count) / \($0) · 在制上限" } ?? "范围内 \(lane.all.count) · 无上限")
-                    .font(.caption).foregroundStyle(lane.full ? Color.orange : Ink.secondary)
+                HStack(spacing: MistLayout.gap) {
+                    Text(lane.column.limit.map { "范围内 \(lane.all.count) / \($0) · 在制上限" } ?? "范围内 \(lane.all.count) · 无上限")
+                    if estimate > .zero {
+                        Text(UI.estimatedLoad + " " + PlanTimeModel.formatMinutes(estimate))
+                    }
+                }
+                .font(.caption).foregroundStyle(lane.full ? Color.orange : Ink.secondary)
+                .lineLimit(UI.single)
             } else { Text(UI.doneHint).font(.caption).foregroundStyle(Ink.secondary) }
             Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
-                    if ids.isEmpty {
-                        Text("暂无任务").foregroundStyle(Ink.secondary).frame(maxWidth: .infinity)
-                    }
-                    ForEach(outline.visible(collapsed: collapsed)) { entry in
-                        branch(entry, page: page, lane: lane, inset: inset, collapsed: collapsed.contains(entry.id))
-                            .modifier(TaskBoardIndent(depth: entry.depth, inset: inset))
-                            .id(entry.id)
-                    }
-                }.scrollTargetLayout()
+            ScrollViewReader { innerProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: MistLayout.gap) {
+                        if ids.isEmpty {
+                            Text("暂无任务").foregroundStyle(Ink.secondary).frame(maxWidth: .infinity)
+                        }
+                        ForEach(entries) { entry in
+                            branch(entry, page: page, lane: lane, inset: inset,
+                                   collapsed: collapsed.contains(entry.id),
+                                   extent: CGSize(width: width, height: height),
+                                   edgeAction: { direction in
+                                       autoScroll(direction, lane: lane?.id, entries: entries,
+                                                  proxy: innerProxy, horizontalScroll: horizontalScroll)
+                                   })
+                                .modifier(TaskBoardIndent(depth: entry.depth, inset: inset))
+                                .id(entry.id)
+                        }
+                    }.scrollTargetLayout()
+                }
+                .scrollPosition(id: Binding<UUID?>(get: { links?.session.board.top[lane?.id] },
+                    set: { if links?.session.board.top[lane?.id] != $0 { links?.session.board.top[lane?.id] = $0 } }),
+                    anchor: .top)
+                .onDrop(of: TaskBoardDropDelegate.types,
+                        delegate: TaskBoardDropDelegate(
+                            extent: CGSize(width: width, height: height),
+                            move: { values in
+                                guard let lane else { return false }
+                                return move(values, page: page, lane: lane.id, before: nil)
+                            },
+                            targeted: { targeted in
+                                dropLane = targeted ? lane?.id : nil
+                            },
+                            edgeAction: { direction in
+                                autoScroll(direction, lane: lane?.id, entries: entries,
+                                           proxy: innerProxy, horizontalScroll: horizontalScroll)
+                            }))
             }
-            .scrollPosition(id: Binding<UUID?>(get: { links?.session.board.top[lane?.id] },
-                set: { if links?.session.board.top[lane?.id] != $0 { links?.session.board.top[lane?.id] = $0 } }),
-                anchor: .top)
         }
         .padding(inset)
-        .background(Ink.chrome, in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
-        .dropDestination(for: TaskBoardTransfer.self) { values, _ in
-            guard let lane else { return false }
-            return move(values, page: page, lane: lane.id, before: nil)
+        .background((lane.map { dropLane == $0.id } == true ? Ink.accent.opacity(0.08) : Ink.chrome),
+                    in: RoundedRectangle(cornerRadius: MistLayout.sidebarRadius))
+        .onDrop(of: TaskBoardDropDelegate.types,
+                delegate: TaskBoardDropDelegate(
+                    extent: CGSize(width: width, height: height),
+                    move: { values in
+                        guard let lane else { return false }
+                        return move(values, page: page, lane: lane.id, before: nil)
+                    },
+                    targeted: { targeted in
+                        dropLane = targeted ? lane?.id : nil
+                    },
+                    edgeAction: { direction in
+                        autoScroll(direction, lane: lane?.id, entries: [], proxy: nil,
+                                   horizontalScroll: horizontalScroll)
+                    }))
+    }
+
+    private func scrollColumns(_ direction: TaskBoardDropDirection, lane: TaskBoardLane?, page: Page,
+                               proxy: ScrollViewProxy, showDone: Bool) {
+        guard direction == .previousColumn || direction == .nextColumn else { return }
+        var columns = page.projection.lanes.map { Optional($0.id) }
+        if showDone { columns.append(nil) }
+        guard let index = columns.firstIndex(of: lane) else { return }
+        let next = direction == .previousColumn ? index - 1 : index + 1
+        guard columns.indices.contains(next) else { return }
+        withAnimation(.easeOut(duration: TaskBoardDropPolicy.animationDuration)) {
+            if let target = columns[next] {
+                proxy.scrollTo(target, anchor: direction == .previousColumn ? .leading : .trailing)
+            } else {
+                proxy.scrollTo(TaskBoardPolicy.finished, anchor: .trailing)
+            }
+        }
+    }
+
+    private func autoScroll(_ direction: TaskBoardDropDirection, lane: TaskBoardLane?,
+                            entries: [TaskBoardOutline.Row], proxy: ScrollViewProxy?,
+                            horizontalScroll: @escaping (TaskBoardDropDirection) -> Void) {
+        let now = Date()
+        guard now.timeIntervalSince(lastDropScroll) >= TaskBoardDropPolicy.scrollThrottle else { return }
+        lastDropScroll = now
+        switch direction {
+        case .previousColumn, .nextColumn:
+            horizontalScroll(direction)
+        case .up, .down:
+            guard !entries.isEmpty, let proxy else { return }
+            let current = links?.session.board.top[lane]
+            let currentIndex = current.flatMap { id in entries.firstIndex { $0.id == id } }
+                ?? (direction == .up ? .zero : -1)
+            let offset = direction == .up ? -TaskBoardDropPolicy.verticalStep : TaskBoardDropPolicy.verticalStep
+            let targetIndex = min(max(currentIndex + offset, .zero), entries.count - 1)
+            guard targetIndex != currentIndex || current == nil else { return }
+            let target = entries[targetIndex].id
+            withAnimation(.easeOut(duration: TaskBoardDropPolicy.animationDuration)) {
+                proxy.scrollTo(target, anchor: .top)
+            }
+            if links?.session.board.top[lane] != target {
+                links?.session.board.top[lane] = target
+            }
+        }
+    }
+
+    private func orderedCardIDs(_ page: Page) -> [UUID] {
+        page.projection.lanes.flatMap(\.shown) + page.projection.done
+    }
+
+    private func handleCardKey(_ press: KeyPress, row: TaskBoardScope.Card, page: Page) -> KeyPress.Result {
+        guard page.request == request else { return .ignored }
+        switch press.key {
+        case .escape:
+            focusedCardID = nil
+            return .handled
+        case .return where press.modifiers.isEmpty:
+            guard !row.isHistorical, !row.closedProject else { return .ignored }
+            checked(page) { edit(row.item) }
+            return .handled
+        case .space where press.modifiers == .shift:
+            toggleSelection(row, page: page)
+            return .handled
+        case .space where press.modifiers.isEmpty:
+            guard !row.isHistorical, !row.closedProject else { return .ignored }
+            checked(page) {
+                if row.item.origin == .omniFocus { externalCompletion = .init(id: page.id, item: row.item) }
+                else { links?.toggle(row.item) }
+            }
+            return .handled
+        case .upArrow, .leftArrow, .downArrow, .rightArrow:
+            guard press.modifiers.isEmpty else { return .ignored }
+            let ids = orderedCardIDs(page)
+            guard let current = ids.firstIndex(of: row.id), !ids.isEmpty else { return .ignored }
+            let delta = press.key == .upArrow || press.key == .leftArrow ? -1 : 1
+            let next = min(max(current + delta, .zero), ids.count - 1)
+            guard next != current else { return .handled }
+            focusedCardID = ids[next]
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+
+    private func toggleSelection(_ row: TaskBoardScope.Card, page: Page) {
+        guard page.request == request, page.projection.displayed.contains(row.id) else { return }
+        if selectedCardIDs.contains(row.id) { selectedCardIDs.remove(row.id) }
+        else { selectedCardIDs.insert(row.id) }
+    }
+
+    private func completeSelected(page: Page) {
+        let ids = selectedCardIDs
+        guard !ids.isEmpty, page.request == request, canMutate() else { return }
+        do {
+            try check(page)
+            let rows = ids.compactMap { page.scope.cards[$0] }
+            guard rows.count == ids.count,
+                  rows.allSatisfy({ !$0.isHistorical && !$0.closedProject && !$0.finished && $0.item.origin == .local })
+            else { throw TaskBoardPolicy.stale }
+            var updates: [(before: PlanItem, after: PlanItem, reason: String)] = []
+            for row in rows {
+                guard let current = store.items.first(where: { $0.reviewIdentity == row.id }) else {
+                    throw TaskBoardPolicy.stale
+                }
+                let mark = PlanCalendarMark(item: current, today: page.scope.now, completion: .disabled)
+                guard let target = mark.toggleTarget else { throw TaskBoardPolicy.stale }
+                let next = try PlanWorkflow.updating(current, status: target)
+                updates.append((before: current, after: next, reason: ""))
+            }
+            try store.commitBatch(updates, version: page.scope.version)
+            selectedCardIDs.removeAll()
+            reload = UUID()
+        } catch {
+            problem = error.localizedDescription
         }
     }
 
     @ViewBuilder private func branch(_ entry: TaskBoardOutline.Row, page: Page, lane: TaskBoardProjection.Lane?,
-                                     inset: CGFloat, collapsed: Bool) -> some View {
+                                     inset: CGFloat, collapsed: Bool, extent: CGSize,
+                                     edgeAction: @escaping (TaskBoardDropDirection) -> Void) -> some View {
         if let title = entry.title {
             TaskBoardGroupHeader(title: title, depth: entry.depth, count: entry.count, collapsed: collapsed) {
                 folds.toggle(entry.id, in: lane?.id)
             }
-            .dropDestination(for: TaskBoardTransfer.self) { values, _ in
-                guard let lane else { return false }
-                return move(values, page: page, lane: lane.id, before: nil, onGroup: entry.id)
-            }
+            .onDrop(of: TaskBoardDropDelegate.types,
+                    delegate: TaskBoardDropDelegate(
+                        extent: extent,
+                        move: { values in
+                            guard let lane else { return false }
+                            return move(values, page: page, lane: lane.id, before: nil, onGroup: entry.id)
+                        },
+                        targeted: { targeted in
+                            guard let lane else { return }
+                            dropLane = targeted ? lane.id : nil
+                        },
+                        edgeAction: edgeAction))
         } else if let row = page.scope.cards[entry.id] {
             if let lane {
                 let token = TaskBoardTransfer(boardSession: page.id, instance: entry.id)
                 card(row, page: page, lane: lane, inset: inset)
                     .draggable(token)
-                    .dropDestination(for: TaskBoardTransfer.self) { values, _ in
-                        move(values, page: page, lane: lane.id, before: entry.id)
-                    }
+                    .onDrop(of: TaskBoardDropDelegate.types,
+                            delegate: TaskBoardDropDelegate(
+                                extent: extent,
+                                move: { values in
+                                    move(values, page: page, lane: lane.id, before: entry.id)
+                                },
+                                targeted: { targeted in
+                                    dropLane = targeted ? lane.id : nil
+                                },
+                                edgeAction: edgeAction))
             } else { card(row, page: page, lane: nil, inset: inset) }
         }
     }
@@ -595,19 +867,52 @@ struct TaskBoardView: View {
     @discardableResult
     private func move(_ values: [TaskBoardTransfer], page: Page, lane: TaskBoardLane, before: UUID?,
                       onGroup: UUID? = nil) -> Bool {
+        dropLane = nil
         do {
+            guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
             let id = try TaskBoardTransfer.resolve(values, on: page.id)
             try check(page)
-            let next = try page.projection.moving(id, to: lane, before: before, onGroup: onGroup)
+            let ids = selectedCardIDs.contains(id) ? selectedCardIDs : [id]
+            let ordered = ids.sorted { lhs, rhs in
+                let order = page.projection.lanes.flatMap(\.shown) + page.projection.done
+                return (order.firstIndex(of: lhs) ?? .max) < (order.firstIndex(of: rhs) ?? .max)
+            }
+            let next = try moving(ordered, page: page, lane: lane, before: before,
+                                  onGroup: ordered.count == 1 ? onGroup : nil)
             guard next != page.snapshot.state else { return false }
             let saved = try archive.save(next, replacing: page.snapshot, store: store, version: page.scope.version)
-            undo = .init(instance: id, version: page.scope.version, enabled: page.scope.enabled,
+            undo = .init(instances: ordered, version: page.scope.version, enabled: page.scope.enabled,
                          before: page.snapshot.state, after: saved.state, waitingTag: page.scope.waitingTag)
             revealAfterMove = id
+            selectedCardIDs.removeAll()
             period.revealMove(to: lane)
             reload = UUID()
             return true
         } catch { problem = error.localizedDescription; return false }
+    }
+
+    private func moveSelected(page: Page, lane: TaskBoardLane) {
+        guard let id = selectedCardIDs.first else { return }
+        _ = move([TaskBoardTransfer(boardSession: page.id, instance: id)], page: page, lane: lane, before: nil)
+    }
+
+    private func moving(_ ids: [UUID], page: Page, lane: TaskBoardLane, before: UUID?,
+                        onGroup: UUID?) throws -> TaskBoardState {
+        guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
+        guard !ids.isEmpty, Set(ids).count == ids.count,
+              ids.allSatisfy(page.projection.displayed.contains) else { throw TaskBoardPolicy.stale }
+        if let target = page.projection.lanes.first(where: { $0.id == lane }), let limit = target.column.limit {
+            let incoming = ids.filter { page.projection.location[$0] != lane }.count
+            guard target.all.count + incoming <= limit else {
+                throw Problem("目标列已达在制上限，请先移出任务或调整列设置。")
+            }
+        }
+        var state = page.snapshot.state
+        for id in ids {
+            let projection = try TaskBoardProjection(scope: page.scope, state: state, query: query, period: period)
+            state = try projection.moving(id, to: lane, before: before, onGroup: onGroup)
+        }
+        return state
     }
 
     private func restore(_ undo: TaskBoardUndo, page: Page) {
@@ -615,7 +920,7 @@ struct TaskBoardView: View {
             try check(page)
             let next = try undo.restoring(page.snapshot.state, scope: page.scope, projection: page.projection)
             _ = try archive.save(next, replacing: page.snapshot, store: store, version: page.scope.version)
-            revealAfterMove = undo.instance
+            revealAfterMove = undo.instances.first
             self.undo = nil
             reload = UUID()
         } catch { problem = error.localizedDescription }
@@ -739,6 +1044,7 @@ struct TaskBoardView: View {
 
     private func restoreAutomatic(_ row: TaskBoardScope.Card, page: Page) {
         do {
+            guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
             try check(page)
             guard page.scope.nextChange.map({ $0 > .now }) ?? true,
                   let target = page.projection.automaticTargets[row.id] else {
@@ -816,7 +1122,9 @@ struct TaskBoardView: View {
             }
         } : nil
         return TaskBoardCardFace(row: row, detail: detail, inset: inset, pinned: pinned,
-            highlighted: visibleTarget(page)?.execution == row.id,
+            highlighted: visibleTarget(page)?.execution == row.id || selectedCardIDs.contains(row.id),
+            selected: selectedCardIDs.contains(row.id),
+            select: row.finished ? nil : { toggleSelection(row, page: page) },
             edit: editable ? { checked(page) { edit(row.item) } } : nil, toggle: toggle,
             reschedule: editable && !row.finished && links != nil ? { checked(page) { links?.reschedule(row.item) } } : nil,
             restore: pinned ? { restoreAutomatic(row, page: page) } : nil,
@@ -829,6 +1137,12 @@ struct TaskBoardView: View {
                 }
             },
             progress: { progress(row, page: page) })
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focusedCardID, equals: row.id)
+            .onKeyPress(keys: [.return, .space, .escape, .upArrow, .downArrow, .leftArrow, .rightArrow], phases: .down) { press in
+                handleCardKey(press, row: row, page: page)
+            }
     }
 }
 

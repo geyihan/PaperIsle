@@ -245,48 +245,8 @@ struct WeekQuickMoveToast: View {
     let onUndo: () -> Void
     let onUpdateReason: (String) -> Void
     let onDismiss: () -> Void
-    @UIState private var editingReason = false
-    @UIState private var reasonText = ""
-
     var body: some View {
-        HStack(spacing: MistLayout.interval) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.completion)
-            Text(message).font(.callout).lineLimit(1)
-            Spacer(minLength: .zero)
-            if canEditReason {
-                Button("改原因") { editingReason = true }
-                    .buttonStyle(.plain).foregroundStyle(Ink.accent)
-                    .popover(isPresented: $editingReason) {
-                        VStack(alignment: .leading, spacing: MistLayout.gap) {
-                            Text("修改改期原因").font(.headline)
-                            TextField("单行原因", text: $reasonText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 240)
-                            HStack {
-                                Spacer()
-                                Button(PlannerLayout.cancel) { editingReason = false }
-                                Button("保存") {
-                                    onUpdateReason(reasonText)
-                                    editingReason = false
-                                }
-                                .disabled(reasonText.clean.isEmpty)
-                                .mistPrimaryAction()
-                            }
-                        }
-                        .padding(MistLayout.interval)
-                    }
-            }
-            Button("撤销", action: onUndo)
-                .buttonStyle(.plain).foregroundStyle(Ink.accent).fontWeight(.medium)
-            IconButton("xmark", "关闭提示", action: onDismiss)
-        }
-        .padding(.horizontal, MistLayout.interval)
-        .frame(height: 34)
-        .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
-        .overlay {
-            RoundedRectangle(cornerRadius: ControlLayout.radius)
-                .strokeBorder(Ink.accent.opacity(0.4), lineWidth: MistLayout.separator)
-                .allowsHitTesting(false)
-        }
+        PlannerToast(message: message, canEditReason: canEditReason, onUndo: onUndo,
+                     onUpdateReason: onUpdateReason, onDismiss: onDismiss)
     }
 }

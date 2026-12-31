@@ -22,7 +22,26 @@ struct PlanCenter: View {
     @UIState var materialHint: (stamp: MaterialReviewStamp, count: Int)?
     @UIState var inlineEntry: InlineTaskEntry?
     @UIState var inlinePreparation: UUID?
-    var entering: Bool { inlineEntry != nil || inlinePreparation != nil }
+    var inlineDraftContext: InlineDraftContext {
+        let surface: InlineDraftContext.Surface? = switch section {
+        case .calendar: .calendar
+        case .projects: .projects
+        case .today: .today
+        case .quadrants: .quadrants
+        case .taskBoard: .taskBoard
+        case .gantt: nil
+        }
+        if let entry = inlineEntry {
+            return .init(requestID: entry.id, phase: entry.busy ? .saving : .editing,
+                         surface: surface, anchor: entry.anchor)
+        }
+        if let requestID = inlinePreparation {
+            return .init(requestID: requestID, phase: .preparing, surface: surface, anchor: nil)
+        }
+        return .idle
+    }
+    var entering: Bool { inlineDraftContext.isActive }
+    var canMutatePlanner: Bool { inlineDraftContext.permits(.mutate) }
     var supportsInline: Bool {
         viewingProjects || viewingToday || viewingQuadrants || viewingTaskBoard || (viewingCalendar && request.supportsInline)
     }
@@ -57,7 +76,10 @@ struct PlanCenter: View {
     }
     var importing: Bool { sync.reading != nil }
     let embedded: Bool
-    @UIState private var sheetSection: Section
+    /// Explicit navigation requests and companion jumps own the initial section.
+    /// Persisted section state is used only for ordinary planner launches.
+    let restoresPageState: Bool
+    @UIState var sheetSection: Section
     // The sidebar and toolbar drive the same section. Do not recreate the
     // planner or run its close/refresh lifecycle for an in-place change.
     var section: Section {
@@ -128,6 +150,7 @@ struct PlanCenter: View {
     var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
     var viewingGantt: Bool { section == .gantt }
+    @UIState var pageStateLoaded = false
     var ganttContext: PlanWorkScope.GanttContext? {
         viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
     }
@@ -148,6 +171,7 @@ struct PlanCenter: View {
         self.embedded = embedded
         let target = embedded ? nil : model.planner.companionEntry
         let jump = seed == nil && !startToday && model.companionEnabled && target?.request.version == model.plans.generation ? target : nil
+        self.restoresPageState = !embedded && seed == nil && !startToday && jump == nil
         _companionStart = State(initialValue: jump)
         _initialProjectID = State(initialValue: jump?.gantt == false ? jump?.project : nil)
         _projectEntry = State(initialValue: jump?.folder)
@@ -311,7 +335,7 @@ struct PlanCenter: View {
                       anchor: ganttAnchor, move: previewMove,
                       moveFourWay: previewFourWayMove, regroup: previewRegroup,
                       revealDocument: reveal, sheetChanged: { ganttSheetPresented = $0 })
-                .disabled(importing || writes.busy || entering)
+                .disabled(importing || writes.busy)
         } else if viewingToday {
             OmniTodayView(store: store, filter: $todayFilter, scope: $todayScope, created: $createdToday,
                           completion: completion,
@@ -352,13 +376,13 @@ struct PlanCenter: View {
         VStack(spacing: .zero) {
             Group {
                 if viewingCalendar { header } else { projectHeader }
-            }.disabled(entering || inspector.dirty || pendingTimeCheck != nil)
+            }.disabled(inspector.dirty || pendingTimeCheck != nil)
             if !plain { Divider() }
             if let activeCustomer {
                 CustomerScopeBar(store: store, scope: activeCustomer, showConditions: !viewingToday,
                                  choose: { dialog = .customer }, clear: { setCustomer(nil) },
                                  open: { showProjects(activeCustomer.folderID) }, switchSources: switchSources)
-                    .disabled(entering || importing || store.issue != nil || inspector.dirty)
+                    .disabled(importing || store.issue != nil || inspector.dirty)
             }
             if model.omniEnabled {
                 AwaitRecoveryBar(model: model, store: store, sync: model.omniRefresh).disabled(inspector.dirty)
@@ -425,6 +449,7 @@ struct PlanCenter: View {
             let preparing = inlinePreparation != nil
             PlanWorkflow.log.debug("Inline draft boundary changed, active=\(active, privacy: .public), preparing=\(preparing, privacy: .public), view=\(scope, privacy: .public)")
             if active, !inspector.dirty { inspector.reset() }
+            if !active { savePageState() }
         }
         .task(id: viewingCalendar ? request : nil) {
             if viewingCalendar { await observeCalendar(request) }
@@ -443,6 +468,7 @@ struct PlanCenter: View {
             if viewingTaskBoard || viewingQuadrants { refreshBoardDates() }
         }
         .onAppear {
+            restorePageStateIfNeeded()
             store.captureWeekIfNeeded()
             model.planner.companionEntry = nil
             model.editingPlan = blocksSync
@@ -503,7 +529,9 @@ struct PlanCenter: View {
                 ganttSelection = GanttSelection()
                 pendingFolder = nil
             }
+            savePageState()
         }
+        .onChange(of: pageStateSignature) { _, _ in savePageState() }
         .onChange(of: model.omniEnabled) { _, enabled in
             // Never widen a report or reschedule against a different directory after a toggle.
             weekReflection = false
@@ -548,6 +576,7 @@ struct PlanCenter: View {
             model.editingPlan = blocked
         }
         .onDisappear {
+            savePageState()
             preparingProgress = nil
             afterProgress = nil
             inlinePreparation = nil

@@ -158,12 +158,12 @@ extension PlanCenter {
                 }
             },
             create: { page, q, day in
-                guard request == page.input.request, !entering else {
+                guard request == page.input.request, inlineDraftContext.permits(.create) else {
                     if entering { PlanWorkflow.log.debug("Blocked quadrant create during inline draft") }
                     return
                 }
                 quadrantInsertion = q
-                create(.init(version: store.generation, day: day, filter: filter, quadrant: q))
+                beginInlineCreation(.init(version: store.generation, day: day, filter: filter, quadrant: q))
             }, row: { page, row, source, index in
                 AnyView(quadrantRow(page, row: row, source: source, index: index))
             }, move: moveQuadrant, createdID: createdID, checkCreated: creationVisibility,

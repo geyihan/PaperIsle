@@ -15,15 +15,15 @@ extension PlanCenter {
     }
 
     func insert(_ anchor: PlanItem, kind: PlanInsertion, quadrant: PlanQuadrant?) {
-        guard !associationFailed else { return }
+        guard !associationFailed, inlineDraftContext.permits(.create) else { return }
         guard canEditToday(anchor) else { problem = OmniTodayUI.readOnly; return }
         guard !importing, !writes.busy, store.issue == nil, store.items.contains(anchor),
               insertionAction.allows(anchor) else { problem = PlanArchivePolicy.stale.message; return }
         if viewingQuadrants { quadrantInsertion = quadrant }
         if supportsInline && dialog == nil {
-            startInline(.init(version: store.generation, day: anchor.planned,
-                              filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
-                              insertion: LocalInsertion(anchor: anchor, kind: kind)))
+            beginInlineCreation(.init(version: store.generation, day: anchor.planned,
+                                      filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
+                                      insertion: LocalInsertion(anchor: anchor, kind: kind)))
         } else if anchor.origin == .omniFocus {
             compose(kind == .child ? .child(anchor) : .sibling(anchor))
         } else {
@@ -35,19 +35,40 @@ extension PlanCenter {
 
     func create(_ request: PlanCreationRequest, detailed: Bool = false,
                 placement: PlannerBoardSession.Creation? = nil) {
-        guard !entering else { return }
+        guard inlineDraftContext.permits(.create) else { return }
         if viewingTaskBoard {
             boardSession.creation = placement
             boardSession.continuing = false
         }
         if supportsInline && !detailed && request.seed == nil && dialog == nil {
-            startInline(request)
+            beginInlineCreation(request, placement: placement)
             return
         }
         clearFeedback()
         guard !importing, !writes.busy else { problem = OmniWritePolicy.busy.message; return }
         createdID = nil
         dialog = .creation(request)
+    }
+
+    /// The only entry point that starts an inline creation session. Surface
+    /// views provide a request and optional board placement, while all guards,
+    /// preparation and continuation rules stay in PlanCenter.
+    @discardableResult
+    func beginInlineCreation(_ request: PlanCreationRequest,
+                             placement: PlannerBoardSession.Creation? = nil,
+                             continuing: Bool = false) -> Bool {
+        guard inlineDraftContext.permits(.create), supportsInline, dialog == nil,
+              !importing, !writes.busy, store.issue == nil, !model.inProgress,
+              request.version == store.generation else {
+            if !importing && !writes.busy { problem = OmniWritePolicy.busy.message }
+            return false
+        }
+        if viewingTaskBoard {
+            if let placement { boardSession.creation = placement }
+            if !continuing { boardSession.continuing = false }
+        }
+        startInline(request, continuing: continuing)
+        return true
     }
 
     private func startInline(_ request: PlanCreationRequest, continuing: Bool = false) {
@@ -86,8 +107,8 @@ extension PlanCenter {
     func continueBoardCreation(_ item: PlanItem, placement: PlannerBoardSession.Creation) {
         guard viewingTaskBoard, !entering, dialog == nil, store.items.contains(item) else { return }
         boardSession.creation = placement
-        startInline(.init(version: store.generation, day: item.planned, filter: filter,
-                          insertion: LocalInsertion(anchor: item, kind: .sibling)), continuing: true)
+        beginInlineCreation(.init(version: store.generation, day: item.planned, filter: filter,
+                                  insertion: LocalInsertion(anchor: item, kind: .sibling)), continuing: true)
     }
 
     func cancelInline(_ entry: InlineTaskEntry) {
@@ -131,13 +152,13 @@ extension PlanCenter {
                 if viewingTaskBoard {
                     boardSession.continuing = more
                 } else if more && viewingQuadrants, draft.anchor == nil, let quadrantInsertion {
-                    startInline(.init(version: store.generation, day: saved.planned, filter: filter,
-                                      projectID: saved.project?.id, preferOmni: draft.useOmni,
-                                      quadrant: quadrantInsertion), continuing: true)
+                    beginInlineCreation(.init(version: store.generation, day: saved.planned, filter: filter,
+                                              projectID: saved.project?.id, preferOmni: draft.useOmni,
+                                              quadrant: quadrantInsertion), continuing: true)
                 } else if more && (createdID == saved.id || createdToday == saved.id) {
-                    startInline(.init(version: store.generation, day: saved.planned,
-                                      filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
-                                      insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
+                    beginInlineCreation(.init(version: store.generation, day: saved.planned,
+                                              filter: viewingCalendar || viewingQuadrants || viewingTaskBoard ? filter : PlanFilter(),
+                                              insertion: LocalInsertion(anchor: saved, kind: .sibling)), continuing: true)
                 }
             } catch {
                 entry.issue = error.localizedDescription
@@ -224,7 +245,7 @@ extension PlanCenter {
     }
 
     func compose(_ target: OmniEditTarget, detailed: Bool) {
-        guard !entering else { return }
+        guard canMutatePlanner else { return }
         if case .edit(let item) = target, !canEditToday(item) {
             problem = OmniTodayUI.readOnly
             return
@@ -277,13 +298,14 @@ extension PlanCenter {
     }
 
     func edit(_ item: PlanItem) {
-        guard !entering, !importing, !writes.busy, dialog == nil, pendingTimeCheck == nil else { return }
+        guard canMutatePlanner, !importing, !writes.busy, dialog == nil, pendingTimeCheck == nil else { return }
         guard canEditToday(item) else { problem = OmniTodayUI.readOnly; return }
         clearFeedback()
         inspector.open(item, model: model)
     }
 
     func toggle(_ item: PlanItem) {
+        guard canMutatePlanner else { return }
         guard canEditToday(item) else { problem = OmniTodayUI.readOnly; return }
         let mark = PlanCalendarMark(item: item, today: .now,
                                     completion: item.origin == .omniFocus ? completion : .disabled)
@@ -302,7 +324,7 @@ extension PlanCenter {
     }
 
     private func toggleExternal(_ item: PlanItem) async {
-        guard !importing, !writes.busy, !completing, !model.inProgress, dialog == nil,
+        guard canMutatePlanner, !importing, !writes.busy, !completing, !model.inProgress, dialog == nil,
               !confirmClear, !confirmSync, model.omniEnabled, store.issue == nil else { return }
         clearFeedback()
         defer { model.updateOmniRefresh() }

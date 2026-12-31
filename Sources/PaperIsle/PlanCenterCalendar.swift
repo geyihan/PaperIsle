@@ -13,7 +13,7 @@ extension PlanItem {
 
 extension PlanCenter {
     private func changeWeekProgress(_ item: PlanItem) {
-        guard let next = item.weekProgressTarget, filter.scope == .week, rendered == request, !entering,
+        guard let next = item.weekProgressTarget, filter.scope == .week, rendered == request, canMutatePlanner,
               dialog == nil, !importing, !writes.busy, !completing, store.issue == nil else { return }
         perform {
             let changed = try PlanWorkflow.updating(item, status: next)
@@ -52,7 +52,6 @@ extension PlanCenter {
                 filters(page, backlogCount: backlogItems.count, unfinishedCount: snapshot.unfinishedCount)
                 if filter.scope == .week, focusItems.isEmpty { focusStrip.fixedSize() }
             }
-            .disabled(entering)
             if let warning = snapshot.calendar.status.warning {
                 Label(warning, systemImage: CalendarBusyFeed.warningIcon)
                     .font(.caption).foregroundStyle(PlanCalendarLayout.amber)
@@ -160,7 +159,7 @@ extension PlanCenter {
     }
 
     private func selectWeekBreakdown(_ selection: WeekPlanBreakdown?) {
-        guard filter.scope == .week, !entering, rendered == request else { return }
+        guard filter.scope == .week, rendered == request else { return }
         clearFeedback()
         focusedTaskID = nil
         createdID = nil
@@ -170,7 +169,7 @@ extension PlanCenter {
     }
 
     private func previewBacklog(_ selection: [PlanItem], placement: Date? = nil) {
-        guard viewingCalendar, backlogVisible, !entering, rendered == request, dialog == nil, !importing,
+        guard viewingCalendar, backlogVisible, canMutatePlanner, rendered == request, dialog == nil, !importing,
               !writes.busy, !completing, store.issue == nil, let page = calendarPage else { return }
         perform {
             let supplement = backlogFilter == .partial
