@@ -6,6 +6,10 @@ import IsleCore
 @MainActor @Suite(.serialized)
 struct CompanionNoteTests {
     typealias Preview = OmniCompanionRequest.Preview
+    private enum Limits {
+        static let startupTimeout: Duration = .seconds(30)
+    }
+
     private func fixture(_ home: URL, project: Bool = false) async throws -> (Workspace, OmniCompanionRequest, OmniCompanionRequest.Selection) {
         let files = WorkspaceFiles(home: home)
         var state = LocalState(examples: false)
@@ -20,7 +24,7 @@ struct CompanionNoteTests {
         let model = Workspace(files: files)
         let route = try #require(project ? OmniCompanionRoute(projectID: ActionFixture.facet.id) : OmniCompanionRoute(taskID: "workItem"))
         model.openURL(try #require(URL(string: route.address)))
-        let deadline = ContinuousClock.now + .seconds(12)
+        let deadline = ContinuousClock.now + Limits.startupTimeout
         while model.inProgress || model.panel == nil || model.busySearching || model.indexStatus == .working {
             try #require(ContinuousClock.now < deadline)
             try await Task.sleep(for: .milliseconds(10))

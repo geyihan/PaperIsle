@@ -72,22 +72,36 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
             .allowsHitTesting(false))
         .onHover { hovering in updatePeekHover(hovering, card: true) }
         .popover(isPresented: $peekPresented, attachmentAnchor: .point(.leading), arrowEdge: .leading) {
-            TaskBoardCardPeek(row: row, detail: detail) { hovering in
+            TaskBoardCardPeek(row: row, detail: detail, hover: { hovering in
                 updatePeekHover(hovering, card: false)
-            }
+            }, close: closePeek)
         }
+        .simultaneousGesture(TapGesture().onEnded { closePeek() })
+        .onExitCommand { closePeek() }
+        .onDisappear { closePeek() }
     }
 
     private func updatePeekHover(_ hovering: Bool, card: Bool) {
         if card { cardHovering = hovering } else { peekHovering = hovering }
         let token = UUID()
         peekToken = token
-        let delay: Duration = hovering ? .milliseconds(260) : .milliseconds(160)
+        let delay: Duration = hovering ? TaskBoardCardPeekUI.openDelay : TaskBoardCardPeekUI.closeDelay
         Task { @MainActor in
             do { try await Task.sleep(for: delay) } catch { return }
             guard peekToken == token else { return }
-            peekPresented = cardHovering || peekHovering
+            if cardHovering || peekHovering {
+                peekPresented = true
+            } else {
+                peekPresented = false
+            }
         }
+    }
+
+    private func closePeek() {
+        peekToken = UUID()
+        cardHovering = false
+        peekHovering = false
+        peekPresented = false
     }
 
     private var mark: some View {
