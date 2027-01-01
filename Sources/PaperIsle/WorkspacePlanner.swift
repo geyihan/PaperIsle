@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import Combine
 import OSLog
 
 /// Window visibility is separate from the lifetime of the background reader.
@@ -28,10 +29,24 @@ final class WorkspacePlanner {
     var companionEntry: CompanionNavigation?
     var quickRequest: QuickOpenNavigation?
     @ObservationIgnored private(set) var loadedPlans: PlanStore?
+    @ObservationIgnored private(set) var loadedGoals: GoalStore?
     var plans: PlanStore {
         if let loadedPlans { return loadedPlans }
         let store = PlanStore(home: home, writes: planWrites, weekClock: { .now }, weekCatalog: canAccess)
         loadedPlans = store
+        return store
+    }
+    @ObservationIgnored private var goalsObservation: AnyCancellable?
+    var goals: GoalStore {
+        access(keyPath: \.goals)
+        if let loadedGoals { return loadedGoals }
+        let store = GoalStore(home: home, clock: { .now })
+        loadedGoals = store
+        goalsObservation = store.objectWillChange.sink { [weak self] in
+            // GoalStore mutations are isolated to the main actor. Planning views
+            // using the @Observable coordinator also observe the shared archive.
+            self?.withMutation(keyPath: \.goals) {}
+        }
         return store
     }
     var taskLinks: TaskLinkStore { plans.taskLinks }
@@ -111,6 +126,7 @@ extension Workspace {
     }
 
     var plans: PlanStore { planner.plans }
+    var goals: GoalStore { planner.goals }
     var taskLinks: TaskLinkStore { planner.taskLinks }
     var omniWrites: OmniWriteback { planner.omniWrites }
     var omniRefresh: OmniRefreshController { planner.omniRefresh }

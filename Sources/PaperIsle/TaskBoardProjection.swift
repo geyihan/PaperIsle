@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IslePlanning
 import OSLog
 
 struct TaskBoardProjection: Sendable {
@@ -14,6 +15,35 @@ struct TaskBoardProjection: Sendable {
         var full: Bool { column.limit.map { all.count >= $0 } ?? false }
     }
 
+    /// Keep full lane membership for placement and work-in-progress limits.
+    /// Restrict only the projected executions, including summary and parent work.
+    struct GoalFilter: Sendable {
+        let instances: Set<UUID>
+        let authorized: Set<UUID>
+
+        init(goalID: UUID, links: [GoalTaskLink], items: [PlanItem], scope: PlanWorkScope.Resolution,
+             omniEnabled: Bool, mountedLibraries: Set<UUID>) throws {
+            guard !scope.unavailable else { throw PlanWorkScope.unavailable }
+            var origins = [UUID: GoalSourceOrigin]()
+            for item in items {
+                try Task.checkCancellation()
+                guard !item.missing, GoalTaskAccess.allows(item, scope: scope, omniEnabled: omniEnabled,
+                                                           mountedLibraryIDs: mountedLibraries) else { continue }
+                origins[item.reviewIdentity] = GoalStore.sourceOrigin(for: item.origin)
+            }
+            authorized = Set(origins.keys)
+            var matches = Set<UUID>()
+            for link in links where link.isActive && link.goalID == goalID {
+                try Task.checkCancellation()
+                guard origins[link.reviewIdentity] == link.origin,
+                      link.sourceDocumentKey.map({ mountedLibraries.contains($0.library) }) != false else { continue }
+                matches.insert(link.reviewIdentity)
+            }
+            instances = matches
+        }
+    }
+
+    let goalFilter: GoalFilter?
     let lanes: [Lane]
     let done: [UUID]
     let completedOutline: TaskBoardOutline
@@ -39,29 +69,38 @@ struct TaskBoardProjection: Sendable {
     }
 
     init(scope: TaskBoardScope, state: TaskBoardState, query: String = "", period: TaskBoardPeriod? = nil,
-         sort: TaskBoardSortPreset = .manual) throws {
+         sort: TaskBoardSortPreset = .manual, goalFilter: GoalFilter? = nil) throws {
         try Task.checkCancellation()
         try state.validate()
         try period?.validate()
         try PlanPolicy.checkInput(query, "看板搜索", limit: PlanPolicy.maxTitle)
+        self.goalFilter = goalFilter
         let text = query.clean
+        let parentLinks: [UUID: UUID]
+        if let goalFilter {
+            parentLinks = scope.parentLinks.filter { goalFilter.authorized.contains($0.value) }
+        } else {
+            parentLinks = scope.parentLinks
+        }
         // Only the scoped links can participate in a title search. Cache each
         // parent match once even when a project has many visible descendants.
         var matchingParents = Set<UUID>()
         if !text.isEmpty {
             for (id, title) in scope.parentTitles {
                 try Task.checkCancellation()
+                guard goalFilter?.authorized.contains(id) != false else { continue }
                 if title.localizedCaseInsensitiveContains(text) { matchingParents.insert(id) }
             }
         }
         func matches(_ item: PlanItem) -> Bool {
+            guard goalFilter?.instances.contains(item.reviewIdentity) != false else { return false }
             if text.isEmpty || item.title.localizedCaseInsensitiveContains(text) ||
                 scope.cards[item.reviewIdentity]?.headingTitle?.localizedCaseInsensitiveContains(text) == true ||
                 item.project?.fullName.localizedCaseInsensitiveContains(text) == true { return true }
             guard !matchingParents.isEmpty else { return false }
             var current = item.reviewIdentity
             for _ in .zero..<PlanPolicy.maxDepth {
-                guard let parent = scope.parentLinks[current] else { break }
+                guard let parent = parentLinks[current] else { break }
                 if matchingParents.contains(parent) { return true }
                 current = parent
             }
@@ -122,12 +161,12 @@ struct TaskBoardProjection: Sendable {
         }
         if sort != .manual { completed = Self.ordered(completed, sort: sort, scope: scope) }
         parents = scope.sortParents
-        completedOutline = try TaskBoardOutline(ids: completed, parents: scope.parentLinks, titles: scope.parentTitles)
+        completedOutline = try TaskBoardOutline(ids: completed, parents: parentLinks, titles: scope.parentTitles)
         lanes = try state.columns.map { column in
             // Hidden cards still occupy their original slots and WIP capacity.
             let all = grouped[column.id] ?? []
             let ids = Self.ordered(all.filter(shown.contains), sort: sort, scope: scope)
-            let outline = try TaskBoardOutline(ids: ids, parents: scope.parentLinks, titles: scope.parentTitles)
+            let outline = try TaskBoardOutline(ids: ids, parents: parentLinks, titles: scope.parentTitles)
             let peers = Dictionary(grouping: ids) { scope.sortParents[$0] }
             let hasGroups = all.contains { scope.sortParents[$0] != nil }
             return Lane(column: column, all: all, shown: ids, outline: outline, hasGroups: hasGroups, peers: peers)
@@ -161,6 +200,16 @@ struct TaskBoardProjection: Sendable {
             return .init(title: item?.title ?? "", planned: instant ?? card?.schedule?.time ?? item?.planned ?? card?.schedule?.day,
                          deadline: card?.deadline, estimate: card?.estimatedMinutes, project: item?.project?.fullName)
         }
+    }
+
+    /// The hover card and accessibility hints also read the cached parent
+    /// title. Keep the underlying scope intact for placement and undo.
+    func displayCard(_ card: TaskBoardScope.Card, in scope: TaskBoardScope) -> TaskBoardScope.Card {
+        guard let goalFilter, let parent = scope.parentLinks[card.id],
+              !goalFilter.authorized.contains(parent) else { return card }
+        var copy = card
+        copy.parent = nil
+        return copy
     }
 
     func siblings(of id: UUID, in lane: Lane) -> [UUID] {

@@ -119,6 +119,8 @@ struct SidebarLabel: View {
 struct Sidebar: View {
     @ObservedObject var model: Workspace
     @AppStorage(PlannerHomeLink.storageKey) private var rawPins = PlannerHomePins.default.encoded
+    @AppStorage(GoalsUI.entryVisibleKey) private var goalsVisible = GoalsUI.entryDefault
+    @AppStorage(GoalsUI.sidebarPinKey) private var goalsPinned = GoalsUI.sidebarPinDefault
     private var pins: PlannerHomePins { PlannerHomePins(encoded: rawPins) }
     @FocusState private var searching: Bool
     @Environment(\.paperStyle) private var paperStyle
@@ -195,6 +197,7 @@ struct Sidebar: View {
                     ForEach(pins.items) { link in
                         plannerRow(link.icon, section: link.section, help: link.help)
                     }
+                    if goalsVisible && goalsPinned { goalsRow }
                     plannerRow(.today, section: .today, help: OmniTodayUI.hint)
                     if !plain {
                         Menu { plannerMenu } label: {
@@ -321,8 +324,20 @@ struct Sidebar: View {
         .contextMenu {
             PlaceIconButton(model: model, target: .sidebar(icon))
             Divider()
-            Menu(PlannerHomeLink.settingsTitle) { PlannerHomeOptions() }
+            plannerPinOptions
         }
+    }
+
+    private var goalsRow: some View {
+        let active = model.plannerHomeSection == .goals
+        return Button { model.openPlannerHome(.goals) } label: {
+            SidebarLabel(title: GoalsUI.title, symbol: GoalsUI.icon, active: active)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.inProgress || model.plannerHomeLocked)
+        .help(GoalsUI.fullTitle)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .contextMenu { plannerPinOptions }
     }
 
     @ViewBuilder private var plannerMenu: some View {
@@ -331,7 +346,20 @@ struct Sidebar: View {
                 Label(link.title, systemImage: model.navigationIcon(link.icon).symbol)
             }.disabled(model.inProgress)
         }
-        Menu(PlannerHomeLink.settingsTitle) { PlannerHomeOptions() }
+        if goalsVisible && !goalsPinned {
+            Button { model.openPlannerHome(.goals) } label: {
+                Label(GoalsUI.title, systemImage: GoalsUI.icon)
+            }.disabled(model.inProgress || model.plannerHomeLocked)
+        }
+        plannerPinOptions
+    }
+
+    private var plannerPinOptions: some View {
+        Menu(PlannerHomeLink.settingsTitle) {
+            PlannerHomeOptions()
+            Divider()
+            GoalsEntryOptionToggle()
+        }
     }
 
     private func row(_ value: Scope, icon: SidebarIcon) -> some View {

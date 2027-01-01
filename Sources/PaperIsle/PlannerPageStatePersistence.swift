@@ -29,6 +29,7 @@ extension PlanCenter {
         case .today: .today
         case .quadrants: .quadrants
         case .taskBoard: .taskBoard
+        case .goals: goalsEntryVisible ? .goals : .calendar
         }
     }
 

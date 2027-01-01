@@ -16,6 +16,7 @@ struct PlannerHomeBar: View {
     let sidebar: Bool
     let toggleSidebar: () -> Void
     @Environment(\.paperStyle) private var style
+    @AppStorage(GoalsUI.entryVisibleKey) private var goalsEntryVisible = GoalsUI.entryDefault
     private typealias UI = PlannerHomeUI
 
     var body: some View {
@@ -34,6 +35,8 @@ struct PlannerHomeBar: View {
             .help(model.plannerHomeLocked ? UI.pending : UI.views)
             Menu {
                 PlannerHomeOptions()
+                Divider()
+                GoalsEntryOptionToggle()
             } label: { Label(PlannerHomeLink.settingsTitle, systemImage: UI.pins) }
             .menuStyle(.borderlessButton).fixedSize()
         }
@@ -45,12 +48,16 @@ struct PlannerHomeBar: View {
 
     private var destinations: some View {
         let current = model.plannerHomeSection ?? .calendar
-        let target = current == .projects || current == .gantt ? PlanCenter.Section.calendar : current
+        let target = current == .projects || current == .gantt || (current == .goals && !goalsEntryVisible)
+            ? PlanCenter.Section.calendar : current
         return Picker(UI.views, selection: Binding(get: { target }, set: { section in
             model.openPlannerHome(section)
         })) {
             ForEach(PlannerHomeLink.allCases) { link in
                 Text(link.icon.item.title).tag(link.section)
+            }
+            if goalsEntryVisible {
+                Text(GoalsUI.title).tag(PlanCenter.Section.goals)
             }
             Text(OmniTodayUI.shortTitle).tag(PlanCenter.Section.today)
         }

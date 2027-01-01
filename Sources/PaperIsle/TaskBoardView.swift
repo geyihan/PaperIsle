@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import CoreTransferable
 import IsleCore
+import IslePlanning
 import OSLog
 
 enum TaskBoardUI {
@@ -37,6 +38,10 @@ enum TaskBoardUI {
     static let onlyFinishedHidden = "当前任务均已完成，已完成列已隐藏"
     static let clearSearch = "清除搜索"
     static let clearFilter = "清除分组筛选"
+    static let goalFilter = "按目标筛选"
+    static let allGoals = "全部目标"
+    static let clearGoal = "清除目标筛选"
+    static let unavailableGoal = "目标已失效"
     static let selectedCount = "已选"
     static let selectAllKey: KeyEquivalent = "a"
     static let completeSelected = "完成所选"
@@ -156,26 +161,34 @@ struct TaskBoardView: View {
         var context: PlanRequest? = nil
         var pending = false
     }
+    struct GoalSelection: Equatable, Sendable {
+        let goalID: UUID
+        let cycleID: UUID?
+        let generation: UUID
+        let mountedLibraries: Set<UUID>
+    }
     struct Request: Equatable, Sendable {
         let input: Input
         let query: String
         let reload: UUID
         let sort: TaskBoardSortPreset
         var period: TaskBoardPeriod
+        let goal: GoalSelection?
 
         init(input: Input, query: String, reload: UUID, sort: TaskBoardSortPreset = .manual,
-             period: TaskBoardPeriod = .init()) {
+             period: TaskBoardPeriod = .init(), goal: GoalSelection? = nil) {
             self.input = input
             self.query = query
             self.reload = reload
             self.sort = sort
             self.period = period
+            self.goal = goal
         }
 
         // Keep scroll positions through a minute tick or a local move. A
         // different scope, authorization, search or plan must hide old rows.
         func keepsLayout(for next: Self) -> Bool {
-            input.version == next.input.version && input.enabled == next.input.enabled &&
+            goal == next.goal && input.version == next.input.version && input.enabled == next.input.enabled &&
                 input.filter == next.input.filter && input.rules == next.input.rules &&
                 input.context == next.input.context && input.pending == next.input.pending &&
                 input.zone == next.input.zone && query == next.query && sort == next.sort && period == next.period
@@ -238,6 +251,36 @@ struct TaskBoardView: View {
     @UIState private var dropLane: TaskBoardLane?
     @UIState private var lastDropScroll = Date.distantPast
     @FocusState private var focusedCardID: UUID?
+    @UIState private var standaloneGoalID: UUID?
+    private var goalFilterID: UUID? {
+        get {
+            if let links { return links.session.board.goalFilterID }
+            return standaloneGoalID
+        }
+        nonmutating set {
+            if let links {
+                links.session.board.goalFilterID = newValue
+                links.session.board.target = nil
+            } else {
+                standaloneGoalID = newValue
+            }
+        }
+    }
+
+    private var cycleGoals: [GoalItem] {
+        let goals = model.goals
+        guard goals.issue == nil, goals.hasPersistedArchive, let cycle = goals.activeCycle else { return [] }
+        return goals.goals(in: cycle.id)
+    }
+
+    private var goalSelection: GoalSelection? {
+        guard let goalID = goalFilterID else { return nil }
+        let goals = model.goals
+        let cycleID = store.issue == nil && goals.issue == nil ? goals.activeCycle?.id : nil
+        return GoalSelection(goalID: goalID, cycleID: cycleID, generation: goals.generation,
+                             mountedLibraries: Set(model.shelves.map(\.id)))
+    }
+
     @AppStorage(UI.sortKey) private var sortRaw = TaskBoardSortPreset.manual.rawValue
 
     private var sortPreset: TaskBoardSortPreset { TaskBoardSortPreset.resolve(sortRaw) }
@@ -265,7 +308,7 @@ struct TaskBoardView: View {
         Request(input: Input(version: store.generation, enabled: model.omniEnabled, filter: filter,
                              rules: model.planner.actions.values.rules, zone: .current, clock: clock,
                              context: links?.request, pending: links?.pending ?? false),
-                query: query, reload: reload, sort: sortPreset, period: period)
+                query: query, reload: reload, sort: sortPreset, period: period, goal: goalSelection)
     }
 
     private func displayControls(_ current: Request, narrow: Bool) -> some View {
@@ -285,7 +328,22 @@ struct TaskBoardView: View {
                 }
             }
             if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
-            if !selectedCardIDs.isEmpty {
+            let goals = cycleGoals
+            if !goals.isEmpty || goalFilterID != nil {
+                Menu {
+                    Button(UI.allGoals) { goalFilterID = nil }
+                    if !goals.isEmpty { Divider() }
+                    ForEach(goals) { goal in
+                        Button(goal.title) { goalFilterID = goal.id }
+                    }
+                } label: {
+                    let title = goals.first { $0.id == goalFilterID }?.title
+                    Label(title ?? (goalFilterID == nil ? UI.goalFilter : UI.unavailableGoal),
+                          systemImage: GoalsUI.icon)
+                }
+                .fixedSize()
+            }
+            if !selectedCardIDs.isEmpty, page?.request == current {
                 Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
                 Menu(UI.batchActions) {
                     Button(UI.completeSelected) {
@@ -332,8 +390,7 @@ struct TaskBoardView: View {
         }
     }
 
-    var body: some View {
-        let current = request
+    private func boardContent(_ current: Request) -> some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
             TaskBoardToolbar(period: $period,
                              summary: page?.request.keepsLayout(for: current) == true ? page?.projection.summary : nil,
@@ -356,7 +413,7 @@ struct TaskBoardView: View {
                 }
             }
             if let page, page.request.keepsLayout(for: current) {
-                if let state = UI.emptyState(query: query, hasFilter: !filter.selected.isEmpty,
+                if let state = UI.emptyState(query: query, hasFilter: !filter.selected.isEmpty || current.goal != nil,
                                              showDone: doneBinding.wrappedValue, projection: page.projection) {
                     emptyBanner(state)
                 }
@@ -366,6 +423,10 @@ struct TaskBoardView: View {
             }
         }
         .padding(MistLayout.interval)
+    }
+
+    private func monitoredBoard(_ current: Request) -> some View {
+        boardContent(current)
         .task(id: current) {
             await load(current)
             guard !Task.isCancelled, request == current else { return }
@@ -398,6 +459,10 @@ struct TaskBoardView: View {
         // A just-saved completion or work span can be newer than the last
         // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
         .onChange(of: store.generation) { _, _ in refreshClock() }
+    }
+
+    private func observedBoard(_ current: Request) -> some View {
+        monitoredBoard(current)
         .onChange(of: displayRevision) { _, _ in
             // Reuse the live view and its undo token when a template is
             // applied without switching tabs. Reset only display state.
@@ -436,6 +501,13 @@ struct TaskBoardView: View {
             if session.board.query != value { session.board.target = nil }
             session.board.query = value
         }
+        .onChange(of: current.goal) { _, _ in
+            clearBoardSelection()
+            dropLane = nil
+            focusedCardID = nil
+            externalCompletion = nil
+            proposal = nil
+        }
         .onChange(of: filter) { _, _ in
             folds = TaskBoardFolds()
             clearBoardSelection()
@@ -445,20 +517,31 @@ struct TaskBoardView: View {
             if !presented { refreshClock() }
         }
         .onDisappear { sheetChanged(false) }
-        .alert(item: $externalCompletion) { candidate in
-            let item = candidate.item
-            let title = item.status == .done ? PlannerCardUI.reopenExternal : PlannerCardUI.finishExternal
-            let hint = page?.completion.hint(item) ?? PlannerCardUI.checkOriginal
-            return Alert(title: Text(title), message: Text(verbatim: item.title + PlanReport.Format.paragraph + hint),
-                         primaryButton: .default(Text(PlannerCardUI.confirm)) {
-                guard let page, page.id == candidate.id, page.scope.cards[item.reviewIdentity]?.item == item,
-                      let links, !links.pending, page.completion.allows(item) else {
-                    problem = TaskBoardPolicy.stale.localizedDescription
-                    return
-                }
-                checked(page) { links.toggle(item) }
-            }, secondaryButton: .cancel())
+    }
+
+    private func confirmCompletion(_ candidate: Completion) {
+        let item = candidate.item
+        guard let page, page.id == candidate.id, page.scope.cards[item.reviewIdentity]?.item == item,
+              let links, !links.pending, page.completion.allows(item) else {
+            problem = TaskBoardPolicy.stale.localizedDescription
+            return
         }
+        checked(page) { links.toggle(item) }
+    }
+
+    private func completionAlert(_ candidate: Completion) -> Alert {
+        let item = candidate.item
+        let title = item.status == .done ? PlannerCardUI.reopenExternal : PlannerCardUI.finishExternal
+        let hint = page?.completion.hint(item) ?? PlannerCardUI.checkOriginal
+        return Alert(title: Text(title), message: Text(verbatim: item.title + PlanReport.Format.paragraph + hint),
+                     primaryButton: .default(Text(PlannerCardUI.confirm)) {
+            confirmCompletion(candidate)
+        }, secondaryButton: .cancel())
+    }
+
+    private func configuredBoard(_ current: Request) -> some View {
+        observedBoard(current)
+        .alert(item: $externalCompletion) { candidate in completionAlert(candidate) }
         .sheet(item: $configuration) { captured in
             if captured.request == current, page?.id == captured.id {
                 TaskBoardSettings(state: captured.snapshot.state, choices: choices, templateHome: store.reportHome) { state in
@@ -477,6 +560,11 @@ struct TaskBoardView: View {
                 Button("看板已变化，关闭列设置") { configuration = nil }
             }
         }
+    }
+
+    var body: some View {
+        let current = request
+        configuredBoard(current)
         .sheet(item: $proposal) { plan in
             if model.omniEnabled && plan.permit.current && page?.request == current && tagPage == page?.id {
                 TaskBoardTagConfirmation(plan: plan) {
@@ -526,7 +614,14 @@ struct TaskBoardView: View {
     }
 
     private func load(_ value: Request) async {
-        guard value.input.version == store.generation else { return }
+        guard value == request else { return }
+        let goalLinks: [GoalTaskLink]
+        if let selection = value.goal, let cycleID = selection.cycleID,
+           model.goals.goals.contains(where: { $0.id == selection.goalID && $0.cycleID == cycleID }) {
+            goalLinks = model.goals.links(for: cycleID)
+        } else {
+            goalLinks = []
+        }
         let items = store.items, prefs = store.preferences, dependencies = store.dependencies
         let catalog = value.input.enabled ? store.catalog : nil
         let derivedCache = store.derivedCache
@@ -552,8 +647,14 @@ struct TaskBoardView: View {
                     rules: value.input.rules, filter: value.input.filter, now: value.input.clock,
                     includeCompletedHistory: true, derivedSnapshot: derived)
             }
+            let goalFilter = try value.goal.map { selection in
+                try TaskBoardProjection.GoalFilter(
+                    goalID: selection.goalID, links: goalLinks, items: items,
+                    scope: prefs.workScope.resolve(catalog: catalog), omniEnabled: value.input.enabled,
+                    mountedLibraries: selection.mountedLibraries)
+            }
             let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
-                                                      period: value.period, sort: value.sort)
+                                                      period: value.period, sort: value.sort, goalFilter: goalFilter)
             var priorities: PlanQuadrantPage?
             if let context = value.input.context, var config = prefs.quadrantConfig {
                 // The menu describes this execution independently of the other
@@ -632,8 +733,11 @@ struct TaskBoardView: View {
                 if hasQuery {
                     Button(UI.clearSearch) { query = "" }.buttonStyle(.link)
                 }
-                if hasFilter {
+                if hasFilter && !filter.selected.isEmpty {
                     Button(UI.clearFilter, action: clearSelection).buttonStyle(.link)
+                }
+                if goalFilterID != nil {
+                    Button(UI.clearGoal) { goalFilterID = nil }.buttonStyle(.link)
                 }
             }
         case let .onlyFinishedHidden(count):
@@ -1036,7 +1140,8 @@ struct TaskBoardView: View {
                             dropLane = targeted ? lane.id : nil
                         },
                         edgeAction: edgeAction))
-        } else if let row = page.scope.cards[entry.id] {
+        } else if let cardData = page.scope.cards[entry.id] {
+            let row = page.projection.displayCard(cardData, in: page.scope)
             if let lane, sortPreset == .manual {
                 let token = TaskBoardTransfer(boardSession: page.id, instance: entry.id)
                 card(row, page: page, lane: lane, inset: inset)
@@ -1087,7 +1192,7 @@ struct TaskBoardView: View {
         var state = page.snapshot.state
         for id in plan.ids {
             let projection = try TaskBoardProjection(scope: page.scope, state: state, query: query,
-                                                     period: period)
+                                                     period: period, goalFilter: page.projection.goalFilter)
             state = try projection.moving(id, to: lane, before: before, onGroup: onGroup)
         }
         guard state != page.snapshot.state else { return false }
@@ -1189,7 +1294,8 @@ struct TaskBoardView: View {
         session.created = nil
         session.creation = nil
         guard let row = page.scope.cards[target.execution], target.matches(row.item),
-              page.scope.visible.contains(target.execution), !row.closedProject, !row.isHistorical else {
+              page.scope.visible.contains(target.execution), !row.closedProject, !row.isHistorical,
+              page.projection.goalFilter?.instances.contains(target.execution) != false else {
             tagResult = PlanCreationUI.outside
             return
         }

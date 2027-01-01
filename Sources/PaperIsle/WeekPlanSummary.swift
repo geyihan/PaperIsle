@@ -113,7 +113,7 @@ struct WeekPlanSummary: View {
                 if let confirmation, let active = PlanPolicy.calendar.dateInterval(of: .weekOfYear, for: today),
                    start == active.start || start == active.end {
                     WeekConfirmationButton(store: confirmation.store, start: start,
-                                           omniEnabled: confirmation.omniEnabled)
+                                           omniEnabled: confirmation.omniEnabled, model: confirmation.model)
                         .id(start)
                 }
             }

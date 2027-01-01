@@ -229,6 +229,7 @@ struct GanttView: View {
         let row: Int
     }
     @ObservedObject var store: PlanStore
+    var ganttWorkspace: Workspace? = nil
     @Binding var filter: PlanFilter
     @Binding var zoom: GanttZoom
     @Binding var selection: GanttSelection
@@ -286,6 +287,11 @@ struct GanttView: View {
         let page = display?.request == input ? display?.listing : nil
         VStack(spacing: .zero) {
             toolbar(page)
+            if let model = ganttWorkspace {
+                GoalGanttMilestoneStrip(model: model) { weekStart in
+                    filter.focus = weekStart
+                }
+            }
             if display?.request == input, let warning = display?.snapshot.calendar.status.warning {
                 Label(warning, systemImage: CalendarBusyFeed.warningIcon)
                     .font(.caption).foregroundStyle(PlanCalendarLayout.amber)

@@ -1,11 +1,13 @@
 import Foundation
 import SwiftUI
 import IsleCore
+import IslePlanning
 import OSLog
 
 struct WeekConfirmationContext {
     let store: PlanStore
     let omniEnabled: Bool
+    var model: Workspace? = nil
 }
 
 struct WeekConfirmationButton: View {
@@ -28,10 +30,12 @@ struct WeekConfirmationButton: View {
     @ObservedObject var store: PlanStore
     let start: Date
     let omniEnabled: Bool
+    var model: Workspace? = nil
     @UIState private var visible = false
     @UIState private var preview: WeekPlanConfirmation?
     @UIState private var confirmed: Date?
     @UIState private var problem: String?
+    @UIState private var dualCommitTarget: (cycle: GoalCycle, week: GoalWeekWindow)?
 
     var body: some View {
         Button(confirmed == nil ? UI.confirm : UI.done, action: prepare)
@@ -39,6 +43,16 @@ struct WeekConfirmationButton: View {
             .foregroundStyle(confirmed == nil ? WeekPlanStyle.running : WeekPlanStyle.done)
             .help(UI.help)
             .popover(isPresented: $visible) { overview }
+            .sheet(isPresented: Binding(get: { dualCommitTarget != nil }, set: { if !$0 { dualCommitTarget = nil } })) {
+                if let target = dualCommitTarget, let model {
+                    GoalCommitmentSheet(
+                        model: model, planStore: store, goalStore: model.goals,
+                        cycle: target.cycle, weekWindow: target.week, omniEnabled: omniEnabled
+                    ) { receipt in
+                        if let t = receipt.weekPlanConfirmedAt { confirmed = t }
+                    }
+                }
+            }
             .onChange(of: visible) { _, open in if !open { preview = nil } }
             .onChange(of: store.generation) { _, _ in visible = false }
             .onChange(of: omniEnabled) { _, _ in visible = false }
@@ -83,6 +97,12 @@ struct WeekConfirmationButton: View {
             }
             Divider()
             HStack {
+                if let matching = matchingCycleWeek {
+                    Button("目标承诺…") {
+                        visible = false
+                        dualCommitTarget = matching
+                    }
+                }
                 Spacer()
                 if let preview, confirmed == nil, problem == nil {
                     Button(UI.cancel) { visible = false }
@@ -94,6 +114,22 @@ struct WeekConfirmationButton: View {
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)
         .frame(width: UI.width).padding(WeekPlanStyle.dayTop)
+    }
+
+    private var matchingCycleWeek: (cycle: GoalCycle, week: GoalWeekWindow)? {
+        guard let model else { return nil }
+        let goals = model.goals
+        guard goals.hasPersistedArchive, goals.issue == nil else { return nil }
+        let now = goals.clock()
+        for cycle in goals.cycles where [.active, .scheduled].contains(cycle.effectiveStatus(at: now)) {
+            guard let windows = try? GoalCycleCalendar.windows(for: cycle),
+                  let win = windows.first(where: { !$0.isReviewWeek && $0.start == start }),
+                  (try? GoalConfirmationStamp.capture(
+                    cycle: cycle, window: win, planStore: store, goalStore: goals, omniEnabled: model.omniEnabled,
+                    mounted: Set(model.shelves.map(\.id)))) != nil else { continue }
+            return (cycle, win)
+        }
+        return nil
     }
 
     private func prepare() {

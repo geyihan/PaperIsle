@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import OSLog
 import IsleCore
+import IslePlanning
 
 struct WeekReflectionView: View {
     private typealias Copy = WeekReflection.Copy
@@ -93,6 +94,8 @@ struct WeekReflectionView: View {
             }
             .padding(Style.dayTop)
             Divider()
+            GoalReflectionLine(model: model, store: store, goalStore: model.goals,
+                               start: filter.interval.start, end: filter.interval.end)
             Group {
                 if loaded != query {
                     ProgressView().controlSize(.small)
@@ -247,5 +250,41 @@ struct WeekReflectionView: View {
             .compactMap { $0 }.joined(separator: Copy.lineBreak)
         board.clearContents()
         notice = board.setString(summary, forType: .string) ? UI.copied : UI.failed
+    }
+}
+
+/// The existing reflection is independent of goals. Report goal scores only
+/// when the two civil week intervals really align and live access is verifiable.
+private struct GoalReflectionLine: View {
+    @ObservedObject var model: Workspace
+    @ObservedObject var store: PlanStore
+    @ObservedObject var goalStore: GoalStore
+    let start, end: Date
+
+    var body: some View {
+        if goalStore.hasPersistedArchive,
+           let cycle = goalStore.activeCycle,
+           let windows = try? GoalCycleCalendar.windows(for: cycle),
+           let window = windows.first(where: { !$0.isReviewWeek && $0.start == start && $0.endExclusive == end }) {
+            GoalWeekReader(model: model, store: store, goalStore: goalStore, cycle: cycle, week: window) { readout in
+                HStack(spacing: MistLayout.gap) {
+                    Label("\(cycle.title) · 第 \(window.index) 周", systemImage: GoalsUI.icon)
+                    Spacer()
+                    if readout.summary.isSettled {
+                        Text("目标周已结算 \(readout.summary.state.fractionText)")
+                            .monospacedDigit().foregroundStyle(Ink.completion)
+                    } else if !readout.summary.items.isEmpty {
+                        Text("目标承诺暂计 \(readout.summary.state.fractionText)")
+                            .monospacedDigit().foregroundStyle(PlanCalendarLayout.amber)
+                    } else {
+                        Text("本周未确认目标承诺")
+                    }
+                }
+                .font(.caption).foregroundStyle(Ink.secondary)
+                .padding(.horizontal, WeekPlanStyle.dayTop).padding(.vertical, MistLayout.gap)
+                .background(Ink.paper)
+            }
+            Divider()
+        }
     }
 }

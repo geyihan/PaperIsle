@@ -6,7 +6,7 @@ import IsleCore
 struct TaskBoardScope: Sendable {
     struct Card: Identifiable, Sendable {
         let item: PlanItem
-        let parent: String?
+        var parent: String?
         let action: ActionState?
         let deadline: Date?
         let execution: PlanStatus

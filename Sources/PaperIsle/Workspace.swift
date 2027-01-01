@@ -927,6 +927,31 @@ final class Workspace: ObservableObject {
         return value.library.revision
     }
 
+    /// Saves a cycle review Markdown export as an ordinary editable note in the
+    /// user-selected writable library, preserving full history and revision checks (C09).
+    func saveGoalReviewNote(_ document: Document, in libraryID: UUID,
+                            verify: @escaping @Sendable () throws -> Void = {}) async throws -> EntryKey {
+        try Task.checkCancellation()
+        guard let shelf = writable.first(where: { $0.id == libraryID }) else {
+            throw GoalReviewExportError.libraryUnavailable
+        }
+        let library = shelf.library
+        let home = files.home
+        try await commitDocument(document.id, in: library, destination: .stay,
+                                 imageChange: .save(document, removing: [])) { policy in
+            try verify()
+            return try DocumentHistory.save(document, in: library, imagePolicy: policy, at: home)
+        }
+        let key = EntryKey(library: library.id, document: document.id)
+        guard let value = materialEntry(key),
+              value.library.root == library.root,
+              value.doc.title.utf8.elementsEqual(document.title.utf8),
+              value.doc.body.utf8.elementsEqual(document.body.utf8) else {
+            throw GoalReviewExportError.libraryUnavailable
+        }
+        return key
+    }
+
     func restoreHistory(_ record: DocumentHistory.Record, for entry: Entry) async throws {
         guard editor(for: entry.id) == nil else { throw TabPolicy.inUse }
         guard entry.mode.writable, record.key == entry.id else { throw Problem("文档只读或版本不匹配。") }

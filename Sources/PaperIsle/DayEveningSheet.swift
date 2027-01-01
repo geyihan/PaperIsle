@@ -220,6 +220,8 @@ struct DayEveningSheet: View {
                     .padding(MistLayout.interval)
                     .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
 
+                    GoalEveningRiskSection(model: model, store: store, goals: model.goals, today: today)
+
                     if !data.remainingToday.isEmpty {
                         HStack {
                             Text(Layout.remaining).font(.headline)

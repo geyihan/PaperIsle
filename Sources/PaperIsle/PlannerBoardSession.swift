@@ -57,6 +57,7 @@ final class PlannerBoardSession {
     struct Board {
         var period = TaskBoardPeriod()
         var query = ""
+        var goalFilterID: UUID?
         var top = [TaskBoardLane?: UUID]()
         var target: PlannerCardTarget?
         var time = Date()

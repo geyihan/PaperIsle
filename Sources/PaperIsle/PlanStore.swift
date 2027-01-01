@@ -1669,6 +1669,17 @@ final class PlanStore: ObservableObject {
             Config.log.error("Remote cache cleared, weekly baseline cleanup failed")
             cleared = false
         }
+        do {
+            try GoalArchive(home: home).clearRemote(checking: check)
+            try check()
+            try GoalTaskLinkJournal(home: home).clearRemote(checking: check)
+            GoalStore.externalDataCleared(in: home, succeeded: true)
+        }
+        catch {
+            GoalStore.externalDataCleared(in: home, succeeded: false)
+            Config.log.error("Remote cache cleared, goal remote evidence cleanup failed")
+            cleared = false
+        }
         if cleared { Config.log.info("Verified local OmniFocus history cleanup") }
         return cleared
     }
@@ -2363,5 +2374,32 @@ extension PlanStore {
             }
         }
         Config.log.info("Restored smart batch, count=\(undo.count, privacy: .public)")
+    }
+}
+
+extension PlanStore {
+    /// Outline items are always fresh, unscheduled local tasks. Validate the
+    /// final forest, reserve capacity once and publish one ordinary plan swap.
+    func saveGoalOutline(_ additions: [PlanItem], version: UUID, verify: () throws -> Void) throws {
+        try checkRevision(version)
+        guard !additions.isEmpty else { return }
+        let capacity = try checkCreationCapacity(remote: false, additional: additions.count)
+        let next = additions + items
+        let forest = try LocalTaskTree(next)
+        for task in additions {
+            guard task.origin == .local, task.status == .todo, task.planned == nil,
+                  task.original == nil, task.moves.isEmpty, task.scheduleParts == nil,
+                  task.localRepeat == nil, task.workLog == nil, task.progressLog == nil
+            else { throw PlanPolicy.invalid }
+            try task.validate()
+            if let parent = task.localParentID {
+                guard let item = forest.records[parent], LocalTaskTree.canAddChild(to: item)
+                else { throw LocalTaskTree.Rule.inactive }
+            }
+        }
+        try publish(snapshot(items: next), operation: .save) {
+            try capacity()
+            try verify()
+        }
     }
 }

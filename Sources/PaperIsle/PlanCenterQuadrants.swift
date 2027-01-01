@@ -1,8 +1,10 @@
 import SwiftUI
 import IsleCore
+import IslePlanning
 import OSLog
 
 enum PlanQuadrantUI {
+    static func goalHelp(_ title: String) -> String { "所属周期目标：" + title }
     static let inheritanceHint = "这项任务随上级分级，没有可移除的自身标签。可直接选择其他象限。"
     static let followed = "已清除自身分级，随上级显示在 "
     static let onboarding = "通过标签区分轻重缓急。没有独立分级的子任务随上级显示，其他待办保留在「未分级」。"
@@ -40,6 +42,7 @@ struct PlanQuadrantRowActions {
     let unavailable: String?
     let move: (PlanQuadrant?) -> Void
     var continueTask: (() -> Void)? = nil
+    var goalBadge: String? = nil
     var entering: Bool = false
 
     var details: some View {
@@ -66,6 +69,10 @@ struct PlanQuadrantRowActions {
                 Text(day.formatted(Desktop.dateFormat) + " 计划").lineLimit(1)
             }
             if !tags.isEmpty { Text(verbatim: tags).lineLimit(1).help(tags) }
+            if let goalBadge {
+                Label(goalBadge, systemImage: GoalsUI.icon)
+                    .lineLimit(TaskBoardUI.single).foregroundStyle(Ink.accent).help(PlanQuadrantUI.goalHelp(goalBadge))
+            }
             if page.focus.contains(item.id) { Image(systemName: "star.fill").accessibilityLabel("本周重点") }
         }.foregroundStyle(Ink.secondary).font(.caption)
     }
@@ -142,8 +149,30 @@ extension PlanCenter {
             && store.catalog?.mutuallyExclusiveTagIDs != nil && !sync.requiresRefresh && !writes.busy && !importing
     }
 
+    /// Resolve once per board render. A recurring task keeps its ID but its
+    /// next execution cannot inherit an old execution's primary goal.
+    private var quadrantGoalBadges: [UUID: String] {
+        let goals = model.goals
+        guard goals.issue == nil, goals.hasPersistedArchive, let cycle = goals.activeCycle else { return [:] }
+        let active = goals.links(for: cycle.id).filter(\.isPrimaryGoal)
+        guard !active.isEmpty else { return [:] }
+        let titles = Dictionary(goals.goals(in: cycle.id).map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        let libraries = Set(model.shelves.map(\.id))
+        var origins = [UUID: GoalSourceOrigin]()
+        for item in GoalTaskAccess.visibleItems(model: model, store: store) {
+            origins[item.reviewIdentity] = GoalStore.sourceOrigin(for: item.origin)
+        }
+        var badges = [UUID: String]()
+        for link in active where origins[link.reviewIdentity] == link.origin {
+            if let document = link.sourceDocumentKey, !libraries.contains(document.library) { continue }
+            badges[link.reviewIdentity] = titles[link.goalID]
+        }
+        return badges
+    }
+
     var quadrantBoard: some View {
-        PlanQuadrantView(store: store, request: request, requiresRefresh: sync.requiresRefresh,
+        let badges = quadrantGoalBadges
+        return PlanQuadrantView(store: store, request: request, requiresRefresh: sync.requiresRefresh,
             canBuildGroup: canBuildGroup, insertion: quadrantInsertion, entering: entering,
             preparing: inlinePreparation != nil,
             settingsRevision: quadrantSettingsRevision,
@@ -169,13 +198,14 @@ extension PlanCenter {
                 quadrantInsertion = q
                 beginInlineCreation(.init(version: store.generation, day: day, filter: filter, quadrant: q))
             }, row: { page, row, source, index in
-                AnyView(quadrantRow(page, row: row, source: source, index: index))
+                AnyView(quadrantRow(page, row: row, source: source, index: index,
+                                    goalBadge: badges[row.item.reviewIdentity]))
             }, move: moveQuadrant, createdID: createdID, checkCreated: creationVisibility,
             session: boardSession, rules: model.planner.actions.values.rules, dateChanged: refreshBoardDates)
     }
 
     @ViewBuilder private func quadrantRow(_ page: PlanQuadrantPage, row: PlanQuadrantProjection.Row,
-                                          source: PlanQuadrant?, index: PlannerLaneIndex?) -> some View {
+                                          source: PlanQuadrant?, index: PlannerLaneIndex?, goalBadge: String?) -> some View {
         let item = row.item
         let payload = PlanDragPayload(sessionID: dragSession, storeGeneration: page.input.request.version,
                                       taskID: item.id, fromBacklog: source == nil)
@@ -193,6 +223,7 @@ extension PlanCenter {
                 }
                 openTaskProgress(item)
             },
+            goalBadge: goalBadge,
             entering: entering)
         let boardCard = index?.card(for: item)
         let task = PlanCalendarTaskRow(item: item, today: page.input.request.today, group: .tag, compact: true,

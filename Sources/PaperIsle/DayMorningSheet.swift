@@ -2,6 +2,7 @@ import SwiftUI
 import IsleCore
 
 enum DayRoutineModel {
+    static let defaultReason = "每日规划"
     static let pinned = "排期已固定，可在任务详情中调整。"
     enum CarryoverAction: String, CaseIterable, Identifiable, Sendable {
         case today = "移到今天"
@@ -18,6 +19,7 @@ enum DayRoutineModel {
             case deferredToday = "今日解冻"
             case dueSoon = "48h 内截止"
             case flagged = "旗标"
+            case goalCommitment = "本周承诺"
         }
         var id: UUID { item.id }
         let item: PlanItem
@@ -116,6 +118,49 @@ enum DayRoutineModel {
         var suggestions = [MorningSuggestion]()
         var existing = [PlanItem]()
         var hierarchy = PlannerListHierarchy.empty
+        var visibleGoals = Set<UUID>()
+
+        /// Counts, capacity, the local commit and the optional OmniFocus preview
+        /// all consume this same, re-projected set of actions.
+        func selectedUpdates(pickedIDs: Set<UUID>, carryoverActions: [UUID: CarryoverAction],
+                             today: Date, reason: String) -> [(before: PlanItem, after: PlanItem, reason: String)] {
+            let start = PlanPolicy.calendar.startOfDay(for: today)
+            let explanation = reason.clean.isEmpty ? DayRoutineModel.defaultReason : reason.clean
+            var updates = [(PlanItem, PlanItem, String)]()
+            var seen = Set<UUID>()
+            for item in carryover where item.scheduleParts == nil && !item.hasSchedulePin {
+                guard let action = carryoverActions[item.id], action != .skip,
+                      seen.insert(item.id).inserted else { continue }
+                var next = item
+                switch action {
+                case .today, .tomorrow, .nextMonday:
+                    guard let day = DayRoutineModel.targetDate(for: action, today: start),
+                          !PlanDeadline.conflicts(day: day, due: item.due) else { continue }
+                    next.planned = day
+                case .unschedule:
+                    guard item.localRepeat == nil else { continue }
+                    next.planned = nil
+                    next.plannedClock = nil
+                case .cancel:
+                    guard item.origin != .omniFocus else { continue }
+                    next.status = .cancelled
+                    next.completed = nil
+                case .skip:
+                    continue
+                }
+                updates.append((item, next, explanation))
+            }
+            for suggestion in suggestions where pickedIDs.contains(suggestion.id) {
+                let item = suggestion.item
+                guard !item.hasSchedulePin, item.scheduleParts == nil,
+                      !PlanDeadline.conflicts(day: start, due: item.due),
+                      seen.insert(item.id).inserted else { continue }
+                var next = item
+                next.planned = start
+                updates.append((item, next, explanation))
+            }
+            return updates
+        }
     }
 
     /// A split's planned date is a mirror of its first part. Use only the
@@ -139,7 +184,8 @@ enum DayRoutineModel {
     static func morning(in snapshot: [PlanItem], today: Date, catalog: OmniCatalog?,
                         preferences: PlanPreferences, filter: PlanFilter,
                         calendar: Calendar = PlanPolicy.calendar, timeline: Bool = false,
-                        includeHierarchy: Bool = false, dependencies: [PlanDependency] = []) throws -> MorningSnapshot {
+                        includeHierarchy: Bool = false, dependencies: [PlanDependency] = [],
+                        goalIdentities: Set<UUID> = []) throws -> MorningSnapshot {
         let (scoped, schedules) = try inScopeItems(snapshot, catalog: catalog, preferences: preferences, filter: filter)
         let start = calendar.startOfDay(for: today)
         let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start
@@ -159,6 +205,8 @@ enum DayRoutineModel {
         let visibleIDs = hideUnavailable ? Set(visible.map(\.id)) : nil
         for item in scoped where item.status == .todo || item.status == .doing {
             let isVisible = visibleIDs?.contains(item.id) ?? true
+            let committed = isVisible && goalIdentities.contains(item.reviewIdentity)
+            if committed { result.visibleGoals.insert(item.reviewIdentity) }
             if let split = try splitSchedule(item, during: start..<end, calendar: calendar) {
                 // A past first part does not make the whole task overdue.
                 // Keep the remaining reservations out of whole-task scheduling.
@@ -184,6 +232,9 @@ enum DayRoutineModel {
                deferred >= start && deferred < end { tags.append(.deferredToday) }
             if let due = item.due, due >= start && due <= horizon { tags.append(.dueSoon) }
             if PlanTimeModel.isFlagged(item, catalog: catalog) { tags.append(.flagged) }
+            if committed, item.planned == nil, !item.hasSchedulePin {
+                tags.append(.goalCommitment)
+            }
             if !tags.isEmpty { result.suggestions.append(.init(item: item, tags: tags)) }
         }
         result.carryover.sort { ($0.planned ?? .distantPast) < ($1.planned ?? .distantPast) }
@@ -340,7 +391,8 @@ enum DayRoutineModel {
 }
 
 struct DayMorningSheet: View {
-    let model: Workspace
+    @ObservedObject var model: Workspace
+    @ObservedObject private var goals: GoalStore
     @ObservedObject var store: PlanStore
     let today: Date
     let filter: PlanFilter
@@ -353,28 +405,36 @@ struct DayMorningSheet: View {
     @UIState private var step = 1
     @UIState private var carryoverActions = [UUID: DayRoutineModel.CarryoverAction]()
     @UIState private var pickedIDs = Set<UUID>()
-    @UIState private var reason = "每日规划"
+    @UIState private var reason = DayRoutineModel.defaultReason
     @UIState private var error: String?
 
-    private func snapshot(includeHierarchy: Bool) -> DayRoutineModel.MorningSnapshot {
-        (try? DayRoutineModel.morning(in: store.items, today: today, catalog: catalog,
+    init(model: Workspace, store: PlanStore, today: Date, filter: PlanFilter, busy: [CalendarBusySpan],
+         finish: @escaping (String) -> Void) {
+        self.model = model
+        self.store = store
+        goals = model.goals
+        self.today = today
+        self.filter = filter
+        self.busy = busy
+        self.finish = finish
+    }
+
+    private var commitments: [GoalDayRow] {
+        GoalDayRow.current(model: model, store: store, today: today, goals: goals).filter(\.needsTime)
+    }
+
+    private func snapshot(includeHierarchy: Bool, rows: [GoalDayRow]) -> DayRoutineModel.MorningSnapshot {
+        let identities = Set(rows.map(\.item.reviewIdentity))
+        return (try? DayRoutineModel.morning(in: store.items, today: today, catalog: catalog,
             preferences: store.preferences, filter: filter, includeHierarchy: includeHierarchy,
-            dependencies: store.dependencies)) ?? .init()
+            dependencies: store.dependencies, goalIdentities: identities)) ?? .init()
     }
 
     private func projectedCapacity(_ data: DayRoutineModel.MorningSnapshot) -> DayCapacitySummary {
         let dayStart = PlanPolicy.calendar.startOfDay(for: today)
-        var simulated = data.existing
-        for item in data.carryover where item.scheduleParts == nil && !item.hasSchedulePin &&
-            carryoverActions[item.id] == .today {
-            var copy = item
-            copy.planned = dayStart
-            simulated.append(copy)
-        }
-        for suggestion in data.suggestions where pickedIDs.contains(suggestion.id) {
-            var copy = suggestion.item
-            copy.planned = dayStart
-            simulated.append(copy)
+        let simulated = data.existing + selectedChanges(in: data).compactMap { change -> PlanItem? in
+            let next = change.after
+            return next.planned == dayStart && next.isUnfinished ? next : nil
         }
         return DayCapacityEngine.summarize(
             days: [dayStart], items: simulated, allItems: store.items,
@@ -390,16 +450,21 @@ struct DayMorningSheet: View {
     }
 
     var body: some View {
-        let data = snapshot(includeHierarchy: true)
+        let rows = commitments
+        let data = snapshot(includeHierarchy: true, rows: rows)
         let carryover = data.carryover
-        let suggestions = data.suggestions
+        let changeCount = selectedChanges(in: data).count
+        let suggestions = data.suggestions.filter { !$0.tags.contains(.goalCommitment) }
+        let candidates = rows.filter { data.visibleGoals.contains($0.item.reviewIdentity) }
+        let candidateTags = Dictionary(data.suggestions.filter { $0.tags.contains(.goalCommitment) }
+            .map { ($0.id, $0.tags) }, uniquingKeysWith: { first, _ in first })
         VStack(spacing: .zero) {
             HStack {
                 Label("每日早规划", systemImage: "sunrise").font(.title3.weight(.semibold))
                 Spacer()
                 Picker("步骤", selection: $step) {
                     Text("1. 清理昨日遗留 (\(carryover.count))").tag(1)
-                    Text("2. 今日聚焦与排期 (\(suggestions.count))").tag(2)
+                    Text("2. 今日聚焦与排期 (\(suggestions.count + candidates.count))").tag(2)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
@@ -415,7 +480,14 @@ struct DayMorningSheet: View {
                             if PlanPolicy.calendar.isDateInToday(today) {
                                 DailyFocusPanel(model: model, store: store, scope: .morning(filter))
                             }
-                            suggestionsSection(suggestions, hierarchy: data.hierarchy)
+                            GoalDayCommitments(model: model, store: store, goals: goals, rows: candidates,
+                                               tags: candidateTags, picked: pickedIDs) { item in
+                                if !pickedIDs.insert(item.id).inserted { pickedIDs.remove(item.id) }
+                                error = nil
+                            }
+                            if !suggestions.isEmpty || candidates.isEmpty {
+                                suggestionsSection(suggestions, hierarchy: data.hierarchy)
+                            }
                         }
                     }
                     .padding(PlannerLayout.margin)
@@ -440,7 +512,7 @@ struct DayMorningSheet: View {
                 }
                 Spacer(minLength: .zero)
                 Button(PlannerLayout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                if step == 1 && !suggestions.isEmpty {
+                if step == 1 && (!suggestions.isEmpty || !candidates.isEmpty) {
                     Button("下一步") { step = 2 }
                 }
                 if model.omniEnabled {
@@ -456,6 +528,12 @@ struct DayMorningSheet: View {
         }
         .frame(width: 780, height: 520)
         .mistSheet().foregroundStyle(Ink.primary)
+        .onChange(of: store.generation) { _, _ in
+            if batch == nil { clearInvalidSelection() }
+        }
+        .onChange(of: model.omniEnabled) { _, _ in clearInvalidSelection() }
+        .onChange(of: model.shelves.map(\.id)) { _, _ in clearInvalidSelection() }
+        .onChange(of: goals.generation) { _, _ in clearInvalidSelection() }
         .sheet(item: $batch) { draft in
             OmniBatchPreview(model: model, batch: draft, hierarchy: data.hierarchy) { outcome in
                 for id in outcome.states.keys { carryoverActions[id] = nil }
@@ -588,7 +666,7 @@ struct DayMorningSheet: View {
                 Text(cap.tooltip).font(.caption).foregroundStyle(Ink.secondary)
             }
             Divider()
-            Text("待提交变更：\(changeCount) 项").font(.callout.weight(.medium))
+            Text("待提交变更：\(selectedChanges(in: data).count) 项").font(.callout.weight(.medium))
             Spacer()
         }
         .padding(PlannerLayout.margin)
@@ -596,46 +674,33 @@ struct DayMorningSheet: View {
         .background(Ink.sheet)
     }
 
-    private var changeCount: Int {
-        let carry = carryoverActions.values.filter { $0 != .skip }.count
-        return carry + pickedIDs.count
+    private func clearInvalidSelection() {
+        guard !pickedIDs.isEmpty || carryoverActions.values.contains(where: { $0 != .skip }) else { return }
+        batch = nil
+        pickedIDs.removeAll()
+        carryoverActions.removeAll()
+        error = PlanArchivePolicy.stale.message
     }
 
-    private func selectedChanges() -> [(before: PlanItem, after: PlanItem, reason: String)] {
-        let todayStart = PlanPolicy.calendar.startOfDay(for: today)
-        let explanation = reason.clean.isEmpty ? "每日规划" : reason.clean
-        var updates = [(before: PlanItem, after: PlanItem, reason: String)]()
-        let data = snapshot(includeHierarchy: false)
-        for item in data.carryover where item.scheduleParts == nil && !item.hasSchedulePin {
-            guard let action = carryoverActions[item.id], action != .skip else { continue }
-            var next = item
-            switch action {
-            case .today, .tomorrow, .nextMonday:
-                next.planned = DayRoutineModel.targetDate(for: action, today: todayStart)
-            case .unschedule:
-                guard item.localRepeat == nil else { continue }
-                next.planned = nil
-                next.plannedClock = nil
-            case .cancel:
-                guard item.origin != .omniFocus else { continue }
-                next.status = .cancelled
-                next.completed = nil
-            case .skip:
-                continue
-            }
-            updates.append((item, next, explanation))
-        }
-        for suggestion in data.suggestions where pickedIDs.contains(suggestion.id) {
-            var next = suggestion.item
-            next.planned = todayStart
-            updates.append((suggestion.item, next, explanation))
+    private func selectedChanges(in data: DayRoutineModel.MorningSnapshot)
+        -> [(before: PlanItem, after: PlanItem, reason: String)] {
+        data.selectedUpdates(pickedIDs: pickedIDs, carryoverActions: carryoverActions, today: today, reason: reason)
+    }
+
+    private func checkedChanges() -> [(before: PlanItem, after: PlanItem, reason: String)]? {
+        let updates = selectedChanges(in: snapshot(includeHierarchy: false, rows: commitments))
+        let expected = carryoverActions.values.filter { $0 != .skip }.count + pickedIDs.count
+        guard store.issue == nil, !updates.isEmpty, updates.count == expected else {
+            error = PlanArchivePolicy.stale.message
+            return nil
         }
         return updates
     }
 
     private func preview() {
         error = nil
-        let choices = selectedChanges().compactMap { update -> OmniBatch.Choice? in
+        guard let updates = checkedChanges() else { return }
+        let choices = updates.compactMap { update -> OmniBatch.Choice? in
             guard update.before.origin == .omniFocus, let day = update.after.planned else { return nil }
             return (update.before, day)
         }
@@ -645,8 +710,7 @@ struct DayMorningSheet: View {
     }
 
     private func applyChanges() {
-        let updates = selectedChanges()
-        guard !updates.isEmpty else { dismiss(); return }
+        guard let updates = checkedChanges() else { return }
         do {
             try store.commitBatch(updates, version: store.generation)
             finish("已完成每日早规划，更新 \(updates.count) 项任务。")
