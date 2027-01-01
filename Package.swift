@@ -9,7 +9,8 @@ let package = Package(
     ],
     targets: [
         .target(name: "IsleCore", swiftSettings: [.swiftLanguageMode(.v6)]),
-        .target(name: "IsleStorage", dependencies: ["IsleCore"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .systemLibrary(name: "CRemoveFile"),
+        .target(name: "IsleStorage", dependencies: ["IsleCore", "CRemoveFile"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "PaperIsle", dependencies: ["IsleCore", "IsleStorage"]),
         .executableTarget(name: "IsleMCP", dependencies: ["IsleCore", "IsleStorage"]),
         .executableTarget(name: "ExampleBuilder", dependencies: ["IsleCore", "IsleStorage"]),

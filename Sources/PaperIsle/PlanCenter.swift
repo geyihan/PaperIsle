@@ -135,8 +135,16 @@ struct PlanCenter: View {
     @UIState var timelineTaskIDs = Set<UUID>()
     @UIState var quickRescheduleTarget: PlanItem?
     @UIState var quickMoveToast: (token: PlanStore.QuickMoveUndo, message: String, canEditReason: Bool)?
+    @AppStorage(PlannerDisplayPolicy.calendarSortKey) var calendarSortRaw = TaskBoardSortPreset.manual.rawValue
+    @AppStorage(PlannerDisplayPolicy.quadrantSortKey) var quadrantSortRaw = TaskBoardSortPreset.manual.rawValue
+    @AppStorage(TaskBoardUI.sortKey) var boardSortRaw = TaskBoardSortPreset.manual.rawValue
+    @AppStorage(TaskBoardUI.showDoneKey) var boardShowsDone = TaskBoardUI.showDoneByDefault
     @UIState var smartViews = [PlannerSmartView]()
     @UIState var smartViewEditor: PlannerSmartViewEditor?
+    @UIState var viewTemplateRequest: PlannerViewTemplateRequest?
+    @UIState var appliedTemplatePage: Section?
+    @UIState var boardDisplayRevision = UUID()
+    @UIState var headingRequest: ProjectHeadingRequest?
     var isWideForBacklog: Bool { size.width >= WeekBacklogModel.wideThreshold }
     var backlogVisible: Bool {
         filter.scope == .week && inspector.item == nil && (isWideForBacklog ? backlogPreferredOpen : narrowBacklogOpen)
@@ -200,7 +208,8 @@ struct PlanCenter: View {
                     backlog: backlogFilter,
                     onlyUnfinished: viewingCalendar && filter.scope != .review && onlyUnfinished,
                     calendarSyncOrigins: calendarSyncOrigins,
-                    weekBreakdown: viewingCalendar && filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil)
+                    weekBreakdown: viewingCalendar && filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil,
+                    sort: viewingCalendar ? TaskBoardSortPreset.resolve(calendarSortRaw) : .manual)
     }
     private var calendarSyncOrigins: Set<PlanOrigin> {
         guard viewingCalendar, includeCalendar, calendarSync.config.enabled else { return [] }
@@ -235,7 +244,15 @@ struct PlanCenter: View {
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
     }
+    var permitsViewTemplate: Bool {
+        canMutatePlanner && !importing && !writes.busy && !calendarSync.busy && !model.inProgress &&
+            !inspector.protectsInput && inspector.pending == nil && !boardSheetPresented && !ganttSheetPresented &&
+            store.issue == nil && dialog == nil && smartViewEditor == nil && headingRequest == nil &&
+            pendingTimeCheck == nil
+    }
+
     private var busyOutsideDialog: Bool {
+        if headingRequest != nil || viewTemplateRequest != nil { return true }
         if calendarSyncTarget != nil || smartSlot != nil || weekReflection || weeklyGoals || inspector.protectsInput ||
             pendingTimeCheck != nil || meetingConfirmation != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
@@ -254,7 +271,7 @@ struct PlanCenter: View {
     // Some sheets intentionally allow sync, but no sheet should be replaced
     // by an unrelated navigation command or incoming URL.
     private var hasHomeDialog: Bool {
-        dialog != nil || weeklyGoals || capacityPopover || awaitItem != nil || quickRescheduleTarget != nil ||
+        dialog != nil || headingRequest != nil || viewTemplateRequest != nil || weeklyGoals || capacityPopover || awaitItem != nil || quickRescheduleTarget != nil ||
             confirmSync || associationFailed || inspector.pending != nil || reportDraft?.automatic == true
     }
 
@@ -410,6 +427,7 @@ struct PlanCenter: View {
                     .overlay(alignment: .top) { timeCheckIndicator }
                 inspectorPane
             }
+            .environment(\.projectHeadingAccess, projectHeadingAccess)
             if let undo = store.smartBatchUndo, undo.version == store.generation,
                undo.calendarRevision == calendarSync.receiptRevision {
                 batchUndoBar(undo)
@@ -545,6 +563,9 @@ struct PlanCenter: View {
             if case .workload = dialog { dialog = nil }
             workUndo = nil
             if !enabled {
+                if let request = headingRequest, request.item == nil || request.item?.origin == .omniFocus {
+                    headingRequest = nil
+                }
                 if section == .projects { section = .calendar }
                 todayFilter = .init()
                 todayScope = .all
@@ -596,6 +617,11 @@ struct PlanCenter: View {
             ProjectWeeklyGoalPanel(store: store, start: filter.interval.start, omniEnabled: model.omniEnabled)
                 .paperTint()
         }
+        .sheet(item: $viewTemplateRequest, onDismiss: {
+            if appliedTemplatePage == section { feedback = PlannerTemplateUI.viewApplied }
+            appliedTemplatePage = nil
+        }) { templateSheet($0) }
+        .sheet(item: $headingRequest) { headingEditor($0) }
         .sheet(item: $smartViewEditor) { editor in
             PlannerSmartViewSheet(view: editor.view) { view in
                 saveSmartView(view, replacing: editor.originalID)

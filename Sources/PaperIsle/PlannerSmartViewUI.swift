@@ -142,6 +142,10 @@ extension PlanCenter {
     @ViewBuilder
     var smartViewMenu: some View {
         Menu {
+            if viewingCalendar || viewingTaskBoard || viewingQuadrants {
+                viewTemplateEntry
+                Divider()
+            }
             if smartViews.isEmpty {
                 Text(PlannerSmartViewUI.noViews).foregroundStyle(Ink.secondary)
             } else {
@@ -213,10 +217,12 @@ extension PlanCenter {
             case .taskBoard:
                 boardSession.board.period = TaskBoardPeriod(unit: boardUnit(for: next.scope), focus: next.focus,
                                                             subset: boardSubset(for: next.scope))
+                boardDisplayRevision = UUID()
                 section = .taskBoard
             case .quadrants:
-                boardSession.quadrants.period = TaskBoardPeriod(unit: boardUnit(for: next.scope), focus: next.focus,
-                                                                subset: boardSubset(for: next.scope))
+                let range = TaskBoardPeriod(unit: boardUnit(for: next.scope), focus: next.focus,
+                                            subset: boardSubset(for: next.scope))
+                boardSession.quadrants.setRange(range, saved: store.preferences.quadrantConfig)
                 section = .quadrants
             }
             clearFeedback()

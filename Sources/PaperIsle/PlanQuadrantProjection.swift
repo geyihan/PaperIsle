@@ -40,6 +40,7 @@ struct PlanQuadrantProjection: Sendable {
         var depth = Int.zero
         var hasChildren = false
         var parentContext: ParentContext?
+        var inheritedSchedule: OmniPlanSchedule? = nil
         var id: UUID { item.id }
     }
 
@@ -241,6 +242,7 @@ struct PlanQuadrantProjection: Sendable {
                 else { continue }
             let current = item.project.map { byProject[$0.id] ?? $0 }
             if !term.isEmpty && !item.title.localizedStandardContains(term) &&
+                preferences.projectHeadings?.heading(for: item)?.title.localizedStandardContains(term) != true &&
                 current?.fullName.localizedStandardContains(term) != true &&
                 !item.tags.contains(where: { (byTag[$0.id] ?? $0).fullName.localizedStandardContains(term) }) { continue }
             let state = derived?.availability(for: item.id, referenceDay: day, calendar: cal)
@@ -255,7 +257,7 @@ struct PlanQuadrantProjection: Sendable {
             let effective = inherited ? relation.fallback : match.quadrant
             let row = Row(item: item, conflict: match.conflict, parentOnly: match.parentOnly, availability: state,
                 effectiveDue: deadline, parentID: relation.id, fallback: relation.fallback, inherited: inherited,
-                parentContext: nil)
+                parentContext: nil, inheritedSchedule: relation.id != nil && item.planned == nil ? tree?.schedules[item] : nil)
             lanes[effective, default: []].append(Ranked(row, at: position, today: day, soon: soon))
         }
         // Keep a safe parent breadcrumb even when a display-only filter hides the

@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import OSLog
 
 struct PlanRequest: Equatable, Sendable {
     static let dayTimeline = "timeline"
@@ -18,6 +19,7 @@ struct PlanRequest: Equatable, Sendable {
     var onlyUnfinished = false
     var calendarSyncOrigins = Set<PlanOrigin>()
     var weekBreakdown: WeekPlanBreakdown? = nil
+    var sort: TaskBoardSortPreset = .manual
 
     var activeBreakdown: WeekPlanBreakdown? {
         filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil
@@ -34,6 +36,7 @@ struct PlanRequest: Equatable, Sendable {
 /// No global cache: a new generation, scope, calendar revision or time zone invalidates the entire page.
 struct PlanCalendarSnapshot: Sendable {
     let projection: PlanProjection
+    let capacityNeedsReview: Bool
     let visibleDays: [PlanDay]
     let visibleRows: [PlanItem]
     let hierarchy: PlannerListHierarchy
@@ -81,13 +84,15 @@ struct PlanCalendarSnapshot: Sendable {
                                            dependencies: dependencies, busy: calendar.spans, now: now,
                                            derivedSnapshot: derived)
         projection = page
+        capacityNeedsReview = PlannerVisibleCapacity.needsReview(page.rows, in: filter.interval)
         let conflicts = try WeekConflictSummary(request: request, rows: page.rows, items: items, preferences: preferences,
                                                 catalog: catalog, dependencies: dependencies, calendar: calendar)
         weekConflicts = conflicts
         // Count independent assignments once, never inherited context or sidebar suggestions.
+        let filteredDays: [PlanDay]
         if filter.scope == .review {
             unfinishedCount = .zero
-            visibleDays = page.days
+            filteredDays = page.days
         } else {
             unfinishedCount = Set(page.rows.lazy.filter(\.isUnfinished).map(\.id)).count
             if let selected = request.activeBreakdown {
@@ -95,19 +100,30 @@ struct PlanCalendarSnapshot: Sendable {
                 let matching = Set(page.rows.lazy.filter {
                     selected.matches($0, today: request.today, runningIDs: page.runningIDs, conflicts: conflicts)
                 }.map(\.id))
-                visibleDays = try page.days.map { day in
+                filteredDays = try page.days.map { day in
                     try PlanDay(filtering: day) { matching.contains($0.id) }
                 }
             } else {
-                visibleDays = request.onlyUnfinished ? try page.days.map { day in
+                filteredDays = request.onlyUnfinished ? try page.days.map { day in
                     try PlanDay(filtering: day) { item in
                         item.isUnfinished && (!filter.hideUnavailable || page.availabilities[item.id]?.isAvailable == true)
                     }
                 } : page.days
             }
         }
+        // The list order never drives timeline geometry, reports, or the
+        // original assignment order used for calendar operations.
+        let sorting = request.supportsInline && request.sort != .manual
+        visibleDays = sorting ? try filteredDays.map {
+            try PlanDay(sorting: $0, by: request.sort, projection: page,
+                        catalog: request.omniEnabled ? catalog : nil)
+        } : filteredDays
         let narrowed = request.activeBreakdown != nil || (request.onlyUnfinished && filter.scope != .review)
-        visibleRows = narrowed ? PlanDay.uniqueItems(in: visibleDays) : page.rows
+        visibleRows = narrowed || sorting ? PlanDay.uniqueItems(in: visibleDays) : page.rows
+        if sorting {
+            let count = visibleRows.count
+            PlanArchivePolicy.log.debug("Calendar list sorted, rule=\(request.sort.rawValue, privacy: .public), rows=\(count, privacy: .public)")
+        }
         // Keep parent labels inside the same source, work, customer and grouping
         // boundaries. A temporary calendar filter must not change the backlog.
         let base = filter.scope == .month ? PlannerListHierarchy.empty :

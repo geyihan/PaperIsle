@@ -80,6 +80,28 @@ final class PlannerBoardSession {
         var target: PlannerCardTarget?
         var time = Date()
         var zone = TimeZone.current
+
+        func configuration(over saved: PlanQuadrantConfig?) -> PlanQuadrantConfig? {
+            guard let saved, let display, saved.tagIDs == display.tagIDs,
+                  saved.parentTagID == display.parentTagID else { return saved }
+            var merged = saved
+            merged.groupMode = display.groupMode
+            merged.horizon = display.horizon
+            merged.showCompleted = display.showCompleted
+            merged.hideUnavailable = display.hideUnavailable
+            merged.showUnassignedRail = display.showUnassignedRail
+            return merged
+        }
+
+        mutating func setRange(_ next: TaskBoardPeriod, saved: PlanQuadrantConfig?) {
+            if next.subset == .unscheduled {
+                period = nil
+                display = configuration(over: saved)
+                display?.horizon = .noDate
+            } else {
+                period = next
+            }
+        }
     }
 
     struct Creation {

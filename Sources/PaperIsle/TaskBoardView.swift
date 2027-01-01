@@ -23,7 +23,11 @@ enum TaskBoardUI {
     static let showDoneByDefault = true
     static let doneToggle = "显示已完成列"
     static let doneHint = "按实际完成日 · 不占在制名额"
-    static let estimatedLoad = "预计负载"
+    static let estimatedLoad = "可见任务总估时"
+    static let sortHelp = "按预设查看时保留手动位置。切回手动后可拖动卡片和调整列归属。"
+    static let compactSearchWidth: CGFloat = 158
+    static let atLimit = "已满"
+    static let nearingLimit = "接近上限"
     static let sortKey = "PaperIsle.taskBoard.sortPreset"
     static let sortTitle = "排序"
     static let sortManualHint = "手动排序才能拖拽"
@@ -212,11 +216,13 @@ struct TaskBoardView: View {
     @UIState var period = TaskBoardPeriod()
     @UIState var query = ""
     var links: PlannerBoardActions? = nil
+    var displayRevision: UUID? = nil
     @UIState private var externalCompletion: Completion?
     @UIState private var reload = UUID()
     @UIState private var clock = Date()
     @UIState private var clockZone = TimeZone.current
     @UIState private var page: Page?
+    @UIState private var loadReadout = PlannerCapacityReadout.hidden
     @UIState private var configuration: Page?
     @UIState private var problem: String?
     @AppStorage(TaskBoardUI.showDoneKey) private var showDone = TaskBoardUI.showDoneByDefault
@@ -233,10 +239,7 @@ struct TaskBoardView: View {
     @FocusState private var focusedCardID: UUID?
     @AppStorage(UI.sortKey) private var sortRaw = TaskBoardSortPreset.manual.rawValue
 
-    private var sortPreset: TaskBoardSortPreset {
-        get { TaskBoardSortPreset.resolve(sortRaw) }
-        nonmutating set { sortRaw = newValue.rawValue }
-    }
+    private var sortPreset: TaskBoardSortPreset { TaskBoardSortPreset.resolve(sortRaw) }
 
     private var selectedCardIDs: Set<UUID> { boardSelection.ids }
 
@@ -264,6 +267,70 @@ struct TaskBoardView: View {
                 query: query, reload: reload, sort: sortPreset, period: period)
     }
 
+    private func displayControls(_ current: Request, narrow: Bool) -> some View {
+        HStack(spacing: narrow ? MistLayout.compact : MistLayout.gap) {
+            TextField(ProjectHeadingUI.boardSearch, text: $query)
+                .textFieldStyle(.roundedBorder).frame(width: narrow ? UI.compactSearchWidth : UI.searchWidth)
+            if !query.isEmpty {
+                Button("清空搜索", systemImage: "xmark.circle") { query = "" }.labelStyle(.iconOnly)
+            }
+            if let session = links?.session, session.previousBoard != nil {
+                Button(PlannerCardUI.restoreFilter) {
+                    folds = TaskBoardFolds()
+                    session.restoreBoard()
+                    session.refreshDates(now: .now, zone: .current)
+                    period = session.board.period
+                    query = session.board.query
+                }
+            }
+            if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
+            if !selectedCardIDs.isEmpty {
+                Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
+                Menu(UI.batchActions) {
+                    Button(UI.completeSelected) {
+                        if let page { completeSelected(page: page) }
+                    }.disabled(page.map { !canCompleteSelected(page: $0) } ?? true)
+                    if let page, page.request == current {
+                        Divider()
+                        ForEach(page.projection.lanes) { lane in
+                            Button("移到「\(lane.column.title)」") {
+                                moveSelected(page: page, lane: lane.id)
+                            }.disabled(!canMoveSelected(page: page, lane: lane.id))
+                        }
+                    }
+                    Divider()
+                    Button(UI.invertSelected) { invertVisibleSelection(page: page) }
+                    Button(UI.clearSelected, action: clearBoardSelection)
+                }
+            } else if let page, page.request == current, !selectableCardIDs(page).isEmpty {
+                Button(UI.selectAll) { selectAllVisible(page: page) }
+            }
+            Spacer()
+            if page?.request == current { loadReadout.indicator }
+            Menu {
+                PlannerSortChoices(raw: $sortRaw, board: true) { clearBoardSelection() }
+                if sortPreset != .manual { Text(UI.sortHelp) }
+            } label: {
+                Label(sortPreset == .manual ? UI.sortTitle : sortPreset.rawValue,
+                      systemImage: PlannerDisplayPolicy.sortSymbol)
+            }
+            .disabled(!canMutate()).help(UI.sortHelp)
+            if let undo, let page, page.request == current,
+               undo.instances.allSatisfy(page.projection.displayed.contains) {
+                PlannerUndoButton(title: UI.undoMove, icon: "arrow.uturn.backward", disabled: false) {
+                    restore(undo, page: page)
+                }
+            }
+            Toggle(UI.doneToggle, isOn: doneBinding)
+            Button("列设置…", systemImage: "slider.horizontal.3") {
+                choices = TaskBoardTags(catalog: model.omniEnabled ? store.catalog : nil,
+                                        preferences: store.preferences, rules: current.input.rules)
+                configuration = page
+            }
+                .disabled(page?.request != current)
+        }
+    }
+
     var body: some View {
         let current = request
         VStack(alignment: .leading, spacing: MistLayout.interval) {
@@ -272,69 +339,12 @@ struct TaskBoardView: View {
                              showDone: doneBinding,
                              doingTitle: page?.projection.lanes.first { $0.id == .doing }?.column.title
                                 ?? TaskBoardLane.doing.name)
-            HStack {
-                TextField("搜索任务、上级或项目", text: $query)
-                    .textFieldStyle(.roundedBorder).frame(maxWidth: UI.searchWidth)
-                if !query.isEmpty {
-                    Button("清空搜索", systemImage: "xmark.circle") { query = "" }.labelStyle(.iconOnly)
+            GeometryReader { area in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    displayControls(current, narrow: area.size.width < PlannerLayout.min.width)
+                        .frame(minWidth: area.size.width, minHeight: PlannerLayout.stripHeight)
                 }
-                if let session = links?.session, session.previousBoard != nil {
-                    Button(PlannerCardUI.restoreFilter) {
-                        folds = TaskBoardFolds()
-                        session.restoreBoard()
-                        session.refreshDates(now: .now, zone: .current)
-                        period = session.board.period
-                        query = session.board.query
-                    }
-                }
-                if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
-                if !selectedCardIDs.isEmpty {
-                    Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
-                    Menu(UI.batchActions) {
-                        Button(UI.completeSelected) {
-                            if let page { completeSelected(page: page) }
-                        }.disabled(page.map { !canCompleteSelected(page: $0) } ?? true)
-                        if let page, page.request == current {
-                            Divider()
-                            ForEach(page.projection.lanes) { lane in
-                                Button("移到「\(lane.column.title)」") {
-                                    moveSelected(page: page, lane: lane.id)
-                                }.disabled(!canMoveSelected(page: page, lane: lane.id))
-                            }
-                        }
-                        Divider()
-                        Button(UI.invertSelected) { invertVisibleSelection(page: page) }
-                        Button(UI.clearSelected, action: clearBoardSelection)
-                    }
-                } else if let page, page.request == current, !selectableCardIDs(page).isEmpty {
-                    Button(UI.selectAll) { selectAllVisible(page: page) }
-                }
-                Spacer()
-                Menu(UI.sortTitle) {
-                    ForEach(TaskBoardSortPreset.allCases) { preset in
-                        Button {
-                            sortPreset = preset
-                            clearBoardSelection()
-                        } label: {
-                            if sortPreset == preset { Label(preset.rawValue, systemImage: "checkmark") }
-                            else { Text(preset.rawValue) }
-                        }
-                    }
-                }
-                if let undo, let page, page.request == current,
-                   undo.instances.allSatisfy(page.projection.displayed.contains) {
-                    PlannerUndoButton(title: UI.undoMove, icon: "arrow.uturn.backward", disabled: false) {
-                        restore(undo, page: page)
-                    }
-                }
-                Toggle(UI.doneToggle, isOn: doneBinding)
-                Button("列设置…", systemImage: "slider.horizontal.3") {
-                    choices = TaskBoardTags(catalog: model.omniEnabled ? store.catalog : nil,
-                                            preferences: store.preferences, rules: current.input.rules)
-                    configuration = page
-                }
-                    .disabled(page?.request != current)
-            }
+            }.frame(height: PlannerLayout.stripHeight)
             if let tagResult {
                 PlannerToast(message: tagResult, onDismiss: { self.tagResult = nil })
             }
@@ -387,6 +397,17 @@ struct TaskBoardView: View {
         // A just-saved completion or work span can be newer than the last
         // heartbeat. Re-evaluate the cutoff with the new snapshot immediately.
         .onChange(of: store.generation) { _, _ in refreshClock() }
+        .onChange(of: displayRevision) { _, _ in
+            // Reuse the live view and its undo token when a template is
+            // applied without switching tabs. Reset only display state.
+            guard let session = links?.session else { return }
+            period = session.board.period
+            query = session.board.query
+            folds = TaskBoardFolds()
+            clearBoardSelection()
+            focusedCardID = nil
+            dropLane = nil
+        }
         .onChange(of: page?.id) { _, _ in
             clearBoardSelection()
             dropLane = nil
@@ -439,7 +460,7 @@ struct TaskBoardView: View {
         }
         .sheet(item: $configuration) { captured in
             if captured.request == current, page?.id == captured.id {
-                TaskBoardSettings(state: captured.snapshot.state, choices: choices) { state in
+                TaskBoardSettings(state: captured.snapshot.state, choices: choices, templateHome: store.reportHome) { state in
                     try check(captured)
                     let prior = captured.snapshot.state.columns
                     for column in state.columns {
@@ -554,7 +575,17 @@ struct TaskBoardView: View {
             }
             page = result
             problem = nil
+            loadReadout = .hidden
             revealCreation(result)
+            let readout = await PlannerCapacityReadout.background {
+                let interval = PlannerVisibleCapacity.interval(for: value.period)
+                let visible = result.projection.displayed.compactMap { result.scope.cards[$0]?.item }
+                return try PlannerVisibleCapacity.load(interval: interval, visible: visible, allItems: items,
+                    catalog: catalog, dependencies: dependencies, settings: prefs.effectiveCapacity,
+                    calendarEnabled: value.input.context?.calendarEnabled == true)
+            }
+            guard !Task.isCancelled, value == request, page?.id == result.id else { return }
+            loadReadout = readout
         } catch {
             if !Task.isCancelled && value == request {
                 PlanArchivePolicy.log.error("Board projection failed, unit=\(value.period.unit.rawValue)")
@@ -637,7 +668,7 @@ struct TaskBoardView: View {
         let entries = outline.visible(collapsed: collapsed)
         let title = lane?.column.title ?? TaskBoardPolicy.finished
         let inset = width < UI.regularWidth ? MistLayout.gap : MistLayout.interval
-        let estimate = lane?.all.compactMap { page.scope.cards[$0]?.estimatedMinutes }.reduce(.zero, +) ?? .zero
+        let estimate = lane?.shown.compactMap { page.scope.cards[$0]?.estimatedMinutes }.reduce(.zero, +) ?? .zero
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack {
                 Text(verbatim: title).font(.headline).lineLimit(UI.single).help(title)
@@ -655,14 +686,7 @@ struct TaskBoardView: View {
                 }
             }.accessibilityElement(children: .contain).accessibilityAddTraits(.isHeader)
             if let lane {
-                HStack(spacing: MistLayout.gap) {
-                    Text(lane.column.limit.map { "范围内 \(lane.all.count) / \($0) · 在制上限" } ?? "范围内 \(lane.all.count) · 无上限")
-                    if estimate > .zero {
-                        Text(UI.estimatedLoad + " " + PlanTimeModel.formatMinutes(estimate))
-                    }
-                }
-                .font(.caption).foregroundStyle(lane.full ? Color.orange : Ink.secondary)
-                .lineLimit(UI.single)
+                TaskBoardLaneLoad(count: lane.all.count, limit: lane.column.limit, estimate: estimate)
             } else { Text(UI.doneHint).font(.caption).foregroundStyle(Ink.secondary) }
             Divider()
             ScrollViewReader { innerProxy in
@@ -816,13 +840,7 @@ struct TaskBoardView: View {
     }
 
     private func keyboardLayout(_ page: Page) throws -> TaskBoardKeyboardLayout {
-        var lanes = page.projection.lanes.map {
-            TaskBoardKeyboardLane(id: .lane($0.id), cards: $0.shown)
-        }
-        if doneBinding.wrappedValue {
-            lanes.append(TaskBoardKeyboardLane(id: .completed, cards: page.projection.done))
-        }
-        return try TaskBoardKeyboardLayout(lanes: lanes)
+        try TaskBoardKeyboardLayout(projection: page.projection, folds: folds, showDone: doneBinding.wrappedValue)
     }
 
     private func focusCard(_ id: UUID, page: Page) {
@@ -875,7 +893,9 @@ struct TaskBoardView: View {
     }
 
     private func selectableCardIDs(_ page: Page) -> [UUID] {
-        page.projection.lanes.flatMap(\.shown).filter { id in
+        page.projection.lanes.flatMap { lane in
+            lane.outline.cardIDs(collapsed: folds.collapsed(in: lane.id))
+        }.filter { id in
             guard let card = page.scope.cards[id] else { return false }
             return !card.isHistorical && !card.closedProject
         }
@@ -963,6 +983,13 @@ struct TaskBoardView: View {
         if let title = entry.title {
             TaskBoardGroupHeader(title: title, depth: entry.depth, count: entry.count, collapsed: collapsed) {
                 folds.toggle(entry.id, in: lane?.id)
+                if !selectedCardIDs.isEmpty {
+                    do { boardSelection = try boardSelection.reconciled(ordered: selectableCardIDs(page)) }
+                    catch { clearBoardSelection() }
+                }
+                if let focusedCardID, folds.hides(focusedCardID, projection: page.projection) {
+                    self.focusedCardID = nil
+                }
             }
             .onDrop(of: TaskBoardDropDelegate.types,
                     delegate: TaskBoardDropDelegate(
@@ -977,7 +1004,7 @@ struct TaskBoardView: View {
                         },
                         edgeAction: edgeAction))
         } else if let row = page.scope.cards[entry.id] {
-            if let lane {
+            if let lane, sortPreset == .manual {
                 let token = TaskBoardTransfer(boardSession: page.id, instance: entry.id)
                 card(row, page: page, lane: lane, inset: inset)
                     .draggable(token)
@@ -991,7 +1018,7 @@ struct TaskBoardView: View {
                                     dropLane = targeted ? lane.id : nil
                                 },
                                 edgeAction: edgeAction))
-            } else { card(row, page: page, lane: nil, inset: inset) }
+            } else { card(row, page: page, lane: lane, inset: inset) }
         }
     }
 
@@ -1084,9 +1111,10 @@ struct TaskBoardView: View {
             Button(ProgressEntryUI.label(card.item)) {
                 checked(page) { links.continueTask(card.item) }
             }.disabled(card.item.origin == .omniFocus && links.pending)
+            ProjectHeadingMenu(item: card.item)
             Divider()
         }
-        if let index = page.projection.ordinal[id] {
+        if sortPreset == .manual, let index = page.projection.ordinal[id] {
             let peers = page.projection.siblings(of: id, in: lane)
             let previous = index - UI.single, next = index + UI.single
             Button("上移") {
@@ -1105,7 +1133,7 @@ struct TaskBoardView: View {
             if target.id != lane.id {
                 Button("移到「\(target.column.title)」\(target.full ? "（已满）" : "")") {
                     move([token], page: page, lane: target.id, before: nil)
-                }.disabled(target.full)
+                }.disabled(target.full || sortPreset != .manual)
             }
         }
         if lane.column.tag != nil, page.scope.enabled, let row = page.scope.cards[id],
@@ -1279,7 +1307,7 @@ struct TaskBoardView: View {
             select: row.finished ? nil : { toggleSelection(row, page: page) },
             edit: editable ? { checked(page) { edit(row.item) } } : nil, toggle: toggle,
             reschedule: editable && !row.finished && links != nil ? { checked(page) { links?.reschedule(row.item) } } : nil,
-            restore: pinned ? { restoreAutomatic(row, page: page) } : nil,
+            restore: pinned && sortPreset == .manual ? { restoreAutomatic(row, page: page) } : nil,
             priority: { priority(row, page: page) },
             actions: {
                 if let lane {
@@ -1315,6 +1343,7 @@ struct TaskBoardSettings: View {
     typealias UI = TaskBoardUI
     @UIState var state: TaskBoardState
     var choices = TaskBoardTags()
+    var templateHome: URL? = nil
     let save: (TaskBoardState) throws -> Void
     @UIState private var picking: TaskBoardLane?
     @UIState private var issue: String?
@@ -1322,7 +1351,11 @@ struct TaskBoardSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
-            Text("看板列设置").font(.title2.bold())
+            HStack {
+                Text("看板列设置").font(.title2.bold())
+                Spacer()
+                TaskBoardColumnTemplateControl(state: $state, home: templateHome)
+            }
             Text("在制上限按整个工作范围计算。调低上限不会移走已有任务。")
                 .font(.callout).foregroundStyle(Ink.secondary)
             if !choices.ordered.isEmpty || state.columns.contains(where: { $0.tag != nil }) {

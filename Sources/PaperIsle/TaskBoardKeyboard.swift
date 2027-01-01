@@ -81,10 +81,16 @@ struct TaskBoardKeyboardLayout: Equatable, Sendable {
         self.ordered = ordered
     }
 
-    init(projection: TaskBoardProjection) throws {
-        try self.init(lanes: projection.lanes.map {
-            TaskBoardKeyboardLane(id: .lane($0.id), cards: $0.shown)
-        } + [TaskBoardKeyboardLane(id: .completed, cards: projection.done)])
+    init(projection: TaskBoardProjection, folds: TaskBoardFolds = .init(), showDone: Bool = true) throws {
+        var lanes = projection.lanes.map { lane in
+            TaskBoardKeyboardLane(id: .lane(lane.id),
+                                  cards: lane.outline.cardIDs(collapsed: folds.collapsed(in: lane.id)))
+        }
+        if showDone {
+            lanes.append(TaskBoardKeyboardLane(id: .completed,
+                cards: projection.completedOutline.cardIDs(collapsed: folds.collapsed(in: nil))))
+        }
+        try self.init(lanes: lanes)
     }
 
     var cards: [UUID] { ordered }
@@ -184,5 +190,13 @@ struct TaskBoardKeyboardLayout: Equatable, Sendable {
             laneIndex += step
         }
         return origin.card
+    }
+}
+
+extension TaskBoardOutline {
+    /// Keep keyboard traversal and range selection in the actual rendered
+    /// order, excluding synthetic parent headers and collapsed descendants.
+    func cardIDs(collapsed: Set<UUID>) -> [UUID] {
+        visible(collapsed: collapsed).compactMap { $0.title == nil ? $0.id : nil }
     }
 }

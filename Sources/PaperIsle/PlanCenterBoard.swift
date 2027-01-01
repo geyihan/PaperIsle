@@ -90,7 +90,7 @@ extension PlanCenter {
                           sheetChanged: { boardSheetPresented = $0 }, inspector: inspector,
                           period: boardSession.board.periodAtEntry(now: .now, zone: .current,
                               locating: boardSession.previousBoard != nil),
-                          query: boardSession.board.query, links: actions)
+                          query: boardSession.board.query, links: actions, displayRevision: boardDisplayRevision)
                 .disabled(importing || writes.busy)
         }
     }

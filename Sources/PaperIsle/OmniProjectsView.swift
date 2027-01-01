@@ -139,6 +139,7 @@ struct OmniProjectsView: View {
     var detailed: ((OmniEditTarget) -> Void)? = nil
     var deliver: ((OmniTodayIndex.Filter) -> Void)? = nil
     @Environment(\.inlineTask) private var inline
+    @Environment(\.projectHeadingAccess) private var headingAccess
     @UIState private var initialized = false
     @UIState private var clock = UUID()
     @UIState private var selection: Index.Key?
@@ -710,6 +711,18 @@ struct OmniProjectsView: View {
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(option == scope ? .isSelected : [])
             }
+            if let id = projectID, let access = headingAccess,
+               access.directory.permitsProject(id, omniEnabled: access.external) {
+                Divider()
+                Button {
+                    guard rendered == request, projectID == id else { return }
+                    access.manage(id)
+                } label: {
+                    Label(ProjectHeadingUI.title, systemImage: ProjectHeadingUI.symbol)
+                }
+                .disabled(!access.enabled || rendered != request)
+                .help(ProjectHeadingUI.help)
+            }
         }.fixedSize()
     }
 
@@ -743,7 +756,14 @@ struct OmniProjectsView: View {
     }
 
     @ViewBuilder private func taskRows(_ page: Index.Page) -> some View {
-        if rendered?.scope == .all {
+        if case .project(let id) = rendered?.selected, let headings = store.preferences.projectHeadings,
+           !headings.headings(in: id).isEmpty, rendered?.version == store.generation {
+            let target = rendered == request ? (inline?.entry.anchor ?? reveal ?? createdID) : nil
+            ProjectHeadingRows(page.rows, project: id, headings: headings, hierarchy: page.hierarchy,
+                               item: \.item, reveal: target, locked: inline != nil) { row in
+                taskEntry(row, grouped: true)
+            }
+        } else if rendered?.scope == .all {
             // The full outline already applied its own depth and folding.
             ForEach(page.rows) { row in taskEntry(row).id(row.id) }
         } else {
@@ -757,24 +777,24 @@ struct OmniProjectsView: View {
         }
     }
 
-    private func taskEntry(_ row: Index.Row) -> some View {
+    private func taskEntry(_ row: Index.Row, grouped: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: .zero) {
-            taskRow(row).disabled(inline != nil)
+            taskRow(row, grouped: grouped).disabled(inline != nil)
             if let inline, inline.entry.anchor == row.id {
-                InlineTaskRow(inline, depth: row.depth, step: UI.taskIndent)
+                InlineTaskRow(inline, depth: grouped ? .zero : row.depth, step: UI.taskIndent)
                     .padding(.leading, UI.entryGutter)
             }
         }
     }
 
-    private func taskRow(_ row: Index.Row) -> some View {
+    private func taskRow(_ row: Index.Row, grouped: Bool) -> some View {
         let item = row.item
         let title = item.title
         let timing = timestamp(row)
         let mark = PlanCalendarMark(item: item, today: listing?.day ?? .now,
                                     completion: toggleTask == nil ? .disabled : completion)
         return HStack(spacing: MistLayout.verticalInset) {
-            if rendered?.scope == .all {
+            if !grouped, rendered?.scope == .all {
                 if row.hasChildren {
                     disclosure(collapsed.contains(row.id), name: title) { toggle(row.id, in: $collapsed) }
                 } else { Color.clear.frame(width: UI.icon) }
@@ -792,6 +812,7 @@ struct OmniProjectsView: View {
                             }
                         }
                         projectLabel(row)
+                        if !grouped { ProjectHeadingCaption(item: item) }
                     }
                     Spacer()
                     Text(verbatim: timing).font(.callout).foregroundStyle(row.todayGroup == .overdue ? PlanCalendarLayout.amber : Ink.secondary)
@@ -809,7 +830,7 @@ struct OmniProjectsView: View {
                 .help(UI.actions).accessibilityLabel(title + PlanPolicy.separator + UI.actions)
         }
         .contextMenu { taskActions(row, mark: mark) }
-        .padding(.leading, CGFloat(min(UI.maxSteps, row.depth)) * UI.taskIndent)
+        .padding(.leading, grouped ? .zero : CGFloat(min(UI.maxSteps, row.depth)) * UI.taskIndent)
         .background(highlighted == row.id ? Ink.selected : Color.clear,
                     in: RoundedRectangle(cornerRadius: ControlLayout.radius))
         .accessibilityAddTraits(highlighted == row.id ? .isSelected : [])
@@ -830,6 +851,7 @@ struct OmniProjectsView: View {
     }
 
     @ViewBuilder private func taskActions(_ row: Index.Row, mark: PlanCalendarMark) -> some View {
+        if mark.marker != .past { ProjectHeadingMenu(item: row.item) }
         if let toggleTask, mark.canToggle {
             Button(mark.toggleLabel) { toggleTask(row.item) }
         }
@@ -873,6 +895,12 @@ struct OmniProjectsView: View {
         let cached = rendered?.version == request.version && rendered?.zone == request.zone &&
             rendered?.sources == request.sources ? listing?.index : nil
         let items = store.items, workScope = store.preferences.workScope
+        // Each section owns its disclosures. Do not fold the source tree
+        // first, as that could hide a child assigned to a different section.
+        let grouped: Bool
+        if case .project(let id) = request.selected {
+            grouped = store.preferences.projectHeadings?.headings(in: id).isEmpty == false
+        } else { grouped = false }
         let previous = rendered?.customer
         let summary = listing?.workbench
         let job = Task.detached(priority: .userInitiated) {
@@ -901,7 +929,7 @@ struct OmniProjectsView: View {
                 }
             }
             if available && page == nil {
-                page = try index.page(selection: request.selected, scope: request.scope, collapsed: request.collapsed,
+                page = try index.page(selection: request.selected, scope: request.scope, collapsed: grouped ? [] : request.collapsed,
                                       now: now, projectFolderID: request.projectFolderID)
             }
             return Listing(index: index, visible: visible, current: current, page: page, workbench: board,

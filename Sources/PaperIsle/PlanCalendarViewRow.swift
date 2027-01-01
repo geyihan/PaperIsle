@@ -353,6 +353,7 @@ struct PlanCalendarTaskRow: View {
                 Button(AwaitButton.label) { requestAwait(item) }
             }
             if let quadrant { quadrant.context }
+            if !isContext, mark.marker != .past { ProjectHeadingMenu(item: item) }
             PlanInsertionButtons(item: item)
             Button(Layout.details, action: edit)
             if !isContext && !review { PlanCalendarSyncButton(item: item) }
@@ -386,6 +387,7 @@ struct PlanCalendarTaskRow: View {
     }
 
     @ViewBuilder private var category: some View {
+        ProjectHeadingCaption(item: item)
         if let name = mark.category(group, projectLabels: projectLabels) {
             let path = mark.path(group, projectLabels: projectLabels)
             let badge = weekly ? WeekPlanStyle.badge(for: item, group: group) : nil

@@ -31,6 +31,7 @@ struct TaskBoardProjection: Sendable {
     private let externalVersion: UUID?
     let query: String
     private let state: TaskBoardState
+    private let displaySort: TaskBoardSortPreset
 
     private static func inferred(_ card: TaskBoardScope.Card) -> TaskBoardLane {
         if card.action == .waiting { return .waiting }
@@ -55,6 +56,7 @@ struct TaskBoardProjection: Sendable {
         }
         func matches(_ item: PlanItem) -> Bool {
             if text.isEmpty || item.title.localizedCaseInsensitiveContains(text) ||
+                scope.cards[item.reviewIdentity]?.headingTitle?.localizedCaseInsensitiveContains(text) == true ||
                 item.project?.fullName.localizedCaseInsensitiveContains(text) == true { return true }
             guard !matchingParents.isEmpty else { return false }
             var current = item.reviewIdentity
@@ -122,8 +124,9 @@ struct TaskBoardProjection: Sendable {
         parents = scope.sortParents
         completedOutline = try TaskBoardOutline(ids: completed, parents: scope.parentLinks, titles: scope.parentTitles)
         lanes = try state.columns.map { column in
-            let all = Self.ordered(grouped[column.id] ?? [], sort: sort, scope: scope)
-            let ids = all.filter(shown.contains)
+            // Hidden cards still occupy their original slots and WIP capacity.
+            let all = grouped[column.id] ?? []
+            let ids = Self.ordered(all.filter(shown.contains), sort: sort, scope: scope)
             let outline = try TaskBoardOutline(ids: ids, parents: scope.parentLinks, titles: scope.parentTitles)
             let peers = Dictionary(grouping: ids) { scope.sortParents[$0] }
             let hasGroups = all.contains { scope.sortParents[$0] != nil }
@@ -147,27 +150,16 @@ struct TaskBoardProjection: Sendable {
         self.metrics = metrics
         self.query = query
         self.state = state
+        self.displaySort = sort
     }
 
     private static func ordered(_ ids: [UUID], sort: TaskBoardSortPreset, scope: TaskBoardScope) -> [UUID] {
-        guard sort != .manual else { return ids }
-        let positions = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
-        func title(_ id: UUID) -> String { scope.cards[id]?.item.title ?? "" }
-        func estimate(_ id: UUID) -> Int { scope.cards[id]?.estimatedMinutes ?? Int.max }
-        func planned(_ id: UUID) -> Date { scope.cards[id]?.item.planned ?? .distantFuture }
-        return ids.sorted { lhs, rhs in
-            let result: ComparisonResult
-            switch sort {
-            case .manual: result = .orderedSame
-            case .title: result = title(lhs).localizedStandardCompare(title(rhs))
-            case .estimate:
-                let left = estimate(lhs), right = estimate(rhs)
-                result = left == right ? title(lhs).localizedStandardCompare(title(rhs)) : (left < right ? .orderedAscending : .orderedDescending)
-            case .planned:
-                let left = planned(lhs), right = planned(rhs)
-                result = left == right ? title(lhs).localizedStandardCompare(title(rhs)) : (left < right ? .orderedAscending : .orderedDescending)
-            }
-            return result == .orderedSame ? positions[lhs, default: .max] < positions[rhs, default: .max] : result == .orderedAscending
+        sort.ordered(ids) { id in
+            let card = scope.cards[id]
+            let item = card?.item
+            let instant = item?.planned.flatMap { day in item?.plannedClock?.exactDate(on: day) }
+            return .init(title: item?.title ?? "", planned: instant ?? card?.schedule?.time ?? item?.planned ?? card?.schedule?.day,
+                         deadline: card?.deadline, estimate: card?.estimatedMinutes, project: item?.project?.fullName)
         }
     }
 
@@ -188,6 +180,7 @@ struct TaskBoardProjection: Sendable {
     }
 
     func moving(_ id: UUID, to lane: TaskBoardLane, before anchor: UUID?, onGroup: UUID? = nil) throws -> TaskBoardState {
+        guard displaySort == .manual else { throw TaskBoardPolicy.stale }
         let target = try destination(for: id, lane: lane)
         guard anchor != id, anchor.map(target.shown.contains) ?? true,
               let index = state.columns.firstIndex(where: { $0.id == lane }) else { throw TaskBoardPolicy.stale }

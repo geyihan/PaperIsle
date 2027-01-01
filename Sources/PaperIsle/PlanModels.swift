@@ -163,6 +163,47 @@ struct PlanFacet: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Built once per imported directory. Menus and commits both use the same
+/// membership test, including inherited historical status.
+struct ProjectHeadingDirectory {
+    private let projects: Set<String>
+    private let tasks: Set<String>
+
+    init(catalog: OmniCatalog?) {
+        let access = OmniCompletionAccess(enabled: true, catalog: catalog)
+        projects = Set((catalog?.projects ?? []).compactMap {
+            $0.status == .done || $0.status == .dropped ? nil : $0.id
+        })
+        tasks = Set((catalog?.taskIDs ?? []).filter { !access.isHistorical($0) })
+    }
+
+    func permits(_ item: PlanItem, omniEnabled: Bool) -> Bool {
+        guard !item.missing, item.status.countsAsWork, let project = item.project else { return false }
+        if item.origin != .omniFocus { return true }
+        guard omniEnabled, let remoteID = item.remoteID else { return false }
+        return projects.contains(project.id) && tasks.contains(remoteID)
+    }
+
+    func permitsProject(_ id: String, omniEnabled: Bool) -> Bool {
+        omniEnabled && projects.contains(id)
+    }
+}
+
+extension ProjectHeadings {
+    /// Include temporarily missing items and empty directory projects. Only
+    /// archive changes call this, never the filtered set from a planner view.
+    func retainingTasks(_ items: [PlanItem], catalog: OmniCatalog?) throws -> Self? {
+        var projects = Set(items.compactMap { $0.project?.id })
+        if let catalog {
+            projects.formUnion(catalog.projects.lazy.map(\.id))
+            // Imported projects can temporarily disappear even while empty.
+            // A deliberate remote cleanup passes no catalog.
+            projects.formUnion(headings.lazy.map(\.projectID).filter { !$0.hasPrefix(PlanPolicy.localPrefix) })
+        }
+        return try retaining(items, projects: projects)
+    }
+}
+
 struct PlanPreferences: Codable, Equatable, Sendable {
     var group: PlanGroup = .tag
     var pinned: [String] = []
@@ -177,6 +218,8 @@ struct PlanPreferences: Codable, Equatable, Sendable {
     var weeklyFocus: [String: [UUID]]? = nil
     // Recurring local targets in minutes, keyed by stable project ID. No titles or task contents.
     var weeklyProjectGoals: [String: Int]? = nil
+    // Local organization only. Task text, parent links and source files are unchanged.
+    var projectHeadings: ProjectHeadings? = nil
     var collapseDaySummary: Bool? = nil
     // IDs only. A missing preference leaves every existing task untouched.
     var quadrantConfig: PlanQuadrantConfig? = nil
@@ -208,6 +251,7 @@ struct PlanPreferences: Codable, Equatable, Sendable {
         try workRules?.validate()
         try capacitySettings?.validate()
         try ProjectWeeklyGoals.validate(weeklyProjectGoals)
+        try projectHeadings?.validate()
         try quadrantConfig?.validate()
         if let quadrantLocalTags {
             guard let quadrantConfig, quadrantLocalTags.count <= PlanQuadrant.allCases.count,

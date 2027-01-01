@@ -486,6 +486,11 @@ private struct InspectorFields: View {
                     .disabled(draft.form.projects.isEmpty)
             }.disabled(draft.directory != directory)
         }
+        if draft.original.project != nil, !draft.original.missing, draft.original.status.countsAsWork {
+            row(ProjectHeadingUI.title) {
+                ProjectHeadingMenu(item: draft.original, inspector: true).disabled(blocked)
+            }
+        }
         if !remote {
             HStack {
                 TextField(UI.tags, text: $draft.form.tags)

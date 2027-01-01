@@ -169,26 +169,37 @@ struct PlanProjectProgressView: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: .zero) {
-                    PlannerTaskRows(row.remaining, hierarchy: hierarchy, item: \.self) { item in
-                        let status = row.status(for: item)
-                        VStack(spacing: .zero) {
-                            Button { open(item, key: key) } label: {
-                                HStack(spacing: Style.dayInset) {
-                                    Text(status.label).foregroundStyle(status == .doing ? Style.running : Ink.secondary)
-                                    Text(item.title).lineLimit(UI.titleLines).help(item.title)
-                                    Spacer()
-                                    Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
-                                    Image(systemName: UI.chevron).foregroundStyle(Ink.secondary)
-                                }
-                                .padding(Style.dayTop)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            Divider()
+                    if let headings = store.preferences.projectHeadings, !headings.headings(in: row.id).isEmpty {
+                        ProjectHeadingRows(row.remaining, project: row.id, headings: headings,
+                                           hierarchy: hierarchy, item: \.self) { item in
+                            task(item, row: row, key: key)
+                        }
+                    } else {
+                        PlannerTaskRows(row.remaining, hierarchy: hierarchy, item: \.self) { item in
+                            task(item, row: row, key: key)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func task(_ item: PlanItem, row: Row, key: Query) -> some View {
+        let status = row.status(for: item)
+        return VStack(spacing: .zero) {
+            Button { open(item, key: key) } label: {
+                HStack(spacing: Style.dayInset) {
+                    Text(status.label).foregroundStyle(status == .doing ? Style.running : Ink.secondary)
+                    Text(item.title).lineLimit(UI.titleLines).help(item.title)
+                    Spacer()
+                    Text(item.origin.label).font(.callout).foregroundStyle(Ink.secondary)
+                    Image(systemName: UI.chevron).foregroundStyle(Ink.secondary)
+                }
+                .padding(Style.dayTop)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Divider()
         }
     }
 

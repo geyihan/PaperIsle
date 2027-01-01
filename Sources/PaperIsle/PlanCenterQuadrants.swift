@@ -51,6 +51,9 @@ struct PlanQuadrantRowActions {
                 Text(text).lineLimit(1).truncationMode(.tail).help(note).accessibilityLabel(note)
             }
             Text(item.origin.label).lineLimit(1).help(item.origin.label)
+            if page.config.groupMode != .project || item.status == .done || row.parentOnly {
+                ProjectHeadingCaption(item: item)
+            }
             if let due = row.effectiveDue {
                 Text(due.formatted(Desktop.dateFormat) + " 截止")
                     .foregroundStyle(due < page.input.request.today && item.status != .done ? Color.red : Ink.secondary)
@@ -114,6 +117,7 @@ struct PlanQuadrantRowActions {
             progress
             choices
             Divider()
+            ProjectHeadingMenu(item: item)
             PlanInsertionButtons(item: item).disabled(entering)
         } label: {
             Image(systemName: conflict ? "exclamationmark.triangle.fill" : "ellipsis.circle")

@@ -141,6 +141,17 @@ extension PlanCenter {
                 .fixedSize()
                 .help("展开或收起右侧待排任务栏")
             }
+            if request.supportsInline {
+                Menu {
+                    PlannerSortChoices(raw: $calendarSortRaw) { focusedTaskID = nil }
+                } label: {
+                    Image(systemName: PlannerDisplayPolicy.sortSymbol).navigationTarget()
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(entering)
+                .help(TaskBoardUI.sortTitle + PlanPolicy.separator +
+                      PlannerDisplayPolicy.label(TaskBoardSortPreset.resolve(calendarSortRaw), board: false))
+                .accessibilityLabel(TaskBoardUI.sortTitle)
+            }
             if showsCalendarSync {
                 CalendarSyncIndicator(controller: calendarSync, compact: compact) { openCalendarSync(filter: $0) }
                     .disabled(!canOpenCalendarSync)

@@ -11,6 +11,29 @@ extension PlanItem {
     }
 }
 
+extension TaskBoardSortPreset {
+    /// Only resolve expensive dates and project paths for the selected rule.
+    /// A segmented reservation uses the first part on the displayed day.
+    func listKey(_ item: PlanItem, schedule: OmniPlanSchedule?, due: Date?, catalog: OmniCatalog?,
+                 labels: PlanProjectLabels, day: Date? = nil) -> Key {
+        func plannedStart() -> Date? {
+            if let parts = item.scheduleParts, parts.count <= PlanSchedulePart.maximumCount,
+               let part = parts.first(where: { day == nil || $0.day == day }) {
+                guard part.uses(PlanPolicy.calendar.timeZone) else { return part.day }
+                return (try? part.interval().start) ?? part.day
+            }
+            guard let date = item.planned else { return schedule?.time ?? schedule?.day }
+            let clock = DayTimelineLayout.resolvedClock(for: item, on: date, catalog: catalog)
+            return clock?.exactDate(on: date) ?? date
+        }
+        let estimate = self == .estimate || self == .longest
+            ? PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog) : nil
+        return Key(title: item.title, planned: self == .planned ? plannedStart() : nil,
+                   deadline: due, estimate: estimate,
+                   project: self == .project ? item.project.map { labels.fullLabel(for: $0) } : nil)
+    }
+}
+
 struct PlanStats: Equatable, Sendable {
     private(set) var total = 0, finished = 0, extras = 0, onTime = 0, postponed = 0, running = 0
     private(set) var unknownTime = 0, cancelled = 0, missing = 0, unplanned = 0
@@ -84,6 +107,21 @@ struct PlanDay: Identifiable, Sendable {
         items = day.items.filter(include)
         outline = try PlanCalendarOutline(filtering: day.outline, by: include)
         stats = day.stats
+    }
+
+    /// Reorder a finished display projection. Keep the original assignment set
+    /// and daily totals, even when the outline carries inherited context.
+    init(sorting day: Self, by preset: TaskBoardSortPreset, projection: PlanProjection,
+         catalog: OmniCatalog?) throws {
+        date = day.date
+        stats = day.stats
+        let sorted = try PlanCalendarOutline(sorting: day.outline, by: preset) { row in
+            preset.listKey(row.item, schedule: row.schedule, due: projection.effectiveDues[row.id] ?? row.item.due,
+                           catalog: catalog, labels: projection.projectLabels, day: day.date)
+        }
+        outline = sorted
+        items = sorted.rows.compactMap { $0.isContext ? nil : $0.item }
+        guard items.count == day.items.count else { throw PlanArchivePolicy.invalidSync }
     }
 }
 

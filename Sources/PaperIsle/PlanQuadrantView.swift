@@ -25,6 +25,8 @@ struct PlanQuadrantView: View {
     let dateChanged: () -> Void
     @Environment(\.inlineTask) private var inline
     @UIState private var loaded: PlanQuadrantPage?
+    @AppStorage(PlannerDisplayPolicy.quadrantSortKey) private var sortRaw = TaskBoardSortPreset.manual.rawValue
+    @UIState private var loadReadout = PlannerCapacityReadout.hidden
     @UIState private var problem: String?
     @UIState private var lanes: LaneResult?
     @UIState private var laneRevision = UUID()
@@ -48,22 +50,20 @@ struct PlanQuadrantView: View {
     private var currentLanes: LaneResult? { lanes?.input == laneInput ? lanes : nil }
 
     private var config: PlanQuadrantConfig? {
-        guard let saved = store.preferences.quadrantConfig else { return nil }
-        guard let display = session.quadrants.display, saved.tagIDs == display.tagIDs,
-              saved.parentTagID == display.parentTagID else { return saved }
-        return display
+        session.quadrants.configuration(over: store.preferences.quadrantConfig)
     }
 
     private var input: PlanQuadrantPage.Input {
         .init(request: request, config: config, query: session.quadrants.query,
-              railQuery: session.quadrants.railQuery, pending: requiresRefresh, period: session.quadrants.period)
+              railQuery: session.quadrants.railQuery, pending: requiresRefresh, period: session.quadrants.period,
+              sort: TaskBoardSortPreset.resolve(sortRaw))
     }
 
     var body: some View {
         let key = laneInput
         return VStack(spacing: MistLayout.interval) {
             HStack(spacing: MistLayout.interval) {
-                PlanChoiceSearch(text: $session.quadrants.query, prompt: "搜索任务、项目或标签").frame(maxWidth: UI.railWidth)
+                PlanChoiceSearch(text: $session.quadrants.query, prompt: ProjectHeadingUI.quadrantSearch).frame(maxWidth: UI.railWidth)
                 if config?.showUnassignedRail == true {
                     PlanChoiceSearch(text: $session.quadrants.railQuery, prompt: "搜索未分级").frame(maxWidth: UI.choiceWidth)
                 }
@@ -74,7 +74,10 @@ struct PlanQuadrantView: View {
                         }.buttonStyle(.plain).foregroundStyle(Ink.accent).help(label + " · 清除筛选")
                     }
                     Spacer(minLength: .zero)
-                    if page.input.config != nil { options(page) }
+                    if page.input.config != nil {
+                        loadReadout.indicator
+                        options(page)
+                    }
                     Button { settings(page, false) } label: {
                         Image(systemName: "slider.horizontal.3")
                     }.disabled(entering).help(UI.settings).accessibilityLabel(UI.settings)
@@ -132,22 +135,7 @@ struct PlanQuadrantView: View {
     }
 
     private var hasTemporaryDisplay: Bool {
-        guard let saved = store.preferences.quadrantConfig,
-              let display = session.quadrants.display,
-              saved.tagIDs == display.tagIDs,
-              saved.parentTagID == display.parentTagID else { return false }
-        return mergedDisplayConfig(from: display, onto: saved) != saved
-    }
-
-    private func mergedDisplayConfig(from display: PlanQuadrantConfig,
-                                     onto saved: PlanQuadrantConfig) -> PlanQuadrantConfig {
-        var next = saved
-        next.groupMode = display.groupMode
-        next.horizon = display.horizon
-        next.showCompleted = display.showCompleted
-        next.hideUnavailable = display.hideUnavailable
-        next.showUnassignedRail = display.showUnassignedRail
-        return next
+        config != store.preferences.quadrantConfig
     }
 
     private func isHorizonOnlyChange(from previous: PlanQuadrantConfig, to current: PlanQuadrantConfig) -> Bool {
@@ -194,16 +182,10 @@ struct PlanQuadrantView: View {
     }
 
     private func saveDisplayDefault(_ page: PlanQuadrantPage) {
-        guard canSaveDisplay(page),
-              let saved = store.preferences.quadrantConfig,
-              let display = session.quadrants.display,
-              saved.tagIDs == display.tagIDs,
-              saved.parentTagID == display.parentTagID else {
+        guard canSaveDisplay(page), let next = config else {
             PlanWorkflow.log.debug("Quadrant display default save skipped")
             return
         }
-        let next = mergedDisplayConfig(from: display, onto: saved)
-        guard next != saved else { return }
         do {
             try next.validate()
         } catch {
@@ -219,6 +201,7 @@ struct PlanQuadrantView: View {
     private func restoreDisplayDefault(_ page: PlanQuadrantPage) {
         guard canRestoreDisplay(page) else { return }
         session.quadrants.display = nil
+        session.quadrants.period = nil
         if store.preferences.quadrantConfig?.showUnassignedRail != true {
             session.quadrants.railQuery = ""
             session.quadrants.railOpen = false
@@ -349,8 +332,20 @@ struct PlanQuadrantView: View {
             let page = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
             guard !Task.isCancelled, key == input else { return }
             loaded = page
+            loadReadout = .hidden
             locate(in: page)
             PlanWorkflow.log.debug("Quadrants projected, visible=\(page.rows.count), unassigned=\(page.rail.count)")
+            let readout = await PlannerCapacityReadout.background {
+                guard let config = key.config else { return nil }
+                let interval = try PlannerVisibleCapacity.interval(period: key.period, horizon: config.horizon,
+                                                                   today: key.request.today)
+                let visible = page.rows.values.filter { config.showUnassignedRail || page.grades[$0.id] != nil }
+                return try PlannerVisibleCapacity.load(interval: interval, visible: visible, allItems: items,
+                    catalog: catalog, dependencies: dependencies, settings: preferences.effectiveCapacity,
+                    calendarEnabled: key.request.calendarEnabled)
+            }
+            guard !Task.isCancelled, key == input, loaded?.input == key else { return }
+            loadReadout = readout
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, key == input else { return }
             problem = error.localizedDescription
@@ -423,6 +418,7 @@ struct PlanQuadrantView: View {
             Picker("分组方式", selection: preference(\.groupMode, page)) {
                 ForEach(PlanQuadrantGroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            Menu(TaskBoardUI.sortTitle) { PlannerSortChoices(raw: $sortRaw) }.disabled(entering)
             Toggle("显示已完成", isOn: preference(\.showCompleted, page))
             Toggle("隐藏不可用任务", isOn: preference(\.hideUnavailable, page))
             Divider()

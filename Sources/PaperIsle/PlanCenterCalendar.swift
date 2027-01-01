@@ -50,6 +50,7 @@ extension PlanCenter {
         return VStack(spacing: Layout.gap) {
             HStack(alignment: .top, spacing: MistLayout.gap) {
                 filters(page, backlogCount: backlogItems.count, unfinishedCount: snapshot.unfinishedCount)
+                if rendered == request { snapshot.loadReadout(request).indicator }
                 if filter.scope == .week, focusItems.isEmpty { focusStrip.fixedSize() }
             }
             if let warning = snapshot.calendar.status.warning {

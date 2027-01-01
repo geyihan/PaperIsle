@@ -23,7 +23,7 @@ struct TaskBoardCardPeekData: Equatable, Sendable {
     init(row: TaskBoardScope.Card, detail: TaskBoardCardDetail?) {
         title = Self.normalized(row.item.title, fallback: TaskBoardCardPeekUI.emptyTitle)
         parent = Self.optional(row.parent)
-        project = Self.normalized(row.item.project?.fullName ?? row.item.origin.label,
+        project = Self.normalized(row.projectLabel,
                                   fallback: TaskBoardCardPeekUI.emptyProject)
         detailLines = [detail?.schedule, detail?.slots, detail?.time, detail?.date].compactMap(Self.optional)
         if detailLines.isEmpty {

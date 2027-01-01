@@ -17,6 +17,11 @@ struct TaskBoardScope: Sendable {
         var inheritedDay: Date? { schedule?.inherited == true ? schedule?.day : nil }
         var isHistorical = false
         var closedProject = false
+        var headingTitle: String?
+        var projectLabel: String {
+            let label = item.project?.fullName ?? item.origin.label
+            return headingTitle.map { label + PlanPolicy.separator + $0 } ?? label
+        }
         var id: UUID { item.reviewIdentity }
         var finished: Bool { item.status == .done }
     }
@@ -151,7 +156,8 @@ struct TaskBoardScope: Sendable {
                             execution: execution.status, phase: execution.phase,
                             schedule: schedule, explicitEnd: explicitEnd,
                             estimatedMinutes: PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: directory),
-                            isHistorical: membership.historical, closedProject: membership.closed)
+                            isHistorical: membership.historical, closedProject: membership.closed,
+                            headingTitle: included ? preferences.projectHeadings?.heading(for: item)?.title : nil)
             cards[card.id] = card
             order.append(card.id)
             if included { visible.insert(card.id) }

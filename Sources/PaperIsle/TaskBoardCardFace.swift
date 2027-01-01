@@ -42,7 +42,7 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: MistLayout.gap)
-        let project = row.item.project?.fullName ?? row.item.origin.label
+        let project = row.projectLabel
         VStack(alignment: .leading, spacing: MistLayout.gap) {
             HStack(alignment: .top, spacing: MistLayout.gap) {
                 selection

@@ -147,10 +147,10 @@ struct QuadrantPeriodBar: View {
 
     private func apply(_ next: Cursor?) {
         guard let next, next != cursor else { return }
-        if next.horizon != horizon {
-            horizon = next.horizon
-            if next.usesSavedHorizon { horizonChanged?(next.horizon) }
-        }
+        // Persist against the still-current page. Mutating either binding
+        // first would invalidate the snapshot checked by the save callback.
+        if next.usesSavedHorizon { horizonChanged?(next.horizon) }
+        if next.horizon != horizon { horizon = next.horizon }
         if next.period != period { period = next.period }
         PlanWorkflow.log.debug("Quadrant date filter changed, explicit period=\(next.period != nil, privacy: .public)")
     }

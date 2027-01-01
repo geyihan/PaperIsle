@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import OSLog
 
 struct PlanQuadrantSection: Identifiable, Sendable {
     typealias Row = PlanQuadrantProjection.Row
@@ -9,6 +10,8 @@ struct PlanQuadrantSection: Identifiable, Sendable {
     private enum Hierarchy {
         static let rootDepth = Int.zero
         static let depthStep = 1
+        static let projectPrefix = "project-"
+        static let headingPrefix = "heading-"
     }
 
     let completed: Bool
@@ -30,7 +33,21 @@ struct PlanQuadrantSection: Identifiable, Sendable {
     }
 
     static func groups(_ rows: [Row], mode: PlanQuadrantGroupMode, labels: PlanProjectLabels,
-                       unassigned: Bool) throws -> [Self] {
+                       unassigned: Bool, headings: ProjectHeadings? = nil,
+                       sort: TaskBoardSortPreset = .manual, catalog: OmniCatalog? = nil) throws -> [Self] {
+        func sorted(_ rows: [Row]) -> [Row] {
+            guard sort != .manual else { return rows }
+            return sort.ordered(rows) { row in
+                sort.listKey(row.item, schedule: row.inheritedSchedule, due: row.effectiveDue,
+                             catalog: catalog, labels: labels)
+            }
+        }
+        // Sort the authorized rows of each section before restoring its
+        // hierarchy. A new order never changes which tasks belong to a section.
+        func make(id: String, title: String?, rows: [Row], completed: Bool) throws -> Self {
+            try Task.checkCancellation()
+            return Self(id: id, title: title, rows: try ordered(sorted(rows)), completed: completed)
+        }
         var result = [Self]()
         var active = [Row](), refine = [Row](), done = [Row]()
         for row in rows {
@@ -51,9 +68,24 @@ struct PlanQuadrantSection: Identifiable, Sendable {
                     if buckets[project.id] == nil { order.append(project.id) }
                     buckets[project.id, default: []].append(row)
                 }
+                if sort == .project {
+                    // Only the project rule may change project order. Within
+                    // a project the user's heading order remains authoritative.
+                    order = sorted(order.compactMap { buckets[$0]?.first }).compactMap { $0.item.project?.id }
+                }
                 for id in order {
                     guard let group = buckets[id], let project = group.first?.item.project else { continue }
-                    result.append(try make(id: "project-" + id, title: labels.label(for: project), rows: group, completed: false))
+                    let label = labels.label(for: project)
+                    let projectKey = Hierarchy.projectPrefix + id
+                    guard let headings, !headings.headings(in: id).isEmpty else {
+                        result.append(try make(id: projectKey, title: label, rows: group, completed: false))
+                        continue
+                    }
+                    for part in headings.groups(group, in: id, item: \.item) {
+                        let key = part.heading.map { Hierarchy.headingPrefix + $0.id.uuidString } ?? projectKey
+                        let title = label + PlanPolicy.separator + (part.heading?.title ?? ProjectHeadings.unassignedTitle)
+                        result.append(try make(id: key, title: title, rows: part.rows, completed: false))
+                    }
                 }
                 if !without.isEmpty { result.append(try make(id: "none", title: "无项目", rows: without, completed: false)) }
             case .dueDate:
@@ -73,10 +105,6 @@ struct PlanQuadrantSection: Identifiable, Sendable {
         }
         if !done.isEmpty { result.append(try make(id: "done", title: "已完成", rows: done, completed: true)) }
         return result
-    }
-
-    private static func make(id: String, title: String?, rows: [Row], completed: Bool) throws -> Self {
-        Self(id: id, title: title, rows: try ordered(rows), completed: completed)
     }
 
     private static func ordered(_ rows: [Row]) throws -> [Row] {
@@ -133,14 +161,18 @@ struct PlanQuadrantPage: Sendable {
         let railQuery: String
         var pending = false
         var period: TaskBoardPeriod? = nil
+        var sort: TaskBoardSortPreset = .manual
     }
     struct Card: Sendable {
         let sections: [PlanQuadrantSection]
         let count: Int
 
         init(_ rows: [PlanQuadrantProjection.Row], labels: PlanProjectLabels,
-             mode: PlanQuadrantGroupMode, unassigned: Bool = false) throws {
-            sections = try PlanQuadrantSection.groups(rows, mode: mode, labels: labels, unassigned: unassigned)
+             mode: PlanQuadrantGroupMode, unassigned: Bool = false, headings: ProjectHeadings? = nil,
+             sort: TaskBoardSortPreset = .manual, catalog: OmniCatalog? = nil) throws {
+            sections = try PlanQuadrantSection.groups(rows, mode: mode, labels: labels,
+                                                      unassigned: unassigned, headings: headings,
+                                                      sort: sort, catalog: catalog)
             count = sections.reduce(.zero) { $0 + ($1.completed ? .zero : $1.rows.count) }
         }
     }
@@ -191,13 +223,20 @@ struct PlanQuadrantPage: Sendable {
             dependencies: dependencies, filter: filter, query: input.query, today: request.today,
             omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period)
         directory = index
+        // A sort change can reuse the eligibility and grading projection.
+        // Only cards with an identical display order may reuse their sections.
+        let sameCards = sameBuckets && cached?.input.sort == input.sort
+        let source = request.omniEnabled ? catalog : nil
         var display = [PlanQuadrant: Card](), lookup = [UUID: PlanItem](), graded = [UUID: PlanQuadrant]()
         var following = [UUID: PlanQuadrant]()
         var offsets = [UUID: Int]()
         for q in PlanQuadrant.allCases {
             let bucket = result.buckets[q] ?? []
-            if sameBuckets, let card = cached?.cards[q] { display[q] = card }
-            else { display[q] = try Card(bucket, labels: result.projectLabels, mode: config.groupMode) }
+            if sameCards, let card = cached?.cards[q] { display[q] = card }
+            else {
+                display[q] = try Card(bucket, labels: result.projectLabels, mode: config.groupMode,
+                                      headings: preferences.projectHeadings, sort: input.sort, catalog: source)
+            }
             for (offset, row) in bucket.enumerated() {
                 offsets[row.id] = offset
                 lookup[row.id] = row.item
@@ -209,13 +248,19 @@ struct PlanQuadrantPage: Sendable {
         var ungraded = [PlanQuadrantProjection.Row]()
         for (offset, row) in result.unassigned.enumerated() {
             try Task.checkCancellation()
-            guard text.isEmpty || row.item.title.localizedCaseInsensitiveContains(text) else { continue }
+            guard text.isEmpty || row.item.title.localizedCaseInsensitiveContains(text) ||
+                preferences.projectHeadings?.heading(for: row.item)?.title.localizedCaseInsensitiveContains(text) == true
+            else { continue }
             ungraded.append(row)
             offsets[row.id] = offset
             lookup[row.id] = row.item
             if let fallback = row.fallback { following[row.id] = fallback }
         }
-        rail = try Card(ungraded, labels: result.projectLabels, mode: config.groupMode, unassigned: true)
+        rail = try Card(ungraded, labels: result.projectLabels, mode: config.groupMode, unassigned: true,
+                        headings: preferences.projectHeadings, sort: input.sort, catalog: source)
+        if input.sort != .manual {
+            PlanArchivePolicy.log.debug("Quadrants sorted, rule=\(input.sort.rawValue, privacy: .public), rows=\(lookup.count, privacy: .public), reused=\(sameCards, privacy: .public)")
+        }
         rowOffsets = offsets
         fallbacks = following
         rows = lookup

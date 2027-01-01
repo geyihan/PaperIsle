@@ -13,6 +13,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let pinSchema = 13, syncedPinSchema = 14
     static let progressSchema = 15, syncedProgressSchema = 16
     static let goalSchema = 17, syncedGoalSchema = 18
+    static let headingSchema = 19, syncedHeadingSchema = 20
     static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
     static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
     static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
@@ -41,6 +42,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanHeadingUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-project-headings.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留添加项目分节前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanGoalUpgradeBackup: LocalArchivePolicy {
@@ -232,7 +240,7 @@ final class PlanStore: ObservableObject {
     private typealias File = LocalArchiveFile<Config>
     private enum Operation: String {
         case save, remove, configure, merge, clearRemote, saveWeek, deleteWeek, reschedule, projectDocument, dependencies, material, directory
-        case calendarMove
+        case calendarMove, projectHeading
     }
 
     private struct MarkdownSource: Hashable {
@@ -270,7 +278,9 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if preferences.weeklyProjectGoals != nil ||
+            if preferences.projectHeadings != nil {
+                schema = catalog == nil ? Config.headingSchema : Config.syncedHeadingSchema
+            } else if preferences.weeklyProjectGoals != nil ||
                 items.contains(where: { $0.progressLog?.containsPartReview == true }) {
                 schema = catalog == nil ? Config.goalSchema : Config.syncedGoalSchema
             } else if items.contains(where: { $0.progressLog != nil }) {
@@ -311,7 +321,7 @@ final class PlanStore: ObservableObject {
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
                 schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
                 schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
-                schema == Config.syncedGoalSchema {
+                schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -327,12 +337,14 @@ final class PlanStore: ObservableObject {
                  Config.outlineSchema, Config.syncedOutlineSchema,
                  Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
                  Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema,
-                 Config.progressSchema, Config.syncedProgressSchema, Config.goalSchema, Config.syncedGoalSchema:
+                 Config.progressSchema, Config.syncedProgressSchema, Config.goalSchema, Config.syncedGoalSchema,
+                 Config.headingSchema, Config.syncedHeadingSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
                       schema == Config.scheduledSchema || schema == Config.materialSchema ||
                       schema == Config.sessionSchema || schema == Config.pinSchema ||
-                      schema == Config.progressSchema || schema == Config.goalSchema || !records.isAtEnd,
+                      schema == Config.progressSchema || schema == Config.goalSchema ||
+                      schema == Config.headingSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -349,7 +361,7 @@ final class PlanStore: ObservableObject {
             if fields.contains(.directories) {
                 guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
                       schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
-                      schema == Config.syncedGoalSchema else { throw Config.unavailable }
+                      schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -465,6 +477,11 @@ final class PlanStore: ObservableObject {
             try PlanWorkLog.validate(items)
             try LocalTaskTree.check(items)
             try WeekIdentities.validate(items)
+            if let headings = preferences.projectHeadings {
+                // Reject dangling or cross-project assignments on disk. Only a verified
+                // task change is allowed to prune membership, never decoding or filtering.
+                guard try headings.retainingTasks(items, catalog: catalog) == headings else { throw Config.unavailable }
+            }
             try PlanDependencyValidator.validate(dependencies ?? [], items: items)
             if let catalog {
                 guard lastSync != nil, let projectDocuments else { throw Config.invalidSync }
@@ -503,6 +520,7 @@ final class PlanStore: ObservableObject {
     @Published private(set) var preferences = PlanPreferences()
     @Published private(set) var lastSync: Date?
     @Published private(set) var catalog: OmniCatalog?
+    private(set) var headingDirectory = ProjectHeadingDirectory(catalog: nil)
     @Published private(set) var projectDocuments = [String: [EntryKey]]()
     @Published private(set) var dependencies = [PlanDependency]()
     @Published private(set) var directories = [String: [CustomerDirectory]]()
@@ -578,9 +596,12 @@ final class PlanStore: ObservableObject {
     /// Preserve the last successful import across unrelated local edits.
     private func snapshot(items: [PlanItem]? = nil, preferences: PlanPreferences? = nil,
                           weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
-                          dependencies: [PlanDependency]? = nil, directories: [String: [CustomerDirectory]]? = nil) -> Archive {
+                          dependencies: [PlanDependency]? = nil, directories: [String: [CustomerDirectory]]? = nil) throws -> Archive {
         let next = items ?? self.items
         var retained = (preferences ?? self.preferences).retainingFocus(in: next)
+        if items != nil {
+            retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog)
+        }
         if items != nil, let goals = retained.weeklyProjectGoals {
             retained.weeklyProjectGoals = ProjectWeeklyGoals.retaining(goals, from: self.items, in: next, catalog: catalog)
         }
@@ -591,8 +612,54 @@ final class PlanStore: ObservableObject {
 
     func configure(_ preferences: PlanPreferences) throws {
         guard issue == nil else { throw Config.unavailable }
+        guard self.preferences.projectHeadings == preferences.projectHeadings else { throw Config.stale }
         try preferences.validate()
         try publish(snapshot(preferences: preferences), operation: .configure)
+    }
+
+    /// Both the menu and the editor carry the task and plan revision from
+    /// which they were opened. A selection cannot authorize a different task.
+    func editHeading(_ edit: ProjectHeadings.Edit, for item: PlanItem, version: UUID,
+                     omniEnabled: Bool) throws {
+        try checkRevision(version)
+        guard let project = item.project, headingDirectory.permits(item, omniEnabled: omniEnabled),
+              items.contains(item),
+              try preferences.workScope.resolve(catalog: omniEnabled ? catalog : nil).includes(item)
+        else { throw Config.stale }
+        switch edit {
+        case .assign(let member, _), .create(_, .some(let member)):
+            guard member == item.reviewIdentity else { throw Config.stale }
+        case .create(_, nil), .rename, .move, .delete: break
+        }
+        try applyHeading(edit, projectID: project.id)
+    }
+
+    /// A project without tasks may have headings. Verify its live directory
+    /// entry and scope independently, without fabricating a task for access.
+    func headingProject(_ id: String, version: UUID, omniEnabled: Bool) throws -> PlanFacet {
+        try checkRevision(version)
+        guard TaskLinkPolicy.validID(id), headingDirectory.permitsProject(id, omniEnabled: omniEnabled),
+              let catalog, try preferences.workScope.resolve(catalog: catalog).allowsProject(id),
+              let project = try catalog.projectFacets().first(where: { $0.id == id })
+        else { throw Config.stale }
+        return project
+    }
+
+    func editHeading(_ edit: ProjectHeadings.Edit, in projectID: String, version: UUID, omniEnabled: Bool) throws {
+        switch edit {
+        case .assign, .create(_, .some): throw Config.stale
+        case .create(_, nil), .rename, .move, .delete: break
+        }
+        _ = try headingProject(projectID, version: version, omniEnabled: omniEnabled)
+        try applyHeading(edit, projectID: projectID)
+    }
+
+    private func applyHeading(_ edit: ProjectHeadings.Edit, projectID: String) throws {
+        var next = preferences
+        let result = try (preferences.projectHeadings ?? .init()).applying(edit, in: projectID)
+        next.projectHeadings = result.headings.isEmpty ? nil : result
+        guard next != preferences else { return }
+        try publish(snapshot(preferences: next), operation: .projectHeading)
     }
 
     func saveDependencies(_ next: [PlanDependency], version: UUID,
@@ -1225,6 +1292,7 @@ final class PlanStore: ObservableObject {
         fileprivate let removed: [(offset: Int, item: PlanItem)]
         fileprivate let links: [TaskLink]
         fileprivate let dependencies: [PlanDependency]
+        fileprivate let headings: ProjectHeadings?
         let version: UUID
         var count: Int { removed.count }
     }
@@ -1246,10 +1314,12 @@ final class PlanStore: ObservableObject {
         }
         guard removed.count == preview.items.count else { throw Config.stale }
         let priorDependencies = dependencies
+        let priorHeadings = preferences.projectHeadings
         let retainedDependencies = PlanDependencyValidator.pruning(removedIDs: selected, from: priorDependencies)
         try commitMissing(retained, dependencies: retainedDependencies, version: preview.version)
         Config.log.info("Cleaned missing copies, count \(removed.count, privacy: .public)")
-        return MissingUndo(removed: removed, links: links, dependencies: priorDependencies, version: generation)
+        return MissingUndo(removed: removed, links: links, dependencies: priorDependencies,
+                           headings: priorHeadings, version: generation)
     }
 
     func undoMissing(_ token: MissingUndo) throws {
@@ -1268,13 +1338,16 @@ final class PlanStore: ObservableObject {
             restored.append(item)
         }
         restored.append(contentsOf: remaining)
-        try commitMissing(restored, dependencies: token.dependencies, version: token.version)
+        var previous = preferences
+        previous.projectHeadings = token.headings
+        try commitMissing(restored, dependencies: token.dependencies, version: token.version, preferences: previous)
         Config.log.info("Restored missing copies, count \(token.count, privacy: .public)")
     }
 
-    private func commitMissing(_ next: [PlanItem], dependencies nextDependencies: [PlanDependency], version: UUID) throws {
+    private func commitMissing(_ next: [PlanItem], dependencies nextDependencies: [PlanDependency], version: UUID,
+                               preferences: PlanPreferences? = nil) throws {
         try Task.checkCancellation()
-        let updated = snapshot(items: next, dependencies: nextDependencies)
+        let updated = try snapshot(items: next, preferences: preferences, dependencies: nextDependencies)
         do {
             let lease = try OmniWriteCheckpoint(home: home).acquire()
             defer { withExtendedLifetime(lease) {} }
@@ -1340,6 +1413,7 @@ final class PlanStore: ObservableObject {
         var retained = preferences
         retained.savedCustomers = nil
         retained.weeklyProjectGoals = ProjectWeeklyGoals.localOnly(retained.weeklyProjectGoals, items: next)
+        retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: nil)
         if var focus = retained.weeklyFocus {
             for (key, ids) in focus {
                 let filtered = ids.filter { !removedIDs.contains($0) }
@@ -1435,7 +1509,7 @@ final class PlanStore: ObservableObject {
             links.remove(at: index)
             next[i].materials = links.isEmpty ? nil : links
         }
-        return (snapshot(items: next), next[i])
+        return (try snapshot(items: next), next[i])
     }
 
     func setProjectDocument(_ key: EntryKey, projectID: String, linked: Bool, version: UUID) throws {
@@ -1455,7 +1529,7 @@ final class PlanStore: ObservableObject {
         else { keys.removeAll { $0 == key } }
         var updated = projectDocuments
         updated[projectID] = keys.isEmpty ? nil : keys
-        return snapshot(documents: updated)
+        return try snapshot(documents: updated)
     }
 
     enum CompanionDestination {
@@ -1664,7 +1738,9 @@ final class PlanStore: ObservableObject {
         if !nextDependencies.isEmpty, GanttDependencyGraph(items: next, catalog: catalog, explicit: nextDependencies).hasCycle {
             Config.log.warning("Merged task dependency cycle detected, disabling schedule cascades")
         }
-        try publish(.init(items: next, preferences: preferences.retainingFocus(in: next), lastSync: at, weeks: weeks,
+        var retained = preferences.retainingFocus(in: next)
+        retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog)
+        try publish(.init(items: next, preferences: retained, lastSync: at, weeks: weeks,
                           catalog: catalog, projectDocuments: projectDocuments,
                           dependencies: nextDependencies, directories: directories), operation: .merge)
         syncActivity.record(before: priorItems, beforeCatalog: priorCatalog, after: next, afterCatalog: catalog,
@@ -1764,7 +1840,10 @@ final class PlanStore: ObservableObject {
         let active = snapshot.preferences.retainingFocus(in: snapshot.items)
         if preferences != active { preferences = active }
         if lastSync != snapshot.lastSync { lastSync = snapshot.lastSync }
-        if catalog != snapshot.catalog { catalog = snapshot.catalog }
+        if catalog != snapshot.catalog {
+            headingDirectory = ProjectHeadingDirectory(catalog: snapshot.catalog)
+            catalog = snapshot.catalog
+        }
         if projectDocuments != (snapshot.projectDocuments ?? [:]) { projectDocuments = snapshot.projectDocuments ?? [:] }
         if dependencies != (snapshot.dependencies ?? []) { dependencies = snapshot.dependencies ?? [] }
         if directories != (snapshot.directories ?? [:]) { directories = snapshot.directories ?? [:] }
@@ -1889,6 +1968,23 @@ final class PlanStore: ObservableObject {
             } catch {
                 Config.log.error("Could not preserve local planner archive, upgrade stopped")
                 throw PlanUpgradeBackup.unavailable
+            }
+        }
+        if schema >= Config.headingSchema, installedSchema < Config.headingSchema, let baseline {
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try LocalArchiveFile<PlanHeadingUpgradeBackup>(home: home)
+                if let existing = try backup.read() {
+                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
+                    guard saved.schema < Config.headingSchema else { throw PlanHeadingUpgradeBackup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw PlanHeadingUpgradeBackup.unavailable }
+                    Config.log.info("Preserved plan archive before first project heading")
+                }
+            } catch {
+                Config.log.error("Project heading archive upgrade stopped before writing")
+                throw PlanHeadingUpgradeBackup.unavailable
             }
         }
         try file.replaceLocked(data, replacing: baseline)

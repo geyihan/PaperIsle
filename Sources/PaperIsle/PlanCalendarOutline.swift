@@ -20,6 +20,42 @@ struct PlanCalendarOutline: Sendable {
         rows = items.map { Row(item: $0, depth: .zero, isContext: false, schedule: nil) }
     }
 
+    /// Recover the actual visible parent links after filtering. Sorting the
+    /// rows directly would detach children or resurrect hidden ancestors.
+    init(sorting outline: Self, by preset: TaskBoardSortPreset, key: (Row) -> TaskBoardSortPreset.Key) throws {
+        try Task.checkCancellation()
+        let ordered = preset.ordered(outline.rows, key: key)
+        guard outline.rows.contains(where: { $0.depth > .zero }) else {
+            rows = ordered
+            return
+        }
+        var path = [UUID](), parent = [UUID: UUID]()
+        for row in outline.rows {
+            try Task.checkCancellation()
+            guard row.depth >= .zero, row.depth <= path.count, row.depth < PlanPolicy.maxDepth else {
+                throw PlanArchivePolicy.invalidSync
+            }
+            path.removeLast(path.count - row.depth)
+            parent[row.id] = path.last
+            path.append(row.id)
+        }
+        var roots = [Row](), children = [UUID: [Row]]()
+        for row in ordered {
+            if let id = parent[row.id] { children[id, default: []].append(row) }
+            else { roots.append(row) }
+        }
+        var pending = Array(roots.reversed()), output = [Row]()
+        output.reserveCapacity(ordered.count)
+        while let row = pending.popLast() {
+            try Task.checkCancellation()
+            guard output.count < ordered.count else { throw PlanArchivePolicy.invalidSync }
+            output.append(row)
+            if let branch = children[row.id] { pending.append(contentsOf: branch.reversed()) }
+        }
+        guard output.count == ordered.count else { throw PlanArchivePolicy.invalidSync }
+        rows = output
+    }
+
     /// Keep the nearest visible ancestor through a hidden group, as OmniTaskTree
     /// does for cancelled groups. Context-only rows cannot become assignments.
     init(filtering outline: Self, by include: (PlanItem) -> Bool) throws {
