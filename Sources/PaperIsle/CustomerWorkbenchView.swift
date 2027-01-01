@@ -288,27 +288,28 @@ struct CustomerWorkbenchView: View {
     }
 }
 
+private struct WorkbenchSearchInput: Equatable, Sendable {
+    let snapshot: UUID
+    let query: String
+    let pane: CustomerWorkbenchPane
+    let thisWeek: Bool
+}
+
+private enum WorkbenchSearchResults: Sendable {
+    case projects([CustomerWorkbench.Project])
+    case tasks([OmniProjectIndex.Row])
+    var count: Int {
+        switch self {
+        case .projects(let values): values.count
+        case .tasks(let values): values.count
+        }
+    }
+}
+
 /// Detail searches never mutate the project outline, its date scope, or the
 /// set of IDs used by the document tab and report actions.
 private struct CustomerWorkbenchList<ProjectLine: View, TaskLine: View>: View {
     private typealias UI = DeskUI
-    private struct Search: Equatable, Sendable {
-        let snapshot: UUID
-        let query: String
-        let pane: CustomerWorkbenchPane
-        let thisWeek: Bool
-    }
-
-    private enum Results: Sendable {
-        case projects([CustomerWorkbench.Project])
-        case tasks([OmniProjectIndex.Row])
-        var count: Int {
-            switch self {
-            case .projects(let values): values.count
-            case .tasks(let values): values.count
-            }
-        }
-    }
 
     let board: CustomerWorkbench
     let pane: CustomerWorkbenchPane
@@ -316,11 +317,11 @@ private struct CustomerWorkbenchList<ProjectLine: View, TaskLine: View>: View {
     let task: (OmniProjectIndex.Row) -> TaskLine
     @UIState private var query = ""
     @UIState private var thisWeek = false
-    @UIState private var rendered: (input: Search, results: Results)?
-    @UIState private var issue: (input: Search, message: String)?
+    @UIState private var rendered: (input: WorkbenchSearchInput, results: WorkbenchSearchResults)?
+    @UIState private var issue: (input: WorkbenchSearchInput, message: String)?
 
-    private var request: Search {
-        Search(snapshot: board.id, query: query, pane: pane, thisWeek: thisWeek)
+    private var request: WorkbenchSearchInput {
+        WorkbenchSearchInput(snapshot: board.id, query: query, pane: pane, thisWeek: thisWeek)
     }
 
     var body: some View {
@@ -375,8 +376,8 @@ private struct CustomerWorkbenchList<ProjectLine: View, TaskLine: View>: View {
         }
     }
 
-    private func load(_ input: Search) async {
-        let job = Task.detached(priority: .userInitiated) { [board] () throws -> Results in
+    private func load(_ input: WorkbenchSearchInput) async {
+        let job = Task.detached(priority: .userInitiated) { [board, input] () throws -> WorkbenchSearchResults in
             guard PlanChoiceLayout.valid(input.query) else { throw Problem(PlanChoiceLayout.invalidSearch) }
             if !input.query.isEmpty { try await Task.sleep(nanoseconds: Desktop.queryDelay) }
             switch input.pane {

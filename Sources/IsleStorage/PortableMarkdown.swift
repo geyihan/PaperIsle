@@ -98,7 +98,7 @@ package struct PortableMarkdown: Sendable {
         let roots = [library.root] + protected
         let folder = try LibraryFiles(publication: library.root)
         let before = try folder.manifestBytes(expectedLibraryID: library.id)
-        let live = try LibraryStore.loadSelection(at: library.root, ids: [document.id], expectedLibraryID: library.id)
+        let live = try LibraryStore.loadSelection(in: library, ids: [document.id])
         guard live.id == library.id, live.revision == library.revision, let current = live.documents.first,
               current == document, current.body.utf8.elementsEqual(document.body.utf8),
               current.title.utf8.elementsEqual(document.title.utf8) else { throw Rule.stale }

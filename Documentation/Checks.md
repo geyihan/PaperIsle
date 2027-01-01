@@ -2,6 +2,65 @@
 
 本页对应[阶段 00 至 09](Roadmap.md#工程与产品路线)。发布验收仍按 [AGENTS.md](../AGENTS.md) 执行。开发检查不会创建 Release 或替换系统中的纸屿。
 
+## 1.0.13 发布前复查
+
+[附件回归](../Tests/IsleStorageTests/AttachmentTests.swift)用 32 篇文章共用同一份含嵌套文本框的 DOCX。按完整规则提取时每份有 8,000 段，累计超过 250,000 段。旧规则只产生 2 段，但重复计入了框内文字，字节数反而更高。修复前该库无法打开。修复后仅在两轮整库校验都超限时，尝试消除重复的框内文字，并复查段数和 UTF-8 字节数。验证开库检索、原件校验、选读、独立分享、保存重开、删除和撤销。新导入仍执行完整校验。
+
+Swift 6.4.4 串行全量通过 609 组、3,997 项，无跳过。另跑 90 项存储及引用相关测试、4 项设置快照和 55 项计划跨视图测试，均已计入全量。严格并发检查的源码诊断为 0。工程与分发检查通过 40 项，插件模拟通过 11 项。测试使用合成资料和临时目录，未操作真实 OmniFocus 数据。
+
+## SwiftPM 构建和旧库回归
+
+测试、严格检查和打包统一通过 [SwiftPM 入口](../Scripts/swiftpm.py) 启动当前工具链，保留编译器、链接器和测试进程的输出。直接调用系统的 `swift build` 或 `swift test` 会绕过项目适配。
+
+| 条件 | 处理与验收 |
+| --- | --- |
+| Xcode 或两个测试目录都已存在 | 使用工具链默认设置。旧版独立命令行工具检测到 Testing 宏和框架时，沿用原有插件加载和运行时参数。 |
+| Swift 6.4 起的独立命令行工具缺少 Xcode 布局，真实 Testing 目录存在 | 由 SwiftPM 选择默认引擎。仅在子进程内设置 `DEVELOPER_DIR`，将所选工具的 SDK、编译器和测试库映射到 `.build/swiftpm-tools` 下的独立目录。中间链接也使用这套目录。遇到与预期不符的缓存链接停止执行，不覆盖既有文件。测试用 `--scratch-path` 单独存放产物，避免复用旧引擎的测试包。 |
+| 临时映射出现在运行时路径 | [签名前](../Scripts/distribution.py)用 `otool -l` 分别检查暂存主程序和助手。仅当真实目录也在运行路径中且两者指向同一目录时，移除重复路径。其余路径及顺序必须保持一致，随后按原流程签名。运行目录唯一或核验失败即停止打包。 |
+| 旧 Word 索引接近容量限制 | [附件测试](../Tests/IsleStorageTests/AttachmentTests.swift)覆盖新旧混合、重复引用、选读、导出、还原和替换。重算不能增加段数或字节，新增附件仍按完整提取量计费。比较原库时只重查所选记录，独立副本按自己的容量重算。核对重开结果、原件摘要、恢复页内容和拒绝写入后的清单。 |
+| 原生 Markdown 只改标签、属性或目录 | 复用锁内读到的双链绑定，避免同名文章被意外指定为目标，或超过推断上限的旧文章无法保存。正文修改继续检查关联上限。 |
+
+**本机验收**　Swift 6.4.4 独立命令行工具。串行全量共 609 组、3,996 项，四个测试目标的报告均无跳过或失败。另跑存储、导出、专题和引用等 89 项、设置快照 4 项、计划跨视图 55 项，均计入全量。严格并发诊断为 0，基线为空。测试、严格构建、调试和候选打包日志均无构建选项弃用或目录缺失提示。脚本和分发测试 40 项、插件模拟 11 项通过。已对照验证筛选无匹配时，SwiftPM 返回成功，工作流的报告检查会拦截该结果。
+
+**产物核对**　调试应用和临时签名的候选包均包含 6 篇示例。主程序 51 项、助手 33 项直接依赖均为系统库，运行路径无本次工具目录映射。候选包 20 个文件通过本机路径检查，并通过只读镜像和模拟安装检查。两套助手各通过 7 个工具、305 帧隔离联测。未发布、未公证、未替换安装。旧版命令行工具和完整 Xcode 的适配分支使用模拟测试，未在这些环境实编。
+
+## 上轮严格并发和兼容性复查
+
+在上一轮本地修正的基础上，用 Swift 6.4.4 在独立构建目录复现 23 条生产源码诊断。原基线还列有一条当前版本不再触发的 `AppDelegate` 诊断。移除全部额度后，严格构建的源码诊断为零。项目的 Swift 语言模式和发布配置保持不变。
+
+| 原诊断 | 处理和验证 |
+| --- | --- |
+| 8 处 SwiftUI 绑定 | 日期、选择器、搜索与专题编辑沿用原回调，直接在同步闭包中调用，保留原输入校验与更新次序。 |
+| 4 处工作台搜索 | 将请求和结果移出泛型视图。后台任务只接收数据快照，取消与过期结果检查仍在原位置。 |
+| 3 处窗口代理 | 将非隔离的选择器查询与主线程上的关闭决策分开。用[隐藏窗口](../Tests/PaperIsleTests/LibraryArticleTests.swift)核对原代理回调和关闭否决、卸载恢复及后装代理的保留。 |
+| 3 类富文本属性 | 明确使用 Foundation 和 SwiftUI 属性作用域。检查[高亮范围](../Tests/PaperIsleTests/ReadingSearchTests.swift)、代码、链接和主题。 |
+| 2 处环境默认值、2 处文件监视 | 行内录入和插入动作使用可发送的值与主线程闭包。按需生成文件事件集合，监视的事件保持不变。 |
+| 1 处 MCP 任务传递 | 将请求和输出复核一并交给工作任务。入队时确定授权，发送前按同一授权复核。保留容量、串行执行、取消和退出等待。 |
+
+**回归对照**　在上一轮源码副本上运行 9 项用例全部失败，修复后同组全部通过。覆盖 [MCP 请求标识与取消](../Tests/IsleMCPTests/ProtocolTests.swift)、[重复任务原标识回读](../Tests/PaperIsleTests/OmniSeriesCompletionTests.swift)、[退出时迟到输入和中间草稿](../Tests/PaperIsleTests/WritingWorkspaceTests.swift)、[旧 Word 原件的单件及整库限额](../Tests/IsleStorageTests/AttachmentTests.swift)、[历史双链保留](../Tests/IsleStorageTests/WikiChangeTests.swift)和[原生 Markdown 重新推断超限](../Tests/IsleStorageTests/MarkdownVolumeTests.swift)。兼容路径仅复核已有资料，新导入和新增关联继续执行原限额。
+
+**验收范围**　串行全量通过 609 组、3,987 项。专项复测覆盖 33 组、256 项，另单独运行 4 项设置快照和 55 项计划跨视图检查。两轮的 27 项相关测试又在上海、洛杉矶、加德满都三个时区分别通过。上述专项均包含在全量总数内。另通过 33 项工程与分发检查、11 项插件模拟测试。用临时 Swift 工程验证了严格检查会拒绝未隔离的共享可变属性，改成不可变值后通过。没有操作真实 OmniFocus 任务。
+
+**调试包复核**　版本仍为 1.0.12（125）。应用、主程序及助手签名有效，6 篇示例与 MCP 的 7 个工具、305 帧协议检查通过。SwiftPM 原生构建选项仍有弃用提示，链接器提示两个开发工具搜索目录缺失。主程序 51 项、助手 33 项直接依赖均位于系统库目录。未发布或安装。
+
+## 基于 1.0.12 的数据一致性复核
+
+对照基线为 `cc115b4`。在临时副本中用同一组 11 个用例分别运行原版和修订后的源码，原版 11 项失败，修订后全部通过。下表列出长期保留的回归测试及额外边界。测试只使用临时文件、示例库和模拟的 OmniFocus 回执。
+
+| 场景 | 检查与预期结果 |
+| --- | --- |
+| [计划升级](../Tests/PaperIsleTests/PlanUpgradeDirectoryTests.swift) | 锁定目录后将其移走并在原路径创建空目录。备份写入前核对设备号与目录标识。新目录保持为空，原计划字节及内存版本不变，恢复原目录后重试成功。 |
+| [原生 Markdown 目录](../Tests/IsleStorageTests/MarkdownFolderRemovalTests.swift) | 旧目录存在未管理文件或仍被配图引用时中止，防止目录失去标识并阻塞后续保存。提交前插入新文件会触发回滚。外部进程若在最后复核后写入，清理仍可能留下非空目录，纸屿不会递归删除其他文件。 |
+| [共享发布](../Tests/IsleStorageTests/PublicationTests.swift) | 整库及文件夹发布后仅改正文再发布。目标显示新正文，文档标识不变。重复发布相同内容复用记录版本，目标发生外部改动时停止覆盖。 |
+| [外部编辑](../Tests/PaperIsleTests/OmniReliabilityTests.swift)、[放弃](../Tests/PaperIsleTests/OmniActionTests.swift)和[重开](../Tests/PaperIsleTests/OmniSeriesCompletionTests.swift) | 模拟返回字段相符但修改时间早于操作前的副本。同一标识的旧回读不能覆盖已核实的计划。保留待核对状态，避免重复写回。 |
+| [项目分节](../Tests/PaperIsleTests/ProjectHeadingArchiveTests.swift) | 远端标识恰好以本地前缀开头，项目暂时缺席并重开计划后仍能恢复原分节。主动清空外部副本仍执行原清理规则。 |
+| [看板新建](../Tests/PaperIsleTests/BoardPresentationIntegrationTests.swift)和[批量移动](../Tests/PaperIsleTests/TaskBoardBatchTests.swift) | 预设排序下首次归列保留已有手动顺序。跨组选择按显示顺序处理。调低上限后，超额列能内部排序，不能继续移入。 |
+| [Word 段落](../Tests/IsleStorageTests/AttachmentTests.swift)和[双链](../Tests/IsleStorageTests/WikiChangeTests.swift) | 文本框前后文字不丢失、不重复，嵌套段落共享提取限额。混用不同长度的反引号时跳过行内代码，核对代码外链接的 UTF-16 位置及已有绑定。 |
+
+**验证范围**　`Scripts/test.sh --no-parallel` 串行通过 609 组、3,977 项。新加的 16 项在上海、洛杉矶、加德满都三个时区各复测一次。单独复测设置快照 4 项和计划跨视图 55 项，均已计入全量。另通过工程与分发检查 32 项、插件模拟测试 11 项。严格并发构建检出 23 条既有诊断，较基线新增 0 条，少 1 条。测试脚本使用的 SwiftPM 原生构建选项已有弃用提示。
+
+**调试包**　主程序和 MCP 助手的临时签名、6 篇内置示例及 7 个工具的 305 帧协议检查通过。链接器提示两个开发工具搜索目录缺失，复核主程序的 51 项和助手的 33 项直接依赖均来自系统库。未执行正式发布和安装。
+
 ## 1.0.2 发布复审
 
 以 1.0.1（114）为基线。所有计划测试使用模拟任务和隔离资料库。未向个人 OmniFocus 或日历写入记录。
@@ -910,13 +969,13 @@ Scripts/package.sh debug
 | --- | --- | --- |
 | `test_checks.py` | 只创建短时测试进程，验证常规退出、异常信号、超时、取消、非法配置和诊断计数 | 测试进程忽略终止信号时也要能清理。Python 参数 `-I` 隔离用户包和路径，`-B` 避免生成字节码缓存 |
 | `test_distribution_policy.py` 和 `test_distribution.py` | 用模拟数据验证身份、签名参数、镜像检查、回执与发布说明 | 不读取凭据或联网。阶段 08 的[真实镜像演练与换签检查](Distribution.md)另行执行 |
-| `check_concurrency.py` | 在独立临时构建目录执行完整严格并发检查，结束后清理。比较[基线](../Config/ConcurrencyBaseline.json)，报告新增和减少的告警数 | 编译失败或同一源文件、同一告警文本的不同位置数超出基线即失败。对新增诊断先查代码与 SDK 差异，不能自动扩充基线 |
+| `check_concurrency.py` | 在独立临时目录用 `-strict-concurrency=complete` 检查生产目标，同时通过 `-warnings-as-errors` 让 Swift 编译器拒绝警告。结束后清理目录 | [基线](../Config/ConcurrencyBaseline.json)为空。编译失败或发现未处理的源码警告即失败，工程测试会核对两项参数和空基线 |
 | `test.sh` | 构建并执行 Swift 测试，兼容 Command Line Tools 与 Xcode。原样转发 SwiftPM 参数，例如 `Scripts/test.sh --filter StorageContractTests` | 返回原测试状态。计时包含构建，筛选运行仅用于定位，验收仍跑全量 |
 | `package.sh debug` | 编译应用与助手，组装本地调试包和内置示例 | 失败时检查工具链、图标生成、临时签名和示例校验，无需发布凭据 |
 
 `PAPERISLE_TEST_TIMEOUT_SECONDS` 默认为 1800，接受 1 至 7200 的 ASCII 十进制整数，最多四位。空值、超界、空格和符号均在启动前拒绝，退出码为 2。超时返回 124，取消返回 128 加信号编号。清理时只向本次启动的进程组发送 TERM，宽限 2 秒后再发 KILL。无法确认清理返回 125，命令启动失败返回 126。子进程也可能自行返回相同状态码，可结合看门狗的错误信息判断。
 
-严格检查对同一行列的重复诊断去重，保留 `<unknown>` 诊断。换行或插入注释不会消耗告警额度。相同文件、相同文本的一处问题若恰好替代另一处，计数无法识别该变化，仍需审查差异。忽略链接器路径提示和源码摘录。基线只覆盖生产目标，Swift 测试另行编译。IsleCore 和 IsleStorage 使用 Swift 6，其余目标仍使用 Swift 5 语言模式。
+严格检查首先核对编译器退出状态。即使构建进度混入诊断行，或富文本属性诊断没有文件名，Swift 警告也会导致本次检查失败。统计时按行列去重，保留 `<unknown>` 诊断。链接器警告仍会输出，单独核对，不计入并发诊断数。Swift 测试另行编译。IsleCore 和 IsleStorage 使用 Swift 6，其余目标仍使用 Swift 5 语言模式。
 
 ## 验证实际助手
 
@@ -931,7 +990,7 @@ python3 -I -B Scripts/test_mcp.py "$bundle/Helpers/$helper" "$bundle/Resources/E
 
 第一个参数为助手可执行文件，第二个参数为内置示例目录。脚本在临时用户目录内验证握手、内容与图片读取、异常输入和撤权，不读取个人授权或连接外部客户端。
 
-本版提供本机检查脚本，未启用托管工作流。计划在推送、拉取请求和手动触发时串行执行这些步骤，使用 GitHub 的 [macOS 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)，仓库权限只读，不持久化检出凭据。任务总时限 60 分钟，另有分步时限。本地通过不代表托管运行器已经通过。
+[托管检查](../.github/workflows/checks.yml)由拉取请求、推送 `v*` 标签或手动操作触发，使用只读仓库权限，不持久化检出凭据。主检查限时 60 分钟，另设分步时限。全量、设置快照、计划跨视图三次测试分别用 `--xunit-output` 输出报告，按运行合并所有目标并排除跳过的用例。缺少报告、报告损坏或某次运行没有实际执行用例均会失败。本地通过不代表托管运行器已经通过。
 
 ## 阶段 01 的接口边界
 
@@ -979,7 +1038,7 @@ python3 -I -B Scripts/test_mcp.py "$bundle/Helpers/$helper" "$bundle/Resources/E
 
 | 复验命令 | 核对内容 |
 | --- | --- |
-| `swift build --target IsleCore` 与 `swift build --target IsleStorage` | 分别构建两个模块。核心和核心测试无需导入存储实现。 |
+| `python3 -I -B Scripts/swiftpm.py build --target IsleCore` 与 `python3 -I -B Scripts/swiftpm.py build --target IsleStorage` | 分别构建两个模块。核心和核心测试无需导入存储实现。 |
 | `Scripts/test.sh --filter IsleStorageTests` | [旧格式样本](../Tests/IsleStorageTests/StorageCompatibilityTests.swift)直接构造格式 1 的清单和 Markdown，打开时逐字节核对文件未被改写，保存后核对库和文档标识。另测[目录与快照](../Tests/IsleStorageTests/LibraryLocationTests.swift)、过期写入、事务回退和图片移动。 |
 | `Scripts/test.sh` 与[实际助手联测](#验证实际助手) | 检查跨模块调用、客户端隔离、目录限制、撤权和图片授权。 |
 

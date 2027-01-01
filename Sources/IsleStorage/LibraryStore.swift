@@ -55,13 +55,23 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
         try loadSelection(at: root, ids: ids, expectedLibraryID: nil)
     }
 
+    package static func loadSelection(in library: Library, ids: Set<UUID>) throws -> Library {
+        try readSelection(at: library.root, ids: ids, expectedLibraryID: library.id, comparing: library)
+    }
+
     /// Check a known mount before reading content. Native Markdown revisions
     /// cover the entire directory. Only requested documents enter the result.
     package static func loadSelection(at root: URL, ids: Set<UUID>, expectedLibraryID: UUID? = nil) throws -> Library {
+        try readSelection(at: root, ids: ids, expectedLibraryID: expectedLibraryID, comparing: nil)
+    }
+
+    private static func readSelection(at root: URL, ids: Set<UUID>, expectedLibraryID: UUID?,
+                                      comparing prior: Library?) throws -> Library {
         try logged(.load) {
             guard !ids.isEmpty, ids.count <= Policy.maxTopics else { throw Format.invalid }
             let folder = try LibraryFiles(root)
-            let snapshot = try Snapshot(folder, selection: ids, expectedLibraryID: expectedLibraryID)
+            var snapshot = try Snapshot(folder, selection: ids, expectedLibraryID: expectedLibraryID)
+            if let prior { try snapshot.matchIndex(of: prior, ids: ids) }
             try folder.verifyDirectories()
             return snapshot.library(at: root)
         }
@@ -309,12 +319,20 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
             try Organization.Tree(snapshot.manifest.hierarchy).require(updated.folderID)
             let existingIndex = snapshot.documents.firstIndex { $0.id == updated.id }
             let original = existingIndex.map { snapshot.documents[$0] }
+            let metadataOnly = files.isEmpty && images.isEmpty && removedIDs.isEmpty &&
+                original?.title == updated.title && original?.body.utf8.elementsEqual(updated.body.utf8) == true
             if !images.isEmpty {
                 guard case .automatic = links, Set(images.map(\.digest)).count == images.count else { throw Format.invalid }
             }
             switch links {
             case .automatic:
-                updated.references = try WikiLinks.bindings(for: updated, prior: original, in: snapshot.documents)
+                if let original, snapshot.volume != nil, metadataOnly {
+                    // Native Markdown already resolved the current file under
+                    // lock, including ambiguous names and deferred inference.
+                    updated.references = original.references
+                } else {
+                    updated.references = try WikiLinks.bindings(for: updated, prior: original, in: snapshot.documents)
+                }
             case .preserve:
                 guard let existingIndex, let original, files.isEmpty, removedIDs.isEmpty,
                       original.references == updated.references, original.title == updated.title,
@@ -346,8 +364,7 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
                 updated.sources.removeAll { removedIDs.contains($0.id) }
             }
             // Moving or tagging from the editor must not invalidate unchanged reading anchors either.
-            if let i = existingIndex, let original, files.isEmpty, images.isEmpty, removedIDs.isEmpty, original.title == updated.title,
-               original.body.utf8.elementsEqual(updated.body.utf8) {
+            if let i = existingIndex, metadataOnly {
                 snapshot.manifest.documents[i].folderID = updated.folderID
                 snapshot.manifest.documents[i].tags = updated.tags.isEmpty ? nil : updated.tags
                 snapshot.manifest.documents[i].attributes = updated.attributes.isEmpty ? nil : updated.attributes
@@ -459,13 +476,7 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
                 let occupied = snapshot.documents.compactMap { $0.folderID == document.folderID ? $0.position : nil }
                 document.position = try Details.restoredRank(rank, occupied: occupied, in: Details.documentRanks)
             }
-            var added = Set<String>()
-            for source in document.sources {
-                let item = Format.Original(source)
-                guard let data = recovered.contents[item.path] else { throw Format.invalid }
-                if snapshot.contents[item.path] == nil { added.insert(item.path) }
-                _ = try snapshot.original(item, bytes: data.read(item.path), backing: data)
-            }
+            let added = try snapshot.restoreSources(of: &document, from: recovered)
             try snapshot.commit(document, replacing: nil, adding: added, to: folder,
                                 recoveryHeader: recovered.manifest.documents.first?.recoveryHeader)
             return try snapshot.published(folder, at: library.root)
@@ -742,6 +753,28 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
         private var storedBytes = 0
         private var parsedBytes = 0
         private var parsedSegments = 0
+        private enum IndexOverflow: Error { case storedWord }
+        private static let indexOrder: [AttachmentFormat.Origin] = [.verifiedOriginal, .legacyReindex, .compactReindex]
+        private static let indexLimit = Problem("知识库可检索文本或段落数超出容量，请拆分知识库。")
+        private var storedOrigin = AttachmentFormat.Origin.verifiedOriginal
+
+        /// A selection can fit the full index even when its parent used the
+        /// previous Word reader. Compare only freshly verified selected records.
+        mutating func matchIndex(of prior: Library, ids: Set<UUID>) throws {
+            guard manifest.id == prior.id, manifest.revision == prior.revision,
+                  manifest.documents.contains(where: { $0.sources.contains { AttachmentFormat.kind(ext: $0.ext) == .word } })
+            else { return }
+            let expected = prior.documents.filter { ids.contains($0.id) }
+            guard expected.count == documents.count, expected != documents else { return }
+            for origin in Self.indexOrder.drop(while: { $0 != storedOrigin }).dropFirst() {
+                var compatible = self
+                try compatible.reindexStoredWords(as: origin)
+                if compatible.documents == expected {
+                    self = compatible
+                    return
+                }
+            }
+        }
 
         var supportsLegacy: Bool {
             !manifest.hasModernAttachments && !manifest.hasImageOnlyPDF && documents.count <= Policy.Legacy.maxTopics &&
@@ -761,6 +794,28 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
                 manifest.documents.removeAll { !selection.contains($0.id) }
                 guard manifest.documents.count == selection.count else { throw Format.changed }
             }
+            // Rebuild only the authorized selection. No parse or integrity
+            // error other than aggregate index overflow permits a retry.
+            for origin in Self.indexOrder {
+                storedOrigin = origin
+                do {
+                    try readDocuments(folder)
+                    break
+                } catch IndexOverflow.storedWord {
+                    guard origin != Self.indexOrder.last else { throw Self.indexLimit }
+                    Policy.logger.warning("Rechecking stored Word references against the original library budget")
+                    documents.removeAll()
+                    contents.removeAll()
+                    extracted.removeAll()
+                    storedBytes = .zero
+                    parsedBytes = .zero
+                    parsedSegments = .zero
+                }
+            }
+            if let existing, existing.documents != documents { throw Format.changed }
+        }
+
+        private mutating func readDocuments(_ folder: LibraryFiles) throws {
             for page in manifest.documents {
                 try Task.checkCancellation()
                 let data = try folder.read(page.path, limit: Policy.maxRecord)
@@ -776,7 +831,6 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
                                           sources: sources, folderID: page.folderID, tags: page.tags ?? [],
                                           attributes: page.attributes ?? [:], references: page.references ?? [:], position: page.position))
             }
-            if let existing, existing.documents != documents { throw Format.changed }
         }
 
         static func openManifest(_ folder: LibraryFiles, expecting existing: Library?,
@@ -822,7 +876,92 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
             let paths = Set(share.documents.flatMap { [$0.path] + $0.sources.map(\.path) })
             let bytes = contents.filter { paths.contains($0.key) }
             guard selected.count == ids.count, bytes.count == paths.count else { throw Format.invalid }
+            if storedOrigin != .verifiedOriginal, selected.count < documents.count {
+                // A separately mountable subset can fit the full index even if its parent cannot.
+                var subset = self
+                subset.manifest = share
+                subset.documents = selected
+                subset.contents = bytes
+                for origin in Self.indexOrder.prefix(while: { $0 != storedOrigin }) {
+                    var candidate = subset
+                    do {
+                        try candidate.reindexStoredWords(as: origin)
+                        return (candidate.documents, bytes)
+                    } catch IndexOverflow.storedWord { continue }
+                }
+                Policy.logger.info("Keeping the verified Word index for the exported selection")
+            }
             return (selected, bytes)
+        }
+
+        private func indexFits(addingSegments count: Int, bytes: Int) -> Bool {
+            count <= Format.maxLibrarySegments - parsedSegments && bytes <= Policy.maxIndexedText - parsedBytes
+        }
+
+        /// Both snapshots have already verified their files. Choose the index that
+        /// reopening the merged library will use before generating Markdown excerpts.
+        mutating func prepareRecovery(_ incoming: Snapshot, replacing id: UUID? = nil) throws {
+            if storedOrigin == .verifiedOriginal, incoming.storedOrigin == .verifiedOriginal,
+               indexFits(addingSegments: incoming.parsedSegments, bytes: incoming.parsedBytes) { return }
+            // The removed references have already been debited. Compare both
+            // sides under the same rules before regenerating any excerpts.
+            var retained = self
+            if let id { retained.documents.removeAll { $0.id == id } }
+            for origin in Self.indexOrder {
+                var target = retained
+                var addition = incoming
+                do {
+                    if target.storedOrigin != origin { try target.reindexStoredWords(as: origin) }
+                    if addition.storedOrigin != origin { try addition.reindexStoredWords(as: origin) }
+                } catch IndexOverflow.storedWord { continue }
+                guard target.indexFits(addingSegments: addition.parsedSegments, bytes: addition.parsedBytes)
+                else { continue }
+                Policy.logger.info("Verified the combined Word index before merging a recovery copy")
+                self = target
+                return
+            }
+            throw Self.indexLimit
+        }
+
+        // The regenerated Markdown excerpts must use the destination's verified index.
+        mutating func restoreSources(of document: inout Document, from incoming: Snapshot,
+                                     replacing id: UUID? = nil) throws -> Set<String> {
+            try prepareRecovery(incoming, replacing: id)
+            var added = Set<String>()
+            for i in document.sources.indices {
+                try Task.checkCancellation()
+                let item = Format.Original(document.sources[i])
+                guard let file = incoming.contents[item.path] else { throw Format.invalid }
+                if contents[item.path] == nil { added.insert(item.path) }
+                document.sources[i] = try original(item, bytes: file.read(item.path), backing: file)
+            }
+            return added
+        }
+
+        private mutating func reindexStoredWords(as origin: AttachmentFormat.Origin) throws {
+            storedOrigin = origin
+            extracted.removeAll()
+            parsedSegments = .zero
+            parsedBytes = .zero
+            for i in documents.indices {
+                try Task.checkCancellation()
+                for j in documents[i].sources.indices {
+                    let source = documents[i].sources[j]
+                    let item = Format.Original(source)
+                    let segments: [Segment]
+                    if let cached = extracted[item.path] {
+                        segments = cached
+                    } else if AttachmentFormat.kind(ext: item.ext) == .word {
+                        guard let file = contents[item.path], file.digest == item.digest else { throw Format.changed }
+                        segments = try ExtractionCache.segments(file.read(item.path), item: item, origin: origin)
+                    } else {
+                        segments = source.segments
+                    }
+                    extracted[item.path] = segments
+                    let refreshed = try indexedSource(item, segments: segments, storedRead: true)
+                    documents[i].sources[j] = refreshed
+                }
+            }
         }
 
         mutating func commitOrganization(in previous: Library, to folder: LibraryFiles,
@@ -849,7 +988,7 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
             try beforeCommit(proposed)
             try folder.verify(contents)
             try folder.publish(encoded, replacing: originalManifest)
-            return folder.committedMarkdown ? try Snapshot(folder).library(at: previous.root) : proposed
+            return try published(folder, at: previous.root)
         }
 
         func recoveryBytes(for subset: Format.Manifest) throws -> Data {
@@ -940,26 +1079,44 @@ package enum LibraryStore: LibraryReading, DocumentWriting {
         mutating func original(_ item: Format.Original, bytes input: @autoclosure () throws -> Data,
                                folder: LibraryFiles? = nil, backing: StoredFile? = nil) throws -> Source {
             let segments: [Segment]
-            if let cached = extracted[item.path] {
+            if folder == nil, backing == nil, extracted[item.path] != nil,
+               AttachmentFormat.kind(ext: item.ext) == .word {
+                // A new reference must be validated and charged at its full
+                // size, even if a stored reference is using the legacy index.
+                let bytes = try input()
+                guard Format.sha(bytes) == item.digest else { throw Format.changed }
+                segments = try ExtractionCache.segments(bytes, item: item, origin: .newImport)
+            } else if let cached = extracted[item.path] {
                 segments = cached
             } else {
                 let bytes = try input()
                 guard Format.sha(bytes) == item.digest else { throw Format.changed }
                 let file = backing ?? folder.map { StoredFile(checked: bytes, digest: item.digest, from: $0) }
                 try put(file ?? .init(staging: bytes), at: item.path)
-                segments = try ExtractionCache.segments(bytes, item: item)
+                segments = try ExtractionCache.segments(bytes, item: item, origin: file == nil ? .newImport : storedOrigin)
                 extracted[item.path] = segments
             }
-            parsedSegments += segments.count
-            parsedBytes += segments.reduce(0) { $0 + $1.text.utf8.count }
-            guard parsedSegments <= Format.maxLibrarySegments, parsedBytes <= Policy.maxIndexedText else {
-                throw Problem("知识库可检索文本或段落数超出容量，请拆分知识库。")
+            return try indexedSource(item, segments: segments, storedRead: folder != nil)
+        }
+
+        private mutating func indexedSource(_ item: Format.Original, segments: [Segment], storedRead: Bool) throws -> Source {
+            let bytes = segments.reduce(0) { $0 + $1.text.utf8.count }
+            guard indexFits(addingSegments: segments.count, bytes: bytes) else {
+                if storedRead,
+                   manifest.documents.contains(where: { $0.sources.contains { AttachmentFormat.kind(ext: $0.ext) == .word } }) {
+                    throw IndexOverflow.storedWord
+                }
+                throw Self.indexLimit
             }
+            parsedSegments += segments.count
+            parsedBytes += bytes
             return Source(id: item.id, name: item.name, digest: item.digest, segments: segments)
         }
 
         func published(_ folder: LibraryFiles, at root: URL) throws -> Library {
-            if folder.committedMarkdown { return try Snapshot(folder).library(at: root) }
+            if folder.committedMarkdown || storedOrigin != .verifiedOriginal {
+                return try Snapshot(folder).library(at: root)
+            }
             return library(at: root)
         }
 
@@ -1055,14 +1212,7 @@ extension LibraryStore {
             guard let previous = current.manifest.documents.first(where: { $0.id == id }),
                   let doc = current.documents.first(where: { $0.id == id }) else { throw Format.changed }
             current.detachSources(from: doc, removing: Set(doc.sources.map(\.id)))
-            var added = Set<String>()
-            for attachment in version.sources {
-                try Task.checkCancellation()
-                let item = Format.Original(attachment)
-                guard let blob = checked.contents[item.path] else { throw Format.invalid }
-                if current.contents[item.path] == nil { added.insert(item.path) }
-                _ = try current.original(item, bytes: blob.read(item.path), backing: blob)
-            }
+            let added = try current.restoreSources(of: &version, from: checked, replacing: id)
             version.folderID = doc.folderID
             version.position = doc.position
             version.modified = Date()
@@ -1125,6 +1275,7 @@ extension LibraryStore {
             let folder = try LibraryFiles(library.root, writing: true)
             var snapshot = try Snapshot(folder, expecting: library)
             try snapshot.manifest.restoreFolder(recovered.manifest)
+            try snapshot.prepareRecovery(recovered)
             try snapshot.manifest.arrangeWiki(in: folder)
             let encoded = try snapshot.manifest.encoded()
             var added = Set<String>()

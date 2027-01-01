@@ -267,6 +267,7 @@ struct OmniAction: Encodable, Sendable {
               row.status == (kind == .drop ? .dropped : .open),
               catalog.parents.values.contains(target.id) == target.group,
               let state = catalog.completionStates?[target.id], !state.past, !state.repeating,
+              let modified = state.modified, modified >= target.modified,
               !OmniCompletionAccess(enabled: true, catalog: catalog).belongsToSeries(target.id)
         else { throw Self.stale }
         let meta = catalog.taskMeta?[target.id]

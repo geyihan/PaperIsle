@@ -10,10 +10,40 @@ struct EditorWindowBridge: NSViewRepresentable {
     func updateNSView(_ view: Host, context: Context) {}
     static func dismantleNSView(_ view: Host, coordinator: ()) { view.uninstall() }
 
-    @MainActor final class Host: NSView, NSWindowDelegate {
+    private nonisolated final class WindowDelegate: NSObject, NSWindowDelegate {
+        private weak var host: Host?
+        private(set) weak var original: NSWindowDelegate?
+
+        init(host: Host, original: NSWindowDelegate?) {
+            self.host = host
+            self.original = original
+            super.init()
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            if super.responds(to: selector) { return true }
+            guard Thread.isMainThread, let original else { return false }
+            return original.responds(to: selector)
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            guard Thread.isMainThread, let original, original.responds(to: selector) else {
+                return super.forwardingTarget(for: selector)
+            }
+            return original
+        }
+
+        @MainActor func windowShouldClose(_ sender: NSWindow) -> Bool {
+            guard let host else { return original?.windowShouldClose?(sender) ?? true }
+            return host.windowShouldClose(sender)
+        }
+    }
+
+    @MainActor final class Host: NSView {
         private weak var model: Workspace?
         private weak var owner: NSWindow?
-        private weak var original: NSWindowDelegate?
+        private var delegateProxy: WindowDelegate?
+        private var original: NSWindowDelegate? { delegateProxy?.original }
         private var monitor: Any?
 
         init(model: Workspace) {
@@ -31,8 +61,9 @@ struct EditorWindowBridge: NSViewRepresentable {
             guard let window else { return }
             owner = window
             model?.planner.hostWindow = window
-            original = window.delegate
-            window.delegate = self
+            let proxy = WindowDelegate(host: self, original: window.delegate)
+            delegateProxy = proxy
+            window.delegate = proxy
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self] event in
                 self?.handle(event) == true ? nil : event
             }
@@ -41,19 +72,12 @@ struct EditorWindowBridge: NSViewRepresentable {
         func uninstall() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            if let owner, owner.delegate === self { owner.delegate = original }
+            if let owner, let delegateProxy, owner.delegate === delegateProxy {
+                owner.delegate = delegateProxy.original
+            }
             if let owner, model?.planner.hostWindow === owner { model?.planner.hostWindow = nil }
             owner = nil
-            original = nil
-        }
-
-        override func responds(to selector: Selector!) -> Bool {
-            super.responds(to: selector) || original?.responds(to: selector) == true
-        }
-
-        override func forwardingTarget(for selector: Selector!) -> Any? {
-            if original?.responds(to: selector) == true { return original }
-            return super.forwardingTarget(for: selector)
+            delegateProxy = nil
         }
 
         private func handle(_ event: NSEvent) -> Bool {

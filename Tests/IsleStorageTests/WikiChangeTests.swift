@@ -35,6 +35,71 @@ struct WikiChangeTests {
         #expect(try WikiLinks.counts(in: unbound).count == Policy.maxReferences + 1)
     }
 
+    private enum InlineExample {
+        static let sample = "示例", actual = "真实", title = "说明"
+        static let link = "[[真实]]"
+        static let text = "𠮷前 ``[[示例]] ` 内容`` [[真实]] `[[示例]]`"
+        static let unmatched = "``[[真实]] `[[示例]]`"
+        static let separateLines = "`[[真实]]\r\n[[真实]]`"
+        static let library = "原生库", renamed = "资料汇编", removed = "已删除"
+        static let oldText = "𠮷前 ``[[  示例  ]] ` 内容`` " + link
+    }
+
+    @Test("行内代码只由同宽反引号闭合，保留代码外的链接及其 UTF-16 位置")
+    func mixedBackticks() throws {
+        typealias F = InlineExample
+        let spans = WikiLinks.spans(in: F.text)
+        #expect(spans.map(\.label) == [F.actual])
+        #expect(spans.first?.range == (F.text as NSString).range(of: F.link))
+        #expect(try WikiLinks.counts(in: F.text) == [F.actual: spans.count])
+        #expect(WikiLinks.spans(in: F.unmatched).map(\.label) == [F.actual])
+        #expect(WikiLinks.spans(in: F.separateLines).map(\.label) == [F.actual, F.actual])
+        let example = Document(title: F.sample, body: F.sample)
+        let actual = Document(title: F.actual, body: F.actual)
+        var document = Document(title: F.title, body: F.text)
+        let candidates = [actual, example]
+        let links = try WikiLinks.bindings(for: document, prior: nil, in: candidates)
+        #expect(links == [actual.title: actual.id])
+        document.references = [example.title: example.id]
+        let retained = try WikiLinks.bindings(for: document, prior: document, in: candidates)
+        #expect(retained[example.title] == example.id && retained[actual.title] == actual.id)
+    }
+
+    @Test("原生库只改元数据保留代码中的旧绑定，不恢复已删除的标签，也不覆盖新绑定")
+    func nativeMetadataPreservesHiddenBindings() throws {
+        typealias F = InlineExample
+        try fixture { _, work in
+            let root = work.appending(path: F.library)
+            var current = try LibraryStore.createMarkdown(at: root, name: F.library)
+            let example = Document(title: F.sample, body: F.sample)
+            let actual = Document(title: F.actual, body: F.actual)
+            let note = Document(title: F.title, body: F.oldText)
+            for item in [example, actual, note] { current = try LibraryStore.save(item, in: current) }
+            let sidecar = root.appending(path: MarkdownPolicy.record(note.id))
+            func stored() throws -> [String: UUID] {
+                let record = try JSONDecoder().decode(MarkdownPolicy.Record.self, from: Data(contentsOf: sidecar))
+                return record.references ?? [:]
+            }
+            // The original target differs from today's title match.
+            let prior = MarkdownPolicy.Record(references: [F.sample: actual.id, F.actual: actual.id, F.removed: example.id])
+            try MarkdownPolicy.encoded(prior).write(to: sidecar, options: .atomic)
+            let opened = try LibraryStore.load(at: root)
+            #expect(opened.documents.first { $0.id == note.id }?.references == [F.actual: actual.id])
+            let renamed = try LibraryStore.organize(.renameLibrary(F.renamed), in: opened)
+            #expect(try stored() == [F.sample: actual.id, F.actual: actual.id])
+            let change = WikiLinks.Change.bind(label: F.actual, targetID: example.id)
+            let plan = try WikiLinks.preview(change, sourceID: note.id, in: renamed)
+            let rebound = try LibraryStore.save(plan.document, in: renamed, links: .manual(change))
+            #expect(try stored() == [F.sample: actual.id, F.actual: example.id])
+            var edited = try #require(rebound.documents.first { $0.id == note.id })
+            edited.body = F.link
+            _ = try LibraryStore.save(edited, in: rebound)
+            #expect(try stored() == [F.actual: example.id])
+            let final = try LibraryStore.load(at: root)
+            #expect(final.documents.first { $0.id == note.id }?.references == [F.actual: example.id])
+        }
+    }
+
     @Test func sameNameBindingsRetainOriginalBytesTimeFilesAndOtherReferences() throws {
         try fixture { start, base in
             let file = base.appending(path: "原件.txt")

@@ -49,7 +49,7 @@ extension TemplatePolicy: LocalArchivePolicy {}
 private enum ArchiveMode {
     static let busy = Problem("本机资料目录正忙，请稍后重试。")
     static let readOnly = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
-    static let reportChanges: DispatchSource.FileSystemEvent = [.write, .extend, .rename, .delete, .revoke]
+    static var reportChanges: DispatchSource.FileSystemEvent { [.write, .extend, .rename, .delete, .revoke] }
     static let staging = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY
     static let lock = O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY
     static let privateFile = mode_t(S_IRUSR | S_IWUSR)
@@ -136,6 +136,11 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
         var held = stat(), opened = stat()
         guard fstat(locked, &held) == .zero, fstat(directory, &opened) == .zero,
               held.st_dev == opened.st_dev, held.st_ino == opened.st_ino else { throw Settings.stale }
+    }
+
+    /// Open a second archive only in the directory protected by this file's lock.
+    func siblingLocked<Other: LocalArchivePolicy>(_ policy: Other.Type, home: URL) throws -> LocalArchiveFile<Other> {
+        try LocalArchiveFile<Other>(home: home, matchingLockedDirectory: directory)
     }
 
     // The report fork must share the directory protected by the source lock.

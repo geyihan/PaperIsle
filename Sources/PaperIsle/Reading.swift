@@ -32,7 +32,7 @@ struct Paragraph: Identifiable, Equatable {
                   options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
             return AttributedString(text)
         }
-        value.link = nil
+        value.foundation.link = nil
         return value
     }
 

@@ -115,7 +115,7 @@ struct BrowserPath: View {
                         pageLink(home: true)
                         pageLink(home: false)
                     } else {
-                        Picker("知识库视图", selection: Binding(get: { model.showingHome }, set: switchPage)) {
+                        Picker("知识库视图", selection: Binding(get: { model.showingHome }, set: { switchPage($0) })) {
                             Text(Layout.home).tag(true)
                             Text(Layout.contents).tag(false)
                         }.navigationSegments().fixedSize()

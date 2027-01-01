@@ -210,6 +210,28 @@ struct MarkdownIdentityTests {
         }
     }
 
+    @Test("仅改标签不会为与自身同名的外部双链指定另一篇文章")
+    func taggingKeepsAmbiguousNativeLinks() throws {
+        try fixture { _, base in
+            let note = Document(title: Fixture.title, body: Fixture.body)
+            let saved = try LibraryStore.save(note, in: base)
+            let url = saved.root.appending(path: Fixture.file)
+            let second = Document(title: Fixture.title, body: Fixture.sibling)
+            let both = try LibraryStore.save(second, in: saved)
+            let body = WikiLinks.appending(Fixture.title, to: Fixture.body)
+            let text = try String(contentsOf: url, encoding: .utf8)
+            try text.replacingOccurrences(of: Fixture.body, with: body).write(to: url, atomically: true, encoding: .utf8)
+            let reopened = try LibraryStore.load(at: both.root)
+            var edited = try #require(reopened.documents.first { $0.id == note.id })
+            try #require(edited.references.isEmpty && edited.body == body)
+            edited.tags = [Fixture.group]
+            let tagged = try LibraryStore.save(edited, in: reopened)
+            let checked = try LibraryStore.load(at: tagged.root)
+            let current = try #require(checked.documents.first { $0.id == note.id })
+            #expect(current.tags == edited.tags && current.body == body && current.references.isEmpty)
+        }
+    }
+
     @Test("在预览与提交之间替换磁盘正文时，拒绝写入且保留外部修改")
     func beforeCommitCheck() throws {
         try fixture { _, base in

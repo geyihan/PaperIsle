@@ -10,7 +10,7 @@ enum QuestionDestination {
         try Task.checkCancellation()
         do {
             let (entry, quote) = try answer.current(id, selection: selection, checked: checked)
-            let disk = try LibraryStore.loadSelection(at: entry.library.root, ids: [entry.doc.id])
+            let disk = try LibraryStore.loadSelection(in: entry.library, ids: [entry.doc.id])
             try Task.checkCancellation()
             guard let doc = disk.documents.first(where: { $0.id == entry.doc.id }),
                   CitationDocument(entry: entry).matches(Entry(library: disk, mode: entry.mode, doc: doc))

@@ -92,10 +92,11 @@ package enum LibraryFormat {
         return page
     }
 
-    package static func segments(_ bytes: Data, ext: String) throws -> [Segment] {
+    package static func segments(_ bytes: Data, ext: String,
+                                 origin: AttachmentFormat.Origin = .newImport) throws -> [Segment] {
         try Task.checkCancellation()
         let suffix = ext.lowercased()
-        if let segments = try AttachmentFormat.segments(bytes, ext: suffix) { return segments }
+        if let segments = try AttachmentFormat.segments(bytes, ext: suffix, origin: origin) { return segments }
         var result: [Segment] = []
         var characters = 0
         var extractedBytes = 0

@@ -77,7 +77,7 @@ enum ClippingDestination {
         try item.validate()
         let origin = CitationDocument(entry: entry)
         guard origin.id == item.key, origin.stable, entry.library.root.isFileURL else { throw unavailable }
-        let disk = try LibraryStore.loadSelection(at: entry.library.root, ids: [item.key.document])
+        let disk = try LibraryStore.loadSelection(in: entry.library, ids: [item.key.document])
         try Task.checkCancellation()
         guard let doc = disk.documents.first(where: { $0.id == item.key.document }),
               origin.matches(Entry(library: disk, mode: entry.mode, doc: doc)) else { throw unavailable }

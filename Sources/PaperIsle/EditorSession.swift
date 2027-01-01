@@ -553,6 +553,15 @@ final class EditorSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Input may return to its initial value after an intermediate checkpoint.
+    /// Verify the entire stored input and rule out any queued replacement.
+    func readyForExit(since start: EditorInput, verified record: DraftRecord?) -> Bool {
+        guard !pendingInput, operation == nil, input == start, input.body.utf8.elementsEqual(start.body.utf8),
+              lastRecord == record else { return false }
+        guard let record else { return !needsDecision }
+        return hasEdits && checkpointIsCurrent && record.body.utf8.elementsEqual(start.body.utf8)
+    }
+
     /// An interrupted group close leaves every tab intact, including those
     /// whose drafts had already reached disk before a later write failed.
     func stageForExit() async throws {

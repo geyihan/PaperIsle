@@ -21,7 +21,11 @@ SENDING_CLOSURE = ("passing closure as a 'sending' parameter risks causing data 
 DIAGNOSTIC_ALIASES = {
     SENDING_CLOSURE.replace("current isolation context", "current task"): SENDING_CLOSURE,
 }
-BUILD = ("swift", "build", "-Xswiftc", "-strict-concurrency=complete", "--scratch-path")
+# The compiler must also reject diagnostics with no file location or whose
+# text is interleaved with the progress output from parallel build jobs.
+BUILD = (sys.executable, "-I", "-B", str(ROOT / "Scripts" / "swiftpm.py"), "build",
+         "-Xswiftc", "-strict-concurrency=complete", "-Xswiftc", "-warnings-as-errors",
+         "--scratch-path")
 
 
 def diagnostics(lines):
@@ -62,7 +66,11 @@ def main():
         if result.returncode:
             print(result.stdout, file=sys.stderr)
             return result.returncode if result.returncode > 0 else 1
-        current = diagnostics(result.stdout.splitlines())
+        lines = result.stdout.splitlines()
+        for line in lines:
+            if "warning:" in line:
+                print(line, file=sys.stderr)
+        current = diagnostics(lines)
     new = current - allowed
     removed = allowed - current
     print(f"Strict build: {sum(current.values())} source diagnostics, "

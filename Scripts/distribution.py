@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bundle import (ADHOC, APPLE_EVENTS, DEVELOPER, DIST, ENTITLEMENTS, INSTALL_DIR,
                     LIMIT, ROOT, TEAM, Product, check_app, check_plugins, inventory, read, require,
                     sha256, tool, verify_image)
+from swiftpm import MAPPINGS
 
 BUILD = ROOT / ".build"
 TARGETS = ("debug", "candidate", "release", DEVELOPER)
@@ -98,10 +99,37 @@ def preflight(product, target):
     return target
 
 
+RPATH = re.compile(r"^\s*path (.+) \(offset [0-9]+\)$", re.MULTILINE)
+
+
+def remove_mapped_rpaths(binary):
+    """Swift Build can add both the real CLT and its local alias to LC_RPATH."""
+    commands = tool("otool", "-l", binary)
+    paths = RPATH.findall(commands)
+    prefix = str(BUILD / MAPPINGS) + os.sep
+    aliases = [path for path in paths if path.startswith(prefix)]
+    if not aliases:
+        return
+    # Only staged, single-link copies may be edited. Never drop a unique runtime.
+    require(binary.stat().st_nlink == 1 and not binary.is_symlink(), "构建产物不是独立副本")
+    options = []
+    for alias in aliases:
+        original = os.sep + alias[len(prefix):]
+        require(original in paths and Path(alias).samefile(original), "开发工具运行路径没有对应的真实目录")
+        options.extend(("-delete_rpath", alias))
+    if "LC_CODE_SIGNATURE" in commands:
+        tool("codesign", "--remove-signature", binary)
+    tool("install_name_tool", *options, binary)
+    remaining = RPATH.findall(tool("otool", "-l", binary))
+    require(remaining == [path for path in paths if path not in aliases], "构建产物运行路径核对失败")
+
+
 def sign_app(product, target, stage):
     app = stage / product.app
     inventory(app)
     helper = app / "Contents" / "Helpers" / product.helper
+    for binary in (app / "Contents" / "MacOS" / product.executable, helper):
+        remove_mapped_rpaths(binary)
     if target == DEVELOPER:
         key = identity(product)
         flags = ("--force", "--sign", key, "--timestamp", "--options", "runtime")

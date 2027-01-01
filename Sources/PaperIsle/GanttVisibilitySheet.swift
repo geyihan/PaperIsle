@@ -112,7 +112,7 @@ struct GanttVisibilitySheet: View {
                 Text(scoped ? UI.workScope : (manual ? UI.manualScope : UI.scope))
                     .font(.callout).foregroundStyle(Ink.secondary)
                 HStack(spacing: MistLayout.interval) {
-                    Picker(UI.range, selection: Binding(get: { tab }, set: select)) {
+                    Picker(UI.range, selection: Binding(get: { tab }, set: { select($0) })) {
                         Text(UI.period).tag(Tab.period)
                         Text(UI.manual(draft.hidden.count)).tag(Tab.manual)
                     }

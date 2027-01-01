@@ -14,6 +14,27 @@ enum OmniActionFixture {
      "taskMeta":{"flagged":false,"sequential":false,"availability":"available","completedByChildren":false}}
     """#
     static let second = row.replacingOccurrences(of: "item", with: "second")
+
+    enum ReadbackRevision: CaseIterable, Sendable {
+        case older, missing, same, newer
+
+        var accepted: Bool { self == .same || self == .newer }
+
+        func applying(to row: String) -> String {
+            let baseline = OmniActionFixture.revision
+            let step = Int64(OmniWritePolicy.one)
+            let value: String
+            switch self {
+            case .older: value = String(baseline - step)
+            case .missing: value = "null"
+            case .same: value = String(baseline)
+            case .newer: value = String(baseline + step)
+            }
+            let field = #""modified":"#
+            return row.replacingOccurrences(of: field + String(baseline), with: field + value)
+        }
+    }
+
     static func reader(_ rows: [String]) -> OmniPlanReader {
         let source = #"""
         {"folderCount":0,"folders":[],"projectCount":0,"projects":[],"tagCount":0,"tags":[],
@@ -112,13 +133,29 @@ struct OmniActionTests {
         }
     }
 
-    @Test func dropOnlyOnVerifiedReadback() async throws {
+    @Test("放弃状态已相符时仍须核对回读修订", arguments: F.ReadbackRevision.allCases)
+    func dropOnlyOnVerifiedReadback(_ revision: F.ReadbackRevision) async throws {
         try await F.isolated { store, sync, item in
             let updated = F.row.replacingOccurrences(of: "open", with: "dropped")
-            let result = try await OmniAction.run(.drop, date: nil, item: item, version: store.generation, store: store,
-                sync: sync, preferences: { F.enabled }, reader: F.reader([updated]), transport: F.transport(), links: { [] })
-            guard case .saved(let saved) = result else { throw PlanPolicy.invalid }
-            #expect(saved.status == .cancelled && !sync.requiresRefresh)
+            let version = store.generation
+            let calls = OSAllocatedUnfairLock(initialState: Int.zero)
+            let host = F.transport()
+            do {
+                let result = try await OmniAction.run(.drop, date: nil, item: item, version: version, store: store,
+                    sync: sync, preferences: { F.enabled }, reader: F.reader([revision.applying(to: updated)]),
+                    transport: { input in
+                        calls.withLock { $0 += OmniWritePolicy.one }
+                        return try host(input)
+                    }, links: { [] })
+                guard case .saved(let saved) = result else { throw PlanPolicy.invalid }
+                #expect(revision.accepted && saved.status == .cancelled && !sync.requiresRefresh)
+            } catch let error as Problem {
+                #expect(!revision.accepted && error.message == OmniAction.uncertain)
+                #expect(sync.requiresRefresh && sync.paused && store.items == [item])
+                try store.checkRevision(version)
+                #expect(throws: Problem.self) { try sync.beginWrite(.editor) }
+            }
+            #expect(calls.withLock { $0 } == OmniWritePolicy.one)
         }
     }
 

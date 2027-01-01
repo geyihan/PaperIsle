@@ -74,6 +74,7 @@ final class WikiFileTransaction {
     private var preserved: [(path: Path, file: File)] = []
     private var writes: [Write] = []
     private var withdrawals = [(target: Path, original: File, temporary: String)]()
+    private var retiringFolders = Set<String>()
     private var destinations = Set<String>()
     private var committed = false
 
@@ -158,6 +159,31 @@ final class WikiFileTransaction {
         guard !committed else { throw LibraryFormat.invalid }
         try Task.checkCancellation()
         try withFolder(path, create: true) { _ in }
+    }
+
+    /// Leaving an old folder without its anchor would cause an unconfirmed
+    /// identity on the next scan. Bind the old directories before staging.
+    func prepareFolderRemoval(_ paths: Set<String>, withdrawing files: Set<String>) throws {
+        guard native, !committed, writes.isEmpty, withdrawals.isEmpty, retiringFolders.isEmpty else {
+            throw LibraryFormat.invalid
+        }
+        retiringFolders = paths
+        try checkFolderRemoval(allowing: files)
+    }
+
+    private func checkFolderRemoval(allowing files: Set<String>) throws {
+        var allowed = retiringFolders.union(files)
+        for path in retiringFolders {
+            try Task.checkCancellation()
+            try withFolder(path) { parent in
+                try MarkdownDisk.visitNames(in: parent) { name in
+                    guard allowed.remove(path + Mode.separator + name) != nil else {
+                        Policy.logger.warning("Refused Markdown folder removal with untracked entries")
+                        throw MarkdownDisk.Rule.unmanagedContent
+                    }
+                }
+            }
+        }
     }
 
     /// Return only a regular, single-link file that still names the bytes read.
@@ -290,6 +316,11 @@ final class WikiFileTransaction {
                     try check(prior, in: parent, name: write.temporary, target: write.path)
                 }
             }
+        }
+        // Any file added since the preflight vetoes the commit while rollback
+        // is still possible. Only the verified withdrawal copies can remain.
+        if !retiringFolders.isEmpty {
+            try checkFolderRemoval(allowing: Set(withdrawals.map { $0.target.parent + Mode.separator + $0.temporary }))
         }
     }
 

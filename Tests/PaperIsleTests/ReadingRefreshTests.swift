@@ -43,7 +43,7 @@ struct ReadingRefreshTests {
         }
         for run in rich {
             let formatted = try #require(run.formatted)
-            #expect(formatted.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+            #expect(formatted.runs.contains { $0.foundation.inlinePresentationIntent?.contains(.code) == true })
         }
         for run in code {
             #expect((text.string as NSString).substring(with: run.range) == Fixture.code)

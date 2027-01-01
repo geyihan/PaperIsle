@@ -67,6 +67,61 @@ struct PublicationTests {
         }
     }
 
+    private enum MarkdownCase {
+        static let sourceDirectory = "原生源"
+        static let libraryName = "原生库"
+        static let folderName = "目录"
+        static let title = "手册"
+        static let initialBody = "初版"
+        static let updatedBody = "修订"
+    }
+
+    @Test(arguments: [false, true])
+    func markdownBodyEditRepublishesWithStableIdentity(singleFolder: Bool) throws {
+        try withFixture { context in
+            var source = try LibraryStore.createMarkdown(
+                at: context.base.appending(path: MarkdownCase.sourceDirectory),
+                name: MarkdownCase.libraryName
+            )
+            let folder = LibraryFolder(name: MarkdownCase.folderName)
+            source = try LibraryStore.organize(.create(folder), in: source)
+            source = try LibraryStore.save(
+                Document(title: MarkdownCase.title, body: MarkdownCase.initialBody, folderID: folder.id),
+                in: source
+            )
+            let scope = singleFolder ? folder.id : nil
+            let first = try context.plan(source, folder: scope)
+            let initial = try LibraryStore.publish(first)
+            let initialVersions = try LibraryFormat.Manifest.validated(manifest(initial)).documents.map(\.version)
+
+            var changed = try #require(source.documents.first)
+            changed.body = MarkdownCase.updatedBody
+            source = try LibraryStore.save(changed, in: source)
+
+            let second = try context.plan(source, folder: scope, after: first)
+            _ = try LibraryStore.publish(second)
+
+            let destination = try LibraryStore.load(at: context.destination)
+            let reloaded = try LibraryStore.load(at: source.root)
+            let publishedDocument = try #require(destination.documents.first)
+            let sourceDocument = try #require(reloaded.documents.first)
+            #expect(destination.documents.map(\.id) == [changed.id])
+            #expect(reloaded.documents.map(\.id) == [changed.id])
+            #expect(publishedDocument.id == changed.id && publishedDocument.body == MarkdownCase.updatedBody)
+            #expect(sourceDocument.id == changed.id && sourceDocument.body == MarkdownCase.updatedBody)
+
+            let versionsBefore = try LibraryFormat.Manifest.validated(manifest(destination)).documents.map(\.version)
+            #expect(versionsBefore != initialVersions)
+            let third = try context.plan(source, folder: scope, after: second)
+            let repeated = try LibraryStore.publish(third)
+            let versionsAfter = try LibraryFormat.Manifest.validated(manifest(repeated)).documents.map(\.version)
+            #expect(versionsAfter == versionsBefore)
+
+            try writeNonSemanticEdit(repeated)
+            #expect(throws: Problem.self) { try context.plan(source, folder: scope, after: third) }
+        }
+    }
+
     @Test func folderProjectionKeepsEmptyDescendantsAndOmitsPrivateBindings() throws {
         try withFixture { context in
             let parent = LibraryFolder(name: "私人", profile: .init(summary: "父目录简介"))

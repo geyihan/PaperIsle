@@ -43,7 +43,7 @@ struct WorkWeekNavigation: View {
         let last = WeekPolicy.shift(input.start, by: WeekPolicy.prior)
         HStack(spacing: WorkDayUI.small) {
             IconButton(WorkDayUI.back, UI.prior) { if let previous { select(previous) } }.disabled(previous == nil)
-            DatePicker(UI.date, selection: Binding(get: { start }, set: select),
+            DatePicker(UI.date, selection: Binding(get: { start }, set: { select($0) }),
                        in: PlanPolicy.earliest...input.opened, displayedComponents: .date)
                 .labelsHidden().fixedSize().help(UI.date)
             IconButton(WorkDayUI.forward, UI.next) { if let next { select(next) } }.disabled(next == nil)

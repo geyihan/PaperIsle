@@ -7,6 +7,10 @@ import Testing
 @MainActor
 @Suite("OmniFocus 父任务与重复实例的单次写回")
 struct OmniSeriesCompletionTests {
+    enum OccurrenceRevision: CaseIterable, Sendable {
+        case current, sourceOlder, sourceMissing, historyOlder
+    }
+
     private enum Fixture {
         typealias Row = [String: Any]
         static let root = "root", child = "child", independent = "independent"
@@ -14,6 +18,7 @@ struct OmniSeriesCompletionTests {
         static let planned: Int64 = 1_800_000_000_000
         static let earlier: Int64 = 1_800_000_100_000
         static let completed: Int64 = 1_800_000_200_000
+        static let reopened: Int64 = 1_800_000_300_000
         static let following: Int64 = 1_800_086_400_000
         static let localDay: Int64 = 1_800_172_800_000
         static let note = "本机备注", reason = "调整本次排期"
@@ -29,12 +34,22 @@ struct OmniSeriesCompletionTests {
         }
 
         static func snapshot(group: Bool, repeating: Bool, done: Bool = false,
-                             historyDate: Int64 = planned, includeHistory: Bool = true) throws -> Data {
+                             historyDate: Int64 = planned, includeHistory: Bool = true,
+                             modification: Int64? = nil, occurrenceRevision: OccurrenceRevision = .current) throws -> Data {
             var rows = [Row]()
             func append(_ id: String, past: Bool, finished: Int64?) {
                 let occurrence = past ? suffix : ""
-                let revision = done ? completed : earlier
-                let metadata: Row = ["past": past, "repeating": id == root && repeating, "modified": revision]
+                let revision = modification ?? (done ? completed : earlier)
+                var metadata: Row = ["past": past, "repeating": id == root && repeating, "modified": revision]
+                if id == root, repeating, done {
+                    switch (occurrenceRevision, past) {
+                    case (.sourceOlder, false), (.historyOlder, true):
+                        metadata["modified"] = earlier - Int64(OmniWritePolicy.one)
+                    case (.sourceMissing, false):
+                        metadata["modified"] = NSNull()
+                    default: break
+                    }
+                }
                 var row: Row = [
                     "id": id + occurrence, "title": id, "displayOnly": false, "completionState": metadata,
                     "project": NSNull(), "parentID": NSNull(), "tags": [], "due": NSNull(),
@@ -89,12 +104,17 @@ struct OmniSeriesCompletionTests {
         }
 
         func toggle(_ item: PlanItem, receiptID: String = Fixture.root,
-                    omitHistory: Bool = false) async throws -> OmniWriteback.Outcome {
+                    omitHistory: Bool = false, staleReopen: Bool = false,
+                    occurrenceRevision: OccurrenceRevision = .current) async throws -> OmniWriteback.Outcome {
             var receipt = ["id": receiptID]
             if repeating { receipt["occurrenceID"] = Fixture.history }
             let reply = try JSONEncoder().encode(receipt)
+            // A fresh reopen and a stale pre-completion replica both look open.
+            let reopening = item.status == .done
             let snapshot = try Fixture.snapshot(group: group, repeating: repeating,
-                                                done: !omitHistory && item.status != .done)
+                                                done: !omitHistory && !reopening,
+                                                modification: reopening && !staleReopen ? Fixture.reopened : nil,
+                                                occurrenceRevision: occurrenceRevision)
             let writer = OmniTaskWriter { [sent] bytes in
                 sent.withLock { $0.append(bytes) }
                 return reply
@@ -148,6 +168,23 @@ struct OmniSeriesCompletionTests {
         }
     }
 
+    @Test("重开父任务时收到完成前的旧副本，保留已核实的父子状态")
+    func staleGroupReopen() async throws {
+        try await isolated(group: true, repeating: false) { driver in
+            let original = try driver.task(Fixture.root)
+            guard case .saved(let parent) = try await driver.toggle(original) else { throw PlanPolicy.invalid }
+            let version = driver.store.generation
+            let completed = driver.store.items
+            let attempts = driver.writes.count
+            guard case .needsRefresh = try await driver.toggle(parent, staleReopen: true) else {
+                throw PlanPolicy.invalid
+            }
+            try driver.store.checkRevision(version)
+            #expect(driver.store.items == completed && driver.sync.requiresRefresh)
+            #expect(driver.writes.count == driver.reads && driver.writes.count == attempts + OmniWritePolicy.one)
+        }
+    }
+
     @Test("重复任务和重复父任务只完成本次，下一次仍待办，历史实例不能重开", arguments: [false, true])
     func completeOccurrence(group: Bool) async throws {
         try await isolated(group: group, repeating: true) { driver in
@@ -170,6 +207,35 @@ struct OmniSeriesCompletionTests {
                 await #expect(throws: Problem.self) { try await driver.toggle(pastChild) }
             }
             #expect(driver.writes.count == 1 && driver.reads == 1 && !driver.sync.requiresRefresh)
+        }
+    }
+
+    @Test("重复任务完成后核对原标识修订，独立历史副本不沿用原任务的时间下限", arguments: OccurrenceRevision.allCases)
+    func occurrenceSourceReadback(_ revision: OccurrenceRevision) async throws {
+        try await isolated(group: false, repeating: true) { driver in
+            let original = try driver.task(Fixture.root)
+            let store = driver.store
+            let file = store.reportHome.appending(path: PlanArchivePolicy.file)
+            let baseline = try Data(contentsOf: file)
+            let version = store.generation
+            let catalog = store.catalog
+            let outcome = try await driver.toggle(original, occurrenceRevision: revision)
+            #expect(driver.writes.count == OmniWritePolicy.one && driver.reads == OmniWritePolicy.one)
+            switch revision {
+            case .sourceOlder, .sourceMissing:
+                guard case .needsRefresh(let reason) = outcome else { throw PlanPolicy.invalid }
+                #expect(reason == OmniWritePolicy.reconcile && driver.sync.requiresRefresh && driver.sync.paused)
+                #expect(store.items == [original] && store.catalog == catalog)
+                try store.checkRevision(version)
+                #expect(try Data(contentsOf: file) == baseline)
+                #expect(throws: Problem.self) { try driver.sync.beginWrite(.editor) }
+            case .current, .historyOlder:
+                guard case .saved(let saved) = outcome else { throw PlanPolicy.invalid }
+                #expect(saved.remoteID == Fixture.history && saved.status == .done)
+                #expect(store.catalog?.completionStates?[Fixture.root]?.modified == Fixture.completed)
+                #expect(!driver.sync.requiresRefresh)
+                #expect(PlanStore(home: store.reportHome).items == store.items)
+            }
         }
     }
 

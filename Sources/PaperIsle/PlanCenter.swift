@@ -46,7 +46,9 @@ struct PlanCenter: View {
         viewingProjects || viewingToday || viewingQuadrants || viewingTaskBoard || (viewingCalendar && request.supportsInline)
     }
     var inlineAccess: InlineTaskAccess? {
-        inlineEntry.map { InlineTaskAccess(entry: $0, submit: submitInline, cancel: cancelInline) }
+        inlineEntry.map { entry in
+            InlineTaskAccess(entry: entry, submit: { submitInline($0, $1) }, cancel: { cancelInline($0) })
+        }
     }
     @UIState var workUndo: PlanWorkScope.Undo?
     @UIState var pendingFolder: (input: PlanWorkScope.Input, folder: OmniCatalog.Folder)?

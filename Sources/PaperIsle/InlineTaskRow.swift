@@ -41,10 +41,10 @@ final class InlineTaskEntry: ObservableObject, Identifiable {
     }
 }
 
-struct InlineTaskAccess {
+struct InlineTaskAccess: Sendable {
     let entry: InlineTaskEntry
-    let submit: @MainActor (InlineTaskEntry, Bool) -> Void
-    let cancel: @MainActor (InlineTaskEntry) -> Void
+    let submit: @MainActor @Sendable (InlineTaskEntry, Bool) -> Void
+    let cancel: @MainActor @Sendable (InlineTaskEntry) -> Void
 }
 
 private struct InlineAccessKey: EnvironmentKey {

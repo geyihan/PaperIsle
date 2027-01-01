@@ -600,7 +600,7 @@ final class PlanStore: ObservableObject {
         let next = items ?? self.items
         var retained = (preferences ?? self.preferences).retainingFocus(in: next)
         if items != nil {
-            retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog)
+            retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog, previous: self.items)
         }
         if items != nil, let goals = retained.weeklyProjectGoals {
             retained.weeklyProjectGoals = ProjectWeeklyGoals.retaining(goals, from: self.items, in: next, catalog: catalog)
@@ -1871,7 +1871,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.goalSchema, installedSchema < Config.goalSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanGoalUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanGoalUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.goalSchema else { throw PlanGoalUpgradeBackup.unavailable }
@@ -1888,7 +1888,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.progressSchema, installedSchema < Config.progressSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanProgressUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanProgressUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.progressSchema else { throw PlanProgressUpgradeBackup.unavailable }
@@ -1905,7 +1905,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.pinSchema, installedSchema < Config.pinSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanPinUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanPinUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.pinSchema else { throw PlanPinUpgradeBackup.unavailable }
@@ -1922,7 +1922,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.sessionSchema, installedSchema < Config.sessionSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanSessionUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanSessionUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.sessionSchema else { throw PlanSessionUpgradeBackup.unavailable }
@@ -1939,7 +1939,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.materialSchema, installedSchema < Config.materialSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<MaterialUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(MaterialUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.materialSchema else { throw MaterialUpgradeBackup.unavailable }
@@ -1956,7 +1956,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.scheduledSchema, installedSchema < Config.scheduledSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let previous = try JSONDecoder().decode(Archive.self, from: existing)
                     guard previous.schema < Config.scheduledSchema else { throw PlanUpgradeBackup.unavailable }
@@ -1973,7 +1973,7 @@ final class PlanStore: ObservableObject {
         if schema >= Config.headingSchema, installedSchema < Config.headingSchema, let baseline {
             guard try file.read() == baseline else { throw Config.stale }
             do {
-                let backup = try LocalArchiveFile<PlanHeadingUpgradeBackup>(home: home)
+                let backup = try file.siblingLocked(PlanHeadingUpgradeBackup.self, home: home)
                 if let existing = try backup.read() {
                     let saved = try JSONDecoder().decode(Archive.self, from: existing)
                     guard saved.schema < Config.headingSchema else { throw PlanHeadingUpgradeBackup.unavailable }

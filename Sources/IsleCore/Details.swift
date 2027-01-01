@@ -89,19 +89,66 @@ package enum WikiLinks {
     }
 
     private static let pattern = try? NSRegularExpression(pattern: #"\[\[([^\[\]\r\n]+)\]\]"#)
-    private static let inlineCode = try? NSRegularExpression(pattern: #"(\x60+)[^\x60\r\n]*\1"#)
+
+    /// Backtick runs are indivisible. Record the next equal-width closer
+    /// on the same line so unmatched openers never rescan the remaining text.
+    private static func codeRanges(in text: String) -> [NSRange] {
+        guard let marker = Syntax.backtick.unicodeScalars.first,
+              text.unicodeScalars.contains(marker) else { return [] }
+        var runs = [(start: Int, end: Int?)]()
+        var last = [Int: Int]()
+        var offset = Int.zero, width = Int.zero
+        func finishRun() {
+            guard width > .zero else { return }
+            if let index = last.updateValue(runs.count, forKey: width) {
+                runs[index].end = offset
+            }
+            runs.append((offset - width, nil))
+            width = .zero
+        }
+        for scalar in text.unicodeScalars {
+            if scalar == marker {
+                width += scalar.utf16.count
+            } else {
+                finishRun()
+                if CharacterSet.newlines.contains(scalar) { last.removeAll() }
+            }
+            offset += scalar.utf16.count
+        }
+        finishRun()
+
+        var ranges = [NSRange]()
+        for run in runs {
+            guard let end = run.end, run.start >= (ranges.last.map(NSMaxRange) ?? .zero) else { continue }
+            ranges.append(NSRange(location: run.start, length: end - run.start))
+        }
+        return ranges
+    }
 
     package static func spans(in text: String) -> [(label: String, range: NSRange)] {
+        spans(in: text, ignoringCode: true)
+    }
+
+    /// For unchanged articles only. Older parsers could bind labels inside
+    /// examples. Keep their stored targets without making them active links.
+    package static func storedLabels(in text: String, matching candidates: Set<String>) throws -> Set<String> {
+        guard !candidates.isEmpty else { return [] }
+        guard candidates.count <= Policy.maxReferences else { throw tooMany }
+        try LibraryFormat.checkBody(text, hasSources: true)
+        return Set(spans(in: text, ignoringCode: false).lazy.map(\.label).filter { candidates.contains($0) })
+    }
+
+    private static func spans(in text: String, ignoringCode: Bool) -> [(label: String, range: NSRange)] {
         guard let pattern, text.contains(Syntax.opening) else { return [] }
         let source = text as NSString
         let full = NSRange(location: 0, length: source.length)
-        let ignored = inlineCode?.matches(in: text, range: full) ?? []
+        let ignored = ignoringCode ? codeRanges(in: text) : []
         var cursor = ignored.startIndex
         return pattern.matches(in: text, range: full).compactMap { match in
-            while cursor < ignored.endIndex && NSMaxRange(ignored[cursor].range) <= match.range.location {
+            while cursor < ignored.endIndex && NSMaxRange(ignored[cursor]) <= match.range.location {
                 cursor += 1
             }
-            if cursor < ignored.endIndex && NSLocationInRange(match.range.location, ignored[cursor].range) { return nil }
+            if cursor < ignored.endIndex && NSLocationInRange(match.range.location, ignored[cursor]) { return nil }
             let name = source.substring(with: match.range(at: 1)).clean
             guard (try? validateLabel(name)) != nil else { return nil }
             return (name, match.range)

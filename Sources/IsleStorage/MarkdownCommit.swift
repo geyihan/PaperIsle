@@ -70,6 +70,13 @@ extension MarkdownVolume {
                 guard let visible = String(data: result.markdown, encoding: .utf8) else { throw Rule.invalid }
                 rendered = visible
                 pictures = result.pictures
+                if !pictures.isEmpty {
+                    let parent = (entry.images as NSString).deletingLastPathComponent
+                    guard parent == Format.wiki || layout.folders.contains(parent) else {
+                        Policy.logger.warning("Rejected Markdown image location outside the projected folder tree")
+                        throw MarkdownDisk.Rule.retainedImages
+                    }
+                }
                 for (destination, image) in pictures {
                     let data = try original(image.path, Policy.maxBytes)
                     guard Format.sha(data) == image.digest else { throw Rule.conflict }
@@ -83,9 +90,23 @@ extension MarkdownVolume {
             var record = Rule.Record(sources: page.sources.isEmpty ? nil : page.sources,
                                      attributes: page.attributes, references: page.references, position: page.position,
                                      slot: next.wikiSlots?[page.id.uuidString])
-            if let derived = previous?.inferred[page.id], old[page.id]?.path == page.path {
-                record.references = page.references?.filter { !derived.contains($0.key) }
-                if record.references?.isEmpty == true { record.references = nil }
+            if let previous, let prior = old[page.id], prior.path == page.path {
+                let derived = previous.inferred[page.id] ?? []
+                var stored = (page.references ?? [:]).filter {
+                    !derived.contains($0.key) || prior.references?[$0.key] != $0.value
+                }
+                // The active manifest excludes code examples. A metadata-only
+                // write must not erase a historical binding still in the text.
+                if let historical = previous.records[page.id]?.references {
+                    let inactive = historical.filter {
+                        $0.value != page.id && prior.references?[$0.key] == nil && page.references?[$0.key] == nil
+                    }
+                    for label in try WikiLinks.storedLabels(in: body, matching: Set(inactive.keys)) {
+                        stored[label] = inactive[label]
+                    }
+                }
+                guard stored.count <= Policy.maxReferences else { throw WikiLinks.tooMany }
+                record.references = stored.isEmpty ? nil : stored
             }
             let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
             if page.title != stem {
@@ -104,7 +125,13 @@ extension MarkdownVolume {
                 Policy.logger.warning("Rejected native Markdown projection with a changed image link")
                 throw Rule.imageConflict
             }
-            let links = try bindings(in: decoded, id: page.id, record: record, targets: targets)
+            var links = try bindings(in: decoded, id: page.id, record: record, targets: targets)
+            if links.count > Policy.maxReferences, previous?.deferredInference.contains(page.id) == true,
+               old[page.id]?.digest == page.digest {
+                // Keep existing, unchanged articles editable. New overflows
+                // (including those due to a newly resolved title) still fail.
+                links = links.filter { record.references?[$0.key] != nil }
+            }
             guard links.count <= Policy.maxReferences else {
                 Policy.logger.warning("Rejected native Markdown projection over the link limit")
                 throw WikiLinks.tooMany
@@ -137,7 +164,6 @@ extension MarkdownVolume {
         }
 
         let transaction = try WikiFileTransaction(rootFD: rootFD, native: true)
-        for path in layout.folders { try transaction.ensureDirectory(path) }
         var previous = inventory.files.mapValues(Format.sha)
         previous.merge(pictures) { current, _ in current }
         // An externally removed note may still have metadata. Preserve it for
@@ -148,6 +174,13 @@ extension MarkdownVolume {
             guard output[path] == nil else { throw Rule.duplicate }
             previous[path] = nil
         }
+        let removed = Set(directories.keys).subtracting(layout.folders)
+        let images = Set(pictures.keys.map { ($0 as NSString).deletingLastPathComponent })
+        if !removed.isEmpty {
+            let nested = images.filter { removed.contains(($0 as NSString).deletingLastPathComponent) }
+            try transaction.prepareFolderRemoval(removed.union(nested), withdrawing: Set(previous.keys).subtracting(output.keys))
+        }
+        for path in layout.folders { try transaction.ensureDirectory(path) }
         for (path, data) in output.sorted(by: { $0.key < $1.key }) {
             let before = previous.removeValue(forKey: path)
             if let before, before == Format.sha(data) {
@@ -162,8 +195,7 @@ extension MarkdownVolume {
         try transaction.verify()
         try verifyRoot()
         try Task.checkCancellation()
-        let images = Set(pictures.keys.map { ($0 as NSString).deletingLastPathComponent })
-        transaction.finish(removing: [:], directories: Set(directories.keys).subtracting(layout.folders).union(images))
+        transaction.finish(removing: [:], directories: removed.union(images))
         Policy.logger.info("Markdown commit verified, documents: \(next.documents.count, privacy: .public)")
     }
 }

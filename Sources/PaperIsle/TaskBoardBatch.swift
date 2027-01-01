@@ -48,7 +48,9 @@ struct TaskBoardBatchPlan: Equatable, Sendable {
             throw TaskBoardBatchPolicy.staleSelection
         }
         let incoming = selection.ids.count { selection.source[$0] != destination }
-        if let limit = lane.column.limit, lane.all.count + incoming > limit {
+        // Lowering a limit can leave the lane over capacity. Reordering
+        // existing cards never claims another place.
+        if incoming > .zero, let limit = lane.column.limit, lane.all.count + incoming > limit {
             throw TaskBoardBatchPolicy.capacity
         }
         return Self(kind: .move, ids: selection.ids, source: selection.source,
@@ -71,9 +73,10 @@ struct TaskBoardBatchPlan: Equatable, Sendable {
     private static func validated(_ ids: [UUID], projection: TaskBoardProjection,
                                   allowDone: Bool) throws -> (ids: [UUID], source: [UUID: TaskBoardLane]) {
         guard !ids.isEmpty else { throw TaskBoardBatchPolicy.emptySelection }
-        guard Set(ids).count == ids.count else { throw TaskBoardBatchPolicy.duplicateSelection }
+        let selected = Set(ids)
+        guard selected.count == ids.count else { throw TaskBoardBatchPolicy.duplicateSelection }
         guard ids.allSatisfy(projection.displayed.contains) else { throw TaskBoardBatchPolicy.staleSelection }
-        guard allowDone || ids.allSatisfy({ !projection.done.contains($0) }) else {
+        guard allowDone || selected.isDisjoint(with: projection.done) else {
             throw TaskBoardBatchPolicy.completedSelection
         }
         var source = [UUID: TaskBoardLane]()
@@ -81,10 +84,12 @@ struct TaskBoardBatchPlan: Equatable, Sendable {
             guard let lane = projection.location[id] else { throw TaskBoardBatchPolicy.staleSelection }
             source[id] = lane
         }
-        let order = projection.lanes.flatMap(\.shown) + projection.done
-        let indexes = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
-        let sorted = ids.sorted { indexes[$0, default: .max] < indexes[$1, default: .max] }
-        return (sorted, source)
+        let order = projection.lanes.flatMap { $0.outline.cardIDs(collapsed: []) }
+        let ordered = order.filter(selected.contains)
+        guard ordered.count == selected.count, Set(ordered) == selected else {
+            throw TaskBoardBatchPolicy.staleSelection
+        }
+        return (ordered, source)
     }
 }
 

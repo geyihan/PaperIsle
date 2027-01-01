@@ -6,7 +6,7 @@ import OSLog
 extension PlanCenter {
     var insertionAction: PlanInsertionAction {
         PlanInsertionAction(external: model.omniEnabled && store.catalog?.supportsWriting == true &&
-                            !sync.requiresRefresh, submit: insert)
+                            !sync.requiresRefresh) { insert($0, kind: $1) }
     }
 
     func insert(_ anchor: PlanItem, kind: PlanInsertion) {

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Text extraction reads OOXML parts as XML, never opens an Office application,
 /// evaluates a formula, resolves an external relationship or writes ZIP entries to disk.
@@ -14,11 +15,55 @@ enum OfficeFormat: String, CaseIterable {
         }
     }
 
-    func extract(_ data: Data) throws -> [Segment] {
+    func extract(_ data: Data, origin: AttachmentFormat.Origin = .newImport) throws -> [Segment] {
         let archive = try AttachmentArchive(data)
         let reader = OfficeXML(self)
-        try reader.parse(.types, data: archive.read(OfficeXML.types))
-        try reader.parse(.main, data: archive.read(main.path))
+        let types = try archive.read(OfficeXML.types)
+        try reader.parse(.types, data: types)
+        let document = try archive.read(main.path)
+        let complete: Bool
+        do {
+            try reader.parse(.main, data: document)
+            complete = true
+        } catch OfficeXML.Overflow.nestedText {
+            complete = false
+        }
+        let reindex = origin == .legacyReindex || origin == .compactReindex
+        if !complete || (reindex && reader.nestedWord) {
+            guard origin != .newImport, self == .word else { throw OfficeXML.limit }
+            // A mixed library may also contain newer files whose final inner
+            // paragraph was counted twice by the old reader. Never exchange a
+            // verified result for an invalid one or increase either budget.
+            let previous = OfficeXML(self, wordMode: .legacy)
+            try previous.parse(.types, data: types)
+            do {
+                try previous.parse(.main, data: document)
+            } catch OfficeXML.Overflow.nestedText {
+                guard complete else { throw OfficeXML.limit }
+                return reader.segments
+            }
+            if complete && !previous.reducesIndex(comparedTo: reader) {
+                // Old text boxes can cost fewer paragraphs but more bytes, or
+                // vice versa. Only after both library passes failed, try the
+                // old paragraph boundaries without re-emitting nested text.
+                guard origin == .compactReindex, previous.tradesIndexCost(with: reader) else {
+                    return reader.segments
+                }
+                let compact = OfficeXML(self, wordMode: .compact)
+                try compact.parse(.types, data: types)
+                do {
+                    try compact.parse(.main, data: document)
+                } catch OfficeXML.Overflow.nestedText {
+                    return reader.segments
+                }
+                guard compact.reducesIndex(comparedTo: reader), compact.reducesIndex(comparedTo: previous)
+                else { return reader.segments }
+                Policy.logger.warning("Removed repeated nested Word text to fit both existing index limits")
+                return compact.segments
+            }
+            Policy.logger.warning("Used legacy Word text extraction for an existing nested document at the index limit")
+            return previous.segments
+        }
         if self != .word {
             let names = archive.names
             if self == .workbook, names.contains(OfficeXML.strings) {
@@ -48,7 +93,8 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
     static let types = "[Content_Types].xml", strings = "xl/sharedStrings.xml"
     static let slide = "ppt/slides/slide", sheet = "xl/worksheets/sheet", suffix = ".xml"
     static let invalid = Problem("Office 文档格式不符、内容损坏、含宏或包含不支持的结构。")
-    private static let limit = Problem("Office 文档的可提取文字、段落或结构超限，请拆分后再导入。")
+    static let limit = Problem("Office 文档的可提取文字、段落或结构超限，请拆分后再导入。")
+    enum Overflow: Error { case nestedText }
     private enum Limits {
         static let maxDepth = 128, maxElements = 800_000, maxStrings = 100_000
         static let maxRow = 1_048_576
@@ -65,6 +111,10 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
         static let skipped = ["del", "moveFrom", "rPh"]
     }
     private let format: OfficeFormat
+    enum WordMode { case structured, legacy, compact }
+    private let wordMode: WordMode
+    private var legacyWord: Bool { wordMode != .structured }
+    private(set) var nestedWord = false
     private var part = Part.types
     private var number = 0
     private var depth = 0, elements = 0, suppressAt = 0
@@ -73,11 +123,18 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
     private var collecting = false, buffer = "", bufferBytes = 0
     private var cellType = "", cells = [String](), rowNumber = 0, rowBytes = 0
     private var paragraphs = 0
+    // Word text boxes can start a paragraph inside a still open paragraph.
+    // Only open frames and nonempty results are retained, never empty placeholders.
+    private var wordStack = [(number: Int, text: String)]()
+    private var wordSegments = [Int: Segment]()
     private var extractedBytes = 0, characters = 0
     private var failure: Error?
     private(set) var segments = [Segment]()
 
-    init(_ format: OfficeFormat) { self.format = format }
+    init(_ format: OfficeFormat, wordMode: WordMode = .structured) {
+        self.format = format
+        self.wordMode = wordMode
+    }
 
     func parse(_ part: Part, data: Data, number: Int = 0) throws {
         try Task.checkCancellation()
@@ -99,9 +156,14 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
         parser.externalEntityResolvingPolicy = .never
         let ok = parser.parse()
         if let failure { throw failure }
-        guard ok, parser.parserError == nil, depth == 0, rootFound,
+        guard ok, parser.parserError == nil, depth == 0, wordStack.isEmpty, rootFound,
               part != .types || matchesType,
               part != .main || format != .word || hasBody else { throw Self.invalid }
+        if !wordSegments.isEmpty {
+            // Close order differs from reading order. Walk the bounded XML ordinals once.
+            segments = (1...paragraphs).compactMap { wordSegments[$0] }
+            wordSegments.removeAll()
+        }
     }
 
     private var expectedRoot: String {
@@ -144,7 +206,16 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
         case .main where format != .word: break
         case .main, .slide:
             if name == Tag.body { hasBody = true }
-            if name == Tag.paragraph { clearBuffer() }
+            if name == Tag.paragraph {
+                if format == .word && !legacyWord {
+                    if !wordStack.isEmpty { nestedWord = true }
+                    paragraphs += 1
+                    wordStack.append((paragraphs, ""))
+                    collecting = false
+                } else {
+                    clearBuffer()
+                }
+            }
             if name == Tag.text { collecting = true }
             if name == Tag.line || name == Tag.tab { collect(" ", parser) }
         case .shared:
@@ -180,11 +251,16 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
         }
         if name == Tag.text || name == Tag.value { collecting = false }
         switch part {
-        case .main where format == .word, .slide:
+        case .main where format == .word && !legacyWord && name == Tag.paragraph:
+            guard let paragraph = wordStack.popLast() else { fail(parser, Self.invalid); return }
+            bufferBytes -= paragraph.text.utf8.count
+            add(paragraph.text, locator: "第 \(paragraph.number) 段", parser: parser, wordNumber: paragraph.number)
+        case .main where legacyWord, .slide:
             guard name == Tag.paragraph else { return }
             paragraphs += 1
             let prefix = part == .slide ? "幻灯片 \(number) · " : ""
             add(buffer, locator: prefix + "第 \(paragraphs) 段", parser: parser)
+            if wordMode == .compact { clearBuffer() }
         case .shared where name == Tag.shared:
             stringBytes += bufferBytes
             guard strings.count < Limits.maxStrings, stringBytes <= Policy.maxRecord else { fail(parser, Self.limit); return }
@@ -211,18 +287,42 @@ private final class OfficeXML: NSObject, XMLParserDelegate {
     }
 
     private func collect(_ text: String, _ parser: XMLParser) {
+        if format == .word, !legacyWord, wordStack.isEmpty { return }
+        // All unfinished Word paragraphs share the same byte allowance.
         bufferBytes += text.utf8.count
-        guard bufferBytes <= Policy.maxRecord else { fail(parser, Self.limit); return }
-        buffer.append(text)
+        guard bufferBytes <= Policy.maxRecord else { textOverflow(parser); return }
+        if let index = wordStack.indices.last {
+            wordStack[index].text.append(text)
+        } else {
+            buffer.append(text)
+        }
     }
 
-    private func add(_ raw: String, locator: String, parser: XMLParser) {
+    private func textOverflow(_ parser: XMLParser) {
+        if nestedWord || legacyWord { fail(parser, Overflow.nestedText) }
+        else { fail(parser, Self.limit) }
+    }
+
+    func reducesIndex(comparedTo other: OfficeXML) -> Bool {
+        segments.count <= other.segments.count && extractedBytes <= other.extractedBytes &&
+            (segments.count < other.segments.count || extractedBytes < other.extractedBytes)
+    }
+
+    func tradesIndexCost(with other: OfficeXML) -> Bool {
+        (segments.count < other.segments.count && extractedBytes > other.extractedBytes) ||
+        (segments.count > other.segments.count && extractedBytes < other.extractedBytes)
+    }
+
+    private func add(_ raw: String, locator: String, parser: XMLParser, wordNumber: Int? = nil) {
         let text = raw.clean
         guard !text.isEmpty else { return }
         extractedBytes += text.utf8.count
         characters += text.count
-        guard extractedBytes <= Policy.maxRecord, characters <= Policy.maxText, segments.count < Policy.maxSegments,
-              text.rangeOfCharacter(from: LibraryFormat.badText) == nil else { fail(parser, Self.limit); return }
-        segments.append(.init(locator: locator, text: text))
+        guard text.rangeOfCharacter(from: LibraryFormat.badText) == nil else { fail(parser, Self.limit); return }
+        guard extractedBytes <= Policy.maxRecord, characters <= Policy.maxText,
+              segments.count + wordSegments.count < Policy.maxSegments else { textOverflow(parser); return }
+        let segment = Segment(locator: locator, text: text)
+        if let wordNumber { wordSegments[wordNumber] = segment }
+        else { segments.append(segment) }
     }
 }

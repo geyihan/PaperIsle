@@ -112,11 +112,11 @@ struct TopicSheet: View {
     private var options: some View {
         HStack(spacing: UI.gap) {
             Text(UI.focus).fontWeight(.medium)
-            TextField(UI.placeholder, text: Binding(get: { session.focus }, set: session.setFocus))
+            TextField(UI.placeholder, text: Binding(get: { session.focus }, set: { session.setFocus($0) }))
                 .textFieldStyle(.roundedBorder)
             Text(UI.count(session.focus.count, TopicPolicy.maxFocus))
                 .font(.caption.monospacedDigit()).foregroundStyle(Ink.secondary)
-            Toggle(UI.notes, isOn: Binding(get: { session.includeNotes }, set: session.setIncludeNotes))
+            Toggle(UI.notes, isOn: Binding(get: { session.includeNotes }, set: { session.setIncludeNotes($0) }))
                 .help(UI.notesHelp)
         }.font(.callout).padding(.horizontal, UI.margin).padding(.vertical, UI.gap)
             .disabled(session.activity != nil)

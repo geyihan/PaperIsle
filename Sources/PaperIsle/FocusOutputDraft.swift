@@ -121,10 +121,10 @@ final class FocusOutputDraft: Identifiable {
         defer { linking = false }
         // The editor's shelf may predate an external write. Compare only the
         // committed document, without loading arbitrary unselected note bodies.
-        let root = entry.library.root
-        let expectedRevision = entry.library.revision
+        let library = entry.library
+        let expectedRevision = library.revision
         let disk = try await Task.detached(priority: .userInitiated) {
-            try LibraryStore.loadSelection(at: root, ids: [key.document], expectedLibraryID: key.library)
+            try LibraryStore.loadSelection(in: library, ids: [key.document])
         }.value
         try Task.checkCancellation()
         try target.validate(model, allowUnrelatedEdits: true)

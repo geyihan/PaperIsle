@@ -181,6 +181,18 @@ struct TaskBoardProjection: Sendable {
 
     func moving(_ id: UUID, to lane: TaskBoardLane, before anchor: UUID?, onGroup: UUID? = nil) throws -> TaskBoardState {
         guard displaySort == .manual else { throw TaskBoardPolicy.stale }
+        return try relocate(id, to: lane, before: anchor, onGroup: onGroup)
+    }
+
+    func placingCreated(_ id: UUID, in lane: TaskBoardLane) throws -> TaskBoardState {
+        if location[id] == lane {
+            _ = try destination(for: id, lane: lane)
+            return state
+        }
+        return try relocate(id, to: lane, before: nil)
+    }
+
+    private func relocate(_ id: UUID, to lane: TaskBoardLane, before anchor: UUID?, onGroup: UUID? = nil) throws -> TaskBoardState {
         let target = try destination(for: id, lane: lane)
         guard anchor != id, anchor.map(target.shown.contains) ?? true,
               let index = state.columns.firstIndex(where: { $0.id == lane }) else { throw TaskBoardPolicy.stale }

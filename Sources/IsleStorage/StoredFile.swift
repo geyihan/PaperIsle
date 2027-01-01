@@ -58,11 +58,13 @@ enum ExtractionCache {
         return cache
     }())
 
-    static func segments(_ data: Data, item: LibraryFormat.Original) throws -> [Segment] {
-        let key = item.path
+    static func segments(_ data: Data, item: LibraryFormat.Original,
+                         origin: AttachmentFormat.Origin = .newImport) throws -> [Segment] {
+        // A compatibility read may never authorize a new import of the same bytes.
+        let key = AttachmentFormat.kind(ext: item.ext) == .word ? origin.rawValue + item.path : item.path
         let hit = cache.withLock { $0.object(forKey: key as NSString)?.segments }
         if let hit { return hit }
-        let segments = try LibraryFormat.segments(data, ext: item.ext)
+        let segments = try LibraryFormat.segments(data, ext: item.ext, origin: origin)
         let cost = segments.reduce(0) { $0 + MemoryLayout<Segment>.stride + $1.locator.utf8.count + $1.text.utf8.count }
         cache.withLock { $0.setObject(Result(segments), forKey: key as NSString, cost: cost) }
         return segments

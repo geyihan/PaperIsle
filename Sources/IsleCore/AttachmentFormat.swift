@@ -5,6 +5,10 @@ import OSLog
 
 /// One allowlist for the picker, file scanner, importer, format validation and reader.
 package enum AttachmentFormat {
+    package enum Origin: String, Sendable {
+        case newImport, verifiedOriginal, legacyReindex, compactReindex
+    }
+
     package enum Kind: String, Sendable {
         case text = "文本", pdf = "PDF", image = "图片", word = "Word", workbook = "Excel", slides = "PowerPoint"
     }
@@ -46,7 +50,7 @@ package enum AttachmentFormat {
 
     /// nil continues into the existing TXT, Markdown and PDF parser.
     /// An empty array is a valid original without extractable text.
-    package static func segments(_ bytes: Data, ext: String) throws -> [Segment]? {
+    package static func segments(_ bytes: Data, ext: String, origin: Origin = .newImport) throws -> [Segment]? {
         let suffix = ext.lowercased()
         guard Policy.extensions.contains(suffix), !bytes.isEmpty, bytes.count <= byteLimit(ext: suffix) else {
             throw Problem("资料格式不支持、文件为空或超出单份容量上限。")
@@ -59,7 +63,7 @@ package enum AttachmentFormat {
                 return []
             }
             guard let office = OfficeFormat(rawValue: suffix) else { throw LibraryFormat.invalid }
-            return try office.extract(bytes)
+            return try office.extract(bytes, origin: origin)
         } catch {
             if !(error is CancellationError) {
                 Policy.logger.warning("Attachment rejected, type \(suffix, privacy: .public), size \(bytes.count)")

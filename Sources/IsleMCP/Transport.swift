@@ -10,8 +10,20 @@ func integer(_ value: Any?) -> Int? {
     return Int(n.stringValue)
 }
 
-enum RequestID: Hashable {
-    case number(Int), text(String)
+enum RequestID: Hashable, Sendable {
+    // JSON escapes have already been decoded. Preserve the exact scalar sequence
+    // instead of Swift String's canonical equivalence when routing cancellation.
+    case number(Int), utf8(Data)
+
+    static func text(_ value: String) -> Self { .utf8(Data(value.utf8)) }
+
+    var value: Any {
+        switch self {
+        case .number(let number): number
+        case .utf8(let bytes): String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
     init?(_ raw: Any?) {
         if let n = integer(raw) { self = .number(n) }
         else if let s = raw as? String, s.utf8.count <= ProtocolConfig.identifierBytes { self = .text(s) }
@@ -48,25 +60,30 @@ final class Calls: @unchecked Sendable {
 
     init(emit: @escaping (Object, Output.Check?) -> Void) { self.emit = emit }
 
-    func submit(_ key: RequestID, check: Output.Check? = nil, run: @escaping () -> Object) throws {
-        try lock.withLock {
-            guard active[key] == nil else { throw RPCError.request }
-            guard active.count < ProtocolConfig.capacity else { throw RPCError.busy }
-            pending.enter()
-            let worker = Task.detached(priority: .userInitiated) { [prior = tail, self] in
-                defer { pending.leave() }
-                await prior?.value
-                let response = Task.isCancelled ? nil : autoreleasepool(invoking: run)
-                // Keep the request cancellable while the output rechecks its files.
-                if !Task.isCancelled, let response { emit(response, check) }
+    // Transfer the request and its delivery check together. Both use the same
+    // admission snapshot, and their JSON objects stay on this one worker.
+    func submit(_ key: RequestID, run: sending @escaping () -> (Object, Output.Check?)) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active[key] == nil else { throw RPCError.request }
+        guard active.count < ProtocolConfig.capacity else { throw RPCError.busy }
+        pending.enter()
+        let worker = Task.detached(priority: .userInitiated) { [prior = tail, self] in
+            defer {
                 lock.withLock {
                     active[key] = nil
                     if active.isEmpty { tail = nil }
                 }
+                pending.leave()
             }
-            active[key] = worker
-            tail = worker
+            await prior?.value
+            guard !Task.isCancelled else { return }
+            let (response, check) = autoreleasepool(invoking: run)
+            // Keep the request cancellable while the output rechecks its files.
+            if !Task.isCancelled { emit(response, check) }
         }
+        active[key] = worker
+        tail = worker
     }
 
     func cancel(_ key: RequestID) {

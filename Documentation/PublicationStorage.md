@@ -28,6 +28,8 @@
 
 ## 本机发布关联
 
+原生 Markdown 库发布时，纸屿按文档标识和规范化后的 Markdown 字节生成记录版本。同一篇文章只改正文，也会产生新的共享记录。文章标识和已有双链保持不变。目标库的原有版本及摘要仍须核对通过，外部改动会阻止覆盖。
+
 [PublicationStore](../Sources/PaperIsle/PublicationStore.swift) 独立使用本机资料目录下的 `publications.json`。文件为明文，仅所有者可读写，上限 1 MiB、128 个关联。关联不会进入共享目录，也不依赖旧客户端改写的 `desktop.json`。
 
 | 字段 | 用途 |

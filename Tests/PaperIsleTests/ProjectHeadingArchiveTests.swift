@@ -16,6 +16,7 @@ struct ProjectHeadingArchiveTests {
     private enum F {
         static let project = "阅读计划", other = "自习计划", task = "阅读手册", second = "整理笔记"
         static let section = "预习", renamed = "复习", source = "reading", history = "reading.0"
+        static let prefixedRemoteID = PlanPolicy.localPrefix + source
     }
 
     private func isolated(_ run: (PlanStore, PlanItem, URL, URL) throws -> Void) throws {
@@ -125,6 +126,39 @@ struct ProjectHeadingArchiveTests {
         let temporarilyEmpty = OmniCatalog(folders: [], projects: [], taskIDs: [], parents: [:])
         #expect(try headings.retainingTasks([], catalog: temporarilyEmpty) == headings)
         #expect(try headings.retainingTasks([], catalog: nil) == nil)
+    }
+
+    @Test("同名远端项目的标识含本机前缀，目录暂缺和删除最后一项本机任务仍保留其空分节")
+    func prefixedRemoteProject() throws {
+        try isolated { store, local, file, _ in
+            let id = F.prefixedRemoteID
+            let catalog = OmniCatalog(folders: [], projects: [
+                .init(id: id, name: F.project, folderID: nil)
+            ], taskIDs: [], parents: [:])
+            let empty = OmniCatalog(folders: [], projects: [], taskIDs: [], parents: [:])
+            let available = OmniSnapshot(items: [], catalog: catalog)
+            try store.mergeSnapshot(available, links: [])
+            try create(local, in: store, enabled: true)
+            try store.editHeading(.create(F.section, member: nil), in: id,
+                                  version: store.generation, omniEnabled: true)
+            let remote = try #require(store.preferences.projectHeadings?.headings(in: id).first)
+            #expect(remote.members.isEmpty)
+
+            try store.mergeSnapshot(.init(items: [], catalog: empty), links: [])
+            #expect(store.preferences.projectHeadings?.heading(for: local)?.title == F.section)
+            #expect(store.preferences.projectHeadings?.headings(in: id) == [remote])
+            try store.remove(local)
+            #expect(store.preferences.projectHeadings?.headings == [remote])
+            #expect(try schema(file) == Policy.syncedHeadingSchema)
+
+            let disk = PlanStore(home: store.reportHome)
+            #expect(disk.issue == nil && disk.preferences.projectHeadings?.headings == [remote])
+            try disk.mergeSnapshot(available, links: [])
+            #expect(disk.preferences.projectHeadings?.headings(in: id) == [remote])
+            #expect(try disk.clearRemote())
+            store.reload()
+            #expect(store.issue == nil && store.preferences.projectHeadings == nil && store.catalog == nil)
+        }
     }
 
     @Test("工作范围、窗口版本和磁盘状态都必须匹配")

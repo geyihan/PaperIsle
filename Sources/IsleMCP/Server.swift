@@ -143,12 +143,12 @@ struct Session {
         }
         guard let token = RequestID(id) else { return RPCError.request.response() }
         guard let params = parameters as? Object,
-              let meta = (params["_meta"] ?? Object()) as? Object else { return RPCError.params.response(id: id) }
+              let meta = (params["_meta"] ?? Object()) as? Object else { return RPCError.params.response(id: token.value) }
         let modern = meta[ProtocolConfig.versionKey] != nil || meta[ProtocolConfig.capabilitiesKey] != nil || method == .discover
         if modern {
             guard let version = meta[ProtocolConfig.versionKey] as? String, Self.bounded(version),
-                  meta[ProtocolConfig.capabilitiesKey] is Object else { return RPCError.params.response(id: id) }
-            guard version == ProtocolConfig.modern else { return RPCError.version.response(id: id, version: version) }
+                  meta[ProtocolConfig.capabilitiesKey] is Object else { return RPCError.params.response(id: token.value) }
+            guard version == ProtocolConfig.modern else { return RPCError.version.response(id: token.value, version: version) }
         }
 
         do {
@@ -173,15 +173,17 @@ struct Session {
                 guard modern || phase == .ready else { throw RPCError.request }
                 if method == .list {
                     guard params["cursor"] == nil else { throw RPCError.params }
-                    let standard = LibraryTool.allCases.map(\.definition)
-                    let fallback = Self.complete(["tools": standard], id: id, modern: modern)
                     guard key != nil, let access = try? registry().authorize(key),
-                          (try? access.pinPlan()) != nil else { return fallback }
-                    let check = Output.Check(access: access, denied: fallback)
-                    try calls.submit(token, check: check) {
-                        guard let snapshot = try? access.plan() else { return fallback }
+                          (try? access.pinPlan()) != nil else {
+                        return Self.complete(["tools": LibraryTool.allCases.map(\.definition)], id: token.value, modern: modern)
+                    }
+                    try calls.submit(token) {
+                        let standard = LibraryTool.allCases.map(\.definition)
+                        let fallback = Self.complete(["tools": standard], id: token.value, modern: modern)
+                        let check = Output.Check(access: access, denied: fallback)
+                        guard let snapshot = try? access.plan() else { return (fallback, check) }
                         let tools = PlanTool.allCases.filter { $0.allowed(by: snapshot.grant) }
-                        return Self.complete(["tools": standard + tools.map(\.definition)], id: id, modern: modern)
+                        return (Self.complete(["tools": standard + tools.map(\.definition)], id: token.value, modern: modern), check)
                     }
                     return nil
                 }
@@ -193,34 +195,31 @@ struct Session {
                 guard let access = try? registry().authorize(key) else {
                     do { try registry().auditDenial(tool: known) }
                     catch { ProtocolConfig.logger.error("MCP denial audit unavailable") }
-                    return Self.complete(ToolPayload.error(.credentials), id: id, modern: modern)
+                    return Self.complete(ToolPayload.error(.credentials), id: token.value, modern: modern)
                 }
                 let failure: ToolFailure = plan == nil ? .changed : .planChanged
-                let denied = Self.complete(ToolPayload.error(failure), id: id, modern: modern)
-                let check = Output.Check(access: access, denied: denied)
-                if let library {
-                    try calls.submit(token, check: check) {
-                        Self.complete(library.serve(args, access: access), id: id, modern: modern)
-                    }
-                } else if let plan {
+                if plan != nil {
                     do { try access.pinPlan() }
                     catch {
                         do { try access.audit(tool: known, outcome: .denied) }
                         catch { ProtocolConfig.logger.error("MCP plan denial audit unavailable") }
-                        return denied
+                        return Self.complete(ToolPayload.error(failure), id: token.value, modern: modern)
                     }
-                    try calls.submit(token, check: check) {
-                        Self.complete(plan.serve(args, access: access), id: id, modern: modern)
-                    }
+                }
+                try calls.submit(token) {
+                    let denied = Self.complete(ToolPayload.error(failure), id: token.value, modern: modern)
+                    let check = Output.Check(access: access, denied: denied)
+                    let result = library?.serve(args, access: access) ?? plan?.serve(args, access: access)
+                    return (result.map { Self.complete($0, id: token.value, modern: modern) } ?? denied, check)
                 }
                 return nil
             default: throw RPCError.method
             }
-            return Self.complete(result, id: id, modern: modern)
+            return Self.complete(result, id: token.value, modern: modern)
         } catch let issue as RPCError {
-            return issue.response(id: id)
+            return issue.response(id: token.value)
         } catch {
-            return RPCError.internalError.response(id: id)
+            return RPCError.internalError.response(id: token.value)
         }
     }
 }

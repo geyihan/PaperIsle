@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 import SwiftUI
 import IsleCore
 import IsleStorage
@@ -11,9 +12,13 @@ import Testing
 struct WritingWorkspaceTests {
     private enum Sample {
         static let title = "同名文章", initial = "保存前的原文", unsaved = "只有标签内可见"
+        static let temporaryTitle = "暂存时的中间标题"
+        static let composed = "正文 \u{e9}", decomposed = "正文 e\u{301}"
         static let wait: Duration = .seconds(15), step: Duration = .milliseconds(25)
         static let permissions = 0o700
     }
+
+    enum LateInput: CaseIterable, Sendable { case body, composition }
 
     @MainActor
     private struct Fixture {
@@ -75,6 +80,85 @@ struct WritingWorkspaceTests {
         try #require(f.model.activeEditor?.key.library == f.first.id)
         try await run(f)
         try await f.wait()
+    }
+
+    @Test("后一个标签暂存时前一个标签又收到输入，取消退出且再次暂存保留准确正文", arguments: LateInput.allCases)
+    func lateInputCancelsExit(_ change: LateInput) async throws {
+        try await isolated { fixture in
+            let model = fixture.model
+            let first = try #require(model.activeEditor)
+            let markdown = MarkdownSession()
+            let view = MarkdownTextView()
+            first.markdown = markdown
+            markdown.view = view
+            defer { withExtendedLifetime((markdown, view)) {} }
+            first.input.body = Sample.composed
+            try await first.stageForExit()
+            let second = try fixture.open(fixture.second)
+            second.input.body = Sample.unsaved
+            let ids = model.editorTabs.map(\.id)
+            let previous = model.local.writingTabs
+            // The second checkpoint publishes synchronously after the first
+            // one has finished. No timer, polling or real window is needed.
+            let observer = second.$draftStatus.first { $0 == WritingPolicy.saved }.sink { _ in
+                #expect(model.leavingEditors)
+                switch change {
+                case .body: first.input.body = Sample.decomposed
+                case .composition: view.updatingMark = true
+                }
+            }
+            defer { observer.cancel() }
+            let staged = await model.stageEditorTabs()
+            #expect(!staged && !model.leavingEditors)
+            #expect(model.editorTabs.map(\.id) == ids && model.local.writingTabs == previous)
+            #expect(second.restorationDraft?.body == Sample.unsaved)
+            let expected = change == .body ? Sample.decomposed : Sample.composed
+            #expect(first.input.body.utf8.elementsEqual(expected.utf8))
+            #expect(first.pendingInput == (change == .composition))
+            view.updatingMark = false
+            try #require(await model.stageEditorTabs())
+            let saved = try #require(first.restorationDraft)
+            #expect(saved.body.utf8.elementsEqual(expected.utf8))
+            try await model.verifyEditorDrafts([saved, try #require(second.restorationDraft)])
+        }
+    }
+
+    @Test("关闭过程中标题改动后又还原，不能用中间标题的草稿退出")
+    func intermediateTitleCancelsExit() async throws {
+        try await isolated { fixture in
+            let model = fixture.model
+            let first = try #require(model.activeEditor)
+            let middle = try fixture.open(fixture.second)
+            model.openWritingTarget(.place(fixture.second.mount, fixture.child.id))
+            let last = try #require(model.activeEditor)
+            for tab in [first, middle, last] {
+                tab.input.body = Sample.unsaved
+                try await tab.stageForExit()
+            }
+            let reader = try fixture.open(fixture.readOnly)
+            let ids = model.editorTabs.map(\.id)
+            let previous = model.local.writingTabs
+            let start = middle.input
+            // Use synchronous checkpoint notifications on adjacent tabs to bracket
+            // the middle write without changing its body or relying on a timer.
+            let change = first.$draftStatus.dropFirst().first { $0 == WritingPolicy.saved }.sink { _ in
+                middle.input.title = Sample.temporaryTitle
+            }
+            let restore = last.$draftStatus.dropFirst().first { $0 == WritingPolicy.saved }.sink { _ in
+                #expect(middle.restorationDraft?.title == Sample.temporaryTitle)
+                middle.input.title = start.title
+            }
+            defer { change.cancel(); restore.cancel() }
+            let staged = await model.stageEditorTabs()
+            #expect(!staged && !model.leavingEditors)
+            #expect(middle.input == start && model.activeEditor === reader)
+            #expect(model.editorTabs.map(\.id) == ids && model.local.writingTabs == previous)
+            try #require(await model.stageEditorTabs())
+            let saved = try #require(middle.restorationDraft)
+            #expect(saved.title == start.title && saved.body == start.body)
+            #expect(reader.isReadOnly && reader.restorationDraft == nil)
+            try await model.verifyEditorDrafts([saved])
+        }
     }
 
     @Test("临时目录选择当前文章即收起，输入法组词时不切换或关闭")

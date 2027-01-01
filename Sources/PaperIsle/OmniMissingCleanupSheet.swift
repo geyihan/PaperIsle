@@ -121,7 +121,7 @@ struct OmniMissingCleanupSheet: View {
         return HStack(spacing: PlannerLayout.gap) {
             HStack(spacing: MistLayout.gap) {
                 Image(systemName: Layout.searchIcon).foregroundStyle(Ink.secondary)
-                TextField(UI.search, text: Binding(get: { query }, set: updateQuery))
+                TextField(UI.search, text: Binding(get: { query }, set: { updateQuery($0) }))
                     .textFieldStyle(.plain).accessibilityLabel(UI.search)
                 if !query.isEmpty { IconButton(Layout.clearIcon, Layout.clear) { updateQuery("") } }
             }

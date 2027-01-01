@@ -1032,18 +1032,8 @@ struct TaskBoardView: View {
             try check(page)
             let ids = selectedCardIDs.contains(id) ? Array(selectedCardIDs) : [id]
             let plan = try TaskBoardBatchPlan.move(ids, to: lane, projection: page.projection, scope: page.scope)
-            let ordered = plan.ids
-            let next = try moving(ordered, page: page, lane: lane, before: before,
-                                  onGroup: ordered.count == 1 ? onGroup : nil)
-            guard next != page.snapshot.state else { return false }
-            let saved = try archive.save(next, replacing: page.snapshot, store: store, version: page.scope.version)
-            undo = .init(instances: ordered, version: page.scope.version, enabled: page.scope.enabled,
-                         before: page.snapshot.state, after: saved.state, waitingTag: page.scope.waitingTag)
-            revealAfterMove = id
-            clearBoardSelection()
-            period.revealMove(to: lane)
-            reload = UUID()
-            return true
+            return try saveBatchMove(plan, page: page, reveal: id, before: before,
+                                     onGroup: plan.ids.count == UI.single ? onGroup : nil)
         } catch { problem = error.localizedDescription; return false }
     }
 
@@ -1053,45 +1043,36 @@ struct TaskBoardView: View {
             try check(page)
             let plan = try TaskBoardBatchPlan.move(Array(selectedCardIDs), to: lane,
                                                    projection: page.projection, scope: page.scope)
-            try saveBatchMove(plan, page: page, lane: lane)
+            _ = try saveBatchMove(plan, page: page, reveal: plan.ids.first)
         } catch { problem = error.localizedDescription }
     }
 
-    private func saveBatchMove(_ plan: TaskBoardBatchPlan, page: Page, lane: TaskBoardLane) throws {
+    private func saveBatchMove(_ plan: TaskBoardBatchPlan, page: Page, reveal: UUID?,
+                               before: UUID? = nil, onGroup: UUID? = nil) throws -> Bool {
         guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
+        guard let lane = plan.destination else { throw TaskBoardPolicy.stale }
         var state = page.snapshot.state
         for id in plan.ids {
             let projection = try TaskBoardProjection(scope: page.scope, state: state, query: query,
                                                      period: period)
-            state = try projection.moving(id, to: lane, before: nil)
+            state = try projection.moving(id, to: lane, before: before, onGroup: onGroup)
         }
-        guard state != page.snapshot.state else { return }
+        guard state != page.snapshot.state else { return false }
+        try savePlacement(state, page: page, instances: plan.ids, reveal: reveal, lane: lane)
+        return true
+    }
+
+    @discardableResult
+    private func savePlacement(_ state: TaskBoardState, page: Page, instances: [UUID],
+                               reveal: UUID?, lane: TaskBoardLane) throws -> TaskBoardArchive.Snapshot {
         let saved = try archive.save(state, replacing: page.snapshot, store: store, version: page.scope.version)
-        undo = .init(instances: plan.ids, version: page.scope.version, enabled: page.scope.enabled,
+        undo = .init(instances: instances, version: page.scope.version, enabled: page.scope.enabled,
                      before: page.snapshot.state, after: saved.state, waitingTag: page.scope.waitingTag)
-        revealAfterMove = plan.ids.first
+        revealAfterMove = reveal
         clearBoardSelection()
         period.revealMove(to: lane)
         reload = UUID()
-    }
-
-    private func moving(_ ids: [UUID], page: Page, lane: TaskBoardLane, before: UUID?,
-                        onGroup: UUID?) throws -> TaskBoardState {
-        guard sortPreset == .manual else { throw Problem(UI.sortManualHint) }
-        guard !ids.isEmpty, Set(ids).count == ids.count,
-              ids.allSatisfy(page.projection.displayed.contains) else { throw TaskBoardPolicy.stale }
-        if let target = page.projection.lanes.first(where: { $0.id == lane }), let limit = target.column.limit {
-            let incoming = ids.filter { page.projection.location[$0] != lane }.count
-            guard target.all.count + incoming <= limit else {
-                throw Problem("目标列已达在制上限，请先移出任务或调整列设置。")
-            }
-        }
-        var state = page.snapshot.state
-        for id in ids {
-            let projection = try TaskBoardProjection(scope: page.scope, state: state, query: query, period: period)
-            state = try projection.moving(id, to: lane, before: before, onGroup: onGroup)
-        }
-        return state
+        return saved
     }
 
     private func restore(_ undo: TaskBoardUndo, page: Page) {
@@ -1201,10 +1182,17 @@ struct TaskBoardView: View {
         var count = destination.all.count
         if page.projection.location[row.id] != creation.lane {
             guard !destination.full else { tagResult = PlannerCardUI.destination; return }
-            guard move([.init(boardSession: page.id, instance: row.id)], page: page, lane: creation.lane,
-                       before: nil), let saved = undo?.after else { return }
-            next = .init(lane: creation.lane, revision: saved.revision)
-            count += UI.single
+            do {
+                try check(page)
+                let placed = try page.projection.placingCreated(row.id, in: creation.lane)
+                let saved = try savePlacement(placed, page: page, instances: [row.id],
+                                              reveal: row.id, lane: creation.lane)
+                next = .init(lane: creation.lane, revision: saved.state.revision)
+                count += UI.single
+            } catch {
+                problem = error.localizedDescription
+                return
+            }
         }
         guard more else { return }
         guard destination.column.limit.map({ count < $0 }) ?? true else {

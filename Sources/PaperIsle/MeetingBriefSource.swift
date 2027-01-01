@@ -92,8 +92,7 @@ struct MeetingBriefSourceIndex: Sendable {
             try checkAccess()
             let disk: Library
             do {
-                disk = try LibraryStore.loadSelection(at: shelf.library.root, ids: Set(selected.keys),
-                                                      expectedLibraryID: shelf.id)
+                disk = try LibraryStore.loadSelection(in: shelf.library, ids: Set(selected.keys))
             } catch {
                 try Task.checkCancellation()
                 try checkAccess()

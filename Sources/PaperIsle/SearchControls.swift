@@ -195,13 +195,13 @@ struct SearchPreview: View {
     let hit: SearchHit?
     let library: String?
     let fallback: String
-    private var preview: AttributedString {
+    var preview: AttributedString {
         guard let hit, !hit.snippet.isEmpty else { return AttributedString(fallback) }
         let prefix = [library ?? "", hit.location].filter { !$0.isEmpty }.joined(separator: SearchLayout.divider)
         var result = AttributedString(hit.snippet)
         if !hit.term.isEmpty, let range = result.range(of: hit.term, options: .caseInsensitive) {
-            result[range].foregroundColor = Ink.accent
-            result[range].inlinePresentationIntent = .stronglyEmphasized
+            result[range].swiftUI.foregroundColor = Ink.accent
+            result[range].foundation.inlinePresentationIntent = .stronglyEmphasized
         }
         return prefix.isEmpty ? result : AttributedString(prefix + SearchLayout.divider) + result
     }

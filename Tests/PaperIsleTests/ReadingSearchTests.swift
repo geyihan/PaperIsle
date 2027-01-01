@@ -1,10 +1,28 @@
 import Foundation
+import SwiftUI
 import Testing
 import IsleCore
 @testable import PaperIsle
 
 @MainActor
 struct ReadingSearchTests {
+    private enum Preview {
+        static let term = "case", snippet = "𠀀 Case 后文", highlighted = "Case", fallback = "无匹配"
+    }
+
+    @Test("检索预览只在原文命中范围叠加强调和前景色，缺失结果沿用后备文本")
+    func previewAttributes() throws {
+        let hit = SearchHit(score: .max, term: Preview.term, sourceID: nil,
+                            snippet: Preview.snippet, location: Preview.term)
+        let value = SearchPreview(hit: hit, library: Preview.term, fallback: Preview.fallback).preview
+        let highlighted = value.runs.filter { $0.foundation.inlinePresentationIntent == .stronglyEmphasized }
+        let range = try #require(value.range(of: Preview.highlighted))
+        #expect(highlighted.map(\.range) == [range])
+        #expect(value.runs.filter { $0.swiftUI.foregroundColor == Ink.accent }.map(\.range) == [range])
+        let fallback = SearchPreview(hit: nil, library: nil, fallback: Preview.fallback)
+        #expect(fallback.preview == AttributedString(Preview.fallback))
+    }
+
     private let markdown = Source(name: "目标.md", digest: "md", segments: [
         Segment(locator: "第 1 行", text: "目标"),
         Segment(locator: "第 2 行", text: "~~~"),

@@ -65,7 +65,7 @@ struct TopicSelection: Sendable {
     func verifyOnDisk(reader: any LibraryReading.Type = LibraryStore.self) throws {
         try Task.checkCancellation()
         do {
-            let current = try reader.loadSelection(at: shelf.library.root, ids: Set(documents.map(\.id)))
+            let current = try reader.loadSelection(in: shelf.library, ids: Set(documents.map(\.id)))
             try validate(shelves: [Shelf(library: current, mode: shelf.mode)])
         } catch {
             try Task.checkCancellation()

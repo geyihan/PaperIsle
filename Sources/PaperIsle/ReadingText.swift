@@ -190,7 +190,7 @@ struct ReadingFormat: Equatable {
             for span in formatted.runs {
                 let length = String(formatted[span.range].characters).utf16.count
                 defer { position += length }
-                guard let intent = span.inlinePresentationIntent, position + length <= NSMaxRange(run.range) else { continue }
+                guard let intent = span.foundation.inlinePresentationIntent, position + length <= NSMaxRange(run.range) else { continue }
                 let portion = NSRange(location: position, length: length)
                 var face = base[.font] as? NSFont ?? type(points)
                 if intent.contains(.code) { face = code }

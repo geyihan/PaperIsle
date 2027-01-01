@@ -69,7 +69,7 @@ struct MaintenanceJournal: Sendable {
         for snapshot in [item.link.note, source] {
             try Task.checkCancellation()
             let entry = snapshot.entry
-            guard let disk = try? LibraryStore.loadSelection(at: entry.library.root, ids: [entry.doc.id]),
+            guard let disk = try? LibraryStore.loadSelection(in: entry.library, ids: [entry.doc.id]),
                   disk.id == entry.id.library, disk.documents.count == 1, let doc = disk.documents.first,
                   snapshot.matches(Entry(library: disk, mode: entry.mode, doc: doc)) else { throw CitationPolicy.stale }
         }

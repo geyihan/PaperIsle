@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import OSLog
 
 /// A manifest is a transient adapter for the existing validation, snapshot,
 /// export and search contracts. It is never serialized into the user's folder.
@@ -20,6 +21,7 @@ final class MarkdownVolume {
     private(set) var pictures: [String: String] = [:]
     private(set) var missing = Set<UUID>()
     private(set) var inferred = [UUID: Set<String>]()
+    private(set) var deferredInference = Set<UUID>()
     var staged: [String: Data] = [:]
 
     private static func tree(_ inventory: MarkdownDisk.Inventory, id: UUID) throws
@@ -165,8 +167,16 @@ final class MarkdownVolume {
                 guard Format.sha(bytes) == item.digest else { throw Rule.conflict }
                 pictures[location] = item.digest
             }
-            let links = try Self.bindings(in: body, id: id, record: record, targets: restricted ? nil : targets) {
+            var links = try Self.bindings(in: body, id: id, record: record, targets: restricted ? nil : targets) {
                 inferred[id, default: []].insert($0)
+            }
+            // A parser change can expose more links in an existing file than
+            // the manifest permits. Never choose an arbitrary subset by order.
+            if links.count > Policy.maxReferences {
+                links = links.filter { record.references?[$0.key] != nil }
+                inferred[id] = nil
+                deferredInference.insert(id)
+                Policy.logger.warning("Skipped automatic Markdown references over the per-document limit")
             }
             let document = Document(id: id, title: title, body: body, modified: modified,
                                     sources: sources, folderID: folder, tags: header.tags,
@@ -176,7 +186,10 @@ final class MarkdownVolume {
             let bytes = try Format.Page.markdown(document)
             total += bytes.count
             guard total <= Policy.maxLibrary else { throw WikiLayout.tooLarge }
-            var page = Format.Page(document, markdown: bytes, version: id)
+            // Publication records are immutable. Reopening the same article
+            // must reproduce its version, while changed bytes need a new path.
+            let version = try Rule.identifier([id.uuidString, Format.sha(bytes)])
+            var page = Format.Page(document, markdown: bytes, version: version)
             page.sources = record.sources ?? []
             guard canonical.updateValue(bytes, forKey: page.path) == nil else { throw Rule.duplicate }
             manifest.documents.append(page)

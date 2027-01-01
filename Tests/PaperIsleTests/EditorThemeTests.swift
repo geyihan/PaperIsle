@@ -87,7 +87,7 @@ struct EditorThemeTests {
             for block in literals {
                 let result = ThemedWritingBlock.inline(block, palette: palette)
                 #expect(result == block.styled)
-                #expect(result.runs.allSatisfy { $0.link == nil })
+                #expect(result.runs.allSatisfy { $0.foundation.link == nil })
             }
         }
     }

@@ -39,13 +39,29 @@ jobs:
       - name: Swift tests
         timeout-minutes: 32
         # Avoid concurrent workspace startups competing for the main actor on hosted runners.
-        run: Scripts/test.sh --no-parallel
+        run: Scripts/test.sh --no-parallel --xunit-output "$RUNNER_TEMP/full.xml"
       - name: Settings snapshot regression
         timeout-minutes: 8
-        run: Scripts/test.sh --filter SettingsSnapshotTests
+        run: Scripts/test.sh --filter SettingsSnapshotTests --xunit-output "$RUNNER_TEMP/settings.xml"
       - name: Plan derived snapshot contract
         timeout-minutes: 8
-        run: Scripts/test.sh --filter 'PlanDerivedSnapshot|PlanDerivedCrossView|PlanQuadrant|TaskBoardProjection|GanttDependency'
+        run: Scripts/test.sh --filter 'PlanDerivedSnapshot|PlanDerivedCrossView|PlanQuadrant|TaskBoardProjection|GanttDependency' --xunit-output "$RUNNER_TEMP/plans.xml"
+      - name: Require executed tests in every Swift run
+        shell: python3 -I -B {0}
+        run: |
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          folder = Path(os.environ["RUNNER_TEMP"])
+          for group in ("full", "settings", "plans"):
+              # Some SwiftPM versions write a separate report for Swift Testing.
+              reports = [folder / (group + suffix) for suffix in (".xml", "-swift-testing.xml")]
+              count = sum(1 for report in reports if report.is_file()
+                          for case in ElementTree.parse(report).iter("testcase")
+                          if case.find("skipped") is None)
+              if not count:
+                  raise SystemExit(f"No tests executed for {group}")
+              print(f"{group} ran {count} tests")
       - name: Build debug application and example
         timeout-minutes: 10
         run: Scripts/package.sh debug

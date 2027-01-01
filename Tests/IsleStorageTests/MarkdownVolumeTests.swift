@@ -263,6 +263,37 @@ struct MarkdownVolumeTests {
         #expect(reopened.revision == library.revision && reopened.documents == library.documents)
     }
 
+    @Test("旧版行内代码识别变化后推断超过上限，仍能开库、改库名和修正文档")
+    func existingLinkOverflow() throws {
+        try fixture { base, wiki in
+            let target = Document(title: Sample.linkTitle, body: Sample.note)
+            let initial = try LibraryStore.save(target, in: base)
+            let doc = Document(title: Sample.title, body: Sample.body)
+            let saved = try LibraryStore.save(doc, in: initial)
+            let article = file(wiki)
+            let tick = "\u{60}"
+            let labels = (0...Policy.maxReferences).map { "[[\(Sample.label($0))]]" }.joined()
+            let body = tick + labels + tick + tick
+            let text = try header(article).render(id: doc.id, tags: [], body: body)
+            try Data(text.utf8).write(to: article, options: .atomic)
+            let reopened = try LibraryStore.load(at: saved.root)
+            var note = try #require(reopened.documents.first { $0.id == doc.id })
+            #expect(note.references.isEmpty && note.body == body)
+            let renamed = try LibraryStore.organize(.renameLibrary(Sample.renamed), in: reopened)
+            #expect(try Data(contentsOf: article) == Data(text.utf8))
+            note.tags = Sample.tags
+            note.attributes = Sample.fields
+            let tagged = try LibraryStore.save(note, in: renamed)
+            let checked = try LibraryStore.load(at: tagged.root)
+            note = try #require(checked.documents.first { $0.id == doc.id })
+            #expect(note.tags == Sample.tags && note.attributes == Sample.fields)
+            #expect(note.references.isEmpty && note.body.utf8.elementsEqual(body.utf8))
+            note.body = WikiLinks.appending(target.title, to: Sample.body)
+            let repaired = try LibraryStore.save(note, in: checked)
+            #expect(repaired.documents.first { $0.id == doc.id }?.references == [target.title: target.id])
+        }
+    }
+
     @Test("保留现有绑定时按原生库重新推导的双链总数检查上限")
     func projectedLinkLimit() throws {
         try fixture { base, wiki in

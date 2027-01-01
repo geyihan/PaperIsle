@@ -87,6 +87,39 @@ struct LibraryArticleTests {
         }
     }
 
+    private final class OriginalDelegate: NSObject, NSWindowDelegate {
+        var receivedMove = false
+        func windowShouldClose(_ sender: NSWindow) -> Bool { false }
+        func windowDidMove(_ notification: Notification) { receivedMove = true }
+    }
+
+    @Test("隐藏编辑器窗口保留原代理的关闭否决和其他回调，卸载不覆盖后来安装的代理")
+    func windowDelegateLifecycle() async throws {
+        try await isolated { model, _, _ in
+            let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.delegate = nil; window.close() }
+            let original = OriginalDelegate()
+            let replacement = OriginalDelegate()
+            let host = EditorWindowBridge.Host(model: model)
+            window.delegate = original
+            window.contentView = host
+            let installed = try #require(window.delegate)
+            #expect(installed !== original)
+            #expect(installed.windowShouldClose?(window) == false)
+            original.receivedMove = false
+            installed.windowDidMove?(Notification(name: NSWindow.didMoveNotification, object: window))
+            #expect(original.receivedMove)
+            window.contentView = nil
+            #expect(window.delegate === original)
+            window.contentView = host
+            #expect(window.delegate !== original)
+            window.delegate = replacement
+            host.uninstall()
+            #expect(window.delegate === replacement)
+        }
+    }
+
     @Test("窗口、应用及单独关标签前，未生成草稿的后台输入先恢复到前台")
     func hiddenInputPreventsFastClose() async throws {
         try await isolated { model, _, entry in

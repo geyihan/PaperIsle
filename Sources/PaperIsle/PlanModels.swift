@@ -192,13 +192,21 @@ struct ProjectHeadingDirectory {
 extension ProjectHeadings {
     /// Include temporarily missing items and empty directory projects. Only
     /// archive changes call this, never the filtered set from a planner view.
-    func retainingTasks(_ items: [PlanItem], catalog: OmniCatalog?) throws -> Self? {
+    func retainingTasks(_ items: [PlanItem], catalog: OmniCatalog?, previous: [PlanItem] = []) throws -> Self? {
         var projects = Set(items.compactMap { $0.project?.id })
         if let catalog {
             projects.formUnion(catalog.projects.lazy.map(\.id))
-            // Imported projects can temporarily disappear even while empty.
-            // A deliberate remote cleanup passes no catalog.
-            projects.formUnion(headings.lazy.map(\.projectID).filter { !$0.hasPrefix(PlanPolicy.localPrefix) })
+            // An empty imported project can disappear temporarily, even with a local-looking ID.
+            // Only a local edit that removed the last task proves a generated project is gone.
+            var absent = Set(headings.lazy.map(\.projectID)).subtracting(projects)
+            for item in previous {
+                if absent.isEmpty { break }
+                guard item.origin != .omniFocus, let project = item.project, absent.contains(project.id),
+                      project.id.hasPrefix(PlanPolicy.localPrefix), (try? PlanFacet.local(project.name)) == project
+                else { continue }
+                absent.remove(project.id)
+            }
+            projects.formUnion(absent)
         }
         return try retaining(items, projects: projects)
     }

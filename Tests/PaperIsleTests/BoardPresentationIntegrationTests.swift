@@ -45,6 +45,54 @@ struct BoardPresentationIntegrationTests {
         #expect(changed.columns[queue].positions == [early.id, late.id])
     }
 
+    @Test("预设排序下首次归列仅追加到目标列手动末尾，不改已有顺序、跟随状态或普通移动限制")
+    func initialPlacementUnderSortedPreset() throws {
+        let early = PlanItem(title: Sample.first)
+        let late = PlanItem(title: Sample.last)
+        let created = PlanItem(title: Sample.incoming, status: .doing)
+        let done = PlanItem(title: Sample.completed, status: .done, completed: Remote.now)
+        let scope = try TaskBoardScope(items: [early, late, created, done], catalog: nil, version: UUID(), enabled: false,
+                                       now: Remote.now)
+        var state = TaskBoardState()
+        let queue = try #require(state.columns.firstIndex { $0.id == .queue })
+        let doing = try #require(state.columns.firstIndex { $0.id == .doing })
+        state.columns[queue].positions = [late.id, early.id]
+        state.columns[queue].followsStatus = [early.id]
+
+        for preset in [TaskBoardSortPreset.title, .manual] {
+            let projected = try TaskBoardProjection(scope: scope, state: state, sort: preset)
+            let before = try #require(projected.lanes.first { $0.id == .queue })
+            #expect(before.shown == (preset == .title ? [early.id, late.id] : [late.id, early.id]))
+            if preset != .manual {
+                #expect(throws: Problem.self) { try projected.moving(created.id, to: .queue, before: nil) }
+                #expect(throws: Problem.self) { try projected.moving(early.id, to: .queue, before: late.id) }
+            }
+            #expect(try projected.placingCreated(early.id, in: .queue) == state)
+            #expect(throws: Problem.self) { try projected.placingCreated(done.id, in: .queue) }
+            let filtered = try TaskBoardProjection(scope: scope, state: state, query: Sample.first, sort: preset)
+            #expect(filtered.location[created.id] == .doing && !filtered.displayed.contains(created.id))
+            #expect(throws: Problem.self) { try filtered.placingCreated(created.id, in: .queue) }
+
+            let placed = try projected.placingCreated(created.id, in: .queue)
+            #expect(placed.columns[queue].positions == [late.id, early.id, created.id])
+            #expect(placed.columns[queue].followsStatus == [early.id])
+            #expect(placed.columns[doing].positions.isEmpty)
+
+            let manual = try TaskBoardProjection(scope: scope, state: placed, sort: .manual)
+            let after = try #require(manual.lanes.first { $0.id == .queue })
+            #expect(after.shown == [late.id, early.id, created.id])
+            #expect(after.all == [late.id, early.id, created.id])
+            #expect(manual.location[created.id] == .queue)
+            #expect(manual.automaticTargets[created.id] == .doing)
+        }
+
+        var fullState = state
+        fullState.columns[queue].limit = state.columns[queue].positions.count
+        let full = try TaskBoardProjection(scope: scope, state: fullState, sort: .title)
+        #expect(throws: Problem.self) { try full.placingCreated(created.id, in: .queue) }
+        #expect(try full.placingCreated(early.id, in: .queue) == fullState)
+    }
+
     @Test("交错排序后按渲染的父子顺序移动和多选，折叠与隐藏完成列同时生效")
     func renderedNavigation() throws {
         let group = PlanItem(title: Sample.group)

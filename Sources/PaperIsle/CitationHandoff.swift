@@ -72,7 +72,7 @@ struct CitationHandoff: Sendable {
                 try Task.checkCancellation()
                 guard let first = group.first else { throw CitationPolicy.stale }
                 let keys = Set(group.map(\.id.document))
-                let disk = try LibraryStore.loadSelection(at: first.entry.library.root, ids: keys)
+                let disk = try LibraryStore.loadSelection(in: first.entry.library, ids: keys)
                 guard disk.id == libraryID, disk.documents.count == keys.count,
                       Set(disk.documents.map(\.id)) == keys else { throw CitationPolicy.stale }
                 for doc in disk.documents {

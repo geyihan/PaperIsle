@@ -423,12 +423,14 @@ private extension OmniTaskChange {
                       previous?.droppedTagIDs == nil || current.droppedTagIDs != nil else { throw OmniSafety.unknown }
             }
         }
-        guard let before, before.projectID != after.projectID || before.parentID != after.parentID else { return }
-        if execution == nil { try verifyExecution(snapshot, receipt: receipt) }
-        if let baseline = previous?.completionStates?[receipt]?.modified {
-            guard let observed = current.completionStates?[receipt]?.modified, observed >= baseline
+        // A repeating task keeps its ID when the receipt names a completed copy.
+        // Compare the source with its own previous revision before merging either row.
+        if let id, let baseline = previous?.completionStates?[id]?.modified {
+            guard let observed = current.completionStates?[id]?.modified, observed >= baseline
             else { throw OmniSafety.unknown }
         }
+        guard let before, before.projectID != after.projectID || before.parentID != after.parentID else { return }
+        if execution == nil { try verifyExecution(snapshot, receipt: receipt) }
         if let parent = after.parentID {
             // An open child may have inherited a closure from a higher group.
             // The validated catalog bounds the walk and rejects cycles.

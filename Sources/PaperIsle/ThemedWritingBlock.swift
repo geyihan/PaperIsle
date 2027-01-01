@@ -13,7 +13,7 @@ struct ThemedWritingBlock: View {
         var text = paragraph.writingText
         guard paragraph.role == .body else { return text }
         for run in text.runs {
-            guard let intent = run.inlinePresentationIntent else { continue }
+            guard let intent = run.foundation.inlinePresentationIntent else { continue }
             if intent.contains(.code) {
                 text[run.range].swiftUI.foregroundColor = Color(nsColor: palette.inlineCode)
                 text[run.range].swiftUI.backgroundColor = Color(nsColor: palette.inlineBackground)
@@ -105,12 +105,12 @@ extension Paragraph {
                 run.swiftUI.backgroundColor = Color(nsColor: .systemYellow).opacity(LiveWritingMetrics.highlightOpacity)
                 specialized = true
             case .formula:
-                run.inlinePresentationIntent = .emphasized
+                run.foundation.inlinePresentationIntent = .emphasized
                 specialized = true
-            case .code: run.inlinePresentationIntent = .code
-            case .strike: run.inlinePresentationIntent = .strikethrough
-            case .bold: run.inlinePresentationIntent = .stronglyEmphasized
-            case .italic: run.inlinePresentationIntent = .emphasized
+            case .code: run.foundation.inlinePresentationIntent = .code
+            case .strike: run.foundation.inlinePresentationIntent = .strikethrough
+            case .bold: run.foundation.inlinePresentationIntent = .stronglyEmphasized
+            case .italic: run.foundation.inlinePresentationIntent = .emphasized
             case .link, .none: break
             }
             result.append(run)

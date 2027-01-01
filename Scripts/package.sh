@@ -15,13 +15,13 @@ name="$(plutil -extract CFBundleName raw "$settings")"
 exe="$(plutil -extract CFBundleExecutable raw "$settings")"
 helper="$(plutil -extract PaperIsleMCPExecutable raw "$settings")"
 [[ "$helper" =~ ^[A-Za-z0-9_-]+$ ]] || exit 1
+build=(python3 -I -B Scripts/swiftpm.py build -c "$mode")
 if [[ "$mode" == release ]]; then
   # SwiftPM otherwise emits source and object paths even with optimization.
-  swift build -c "$mode" -debug-info-format none
-else
-  swift build -c "$mode"
+  build+=(-debug-info-format none)
 fi
-bin="$(swift build -c "$mode" --show-bin-path)"
+"${build[@]}"
+bin="$("${build[@]}" --show-bin-path)"
 stage="$(mktemp -d .build/package.XXXXXXXX)"
 cleanup_package_stage() {
   if [[ -d "$stage/previous.app" && -d "$bundle" ]]; then

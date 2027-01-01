@@ -25,6 +25,8 @@ struct MarkdownDisk {
         static let unsafe = Problem("知识库目录含有非法路径、链接、冲突或未知元数据，已停止读取。")
         static let incomplete = Problem("知识库尚未下载完成、云端状态不明或存在冲突，请在访达中核对后重试。")
         static let limit = Problem("知识库目录层级、条目数量或文件大小超限，已停止读取。")
+        static let unmanagedContent = Problem("原目录或配图目录中还有纸屿未管理的文件，可能包括隐藏文件。未移除目录，请先在访达中核对。")
+        static let retainedImages = Problem("配图仍需使用即将移除的原目录。请让配图随文档移动，或保留原目录。")
         static let cloudKeys: Set<URLResourceKey> = [
             .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .ubiquitousItemHasUnresolvedConflictsKey
         ]
@@ -325,8 +327,9 @@ struct MarkdownDisk {
         }
     }
 
-    private func walk(_ parent: Int32, path: String, depth: Int, volume: dev_t, anchorsOnly: Bool,
-                      allowedFolders: Set<String>?, scan: inout Scan) throws {
+    /// Include hidden and unmanaged entries. The normal scanner filters them,
+    /// but a folder can only be retired if every entry will leave with it.
+    static func visitNames(in parent: Int32, _ visit: (String) throws -> Void) throws {
         // An independent directory description leaves the borrowed descriptor's offset unchanged.
         let handle = openat(parent, Rule.root, Rule.directory)
         guard handle >= .zero else { throw Rule.unsafe }
@@ -335,8 +338,6 @@ struct MarkdownDisk {
             throw Rule.unsafe
         }
         defer { closedir(stream) }
-        var seen = Set<String>()
-        let articles = !anchorsOnly && (allowedFolders?.contains(path) ?? true)
         while true {
             try Task.checkCancellation()
             errno = .zero
@@ -348,6 +349,15 @@ struct MarkdownDisk {
             let raw = withUnsafeBytes(of: &row.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
             guard let name = raw else { throw Rule.unsafe }
             if name == Rule.root || name == Rule.parent { continue }
+            try visit(name)
+        }
+    }
+
+    private func walk(_ parent: Int32, path: String, depth: Int, volume: dev_t, anchorsOnly: Bool,
+                      allowedFolders: Set<String>?, scan: inout Scan) throws {
+        var seen = Set<String>()
+        let articles = !anchorsOnly && (allowedFolders?.contains(path) ?? true)
+        try Self.visitNames(in: parent) { name in
             guard scan.entries < Rule.entries else { throw Rule.limit }
             scan.entries += 1
             let logicalName = try MarkdownDownload.logicalName(name)
@@ -355,7 +365,7 @@ struct MarkdownDisk {
             guard seen.insert(Organization.key(logicalName)).inserted else { throw Rule.unsafe }
             let child = path == Rule.root ? name : path + Rule.separator + name
             guard child.utf8.count < Int(PATH_MAX) else { throw Rule.limit }
-            if transactionFiles.contains(child) { continue }
+            if transactionFiles.contains(child) { return }
             let info = try Self.entry(name, in: parent, volume: volume)
             let item = try Self.classify(logicalName, parent: path, directory: info.st_mode & S_IFMT == S_IFDIR)
             let placeholder = name != logicalName
@@ -364,9 +374,9 @@ struct MarkdownDisk {
             switch item {
             case .skip:
                 guard info.st_flags & UInt32(SF_DATALESS) == .zero else { throw Rule.incomplete }
-                continue
+                return
             case .directory:
-                if child == MarkdownPolicy.metadata && anchorsOnly { continue }
+                if child == MarkdownPolicy.metadata && anchorsOnly { return }
                 guard depth <= Rule.depth else { throw Rule.limit }
                 try withDirectory(child, name: name, parent: parent, info: info) { next in
                     if child == Policy.originals {
@@ -380,9 +390,9 @@ struct MarkdownDisk {
                     try walk(next, path: child, depth: depth + 1, volume: volume, anchorsOnly: anchorsOnly,
                              allowedFolders: allowedFolders, scan: &scan)
                 }
-                continue
+                return
             case .article:
-                guard articles else { continue }
+                guard articles else { return }
                 guard scan.modified.count < Policy.maxTopics else { throw Rule.limit }
                 let time = info.st_mtimespec
                 let date = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / Rule.nanosPerSecond)
@@ -403,7 +413,7 @@ struct MarkdownDisk {
                 }
                 bytes = try contents(child, name: name, parent: parent, info: info,
                                      limit: min(maximum, Policy.maxLibrary - scan.bytes))
-            } catch is MarkdownDownload.Waiting { continue }
+            } catch is MarkdownDownload.Waiting { return }
             guard scan.files.updateValue(bytes, forKey: child) == nil else { throw Rule.unsafe }
             scan.bytes += bytes.count
         }

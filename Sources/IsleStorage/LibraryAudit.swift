@@ -50,6 +50,7 @@ package struct LibraryAudit: Sendable {
         var bytes = 0
         var text = 0
         var segments = 0
+        var verifiedCompatibilityBudget = false
         var findings = [Finding]()
 
         mutating func check(path: String, name: String, titles: [String], digest: String, limit: Int,
@@ -84,9 +85,6 @@ package struct LibraryAudit: Sendable {
             }
             text += parts.reduce(0) { $0 + $1.text.utf8.count } * titles.count
             segments += parts.count * titles.count
-            guard text <= Policy.maxIndexedText, segments <= LibraryFormat.maxLibrarySegments else {
-                throw Problem("可检索文字或段落超过上限，校验已停止。")
-            }
         }
     }
 
@@ -122,9 +120,19 @@ package struct LibraryAudit: Sendable {
             for (path, ref) in sources.sorted(by: { $0.key < $1.key }) {
                 try checks.check(path: path, name: ref.item.name, titles: ref.titles, digest: ref.item.digest,
                                  limit: Policy.maxBytes, format: .original) { data in
-                    let segments = try LibraryFormat.segments(data, ext: ref.item.ext)
+                    let segments = try LibraryFormat.segments(data, ext: ref.item.ext, origin: .verifiedOriginal)
                     try ref.item.validateTextLayer(segments)
                     return segments
+                }
+                if !checks.verifiedCompatibilityBudget,
+                   checks.text > Policy.maxIndexedText || checks.segments > LibraryFormat.maxLibrarySegments {
+                    guard sources.values.contains(where: { AttachmentFormat.kind(ext: $0.item.ext) == .word }) else {
+                        throw Problem("可检索文字或段落超过上限，校验已停止。")
+                    }
+                    // Only the locked full reader can verify a legacy aggregate
+                    // across shared references. It enforces the same limits.
+                    _ = try LibraryStore.reopenConfirmed(folder, at: root)
+                    checks.verifiedCompatibilityBudget = true
                 }
             }
             try Task.checkCancellation()

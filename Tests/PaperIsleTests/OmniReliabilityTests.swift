@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import os
 import Testing
 @testable import PaperIsle
 
@@ -223,6 +224,36 @@ extension OmniReliabilityTests {
             #expect(recovery.subjects.map(\.id) == [item.id, second.id])
             #expect(recovery.subjects.map(\.state) == [.verified, .untouched])
             #expect(throws: Problem.self) { try reopened.beginWrite(.editor) }
+        }
+    }
+
+    @Test("单项改期回读日期相符时仍须核对原任务修订", arguments: F.ReadbackRevision.allCases)
+    func singleTaskReadback(_ revision: OmniActionFixture.ReadbackRevision) async throws {
+        try await F.isolated { store, sync, item in
+            var draft = try OmniEditDraft(target: .edit(item), catalog: store.catalog,
+                                          items: store.items, version: store.generation)
+            let calendar = PlanPolicy.calendar
+            let desired = try #require(calendar.date(byAdding: .day, value: OmniWritePolicy.one, to: F.start))
+            draft.values.planned = desired
+            let calls = OSAllocatedUnfairLock(initialState: Int.zero)
+            let writer = OmniTaskWriter { _ in
+                calls.withLock { $0 += OmniWritePolicy.one }
+                return try JSONEncoder().encode(["id": Host.task])
+            }
+            let result = try await OmniWriteback().apply(draft, store: store, sync: sync,
+                preferences: { F.enabled }, writer: writer, reader: F.reader([revision.applying(to: moved(desired))]),
+                links: { [] })
+            #expect(calls.withLock { $0 } == OmniWritePolicy.one)
+            if revision.accepted {
+                guard case .saved(let saved) = result else { throw PlanPolicy.invalid }
+                #expect(saved.remotePlan == calendar.startOfDay(for: desired) && !sync.requiresRefresh)
+            } else {
+                guard case .needsRefresh(let reason) = result else { throw PlanPolicy.invalid }
+                #expect(reason == OmniWritePolicy.reconcile && sync.requiresRefresh && sync.paused)
+                #expect(store.items == [item] && store.catalog?.completionStates?[Host.task]?.modified == F.revision)
+                try store.checkRevision(draft.version)
+                #expect(throws: Problem.self) { try sync.beginWrite(.editor) }
+            }
         }
     }
 

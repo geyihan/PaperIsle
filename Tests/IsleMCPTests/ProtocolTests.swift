@@ -11,6 +11,7 @@ struct ProtocolTests {
         static let ready = "notifications/initialized", cancel = "notifications/cancelled"
         static let discover = "server/discover", initialize = "initialize"
         static let unsupported = "1900-01-01", ticket = "test-id"
+        static let composed = "\u{E9}", decomposed = "e\u{301}"
         // Assert the client-facing contract independently of the implementation defaults.
         static let ttlMilliseconds = 0, cacheScope = "private"
         static let modern: Object = [Config.versionKey: Config.modern, Config.capabilitiesKey: Object()]
@@ -79,9 +80,17 @@ struct ProtocolTests {
         #expect(RequestID(limited) == .text(limited))
         #expect(RequestID(limited + "甲") == nil)
         #expect(RequestID("1") != RequestID(1))
+        #expect(RequestID(Wire.composed) != RequestID(Wire.decomposed))
+        let escaped = try JSONSerialization.jsonObject(with: Data(#""\u00e9""#.utf8), options: .fragmentsAllowed)
+        #expect(RequestID(escaped) == RequestID(Wire.composed))
         #expect(RequestID(Int.min) == .number(Int.min))
         #expect(RequestID(Int.max) == .number(Int.max))
         #expect(RequestID(nil) == nil)
+        var peer = Peer()
+        let rejected = try peer.send(Wire.list, id: Wire.decomposed)
+        #expect(Wire.code(rejected) == .request)
+        let echoed = try #require(rejected?["id"] as? String)
+        #expect(echoed.utf8.elementsEqual(Wire.decomposed.utf8))
         for token in ["1.0", "-2.5", "1e0", "true", "false", "null", "18446744073709551616", "[]"] {
             let json = Data(token.utf8)
             let input = try JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed)
@@ -148,9 +157,9 @@ struct ProtocolTests {
         private let lock = NSLock()
         private var started = [Int](), emitted = [Int](), failures = [RPCError]()
 
-        func work(_ index: Int) -> Object {
+        func work(_ index: Int) -> (Object, Output.Check?) {
             lock.withLock { started.append(index) }
-            return ["id": index]
+            return (["id": index], nil)
         }
 
         func record(_ output: Object) {
@@ -226,5 +235,28 @@ struct ProtocolTests {
         #expect(output.failures.isEmpty)
         #expect(output.started == [running, survivor])
         #expect(output.emitted == [survivor])
+    }
+
+    @Test("取消只匹配完全相同的请求标识，保留规范等价但编码不同的字符串")
+    func cancellationKeepsDistinctUnicodeIDs() async throws {
+        let probe = Probe()
+        let calls = Calls { response, _ in probe.record(response) }
+        let running = 0, survivor = 1, cancelled = 2
+        try calls.submit(.number(running)) {
+            let reply = probe.work(running)
+            probe.run {
+                try calls.submit(.text(Wire.composed)) { probe.work(survivor) }
+                try calls.submit(.text(Wire.decomposed)) { probe.work(cancelled) }
+                var peer = Peer(calls: calls)
+                let response = try peer.send(Wire.cancel, ["requestId": Wire.decomposed], id: nil)
+                if response != nil { throw RPCError.request }
+            }
+            return reply
+        }
+        await drain(calls)
+        let output = probe.snapshot
+        #expect(output.failures.isEmpty)
+        #expect(output.started == [running, survivor])
+        #expect(output.emitted == [running, survivor])
     }
 }

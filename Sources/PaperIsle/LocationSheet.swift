@@ -16,7 +16,7 @@ struct LocationRequest: Sendable {
         let snapshot = CitationDocument(entry: entry)
         guard original.key.library == entry.id.library, snapshot.stable,
               source == nil || entry.doc.sources.contains(where: { $0.id == source }),
-              let disk = try? LibraryStore.loadSelection(at: entry.library.root, ids: [entry.doc.id]),
+              let disk = try? LibraryStore.loadSelection(in: entry.library, ids: [entry.doc.id]),
               disk.id == entry.id.library, let doc = disk.documents.first, disk.documents.count == 1,
               snapshot.matches(Entry(library: disk, mode: entry.mode, doc: doc)) else { throw LocationPolicy.stale }
         try Task.checkCancellation()

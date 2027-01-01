@@ -134,12 +134,13 @@ final class CompanionNote {
         case .project(let facet): destination = .project(facet.id)
         }
         let stamp = MaterialReviewStamp(model, customer: nil), files = model.files
-        let revision = shelf.library.revision, root = shelf.library.root
+        let library = shelf.library
+        let revision = library.revision
         let access = permit
         try await model.plans.linkCompanionNote(key, to: destination, version: request.version) {
             try stamp.checkAccess(files)
             guard access.current else { throw WritingPolicy.stale }
-            let disk = try LibraryStore.loadSelection(at: root, ids: [key.document])
+            let disk = try LibraryStore.loadSelection(in: library, ids: [key.document])
             guard disk.id == key.library, disk.revision == revision,
                   disk.documents.first(where: { $0.id == saved.id }) == saved else { throw WritingPolicy.stale }
         } verifyAccess: {

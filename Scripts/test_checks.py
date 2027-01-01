@@ -1,16 +1,20 @@
 """Exercise CI checks in isolation from the user's test processes."""
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
 WATCH = HERE / "test_timeout.py"
+SWIFTPM = HERE / "swiftpm.py"
 watch = runpy.run_path(str(WATCH))
 checks = runpy.run_path(str(HERE / "check_concurrency.py"))
 PYTHON = [sys.executable, "-I", "-B"]
@@ -63,7 +67,117 @@ class TimeoutTests(unittest.TestCase):
             self.assertEqual(proc.returncode, watch["SIGNAL_BASE"] + signal.SIGTERM)
 
 
+class SwiftPMTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="swift pm ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+        self.dev = self.root / "CommandLineTools"
+        self.cache = self.root / "cache"
+        self.frameworks = self.dev / "Library/Developer/Frameworks"
+        self.libs = self.dev / "Library/Developer/usr/lib"
+        self.macro = self.dev / "usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
+        for directory in (self.frameworks / "Testing.framework", self.libs, self.macro.parent, self.dev / "SDKs"):
+            directory.mkdir(parents=True)
+        self.macro.touch()
+        self.redirects = {"Developer/Library/Frameworks": self.frameworks, "Developer/usr/lib": self.libs}
+        self.prepare = runpy.run_path(str(SWIFTPM))["prepare"]
+
+    def test_default_toolchains_need_no_overrides(self):
+        xcode = self.root / "Xcode.app/Contents/Developer"
+        xcode.mkdir(parents=True)
+        incomplete = self.root / "empty" / self.dev.name
+        incomplete.mkdir(parents=True)
+        for relative in self.redirects:
+            (self.dev / relative).mkdir(parents=True)
+        for developer in (xcode, incomplete, self.dev):
+            for action in ("test", "build"):
+                self.assertEqual(self.prepare(action, developer, (6, 4), self.cache), ([], {}))
+
+    def test_modern_clt_redirects_only_inside_reusable_cache(self):
+        original = set(self.dev.rglob("*"))
+        args, env = self.prepare("test", self.dev, (6, 4), self.cache)
+        self.assertEqual(self.prepare("build", self.dev, (6, 4), self.cache), ([], env))
+        self.assertEqual(self.prepare("test", self.dev, (6, 4), self.cache), (args, env))
+        self.assertEqual(args[:-1], ["--scratch-path"])
+        scratch = Path(args[-1])
+        self.assertIn(self.cache, scratch.parents)
+        legacy, _ = self.prepare("test", self.dev, (6, 3), self.cache)
+        self.assertNotEqual(scratch, Path(legacy[legacy.index("--scratch-path") + 1]))
+        mapped = Path(env["DEVELOPER_DIR"])
+        self.assertEqual(mapped.name, self.dev.name)
+        self.assertIn(self.cache, mapped.parents)
+        for source in (self.macro, self.dev / "SDKs", self.frameworks):
+            self.assertTrue((mapped / source.relative_to(self.dev)).samefile(source))
+        for relative, source in self.redirects.items():
+            self.assertTrue((mapped / relative).samefile(source))
+        self.assertEqual(set(self.dev.rglob("*")), original)
+
+    def test_refuses_unexpected_cache_link_without_overwriting_it(self):
+        _, env = self.prepare("test", self.dev, (6, 4), self.cache)
+        path = Path(env["DEVELOPER_DIR"]) / next(iter(self.redirects))
+        path.unlink()
+        path.symlink_to(self.libs, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.prepare("build", self.dev, (6, 4), self.cache)
+        self.assertTrue(path.samefile(self.libs))
+
+    def test_switching_clt_keeps_independent_mappings(self):
+        other = shutil.copytree(self.dev, self.root / "another install" / self.dev.name)
+        _, first = self.prepare("build", self.dev, (6, 4), self.cache)
+        _, second = self.prepare("build", other, (6, 4), self.cache)
+        self.assertNotEqual(first, second)
+        for dev, env in ((self.dev, first), (other, second)):
+            for relative, source in self.redirects.items():
+                mapped = Path(env["DEVELOPER_DIR"]) / relative
+                self.assertTrue(mapped.samefile(dev / source.relative_to(self.dev)))
+
+    def test_older_clt_keeps_testing_plugin_and_runtime_paths(self):
+        self.assertEqual(self.prepare("build", self.dev, (6, 3), self.cache), ([], {}))
+        args, env = self.prepare("test", self.dev, (6, 3), self.cache)
+        self.assertEqual(env, {})
+        self.assertNotIn("--build-system", args)
+        self.assertEqual([v for flag, v in zip(args, args[1:]) if flag == "-Xswiftc"],
+                         ["-load-plugin-library", str(self.macro), "-F", str(self.frameworks)])
+        self.assertEqual([v for flag, v in zip(args, args[1:]) if flag == "-Xlinker"],
+                         ["-F" + str(self.frameworks), "-rpath", str(self.frameworks), "-rpath", str(self.libs)])
+
+    def test_forward_arguments_and_failure(self):
+        script = self.root / "Scripts" / SWIFTPM.name
+        script.parent.mkdir()
+        script.write_bytes(SWIFTPM.read_bytes())
+        for name, body in {
+            "xcode-select": '[ "$1" = -p ] && echo "$TOOLS"',
+            "swift": 'if [ "$1" = --version ]; then echo "Apple Swift version $VERSION"; exit 0; fi\n'
+                     'printf "%s\\n" "$DEVELOPER_DIR" "$@"\nexit 7',
+        }.items():
+            executable = self.root / name
+            executable.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            executable.chmod(0o700)
+        for version, modern in (("6.3.0", False), ("6.4.4", True)):
+            env = {"PATH": str(self.root), "TOOLS": str(self.dev), "VERSION": version}
+            for action, options in (("test", ["--skip-build", "--no-parallel", "--filter", "One|Two words"]),
+                                    ("build", ["-c", "release", "--show-bin-path"])):
+                result = subprocess.run([*PYTHON, str(script), action, *options], cwd=self.root,
+                                        env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                developer, *argv = result.stdout.splitlines()
+                self.assertEqual(argv[0], action)
+                self.assertEqual(argv[-len(options):], options)
+                self.assertEqual(bool(developer), modern)
+                if action == "build":
+                    self.assertEqual(argv, [action, *options])
+                self.assertEqual("-load-plugin-library" in argv, not modern and action == "test")
+
+
 class DiagnosticTests(unittest.TestCase):
+    def test_production_build_rejects_all_swift_warnings(self):
+        build = checks["BUILD"]
+        options = {option for flag, option in zip(build, build[1:]) if flag == "-Xswiftc"}
+        self.assertIn("-strict-concurrency=complete", options)
+        self.assertIn("-warnings-as-errors", options)
+        self.assertEqual(json.loads(checks["BASELINE"].read_text(encoding="utf-8")), {})
+
     def test_sending_closure_wording_shares_one_location_budget(self):
         old = ("passing closure as a 'sending' parameter risks causing data races between code in the "
                "current task and concurrent execution of the closure")

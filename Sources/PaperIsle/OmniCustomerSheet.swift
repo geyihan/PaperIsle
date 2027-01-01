@@ -319,7 +319,7 @@ struct CustomerScopeBar: View {
             .buttonStyle(.plain).foregroundStyle(Ink.accent).help(title)
             IconButton("xmark.circle.fill", UI.reset, action: clear)
             Spacer(minLength: .zero)
-            Picker(UI.sources, selection: Binding(get: { scope.sources }, set: switchSources)) {
+            Picker(UI.sources, selection: Binding(get: { scope.sources }, set: { switchSources($0) })) {
                 ForEach(CustomerSources.allCases) { value in Text(value.label).tag(value) }
             }
             .labelsHidden().pickerStyle(.segmented).fixedSize().help(UI.sourceHelp)

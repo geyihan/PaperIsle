@@ -98,7 +98,7 @@ struct CloseoutSource: Sendable {
                   shelf.library.root.isFileURL, keys.count <= Policy.maxTopics else { throw CloseoutUI.unavailable }
             let ids = Set(keys.map(\.document))
             try authority.check()
-            let current = try LibraryStore.loadSelection(at: shelf.library.root, ids: ids, expectedLibraryID: libraryID)
+            let current = try LibraryStore.loadSelection(in: shelf.library, ids: ids)
             try authority.check()
             guard permit.current, current.id == libraryID, current.revision == shelf.library.revision else {
                 throw CloseoutUI.unavailable

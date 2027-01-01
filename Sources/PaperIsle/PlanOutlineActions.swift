@@ -8,9 +8,9 @@ struct LocalInsertion: Sendable {
     let kind: PlanInsertion
 }
 
-struct PlanInsertionAction {
+struct PlanInsertionAction: Sendable {
     let external: Bool
-    let submit: @MainActor (PlanItem, PlanInsertion) -> Void
+    let submit: @MainActor @Sendable (PlanItem, PlanInsertion) -> Void
 
     func allows(_ item: PlanItem) -> Bool {
         switch item.origin {

@@ -144,9 +144,11 @@ class Signing(OfflineCase):
 
     def test_signed_build_only_main_receives_automation_entitlement(self):
         product = bundle.Product()
-        with patch.object(dist, "inventory"), patch.object(dist, "identity", return_value=KEY), \
+        with patch.object(dist, "inventory"), patch.object(dist, "remove_mapped_rpaths") as clean, \
+                patch.object(dist, "identity", return_value=KEY), \
                 patch.object(dist, "tool") as sign, patch.object(dist, "check_app", return_value=(bundle.DEVELOPER, {})):
             dist.sign_app(product, bundle.DEVELOPER, Path("stage"))
+        self.assertEqual([call.args[0].name for call in clean.call_args_list], [product.executable, product.helper])
         helper, app = [call.args for call in sign.call_args_list]
         for arguments in (helper, app):
             self.assertIn("--timestamp", arguments)
@@ -156,6 +158,32 @@ class Signing(OfflineCase):
         self.assertNotIn("--entitlements", helper)
         self.assertEqual(app[-1].name, product.app)
         self.assertIn(bundle.ENTITLEMENTS, app)
+
+    def test_only_duplicate_staged_toolchain_paths_are_removed(self):
+        with tempfile.TemporaryDirectory(prefix="tool chain ") as tmp, patch.object(dist, "BUILD", Path(tmp)):
+            binary = Path(tmp) / "program"
+            binary.touch()
+            real = Path(tmp) / "runtime"
+            real.mkdir()
+            alias = dist.BUILD / dist.MAPPINGS / real.relative_to(real.anchor)
+            alias.parent.mkdir(parents=True)
+            alias.symlink_to(real, target_is_directory=True)
+            def path(value):
+                return f"   path {value} (offset 12)\n"
+            original = path("@loader_path") + path(real)
+            commands = original + path(alias) + "LC_CODE_SIGNATURE"
+            with patch.object(dist, "tool", side_effect=[commands, "", "", original]) as call:
+                dist.remove_mapped_rpaths(binary)
+                self.assertEqual(call.call_args_list[1].args, ("codesign", "--remove-signature", binary))
+                self.assertEqual(call.call_args_list[2].args, ("install_name_tool", "-delete_rpath", str(alias), binary))
+            with patch.object(dist, "tool", return_value=original) as call:
+                dist.remove_mapped_rpaths(binary)
+                self.assertEqual(call.call_count, 1)
+            with patch.object(dist, "tool", return_value=path(alias)) as call, self.assertRaises(ValueError):
+                dist.remove_mapped_rpaths(binary)
+            self.assertEqual(call.call_count, 1)
+            with patch.object(dist, "tool", side_effect=[commands, "", "", path(real)]), self.assertRaises(ValueError):
+                dist.remove_mapped_rpaths(binary)
 
     def test_reject_duplicate_status(self):
         with self.assertRaises(ValueError):

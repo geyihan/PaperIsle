@@ -7,6 +7,7 @@ enum TabPolicy {
     static let inUse = Problem("相关笔记正在标签页中编辑，请先关闭对应标签。")
     static let cleanup = "文档已保存，旧草稿暂未清理。"
     static let leaveTitle = "保留未保存的笔记？"
+    static let exitChanged = "关闭期间笔记或输入状态发生变化，已取消关闭并保留标签。"
     static let keep = "全部保留为草稿"
     static let resume = "继续编辑"
     static let saveClose = "保存并关闭"
@@ -190,8 +191,10 @@ extension Workspace {
     var activeEditor: EditorSession? { tabState.active }
     func editor(for key: EntryKey) -> EditorSession? { tabState.editor(for: key) }
 
-    private var editorActionsIdle: Bool {
-        !inProgress && !leavingEditors && closingEditor == nil && editors.batchTarget == nil &&
+    private var editorActionsIdle: Bool { !leavingEditors && editorWritesIdle }
+
+    private var editorWritesIdle: Bool {
+        !inProgress && closingEditor == nil && editors.batchTarget == nil &&
             !editorTabs.contains(where: { $0.closing })
     }
 
@@ -340,9 +343,11 @@ extension Workspace {
     /// tab fails, no tab has been detached and all unsaved text is still there.
     func stageEditorTabs() async -> Bool {
         guard prepareEditorClose() else { return false }
+        let tabs = editorTabs
+        let inputs = tabs.map(\.input)
         leavingEditors = true
         defer { leavingEditors = false }
-        for tab in editorTabs {
+        for tab in tabs {
             do { try await tab.stageForExit() }
             catch {
                 tabState.select(tab.id)
@@ -350,8 +355,21 @@ extension Workspace {
                 return false
             }
         }
-        do { try await verifyEditorDrafts(editorTabs.compactMap(\.restorationDraft)) }
+        let records = tabs.map(\.restorationDraft)
+        do { try await verifyEditorDrafts(records.compactMap { $0 }) }
         catch { report(error); return false }
+        // A native edit may arrive while another tab is being staged or the
+        // archive is being verified. Keep this final check on the main actor
+        // with no suspension or additional disk read before releasing tabs.
+        guard !Task.isCancelled, editorWritesIdle, !planner.homeDraft, markedResponder == nil,
+              tabs.elementsEqual(editorTabs, by: { $0 === $1 }),
+              tabs.indices.allSatisfy({ index in
+                  tabs[index].readyForExit(since: inputs[index], verified: records[index])
+              }) else {
+            Desktop.log.warning("Editor state changed while staging drafts, cancelled close")
+            notify(TabPolicy.exitChanged)
+            return false
+        }
         rememberEditorTabs()
         return true
     }

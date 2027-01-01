@@ -130,8 +130,7 @@ struct ProjectDossierDecisions: Sendable {
             try checkAccess()
             let disk: Library
             do {
-                disk = try LibraryStore.loadSelection(at: library.root, ids: Set(selected.keys),
-                                                      expectedLibraryID: library.id)
+                disk = try LibraryStore.loadSelection(in: library, ids: Set(selected.keys))
             } catch {
                 try Task.checkCancellation()
                 try checkAccess()

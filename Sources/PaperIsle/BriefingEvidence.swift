@@ -114,8 +114,7 @@ struct BriefingEvidence: Sendable {
             try checkAccess()
             let disk: Library
             do {
-                disk = try LibraryStore.loadSelection(at: first.entry.library.root, ids: ids,
-                                                      expectedLibraryID: library)
+                disk = try LibraryStore.loadSelection(in: first.entry.library, ids: ids)
             } catch {
                 try Task.checkCancellation()
                 try checkAccess()

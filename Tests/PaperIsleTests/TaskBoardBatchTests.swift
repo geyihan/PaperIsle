@@ -39,6 +39,47 @@ struct TaskBoardBatchTests {
         #expect(plan.targetStatus == .done)
     }
 
+    private enum GroupedMoveFixture {
+        static let parentA = "父任务 A"
+        static let parentB = "父任务 B"
+        static let childA1 = "A1"
+        static let childB1 = "B1"
+        static let childA2 = "A2"
+    }
+
+    @Test("同列按父任务分组渲染时，批量移动按渲染顺序生成计划并保持目标列顺序")
+    func moveFollowsRenderedGroupOrder() throws {
+        let parentA = PlanItem(title: GroupedMoveFixture.parentA)
+        let parentB = PlanItem(title: GroupedMoveFixture.parentB)
+        let childA1 = PlanItem(title: GroupedMoveFixture.childA1, status: .doing, localParentID: parentA.id)
+        let childB1 = PlanItem(title: GroupedMoveFixture.childB1, status: .doing, localParentID: parentB.id)
+        let childA2 = PlanItem(title: GroupedMoveFixture.childA2, status: .doing, localParentID: parentA.id)
+
+        let (scope, projection) = try fixture([parentA, parentB, childA1, childB1, childA2])
+        let initialDoing = try #require(projection.lanes.first { $0.id == .doing })
+        #expect(initialDoing.shown == [childA1.id, childB1.id, childA2.id])
+        #expect(initialDoing.outline.cardIDs(collapsed: []) == [childA1.id, childA2.id, childB1.id])
+
+        let plan = try TaskBoardBatchPlan.move([childB1.id, childA2.id], to: .review, projection: projection)
+        let sameOrderPlan = try TaskBoardBatchPlan.move([childA2.id, childB1.id], to: .review, projection: projection)
+        #expect(plan.ids == [childA2.id, childB1.id])
+        #expect(sameOrderPlan.ids == [childA2.id, childB1.id])
+        #expect(plan.source == [childA2.id: .doing, childB1.id: .doing])
+
+        var current = projection
+        for id in plan.ids {
+            let state = try current.moving(id, to: .review, before: nil)
+            current = try TaskBoardProjection(scope: scope, state: state)
+        }
+
+        let review = try #require(current.lanes.first { $0.id == .review })
+        let doing = try #require(current.lanes.first { $0.id == .doing })
+        #expect(review.shown == [childA2.id, childB1.id])
+        #expect(review.outline.cardIDs(collapsed: []) == [childA2.id, childB1.id])
+        #expect(doing.shown == [childA1.id])
+        #expect(doing.outline.cardIDs(collapsed: []) == [childA1.id])
+    }
+
     @Test("空选择、重复选择、过期选择和已完成选择都被拒绝")
     func invalidSelection() throws {
         let active = PlanItem(title: "活动")
@@ -63,6 +104,24 @@ struct TaskBoardBatchTests {
         #expect(try TaskBoardBatchPlan.move([first.id], to: .doing, projection: constrained).ids == [first.id])
         #expect(throws: Problem.self) {
             try TaskBoardBatchPlan.move([second.id, third.id], to: .doing, projection: constrained)
+        }
+    }
+
+    @Test("下调上限使列超额后，同列仍可排序，不可混入新卡片")
+    func reorderAfterLoweringCapacity() throws {
+        let first = PlanItem(title: GroupedMoveFixture.childA1)
+        let second = PlanItem(title: GroupedMoveFixture.childA2)
+        let other = PlanItem(title: GroupedMoveFixture.childB1, status: .doing)
+        let (scope, _) = try fixture([first, second, other])
+        var state = TaskBoardState()
+        let index = try #require(state.columns.firstIndex { $0.id == .queue })
+        state.columns[index].limit = TaskBoardPolicy.capacity.lowerBound
+        let board = try TaskBoardProjection(scope: scope, state: state)
+        let plan = try TaskBoardBatchPlan.move([second.id], to: .queue, projection: board, scope: scope)
+        let changed = try board.moving(#require(plan.ids.first), to: .queue, before: first.id)
+        #expect(changed.columns[index].positions == [second.id, first.id])
+        #expect(throws: Problem.self) {
+            try TaskBoardBatchPlan.move([second.id, other.id], to: .queue, projection: board, scope: scope)
         }
     }
 

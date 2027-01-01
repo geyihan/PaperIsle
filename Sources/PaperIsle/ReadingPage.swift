@@ -191,7 +191,7 @@ struct ReadingPage {
         var offset = 0
         for segment in formatted.runs {
             let count = String(formatted[segment.range].characters).utf16.count
-            if segment.inlinePresentationIntent?.contains(.code) == true {
+            if segment.foundation.inlinePresentationIntent?.contains(.code) == true {
                 code.append(NSRange(location: offset, length: count))
             }
             offset += count

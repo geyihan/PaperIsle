@@ -5,6 +5,13 @@ import Foundation
 package protocol LibraryReading {
     static func load(at root: URL) throws -> Library
     static func loadSelection(at root: URL, ids: Set<UUID>) throws -> Library
+    static func loadSelection(in library: Library, ids: Set<UUID>) throws -> Library
+}
+
+package extension LibraryReading {
+    static func loadSelection(in library: Library, ids: Set<UUID>) throws -> Library {
+        try loadSelection(at: library.root, ids: ids)
+    }
 }
 
 package enum ImageMovePolicy: Sendable { case move, keep }
