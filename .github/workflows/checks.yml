@@ -38,7 +38,8 @@ jobs:
         run: python3 -I -B Scripts/check_concurrency.py
       - name: Swift tests
         timeout-minutes: 32
-        run: Scripts/test.sh
+        # Avoid concurrent workspace startups competing for the main actor on hosted runners.
+        run: Scripts/test.sh --no-parallel
       - name: Settings snapshot regression
         timeout-minutes: 8
         run: Scripts/test.sh --filter SettingsSnapshotTests

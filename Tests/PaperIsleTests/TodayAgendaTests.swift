@@ -29,10 +29,17 @@ struct TodayAgendaTests {
         #expect(!accepts([]))
         #expect(!accepts([row, row]))
         #expect(!accepts([row], present: window.start.addingTimeInterval(F.second)))
-        #expect(!accepts([row], slot: .init(start: window.start, duration: F.minute)))
-        #expect(!accepts([row], slot: .init(start: window.start, duration: F.length + F.minute)))
-        #expect(!accepts([row], slot: .init(start: window.start.addingTimeInterval(F.minute), duration: F.length)))
         let exactMinute = DateInterval(start: window.start, duration: F.minute)
+        let mismatches = [
+            exactMinute,
+            DateInterval(start: window.start, duration: F.length + F.minute),
+            DateInterval(start: window.start.addingTimeInterval(F.minute), duration: F.length)
+        ]
+        for slot in mismatches {
+            // Swift 6.3 can discard the result of a call with an inferred .init inside #expect.
+            let accepted: Bool = accepts([row], slot: slot)
+            #expect(!accepted, "候选时段与清单不一致：\(slot)")
+        }
         #expect(TodayAgenda.accepts([row], session: session, version: version, visible: [task],
                                     opening: exactMinute, windows: [exactMinute], now: window.start))
         for other in [
