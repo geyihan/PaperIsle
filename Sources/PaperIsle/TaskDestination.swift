@@ -164,7 +164,11 @@ struct TaskSubmission: Sendable {
             try P.validateSingle(tag, field: "标签")
             guard seen.insert(tag).inserted else { throw Problem("标签重复，请只填写一次。") }
         }
-        if let due, !(P.firstDue...P.lastDue).contains(due) { throw Problem("截止时间超出范围。") }
+        if let due {
+            guard due.timeIntervalSinceReferenceDate.isFinite, (P.firstDue...P.lastDue).contains(due) else {
+                throw Problem("截止时间超出范围。")
+            }
+        }
     }
 }
 

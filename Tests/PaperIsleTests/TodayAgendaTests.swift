@@ -30,6 +30,11 @@ struct TodayAgendaTests {
         #expect(!accepts([row, row]))
         #expect(!accepts([row], present: window.start.addingTimeInterval(F.second)))
         #expect(!accepts([row], slot: .init(start: window.start, duration: F.minute)))
+        #expect(!accepts([row], slot: .init(start: window.start, duration: F.length + F.minute)))
+        #expect(!accepts([row], slot: .init(start: window.start.addingTimeInterval(F.minute), duration: F.length)))
+        let exactMinute = DateInterval(start: window.start, duration: F.minute)
+        #expect(TodayAgenda.accepts([row], session: session, version: version, visible: [task],
+                                    opening: exactMinute, windows: [exactMinute], now: window.start))
         for other in [
             PlanDragPayload(sessionID: UUID(), storeGeneration: version, taskID: task, fromBacklog: true),
             PlanDragPayload(sessionID: session, storeGeneration: UUID(), taskID: task, fromBacklog: true),

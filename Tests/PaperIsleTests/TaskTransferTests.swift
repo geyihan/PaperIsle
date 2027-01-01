@@ -128,10 +128,20 @@ struct TaskTransferTests {
                 await #expect(throws: Problem.self) { try await transfer.submit(form) }
             }
             form.tagText = ""
-            form.due = Date(timeIntervalSince1970: .nan)
-            await #expect(throws: Problem.self) { try await transfer.submit(form) }
+            for invalid in [TimeInterval.nan, .infinity, -.infinity] {
+                form.due = Date(timeIntervalSince1970: invalid)
+                await #expect(throws: Problem.self) { try await transfer.submit(form) }
+            }
             #expect(await target.requests.isEmpty)
             #expect(store.items.isEmpty && !transfer.busy)
+        }
+    }
+
+    @Test func legacyDueRangeKeepsInclusiveBoundaries() throws {
+        var form = try draft()
+        for boundary in [TaskLinkPolicy.firstDue, TaskLinkPolicy.lastDue] {
+            form.due = boundary
+            #expect(try form.submission().due == boundary)
         }
     }
 
