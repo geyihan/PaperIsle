@@ -65,7 +65,7 @@ struct FocusChildrenSnapshot: Sendable {
         func writable(_ item: PlanItem, asParent: Bool) -> Bool {
             guard !item.missing, item.origin == root.origin, item.project?.id == root.project?.id,
                   item.status != .cancelled, !asParent || LocalTaskTree.open(item.status) else { return false }
-            if item.origin == .local { return true }
+            if item.origin == .local { return !asParent || LocalTaskTree.canAddChild(to: item) }
             // A completed date may have been inherited. Also require every
             // ancestor to be open, and the host to check the explicit date.
             guard remote, let id = item.remoteID, let catalog, access.allows(item),

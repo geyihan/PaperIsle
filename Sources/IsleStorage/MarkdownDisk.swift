@@ -5,10 +5,16 @@ import OSLog
 
 /// The caller owns the lock and descriptor. Every lookup starts at that descriptor.
 struct MarkdownDisk {
+    struct ResourceStamp {
+        let info: stat
+        let cloud: Bool
+    }
+
     struct Inventory {
         let folders: [String: String]
         let files: [String: Data]
         let modified: [String: Date]
+        let stamps: [String: stat]
     }
 
     enum Rule {
@@ -21,6 +27,10 @@ struct MarkdownDisk {
         static let directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
         static let file = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY
         static let depth = 64, folders = Policy.maxTopics, entries = WikiLayout.maxFiles
+        static let directoryLimit = folders + 2 // Includes the library root and Wiki.
+        static let originals = Policy.maxTopics * Policy.maxFiles
+        static let resources = originals + originals // Each original may also have a visible picture.
+        static let resourcesDuringReplacement = resources + resources
         static let nanosPerSecond: Double = 1_000_000_000
         static let unsafe = Problem("知识库目录含有非法路径、链接、冲突或未知元数据，已停止读取。")
         static let incomplete = Problem("知识库尚未下载完成、云端状态不明或存在冲突，请在访达中核对后重试。")
@@ -38,17 +48,24 @@ struct MarkdownDisk {
         var modified = [String: Date]()
         var entries = 0, metadata = 0, bytes = 0
         var sources = false
+        var stamps: [String: stat] = [:]
+        /// During commit only, inspect names and cloud state without rereading bodies.
+        var expectedFiles: Set<String>?
+        var folderLimit = Rule.directoryLimit
     }
 
     private let root: URL
     private let fd: Int32
+    private let service: MarkdownDownload.Service
     var transactionFiles = Set<String>()
+    var captureForWriting = false
     /// Set only for an explicit download pass, never during a load or MCP request.
     var downloads: MarkdownDownload?
 
-    init(root: URL, fd: Int32) {
+    init(root: URL, fd: Int32, service: MarkdownDownload.Service = .system) {
         self.root = root
         self.fd = fd
+        self.service = service
     }
 
     func inventory(anchorsOnly: Bool = false, allowedFolders: Set<String>? = nil) throws -> Inventory {
@@ -70,13 +87,59 @@ struct MarkdownDisk {
         else { throw Rule.incomplete }
         if downloads?.pending == true { throw MarkdownDownload.Waiting() }
         Policy.logger.debug("Checked Markdown inventory: \(scan.folders.count) directories, \(scan.modified.count) articles")
-        return Inventory(folders: scan.folders, files: scan.files, modified: scan.modified)
+        return Inventory(folders: scan.folders, files: scan.files, modified: scan.modified, stamps: scan.stamps)
+    }
+
+    /// The advisory lock does not prevent external editors or cloud delivery.
+    /// A digest alone cannot distinguish an identical-byte replacement.
+    func requireUnchanged(_ path: String, since source: Inventory, resource: ResourceStamp? = nil) throws {
+        if let prior = source.stamps[path] {
+            try checkCloud(path, info: prior)
+        } else {
+            guard source.files[path] == nil, let resource else { throw MarkdownPolicy.conflict }
+            try verifyResource(path, prior: resource)
+        }
+    }
+
+    /// No implicit download. Staged removals and swaps still have their
+    /// rollback copies while the transaction verifies this projected tree.
+    func verifyProjection(files: Set<String>, folders: Set<String>, unchanged: [String: stat],
+                          since source: Inventory) throws {
+        guard downloads == nil else { throw Rule.unsafe }
+        // Retiring directories still exist until the rollback window closes.
+        let expectedFolders = folders.union(source.folders.keys)
+        var scan = Scan(stamps: unchanged, expectedFiles: files, folderLimit: expectedFolders.count)
+        try withRoot { volume, identity in
+            scan.folders[Rule.root] = identity
+            try walk(fd, path: Rule.root, depth: .zero, volume: volume, anchorsOnly: false,
+                     allowedFolders: nil, scan: &scan)
+        }
+        guard scan.sources, scan.expectedFiles?.isEmpty == true,
+              Set(scan.folders.keys) == expectedFolders,
+              source.folders.allSatisfy({ scan.folders[$0.key] == $0.value }) else {
+            throw MarkdownPolicy.conflict
+        }
     }
 
     /// No arbitrary paths from Markdown or metadata can be opened through this entry point.
-    func read(_ path: String, limit: Int) throws -> Data {
+    func read(_ path: String, limit: Int, observed: (ResourceStamp) throws -> Void = { _ in }) throws -> Data {
         try visitFile(path, limit: limit) { name, parent, info, maximum in
-            try contents(path, name: name, parent: parent, info: info, limit: maximum)
+            try contents(path, name: name, parent: parent, info: info, limit: maximum, observed: observed)
+        }
+    }
+
+    /// Check only resources named by the projected manifest. A local resource
+    /// needs just two relative lookups, with no data read or cloud request.
+    func verifyResource(_ path: String, prior: ResourceStamp?) throws {
+        try MarkdownDownload.requireSingleName(path, placeholder: false, in: fd)
+        if let prior {
+            if prior.cloud {
+                try checkCloud(path, info: prior.info)
+            } else {
+                try Self.check(Self.entry(path, in: fd, volume: prior.info.st_dev), against: prior.info)
+            }
+        } else {
+            try requireResident(path)
         }
     }
 
@@ -130,6 +193,7 @@ struct MarkdownDisk {
                     }
                     let info = try Self.entry(item, in: parent, volume: volume)
                     guard info.st_mode & S_IFMT == S_IFREG else { throw Rule.unsafe }
+                    try MarkdownDownload.requireSingleName(item, placeholder: false, in: parent)
                     return try visit(item, parent, info, min(limit, maximum))
                 }
                 let info = try Self.entry(item, in: parent, volume: volume)
@@ -186,7 +250,7 @@ struct MarkdownDisk {
         return "\(info.st_dev):\(info.st_ino):\(birth.tv_sec):\(birth.tv_nsec)"
     }
 
-    private static func check(_ info: stat, against prior: stat) throws {
+    static func check(_ info: stat, against prior: stat) throws {
         guard identity(info) == identity(prior), info.st_mode == prior.st_mode, info.st_nlink == prior.st_nlink,
               info.st_size == prior.st_size, info.st_flags == prior.st_flags,
               info.st_mtimespec.tv_sec == prior.st_mtimespec.tv_sec,
@@ -224,7 +288,8 @@ struct MarkdownDisk {
         try checkCloud(path, info: info)
     }
 
-    private func checkCloud(_ path: String, info: stat, placeholder: Bool = false) throws {
+    @discardableResult
+    private func checkCloud(_ path: String, info: stat, placeholder: Bool = false) throws -> Bool {
         let dataless = info.st_flags & UInt32(SF_DATALESS) != .zero
         guard !dataless || downloads != nil else { throw Rule.incomplete }
         let url = path == Rule.root ? root : root.appending(path: path, directoryHint: .notDirectory)
@@ -233,7 +298,7 @@ struct MarkdownDisk {
         // on both sides of the lookup and open content exclusively via openat.
         try Self.check(Self.entry(path, in: fd, volume: info.st_dev), against: info)
         let fresh = URL(fileURLWithPath: url.path, isDirectory: info.st_mode & S_IFMT == S_IFDIR)
-        let status = try (downloads?.service ?? .system).inspect(fresh)
+        let status = try (downloads?.service ?? service).inspect(fresh)
         try Self.check(Self.entry(path, in: fd, volume: info.st_dev), against: info)
         guard !placeholder, !dataless, status.ready else {
             guard let downloads, info.st_mode & S_IFMT == S_IFREG,
@@ -241,6 +306,7 @@ struct MarkdownDisk {
             try downloads.enqueue(path, info: info, placeholder: placeholder)
             throw MarkdownDownload.Waiting()
         }
+        return status.cloud
     }
 
     private func withRoot<Result>(_ body: (dev_t, String) throws -> Result) throws -> Result {
@@ -270,9 +336,10 @@ struct MarkdownDisk {
         return result
     }
 
-    private func contents(_ path: String, name: String, parent: Int32, info: stat, limit: Int) throws -> Data {
+    private func contents(_ path: String, name: String, parent: Int32, info: stat, limit: Int,
+                          observed: (ResourceStamp) throws -> Void = { _ in }) throws -> Data {
         guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit else { throw Rule.limit }
-        try checkCloud(path, info: info)
+        let cloud = try checkCloud(path, info: info)
         guard info.st_size > .zero else { throw Rule.limit }
         let file = openat(parent, name, Rule.file)
         guard file >= .zero else { throw LibraryFormat.changed }
@@ -289,6 +356,9 @@ struct MarkdownDisk {
         }
         try Self.check(Self.descriptor(file), against: info)
         try Self.check(Self.entry(name, in: parent, volume: info.st_dev), against: info)
+        if captureForWriting {
+            try observed(ResourceStamp(info: info, cloud: cloud))
+        }
         return data
     }
 
@@ -358,14 +428,14 @@ struct MarkdownDisk {
         var seen = Set<String>()
         let articles = !anchorsOnly && (allowedFolders?.contains(path) ?? true)
         try Self.visitNames(in: parent) { name in
-            guard scan.entries < Rule.entries else { throw Rule.limit }
-            scan.entries += 1
             let logicalName = try MarkdownDownload.logicalName(name)
             try Self.validate(logicalName)
             guard seen.insert(Organization.key(logicalName)).inserted else { throw Rule.unsafe }
             let child = path == Rule.root ? name : path + Rule.separator + name
             guard child.utf8.count < Int(PATH_MAX) else { throw Rule.limit }
             if transactionFiles.contains(child) { return }
+            guard scan.entries < Rule.entries else { throw Rule.limit }
+            scan.entries += 1
             let info = try Self.entry(name, in: parent, volume: volume)
             let item = try Self.classify(logicalName, parent: path, directory: info.st_mode & S_IFMT == S_IFDIR)
             let placeholder = name != logicalName
@@ -384,7 +454,7 @@ struct MarkdownDisk {
                         return
                     }
                     if child != MarkdownPolicy.metadata {
-                        guard scan.folders.count < Rule.folders + 2 else { throw Rule.limit }
+                        guard scan.folders.count < scan.folderLimit else { throw Rule.limit }
                         scan.folders[child] = Self.identity(info)
                     }
                     try walk(next, path: child, depth: depth + 1, volume: volume, anchorsOnly: anchorsOnly,
@@ -404,6 +474,12 @@ struct MarkdownDisk {
             case .anchor, .header: break
             }
             let maximum = item == .header ? Policy.maxManifest : Policy.maxRecord
+            if scan.expectedFiles != nil {
+                guard scan.expectedFiles?.remove(child) != nil else { throw MarkdownPolicy.conflict }
+                if let prior = scan.stamps[child] { try Self.check(info, against: prior) }
+                try checkCloud(child, info: info)
+                return
+            }
             let bytes: Data
             do {
                 if placeholder {
@@ -415,6 +491,7 @@ struct MarkdownDisk {
                                      limit: min(maximum, Policy.maxLibrary - scan.bytes))
             } catch is MarkdownDownload.Waiting { return }
             guard scan.files.updateValue(bytes, forKey: child) == nil else { throw Rule.unsafe }
+            if captureForWriting { scan.stamps[child] = info }
             scan.bytes += bytes.count
         }
     }

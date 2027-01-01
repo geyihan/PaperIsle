@@ -145,6 +145,64 @@ struct MarkdownDownloadTests {
         }
     }
 
+    @Test("原件与旧式同名占位并存时，加载和申请下载均不能忽略冲突")
+    func simultaneousPlaceholder() throws {
+        try fixture { library, _, original in
+            let placeholder = original.deletingLastPathComponent()
+                .appending(path: MarkdownDisk.Rule.dot + original.lastPathComponent + MarkdownDisk.Rule.placeholder)
+            let prior = try Data(contentsOf: original)
+            try Data().write(to: placeholder)
+            #expect(throws: Problem.self) { try LibraryStore.load(at: library.root) }
+            #expect(throws: Problem.self) {
+                try request(library, states: [placeholder.lastPathComponent: Sample.missing]) { _ in
+                    Issue.record("同名占位与原件并存时不得下载")
+                }
+            }
+            #expect(try Data(contentsOf: original) == prior)
+            try FileManager.default.removeItem(at: placeholder)
+            #expect(try LibraryStore.load(at: library.root).documents == library.documents)
+        }
+    }
+
+    @Test("占位进入下载队列后真实文件到达，不再向旧名称发出下载请求")
+    func arrivedDuringSubmission() throws {
+        try fixture { library, wiki, _ in
+            let real = wiki.appending(path: Sample.other)
+            try Data().write(to: wiki.appending(path: Sample.legacy))
+            var seen = false
+            let service = MarkdownDownload.Service(inspect: { url in
+                guard url.lastPathComponent == Sample.legacy else { return Sample.local }
+                if seen { try Data(Sample.contents.utf8).write(to: real) }
+                seen = true
+                return Sample.missing
+            }, start: { _ in Issue.record("不应继续请求已冲突的占位") })
+            #expect(throws: Problem.self) {
+                try LibraryFiles.inspectRoot(library.root) { fd in
+                    try MarkdownDownload(service: service).request(root: library.root, fd: fd, expectedID: library.id)
+                }
+            }
+            #expect(try Data(contentsOf: real) == Data(Sample.contents.utf8))
+        }
+    }
+
+    @Test("申请首项后库标志被替换，余下请求全部停止")
+    func changedLibraryMidBatch() throws {
+        try fixture { library, wiki, _ in
+            try Data().write(to: wiki.appending(path: Sample.other))
+            let marker = library.root.appending(path: Policy.manifest)
+            let newMarker = try MarkdownPolicy.encoded(MarkdownPolicy.Marker(id: UUID(), name: Sample.library))
+            var requests = [String]()
+            #expect(throws: Problem.self) {
+                try request(library, states: [Sample.article: Sample.stale, Sample.other: Sample.missing]) {
+                    requests.append($0.lastPathComponent)
+                    try newMarker.write(to: marker, options: .atomic)
+                }
+            }
+            #expect(requests.count == 1)
+            #expect(try Data(contentsOf: marker) == newMarker)
+        }
+    }
+
     @Test("下载前替换根目录，即使复制了相同文件也要拒绝")
     func rootReplacement() throws {
         try fixture { library, _, _ in

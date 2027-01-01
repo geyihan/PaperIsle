@@ -46,6 +46,24 @@ final class WorkspaceEditors {
             return try store.removing(id)
         }.value
     }
+
+    func saveApprovedNote(_ input: MCPNoteDraft, home: URL, consume: @escaping MCPNoteDraft.Consume) async throws {
+        try Task.checkCancellation()
+        await draftWrites.acquire()
+        defer { draftWrites.release() }
+        try Task.checkCancellation()
+        guard let store = drafts else { throw DraftPolicy.unavailable }
+        let work = Task.detached(priority: .userInitiated) {
+            try input.save(in: store, home: home, consume: consume)
+        }
+        let result = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        drafts = result.drafts
+        if !result.confirmed { throw MCPNoteDraft.receiptPending }
+    }
 }
 
 extension Workspace {

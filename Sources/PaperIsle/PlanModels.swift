@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import IsleCore
+import IslePlanning
 
 enum PlanPolicy {
     static let maxDepth = 32, maxTags = 64, maxTitle = Policy.PlanSource.maxTitle
@@ -19,20 +20,15 @@ enum PlanPolicy {
     static let maxTagsText = (maxFacet + 1) * maxTags
     static let maxMarkdownLine = Policy.maxNote
     static let localPrefix = "local_"
-    static let monday = 2
-    static let weekDays = 7
+    static let monday = PlanningCalendar.monday
+    static let weekDays = PlanningCalendar.weekDays
     static let percent = 100
     static let maxGrid = weekDays * 6
-    static let maxYear = 4000
-    static let minYear = 1900
-    static let calendar: Calendar = {
-        var result = Calendar(identifier: .gregorian)
-        result.timeZone = .autoupdatingCurrent
-        result.firstWeekday = monday
-        return result
-    }()
-    static let earliest = calendar.date(from: DateComponents(year: minYear)) ?? .distantPast
-    static let latest = calendar.date(from: DateComponents(year: maxYear, month: 12, day: 31)) ?? .distantFuture
+    static let maxYear = Policy.PlanSource.years.upperBound
+    static let minYear = Policy.PlanSource.years.lowerBound
+    static let calendar = PlanningCalendar.calendar
+    static let earliest = PlanningCalendar.earliest
+    static let latest = PlanningCalendar.latest
     static let invalid = Problem("计划记录含有无效字段或来源信息。")
     static let unknown = "未归类"
     static let groupLabel = "计划中心"
@@ -44,10 +40,7 @@ enum PlanPolicy {
     static let singleLine = CharacterSet.controlCharacters.union(.newlines)
     static let multiline = CharacterSet.controlCharacters.subtracting(.init(charactersIn: "\t\r\n"))
     static func validateDate(_ date: Date?) throws {
-        guard let date else { return }
-        guard date.timeIntervalSinceReferenceDate.isFinite, (earliest...latest).contains(date) else {
-            throw Problem("计划日期超出可用范围。")
-        }
+        try PlanningCalendar.validateDate(date)
     }
 
     static func checkInput(_ value: String, _ field: String, limit: Int) throws {
@@ -336,6 +329,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
     var workLog: PlanWorkLog? = nil
     var progressLog: PlanProgressLog? = nil
     var schedulePinned: Bool? = nil
+    var localRepeat: LocalRepeat? = nil
 
     var hasSchedulePin: Bool {
         schedulePinned == true || scheduleParts?.contains { $0.schedulePinned == true } == true
@@ -353,6 +347,7 @@ struct PlanItem: Identifiable, Codable, Equatable, Sendable {
 
     func validate() throws {
         typealias P = PlanPolicy
+        try validateLocalRepeat()
         try validateMaterials()
         try validateStoredParts()
         try validateWorkLog()

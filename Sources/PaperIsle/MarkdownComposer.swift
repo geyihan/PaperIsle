@@ -676,11 +676,8 @@ struct MarkdownCanvas: NSViewRepresentable {
     func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString string: String?) -> Bool {
         guard !updating, let view, !view.updatingMark, !view.hasMarkedText(), let string else { return true }
         do {
-            let body = textView.string as NSString
-            guard range.location >= 0, range.location <= body.length, range.length >= 0,
-                  range.length <= body.length - range.location, string.utf8.count <= Policy.maxRecord
-            else { throw MarkdownPolicy.limit }
-            try MarkdownPolicy.validate(body.replacingCharacters(in: range, with: string))
+            guard let storage = textView.textStorage else { throw MarkdownPolicy.stale }
+            try MarkdownPolicy.preflight(storage.mutableString, range: range, replacement: string)
             return true
         } catch {
             issue = error.localizedDescription
@@ -703,11 +700,14 @@ struct MarkdownCanvas: NSViewRepresentable {
         if composing != marked { composing = marked }
         if !marked { updateTheme() }
         defer { if !marked { render() } }
-        guard !marked, !view.string.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
+        guard !marked else { return }
+        let actual = view.string
+        guard !actual.utf8.elementsEqual(binding.wrappedValue.utf8) else { return }
         do {
-            try MarkdownPolicy.validate(view.string)
+            // Undo, IME and multi-selection edits need not match preflight.
+            try MarkdownPolicy.validate(actual)
             issue = nil
-            binding.wrappedValue = view.string
+            binding.wrappedValue = actual
             if !finding, wikiWorkspace != nil { view.wiki.changed(in: view) }
             if finding { search(scroll: false) }
         } catch {

@@ -168,8 +168,10 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
 
     deinit { close(directory) }
 
-    func read() throws -> Data? {
-        let fd = openat(directory, filename, Mode.readOnly)
+    func read() throws -> Data? { try read(named: filename) }
+
+    private func read(named name: String) throws -> Data? {
+        let fd = openat(directory, name, Mode.readOnly)
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Settings.unavailable }
         defer { close(fd) }
@@ -237,6 +239,10 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
     }
 
     private func owns(_ fd: Int32, in parent: Int32, name: String) -> Bool {
+        Self.sameFile(fd, in: parent, name: name)
+    }
+
+    private static func sameFile(_ fd: Int32, in parent: Int32, name: String) -> Bool {
         var opened = stat(), current = stat()
         return fstat(fd, &opened) == 0 && fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
             opened.st_dev == current.st_dev && opened.st_ino == current.st_ino &&
@@ -270,29 +276,44 @@ final class LocalArchiveFile<Settings: LocalArchivePolicy> {
               unlinkat(directory, filename, 0) == 0 else { throw Settings.stale }
     }
 
-    func replaceLocked(_ data: Data, replacing baseline: Data?,
-                       validateBeforeRename: (() throws -> Void)? = nil) throws {
+    private func writeStage(_ data: Data) throws -> (descriptor: Int32, name: String) {
         guard !data.isEmpty, data.count <= Settings.maxBytes else { throw Settings.unavailable }
         let temp = ImportScan.Limits.dot + UUID().uuidString
         let fd = openat(directory, temp, Mode.staging, Mode.privateFile)
         guard fd >= 0 else { throw Settings.unavailable }
-        var committed = false
-        defer {
-            if !committed, owns(fd, in: directory, name: temp) { unlinkat(directory, temp, 0) }
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            // A restrictive umask can also remove owner access. Keep the previous
+            // snapshot if the new private file would fail our own read policy.
+            if Settings.requiresPrivateMode, try checkedSize(fd) != data.count { throw Settings.unavailable }
+            return (fd, temp)
+        } catch {
+            if owns(fd, in: directory, name: temp) { unlinkat(directory, temp, 0) }
             close(fd)
+            throw error
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        try handle.write(contentsOf: data)
-        try handle.synchronize()
-        // A restrictive umask can also remove owner access. Keep the previous
-        // snapshot if the new private file would fail our own read policy.
-        if Settings.requiresPrivateMode, try checkedSize(fd) != data.count { throw Settings.unavailable }
-        try validateBeforeRename?()
+    }
+
+    private func installLocked(_ fd: Int32, name: String, replacing baseline: Data?) throws {
         let flags = baseline == nil ? UInt32(RENAME_EXCL) : 0
         guard try read() == baseline, owns(directory, in: AT_FDCWD, name: path),
-              owns(fd, in: directory, name: temp),
-              renameatx_np(directory, temp, directory, filename, flags) == 0 else { throw Settings.stale }
-        committed = true
+              owns(fd, in: directory, name: name),
+              renameatx_np(directory, name, directory, filename, flags) == 0 else { throw Settings.stale }
+    }
+
+    func replaceLocked(_ data: Data, replacing baseline: Data?,
+                       validateBeforeRename: (() throws -> Void)? = nil) throws {
+        let (fd, name) = try writeStage(data)
+        defer { close(fd) }
+        do {
+            try validateBeforeRename?()
+            try installLocked(fd, name: name, replacing: baseline)
+        } catch {
+            if owns(fd, in: directory, name: name) { unlinkat(directory, name, 0) }
+            throw error
+        }
     }
 
     private func validLockFile(_ fd: Int32) -> Bool {
@@ -327,6 +348,52 @@ extension LocalArchiveFile {
         var info = stat()
         guard fstat(directory, &info) == .zero else { throw Settings.unavailable }
         return DirectoryID(device: info.st_dev, inode: info.st_ino)
+    }
+}
+
+extension LocalArchiveFile where Settings == PlanArchivePolicy {
+    /// Only a private, synchronized temporary file crosses the actor boundary.
+    /// No directory lock is held during encoding, writing, or cancellation.
+    final class StagedPlan: Sendable {
+        fileprivate let parent: Int32
+        fileprivate let descriptor: Int32
+        fileprivate let name: String
+        let bytes: Data
+
+        fileprivate init(file: LocalArchiveFile, bytes: Data) throws {
+            let parent = fcntl(file.directory, F_DUPFD_CLOEXEC, Int32.zero)
+            guard parent >= .zero else { throw Settings.unavailable }
+            do {
+                (descriptor, name) = try file.writeStage(bytes)
+            } catch {
+                close(parent)
+                throw error
+            }
+            self.parent = parent
+            self.bytes = bytes
+        }
+
+        deinit {
+            // On success the temporary name is gone. Never remove a replacement.
+            if LocalArchiveFile.sameFile(descriptor, in: parent, name: name) {
+                unlinkat(parent, name, .zero)
+            }
+            close(descriptor)
+            close(parent)
+        }
+    }
+
+    func stagePlan(_ data: Data) throws -> StagedPlan {
+        try StagedPlan(file: self, bytes: data)
+    }
+
+    func installPlanLocked(_ stage: StagedPlan, replacing baseline: Data?) throws {
+        // The staging interval includes a suspension. Compare exact bytes as
+        // well as both pinned identities, even on the first save.
+        guard owns(stage.parent, in: AT_FDCWD, name: path),
+              owns(stage.descriptor, in: directory, name: stage.name),
+              try read(named: stage.name) == stage.bytes else { throw Settings.stale }
+        try installLocked(stage.descriptor, name: stage.name, replacing: baseline)
     }
 }
 

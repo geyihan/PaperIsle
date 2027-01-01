@@ -88,7 +88,11 @@ struct SmartBatchInput: Identifiable, Sendable {
                   item.planned == PlanPolicy.calendar.startOfDay(for: reference),
                   PlanPolicy.calendar.isDate(day, inSameDayAs: reference) else { return Note.unavailable }
         }
-        if confirmsRemaining { return closingDecision(item).exclusion }
+        if confirmsRemaining {
+            let decision = closingDecision(item)
+            if source == .todaySession, decision == .wholeOccurrence { return nil }
+            return decision.exclusion
+        }
         if source == .nextSession {
             guard item.origin != .omniFocus, item.scheduleParts == nil, item.actualSeconds > .zero,
                   let step = PlanNextStep(item: item, now: reference, settings: settings), step.action == .schedule else {
@@ -112,11 +116,16 @@ struct SmartBatchInput: Identifiable, Sendable {
     }
 
     func initialSelection(_ item: PlanItem) -> Bool {
+        guard exclusion(item) == nil else { return false }
+        if item.localRepeat != nil {
+            // A direct request has its own preview. Never preselect an
+            // over-budget whole-task move in a multi-task continuation.
+            if source == .nextSession || source == .todaySession { return true }
+            if source == .nextWeek && item.actualSeconds > .zero { return false }
+        }
         if confirmsRemaining {
-            guard exclusion(item) == nil else { return false }
             return (item.origin != .omniFocus || omniEnabled) && closingDecision(item).selected
         }
-        guard exclusion(item) == nil else { return false }
         guard usesRemainder else { return true }
         if item.origin == .omniFocus { return item.actualSeconds == .zero }
         guard let projection = try? PlanRemainder(item: item, now: reference) else { return false }
@@ -196,7 +205,7 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
     }
 
     static func minutes(_ text: String, for item: PlanItem, allowingParts: Bool = false) -> Int? {
-        guard item.origin != .omniFocus, item.isUnfinished, item.schedulePinned != true,
+        guard item.origin != .omniFocus, item.localRepeat == nil, item.isUnfinished, item.schedulePinned != true,
               allowingParts || item.scheduleParts == nil,
               text.utf8.count <= digits, text.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(text), PlanCapacitySettings.estimatedRange.contains(value),
@@ -222,6 +231,12 @@ struct SmartBatchPanelDraft: Equatable, Sendable {
             try Task.checkCancellation()
             try item.validate()
             guard remaining.remove(item.id) != nil, input.exclusion(item) == nil else { throw PlanArchivePolicy.stale }
+            if item.localRepeat != nil {
+                // A duration override materializes a schedule part. Keep this
+                // occurrence's estimate, log and identity together instead.
+                guard durations[item.id] == nil, reservations[item.id] == nil else { throw Self.invalid }
+                continue
+            }
             let needsRemaining = input.usesRemainder && item.origin != .omniFocus &&
                 (item.scheduleParts != nil || item.actualSeconds > .zero || input.confirmsRemaining)
             let work = needsRemaining ? try PlanRemainder(item: item, now: input.reference,

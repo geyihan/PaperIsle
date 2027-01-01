@@ -157,6 +157,7 @@ private struct InspectorFields: View {
     @UIState private var checkedTime: InspectorTimeChange?
     @UIState private var conflict: String?
     @UIState private var clockRevision = UUID()
+    @UIState private var saving: Task<Void, Never>?
 
     private var timeChange: InspectorTimeChange? {
         guard !stale, item.scheduleParts == nil else { return nil }
@@ -217,6 +218,8 @@ private struct InspectorFields: View {
             Divider()
             footer
         }
+        .disabled(saving != nil)
+        .onDisappear { saving?.cancel() }
         .onChange(of: store.generation, initial: true) { _, _ in state.refresh(model: model) }
         .task(id: directory) { await draft.loadDirectory(directory, model: model) }
         .task(id: timeChange) { await checkTime(timeChange) }
@@ -304,6 +307,7 @@ private struct InspectorFields: View {
                     Text(automatic && choice == .todo ? UI.automatic : choice.label).tag(choice)
                 }
             }.pickerStyle(.segmented).labelsHidden()
+                .disabled(draft.form.repeatStatusLocked(since: draft.original))
             if automatic {
                 Text(item.actualSeconds > .zero ? UI.logged : UI.progressed)
                     .font(.caption).foregroundStyle(Ink.accent).help(UI.scheduled)
@@ -356,14 +360,14 @@ private struct InspectorFields: View {
             if item.scheduleParts == nil {
                 Button(UI.today) { draft.setDay(.now) }
                 Button(UI.tomorrow) { draft.setDay(PlanPolicy.calendar.date(byAdding: .day, value: UI.nextDay, to: .now)) }
-                if item.planned != nil { Button(UI.clear) { draft.setDay(nil) } }
+                if item.planned != nil { Button(UI.clear) { draft.setDay(nil) }.disabled(item.localRepeat != nil) }
             }
-        }.controlSize(.small).disabled(historyFull)
+        }.controlSize(.small).disabled(historyFull || draft.form.repeatLocked(since: draft.original))
         if historyFull {
             Text(PlanArchivePolicy.historyFull.message).font(.caption).foregroundStyle(Ink.secondary)
         }
         PlanPartsEditor(store: store, item: draft.original, showEditor: state.present)
-            .disabled(blocked)
+            .disabled(blocked || item.localRepeat != nil)
         if let parts = item.scheduleParts {
             if !item.isUnfinished {
                 row(UI.parts) { Text(UI.partSummary(parts.count, item.scheduledPartMinutes)) }
@@ -372,13 +376,15 @@ private struct InspectorFields: View {
             row(UI.date) {
                 DatePicker(UI.date, selection: Binding(get: { day }, set: { draft.setDay($0) }),
                            in: PlanPolicy.earliest...PlanPolicy.latest, displayedComponents: .date)
-                    .labelsHidden().disabled(historyFull)
+                    .labelsHidden().disabled(historyFull || draft.form.repeatLocked(since: draft.original))
             }
-            time
+            time.disabled(draft.form.repeatLocked(since: draft.original))
         } else {
             Text(PlanScope.unscheduled.rawValue).font(.callout).foregroundStyle(Ink.secondary)
         }
         if draft.needsReason { TextField(UI.reason, text: $draft.form.reason) }
+        LocalRepeatEditor(item: $draft.form.item, original: draft.original,
+                          hasFamily: draft.directory != directory || draft.family)
         VStack(alignment: .leading, spacing: .zero) {
             estimate
             if let estimateFilter, !blocked, store.issue == nil, WeekEstimateHistory.canOffer(item) {
@@ -588,12 +594,30 @@ private struct InspectorFields: View {
                     Button(UI.advanced) { if !blocked { more(draft.original) } }.disabled(blocked)
                 }
                 Spacer()
-                Button(saveTitle) {
-                    perform { saved(try state.save(draft, model: model)) }
-                }
-                .mistPrimaryAction().disabled(!draft.dirty || stale || validation != nil || model.inProgress || checkedTime != timeChange)
+                Button(saveTitle, action: saveDraft)
+                    .mistPrimaryAction().disabled(!draft.dirty || stale || validation != nil || model.inProgress || checkedTime != timeChange)
             }
         }.padding(.horizontal, MistLayout.toolbarInset).padding(.vertical, MistLayout.interval)
+    }
+
+    private func saveDraft() {
+        guard saving == nil, checkedTime == timeChange else { return }
+        let submission = PlanForm.Submission(draft.form, picked: draft.picked, model: model)
+        let preview = checkedTime
+        error = nil
+        saving = Task { @MainActor in
+            defer { saving = nil }
+            do {
+                let item = try await state.saveFromUI(draft, submission: submission, model: model) {
+                    guard checkedTime == preview, preview == timeChange else { throw PlanArchivePolicy.stale }
+                }
+                saved(item)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

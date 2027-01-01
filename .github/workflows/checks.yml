@@ -20,9 +20,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
+  # A fresh strict build uses a private scratch directory, so it shares
+  # nothing with the normal test/debug build on the other runner.
+  strict:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,37 +33,39 @@ jobs:
         run: |
           swift --version
           python3 -I -B Scripts/test_checks.py
+          python3 -I -B Scripts/test_run_storage.py
           python3 -I -B Scripts/test_distribution_policy.py
           python3 -I -B Scripts/test_distribution.py
+          python3 -I -B Scripts/test_install_verified.py
       - name: Strict concurrency
         timeout-minutes: 15
         run: python3 -I -B Scripts/check_concurrency.py
+
+  regression:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      SETTINGS_FILTER: SettingsSnapshotTests
+      PLANS_FILTER: PlanDerivedSnapshot|PlanDerivedCrossView|PlanQuadrant|TaskBoardProjection|GanttDependency
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Swift tests
         timeout-minutes: 32
         # Avoid concurrent workspace startups competing for the main actor on hosted runners.
-        run: Scripts/test.sh --no-parallel --xunit-output "$RUNNER_TEMP/full.xml"
+        run: |
+          swift --version
+          Scripts/test.sh --no-parallel --xunit-output "$RUNNER_TEMP/full.xml"
+          Scripts/test.sh list --skip-build > "$RUNNER_TEMP/discovered.txt"
       - name: Settings snapshot regression
         timeout-minutes: 8
-        run: Scripts/test.sh --filter SettingsSnapshotTests --xunit-output "$RUNNER_TEMP/settings.xml"
+        run: Scripts/test.sh --skip-build --no-parallel --filter "$SETTINGS_FILTER" --xunit-output "$RUNNER_TEMP/settings.xml"
       - name: Plan derived snapshot contract
         timeout-minutes: 8
-        run: Scripts/test.sh --filter 'PlanDerivedSnapshot|PlanDerivedCrossView|PlanQuadrant|TaskBoardProjection|GanttDependency' --xunit-output "$RUNNER_TEMP/plans.xml"
-      - name: Require executed tests in every Swift run
-        shell: python3 -I -B {0}
-        run: |
-          import os
-          from pathlib import Path
-          from xml.etree import ElementTree
-          folder = Path(os.environ["RUNNER_TEMP"])
-          for group in ("full", "settings", "plans"):
-              # Some SwiftPM versions write a separate report for Swift Testing.
-              reports = [folder / (group + suffix) for suffix in (".xml", "-swift-testing.xml")]
-              count = sum(1 for report in reports if report.is_file()
-                          for case in ElementTree.parse(report).iter("testcase")
-                          if case.find("skipped") is None)
-              if not count:
-                  raise SystemExit(f"No tests executed for {group}")
-              print(f"{group} ran {count} tests")
+        run: Scripts/test.sh --skip-build --no-parallel --filter "$PLANS_FILTER" --xunit-output "$RUNNER_TEMP/plans.xml"
+      - name: Match all executed tests to the built test inventory
+        run: python3 -I -B Scripts/check_swift_tests.py "$RUNNER_TEMP" "$SETTINGS_FILTER" "$PLANS_FILTER"
       - name: Build debug application and example
         timeout-minutes: 10
         run: Scripts/package.sh debug
@@ -72,6 +76,22 @@ jobs:
           helper="$(plutil -extract PaperIsleMCPExecutable raw Config/Info.plist)"
           bundle="$PWD/.build/$app-debug.app/Contents"
           python3 -I -B Scripts/test_mcp.py "$bundle/Helpers/$helper" "$bundle/Resources/ExampleLibrary"
+
+  # Keep the existing required check. A skipped dependency must not make
+  # the aggregate check pass without its strict build or test results.
+  verify:
+    needs: [strict, regression]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require both macOS jobs
+        env:
+          STRICT: ${{ needs.strict.result }}
+          REGRESSION: ${{ needs.regression.result }}
+        run: |
+          echo "strict=$STRICT regression=$REGRESSION"
+          test "$STRICT" = success && test "$REGRESSION" = success
 
   release-candidate:
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_candidate == true) || startsWith(github.ref, 'refs/tags/v') }}

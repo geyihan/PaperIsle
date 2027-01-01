@@ -87,6 +87,7 @@ struct SmartBatchTaskRow: View {
     private enum UI {
         static let remaining = "仍需投入", gap = "本次补排 ", leftover = "安排后待补 "
         static let remote = "已有投入。勾选后按整项估时改期，保留实际用时。"
+        static let repeating = "本机重复任务按完整估时连续排期，保留已用时间。未估时按默认时长安排。"
         static let explicit = "勾选后核对本次安排"
         static let replace = "改到下周会替换原时段。"
         static let existing = "保留原有分段及实际用时"
@@ -146,6 +147,8 @@ struct SmartBatchTaskRow: View {
                 }
                 if let exclusion {
                     Text(exclusion).foregroundStyle(Ink.secondary)
+                } else if item.localRepeat != nil {
+                    Text(UI.repeating).foregroundStyle(Ink.secondary)
                 } else if input.usesRemainder, item.origin == .omniFocus, item.actualSeconds > .zero {
                     Text(UI.remote).foregroundStyle(PlanCalendarLayout.amber)
                 } else if selected, item.origin != .omniFocus {

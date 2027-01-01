@@ -9,12 +9,12 @@ enum ReadingPolicy {
     static let saveDelay: Duration = .milliseconds(450)
     static let maxPosition = Policy.maxRecord * 2
     static let matchLimit = 2_000
-    static let maxHeadingDepth = 6
+    static let maxHeadingDepth = MarkdownHeading.maxHeadingDepth
     static let outlineInterval = 50
     static let findDelay: Duration = .milliseconds(100)
     static let maxQueryBytes = Policy.maxQuery * MemoryLayout<Unicode.Scalar>.size
     static let separator = "\n"
-    static let headingPrefix: Character = "#"
+    static let headingPrefix = MarkdownHeading.headingPrefix
     static let markdown: Set<String> = ["md", "markdown"]
     static let linkScheme = "paperisle-reader"
     static let log = Logger(subsystem: Policy.subsystem, category: "reading")

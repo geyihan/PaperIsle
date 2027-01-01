@@ -13,6 +13,10 @@ struct PlannerPageStateSignature: Equatable {
 }
 
 extension PlanCenter {
+    enum PageStateAccess {
+        case pending, temporary, ready
+    }
+
     private var pageStateStore: PlannerPageStateStore {
         PlannerPageStateStore(home: store.reportHome)
     }
@@ -39,8 +43,8 @@ extension PlanCenter {
     }
 
     func restorePageStateIfNeeded() {
-        guard !pageStateLoaded else { return }
-        defer { pageStateLoaded = true }
+        guard pageStateAccess == .pending else { return }
+        defer { pageStateAccess = .ready }
         guard restoresPageState else {
             PlanWorkflow.log.debug("Skipped planner page state restore for explicit navigation")
             return
@@ -55,7 +59,7 @@ extension PlanCenter {
     }
 
     func savePageState() {
-        guard pageStateLoaded, !inlineDraftContext.isActive else { return }
+        guard pageStateAccess == .ready, !inlineDraftContext.isActive else { return }
         let value = PlannerPageStateStore.State(section: embedded ? nil : section,
                                                 board: boardSession.board,
                                                 quadrants: boardSession.quadrants)

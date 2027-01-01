@@ -68,6 +68,10 @@ enum QuickRescheduleModel {
                                             reason: PlanArchivePolicy.editParts.message)
             }
             if option == .clear {
+                if item.localRepeat != nil {
+                    return QuickRescheduleChoice(option: option, targetDay: nil, disabled: true,
+                                                 reason: LocalRepeatPolicy.needsDate)
+                }
                 let disabled = item.planned == nil
                 return QuickRescheduleChoice(option: option, targetDay: nil, disabled: disabled,
                                              reason: disabled ? "当前未排期" : nil)

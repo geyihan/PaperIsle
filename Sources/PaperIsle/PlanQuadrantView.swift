@@ -232,19 +232,26 @@ struct PlanQuadrantView: View {
     private func updateLanes(_ key: LaneInput?) async {
         guard let key else { lanes = nil; return }
         let request = key.request
+        guard request.version == store.generation else { return }
         let items = store.items, preferences = store.preferences, dependencies = store.dependencies
         let catalog = request.omniEnabled ? store.catalog : nil
+        let derivedCache = store.derivedCache
         let archive = TaskBoardArchive(home: key.home)
-        while !Task.isCancelled, laneInput == key {
+        while !Task.isCancelled, laneInput == key, request.version == store.generation {
             let now = Date()
             guard request.zone == TimeZone.current, request.today == PlanPolicy.calendar.startOfDay(for: now) else {
                 dateChanged()
                 return
             }
             let job = Task.detached(priority: .utility) {
+                let derived = try await derivedCache.snapshot(
+                    items: items, catalog: catalog, preferences: preferences, dependencies: dependencies,
+                    generation: request.version, enabled: request.omniEnabled, now: now,
+                    zone: request.zone, surface: .lanes
+                )
                 let scope = try TaskBoardScope(items: items, catalog: catalog, version: request.version,
                     enabled: request.omniEnabled, preferences: preferences, dependencies: dependencies,
-                    rules: key.rules, filter: request.filter, now: now)
+                    rules: key.rules, filter: request.filter, now: now, derivedSnapshot: derived)
                 try Task.checkCancellation()
                 return try PlannerLaneIndex(archive: archive, scope: scope, catalog: catalog, items: items)
             }
@@ -316,9 +323,11 @@ struct PlanQuadrantView: View {
     }
 
     private func load(_ key: PlanQuadrantPage.Input) async {
+        guard key.request.version == store.generation else { return }
         problem = nil
         let items = store.items, preferences = store.preferences, dependencies = store.dependencies
         let catalog = key.request.omniEnabled ? store.catalog : nil
+        let derivedCache = store.derivedCache
         do {
             if key.query != loaded?.input.query || key.railQuery != loaded?.input.railQuery {
                 if loaded != nil { try await Task.sleep(for: UI.settle) }
@@ -326,8 +335,14 @@ struct PlanQuadrantView: View {
             try Task.checkCancellation()
             let previous = loaded
             let job = Task.detached(priority: .userInitiated) {
-                try PlanQuadrantPage(input: key, items: items, preferences: preferences, catalog: catalog,
-                                     dependencies: dependencies, pending: key.pending, previous: previous)
+                let derived = try await derivedCache.snapshot(
+                    items: items, catalog: catalog, preferences: preferences, dependencies: dependencies,
+                    generation: key.request.version, enabled: key.request.omniEnabled, now: .now,
+                    zone: key.request.zone, surface: .quadrants
+                )
+                return try PlanQuadrantPage(input: key, items: items, preferences: preferences, catalog: catalog,
+                                            dependencies: dependencies, pending: key.pending, previous: previous,
+                                            derivedSnapshot: derived)
             }
             let page = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
             guard !Task.isCancelled, key == input else { return }

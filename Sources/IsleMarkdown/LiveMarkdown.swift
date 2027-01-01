@@ -3,26 +3,33 @@ import IsleCore
 
 /// Read-only source coordinates for the editor. Never replace characters or
 /// resolve a link. Every exposed boundary is an absolute UTF-16 offset.
-struct LiveMarkdown: Sendable {
-    enum Block: Equatable, Sendable {
+package struct LiveMarkdown: Sendable {
+    package enum Block: Equatable, Sendable {
         case body, heading(Int), quote, bullet, ordered, task(Bool), fence, code, rule
     }
 
-    enum Style: Equatable, Sendable {
+    package enum Style: Equatable, Sendable {
         case bold, italic, code, strike, link, highlight, formula
     }
 
-    struct Span: Equatable, Sendable {
-        let range: NSRange
-        let content: NSRange
-        let style: Style
+    package struct Span: Equatable, Sendable {
+        package let range: NSRange
+        package let content: NSRange
+        package let style: Style
     }
 
-    struct Line: Equatable, Sendable {
-        let range: NSRange
-        let prefix: NSRange?
-        let block: Block
-        let spans: [Span]
+    package struct Line: Equatable, Sendable {
+        package let range: NSRange
+        package let prefix: NSRange?
+        package let block: Block
+        package let spans: [Span]
+
+        package init(range: NSRange, prefix: NSRange?, block: Block, spans: [Span]) {
+            self.range = range
+            self.prefix = prefix
+            self.block = block
+            self.spans = spans
+        }
     }
 
     private enum Syntax {
@@ -40,24 +47,26 @@ struct LiveMarkdown: Sendable {
         static let maxNesting = 32, maxInlineUnits = 8_192
     }
 
-    static let maxOrderedDigits = 9
-    let lines: [Line]
-    let tables: [MarkdownTable]
-    let codeBlocks: [LiveCodeBlock]
-    let spacers: [LiveCodeBlock.Spacer]
+    package static let maxOrderedDigits = 9
+    package let lines: [Line]
+    package let tables: [MarkdownTable]
+    package let codeBlocks: [LiveCodeBlock]
+    package let spacers: [LiveCodeBlock.Spacer]
 
     /// Rendering and Return must agree on whether a line is source code.
     /// A deeper quote cannot close a fence, and a fence inside a quote
     /// stops protecting lines after that quote ends.
-    struct Fences {
+    package struct Fences {
         private var open: (fence: ChecklistParser.Fence, depth: Int)?
-        var isOpen: Bool { open != nil }
+        package var isOpen: Bool { open != nil }
 
-        static func depth(_ line: Substring, quoted: Substring?) -> Int {
+        package init() {}
+
+        package static func depth(_ line: Substring, quoted: Substring?) -> Int {
             line[..<(quoted ?? line).startIndex].lazy.filter { $0 == Syntax.quote }.count
         }
 
-        mutating func consume(_ line: Substring, quoted: Substring?) -> Block? {
+        package mutating func consume(_ line: Substring, quoted: Substring?) -> Block? {
             let body = quoted ?? line
             let depth = Self.depth(line, quoted: quoted)
             if let active = open, depth >= active.depth {
@@ -70,7 +79,7 @@ struct LiveMarkdown: Sendable {
         }
     }
 
-    init(_ source: String) throws {
+    package init(_ source: String) throws {
         try Task.checkCancellation()
         tables = try MarkdownTable.parse(source)
         var currentTable = tables.startIndex
@@ -140,10 +149,10 @@ struct LiveMarkdown: Sendable {
         spacers = spaces
     }
 
-    static func isNumberEnd(_ character: Character) -> Bool { Syntax.numberEnds.contains(character) }
+    package static func isNumberEnd(_ character: Character) -> Bool { Syntax.numberEnds.contains(character) }
 
     /// Keep the original digits, including leading zeros, for continued lists.
-    static func orderedMarker(in line: Substring) -> Substring? {
+    package static func orderedMarker(in line: Substring) -> Substring? {
         let digits = line.prefix(maxOrderedDigits).prefix { $0.isASCII && $0.isNumber }
         let rest = line[digits.endIndex...]
         guard !digits.isEmpty, let separator = rest.first, isNumberEnd(separator),
@@ -151,7 +160,7 @@ struct LiveMarkdown: Sendable {
         return digits
     }
 
-    static func quotedContent(in line: Substring) -> Substring? {
+    package static func quotedContent(in line: Substring) -> Substring? {
         var body = line
         while body.first == Syntax.quote, let gap = body.dropFirst().first, ChecklistSyntax.spaces.contains(gap) {
             body = body.dropFirst().drop(while: ChecklistSyntax.spaces.contains)
@@ -159,7 +168,7 @@ struct LiveMarkdown: Sendable {
         return body.startIndex == line.startIndex ? nil : body
     }
 
-    static func isRule(_ line: Substring) -> Bool {
+    package static func isRule(_ line: Substring) -> Bool {
         guard let first = line.first, Syntax.horizontal.contains(first) else { return false }
         // The bold toolbar inserts an empty pair at the caret. It must stay
         // editable as emphasis when focus temporarily leaves that line.
@@ -177,15 +186,15 @@ struct LiveMarkdown: Sendable {
         guard let first = line.first else { return (.body, line) }
         if let quoted { return (.quote, quoted) }
         if isRule(line) { return (.rule, line[line.endIndex...]) }
-        if first == ReadingPolicy.headingPrefix {
-            if let heading = Paragraph.heading(String(line)) {
+        if first == MarkdownHeading.headingPrefix {
+            if let heading = MarkdownHeading.parse(String(line)) {
                 return (.heading(heading.depth), line.dropFirst(heading.depth).drop(while: \.isWhitespace))
             }
             // A newly inserted heading already needs its typing font before
             // the first word is entered. It is not a reader outline entry yet.
-            let marks = line.prefix { $0 == ReadingPolicy.headingPrefix }
+            let marks = line.prefix { $0 == MarkdownHeading.headingPrefix }
             let tail = line[marks.endIndex...]
-            if marks.count <= ReadingPolicy.maxHeadingDepth, !tail.isEmpty, tail.allSatisfy(\.isWhitespace) {
+            if marks.count <= MarkdownHeading.maxHeadingDepth, !tail.isEmpty, tail.allSatisfy(\.isWhitespace) {
                 return (.heading(marks.count), line[line.endIndex...])
             }
         }

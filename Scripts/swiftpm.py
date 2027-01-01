@@ -4,6 +4,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_scope import run_managed
+from test_timeout import DEFAULT_SECONDS, INVALID, TIMEOUT, TIMEOUT_KEY, timeout_seconds
 
 
 BUILD = Path(__file__).resolve().parents[1] / ".build"
@@ -19,6 +24,7 @@ TEST_PATHS = {
     "Developer/usr/lib": LIBRARIES,
 }
 DEVELOPER = "DEVELOPER_DIR"
+ISOLATED = "--paperisle-isolated"
 
 
 def link_tree(root, paths):
@@ -73,25 +79,58 @@ def prepare(action, developer, version, cache):
     return options, {DEVELOPER: str(cache / MAPPINGS / relative)}
 
 
-def main(argv):
+def parse_args(argv):
     if not argv or argv[0] not in ("build", "test"):
         raise ValueError("Expected swift build or test")
     action, *args = argv
-    developer = Path(subprocess.check_output(["xcode-select", "-p"], text=True).strip())
+    isolated = bool(args and args[0] == ISOLATED)
+    if isolated:
+        args = args[1:]
+    flags = args[:args.index("--")] if "--" in args else args
+    custom = any(f == "--scratch-path" or f.startswith("--scratch-path=") for f in flags)
+    if isolated and (custom or any(f in flags for f in (ISOLATED, "--show-bin-path", "--skip-build"))):
+        raise ValueError(f"Invalid options for {ISOLATED}")
+    return action, args, isolated, custom
+
+
+def main(argv):
+    action, args, isolated, custom = parse_args(argv)
+    timed = action == "test"
+    deadline = None
+    if timed:
+        try:
+            deadline = time.monotonic() + timeout_seconds(os.environ.get(TIMEOUT_KEY, str(DEFAULT_SECONDS)))
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return INVALID
+
+    def probe(*cmd):
+        remaining = deadline - time.monotonic() if timed else None
+        return subprocess.check_output(cmd, text=True, timeout=remaining, stderr=subprocess.STDOUT).strip()
+
+    if BUILD.is_symlink():
+        raise ValueError("Unexpected build root link")
+    developer = Path(probe("xcode-select", "-p"))
     if not developer.is_absolute() or not developer.is_dir() or ".." in developer.parts:
         raise ValueError("Invalid active developer directory")
-    if developer.name != CLT:
-        os.execvp("swift", ["swift", *argv])
-    version = VERSION.search(subprocess.check_output(["swift", "--version"], text=True, stderr=subprocess.STDOUT))
-    if not version:
-        raise ValueError("Cannot identify Swift toolchain version")
-    release = tuple(map(int, version.groups()))
-    options, environment = prepare(action, developer, release, BUILD)
-    os.execvpe("swift", ["swift", action, *options, *args], {**os.environ, **environment})
+    options, environment = [], {}
+    if developer.name == CLT:
+        version = VERSION.search(probe("swift", "--version"))
+        if not version:
+            raise ValueError("Cannot identify Swift toolchain version")
+        release = tuple(map(int, version.groups()))
+        options, environment = prepare(action, developer, release, BUILD)
+    # prepare() puts its cache pair first. Preserve all legacy plugin and linker flags.
+    if (isolated or custom) and options[:1] == ["--scratch-path"]:
+        options = options[2:]
+    return run_managed(["swift", action, *options, *args], env={**os.environ, **environment},
+                       timed=timed, isolated=isolated, deadline=deadline)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
+    except subprocess.TimeoutExpired:
+        sys.exit(TIMEOUT)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"SwiftPM setup failed: {error}")

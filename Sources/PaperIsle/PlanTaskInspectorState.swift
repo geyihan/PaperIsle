@@ -233,12 +233,39 @@ final class PlanTaskInspectorState: ObservableObject {
         if live != draft.original { select(live, model: model) }
     }
 
-    func save(_ editing: PlanTaskInspectorDraft, model: Workspace) throws -> PlanItem {
+    private func validate(_ editing: PlanTaskInspectorDraft, model: Workspace) throws {
         guard child == nil, editing === draft, pending == nil, editing.dirty else { throw PlanArchivePolicy.stale }
+        try editing.validate(in: model)
+    }
+
+    func save(_ editing: PlanTaskInspectorDraft, model: Workspace) throws -> PlanItem {
         do {
-            try editing.validate(in: model)
+            try validate(editing, model: model)
             let saved = try editing.form.persist(in: model, replacing: editing.original, picked: editing.picked)
             if editing === draft { reset() }
+            PlanWorkflow.log.info("Saved task from inspector")
+            return saved
+        } catch {
+            PlanWorkflow.log.notice("Task inspector save rejected, draft retained")
+            throw error
+        }
+    }
+
+    func saveFromUI(_ editing: PlanTaskInspectorDraft, submission: PlanForm.Submission,
+                    model: Workspace, verifyBeforeCommit: @MainActor () throws -> Void) async throws -> PlanItem {
+        @MainActor func validateDraft() throws {
+            try validate(editing, model: model)
+            guard submission.matches(editing.form, picked: editing.picked) else { throw PlanArchivePolicy.stale }
+        }
+        do {
+            try validateDraft()
+            let saved = try await submission.persist(in: model, replacing: editing.original) {
+                try verifyBeforeCommit()
+                try validateDraft()
+            }
+            if editing === draft, pending == nil, child == nil, submission.matches(editing.form, picked: editing.picked) {
+                reset()
+            }
             PlanWorkflow.log.info("Saved task from inspector")
             return saved
         } catch {

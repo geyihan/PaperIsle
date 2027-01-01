@@ -7,11 +7,11 @@ private enum PlanConsentUI {
     static let confirm = "确认授权", publish = "授权此快照…", replace = "替换现有授权…"
     static let revoke = "撤回计划授权…", remove = "撤回计划授权", cancel = "取消"
     static let question = "允许此客户端访问预览中的内容？"
-    static let warning = "标题可能含有私人信息。客户端可能将内容发给模型，已发送的内容无法收回。替换授权会清除待审提案，保留已核准的本机草稿。"
+    static let warning = "任务标题和排期可能含有私人信息。客户端可能将内容发给模型，已发送的内容无法收回。替换授权会清除待审提案，保留已核准的本机草稿。"
     static let removeQuestion = "撤回该客户端的计划授权？"
     static let removeDetail = "停止访问本机计划快照并清除待审提案，保留本机草稿、知识库授权与原始任务。"
     static let note = "仅分享所选项目的当前快照。计划文件、客户端凭据或知识库授权变化后需重新授权。"
-    static let privacy = "不提供文件夹路径、任务备注、关联文档或工时。计划授权与扩展开关独立，可在此单独撤回。"
+    static let privacy = "不提供文件夹路径、任务备注、关联文档或实际工时。计划授权与扩展开关独立，可在此单独撤回。"
     static let noProjects = "当前范围没有可授权的活动项目。"
     static let inactive = "尚未授权计划", stale = "快照已失效或不可读取，可撤回或替换。"
     static let saved = "已保存此客户端的计划授权。", removed = "已撤回此客户端的计划授权。"
@@ -27,6 +27,7 @@ private enum PlanConsentUI {
     static func name(_ right: MCPAccess.PlanGrant.Capability) -> String {
         switch right {
         case .tasks: "任务标题和状态"
+        case .schedule: "计划日、时刻、任务截止时间和估时（需先授权任务标题和状态）"
         case .review: "项目完成数量与未完成数量"
         case .proposals: "提交提案草稿，需本机核准"
         }
@@ -34,6 +35,16 @@ private enum PlanConsentUI {
 
     static func list(_ rights: [MCPAccess.PlanGrant.Capability]) -> String {
         rights.map(name).joined(separator: separator)
+    }
+
+    static func summary(_ schedule: MCPAccess.PlanSchedule) -> String {
+        var parts = [String]()
+        if let day = schedule.plannedDay {
+            parts.append("本机计划 " + day + (schedule.plannedTime.map { " " + $0 } ?? ""))
+        }
+        if let due = schedule.dueAt { parts.append("截止 " + due) }
+        if let minutes = schedule.estimatedMinutes { parts.append("预计 \(minutes) 分钟") }
+        return parts.joined(separator: separator)
     }
 }
 
@@ -64,7 +75,12 @@ struct MCPPlanReview: View {
                         ForEach(rows[project.id] ?? []) { row in
                             HStack(alignment: .firstTextBaseline, spacing: UI.gap) {
                                 Text(row.completed ? UI.done : UI.open).foregroundStyle(.secondary).fixedSize()
-                                Text(verbatim: row.title).textSelection(.enabled)
+                                VStack(alignment: .leading, spacing: UI.small) {
+                                    Text(verbatim: row.title).textSelection(.enabled)
+                                    if let schedule = row.schedule {
+                                        Text(verbatim: UI.summary(schedule)).font(.callout).foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
                         Divider()
@@ -130,7 +146,7 @@ struct MCPPlanEditor: View {
         .onDisappear { action?.cancel() }
         .sheet(isPresented: $reviewing) {
             if let access {
-                MCPProposalPane(home: model.files.home, access: access) { reviewing = false }
+                MCPProposalPane(model: model, home: model.files.home, access: access) { reviewing = false }
                     .padding(UI.inset)
                     .frame(width: UI.proposalWidth, height: UI.proposalHeight)
             }
@@ -194,10 +210,9 @@ struct MCPPlanEditor: View {
             ForEach(Right.allCases, id: \.self) { right in
                 Toggle(UI.name(right), isOn: Binding(
                     get: { choices.rights.contains(right) },
-                    set: { enabled in
-                        if enabled { choices.rights.insert(right) } else { choices.rights.remove(right) }
-                    }
-                )).toggleStyle(.checkbox).disabled(scope == nil)
+                    set: { choices.set(right, enabled: $0) }
+                )).toggleStyle(.checkbox)
+                    .disabled(scope == nil || (right == .schedule && !choices.rights.contains(.tasks)))
             }
             Spacer(minLength: .zero)
             Text(UI.note).font(.callout).foregroundStyle(.secondary)

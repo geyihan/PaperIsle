@@ -234,6 +234,7 @@ struct TaskBoardView: View {
     @UIState private var folds = TaskBoardFolds()
     @UIState private var revealAfterMove: UUID?
     @UIState private var boardSelection = TaskBoardSelection()
+    @UIState private var completingSelection = false
     @UIState private var dropLane: TaskBoardLane?
     @UIState private var lastDropScroll = Date.distantPast
     @FocusState private var focusedCardID: UUID?
@@ -525,8 +526,10 @@ struct TaskBoardView: View {
     }
 
     private func load(_ value: Request) async {
+        guard value.input.version == store.generation else { return }
         let items = store.items, prefs = store.preferences, dependencies = store.dependencies
         let catalog = value.input.enabled ? store.catalog : nil
+        let derivedCache = store.derivedCache
         let cached = page?.request.input == value.input ? page?.scope : nil
         let debounce = !value.query.isEmpty && page?.request.query != value.query
         let previous = page?.priorities
@@ -534,9 +537,21 @@ struct TaskBoardView: View {
         let task = Task.detached(priority: .userInitiated) {
             if debounce { try await Task.sleep(for: UI.delay) }
             let snapshot = try file.read()
-            let scope = try cached ?? TaskBoardScope(items: items, catalog: catalog, version: value.input.version,
-                enabled: value.input.enabled, preferences: prefs, dependencies: dependencies,
-                rules: value.input.rules, filter: value.input.filter, now: value.input.clock, includeCompletedHistory: true)
+            var derived: PlanDerivedSnapshot?
+            let scope: TaskBoardScope
+            if let cached {
+                scope = cached
+            } else {
+                derived = try await derivedCache.snapshot(
+                    items: items, catalog: catalog, preferences: prefs, dependencies: dependencies,
+                    generation: value.input.version, enabled: value.input.enabled, now: value.input.clock,
+                    zone: value.input.zone, surface: .taskBoard
+                )
+                scope = try TaskBoardScope(items: items, catalog: catalog, version: value.input.version,
+                    enabled: value.input.enabled, preferences: prefs, dependencies: dependencies,
+                    rules: value.input.rules, filter: value.input.filter, now: value.input.clock,
+                    includeCompletedHistory: true, derivedSnapshot: derived)
+            }
             let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
                                                       period: value.period, sort: value.sort)
             var priorities: PlanQuadrantPage?
@@ -551,8 +566,22 @@ struct TaskBoardView: View {
                                                    railQuery: "", pending: value.input.pending)
                 if previous?.input == input { priorities = previous }
                 else {
+                    var priorityCalendar = PlanPolicy.calendar
+                    priorityCalendar.timeZone = context.zone
+                    let priorityDerived: PlanDerivedSnapshot?
+                    if let derived,
+                       context.version == value.input.version,
+                       context.omniEnabled == value.input.enabled,
+                       context.zone == value.input.zone,
+                       priorityCalendar.isDate(context.today, inSameDayAs: value.input.clock),
+                       priorityCalendar.isDate(derived.now, inSameDayAs: context.today) {
+                        priorityDerived = derived
+                    } else {
+                        priorityDerived = nil
+                    }
                     priorities = try? PlanQuadrantPage(input: input, items: items, preferences: prefs,
-                        catalog: catalog, dependencies: dependencies, pending: input.pending, previous: previous)
+                        catalog: catalog, dependencies: dependencies, pending: input.pending, previous: previous,
+                        derivedSnapshot: priorityDerived)
                 }
                 try Task.checkCancellation()
                 if priorities == nil { PlanArchivePolicy.log.error("Board priorities unavailable") }
@@ -942,31 +971,35 @@ struct TaskBoardView: View {
 
     private func completeSelected(page: Page) {
         let ids = selectedCardIDs
-        guard !ids.isEmpty, page.request == request, canMutate() else { return }
-        do {
-            try check(page)
-            let plan = try TaskBoardBatchPlan.complete(Array(ids), projection: page.projection, scope: page.scope)
-            var updates: [(before: PlanItem, after: PlanItem, reason: String)] = []
-            for id in plan.ids {
-                guard let row = page.scope.cards[id] else { throw TaskBoardPolicy.stale }
-                guard let current = store.items.first(where: { $0.reviewIdentity == row.id }) else {
-                    throw TaskBoardPolicy.stale
+        guard !completingSelection, !ids.isEmpty, page.request == request, canMutate() else { return }
+        completingSelection = true
+        Task { @MainActor in
+            defer { completingSelection = false }
+            do {
+                try check(page)
+                let plan = try TaskBoardBatchPlan.complete(Array(ids), projection: page.projection, scope: page.scope)
+                let originals = try plan.ids.map { id in
+                    guard let item = page.scope.cards[id]?.item, item.reviewIdentity == id,
+                          PlanCalendarMark(item: item, today: page.scope.now).toggleTarget == .done
+                    else { throw TaskBoardPolicy.stale }
+                    return item
                 }
-                let mark = PlanCalendarMark(item: current, today: page.scope.now, completion: .disabled)
-                guard let target = mark.toggleTarget else { throw TaskBoardPolicy.stale }
-                let next = try PlanWorkflow.updating(current, status: target)
-                updates.append((before: current, after: next, reason: ""))
+                try await store.completeFromBoard(originals, version: page.scope.version) {
+                    guard selectedCardIDs == ids else { throw TaskBoardPolicy.stale }
+                    try check(page)
+                }
+                if selectedCardIDs == ids { clearBoardSelection() }
+                reload = UUID()
+            } catch {
+                problem = error.localizedDescription
+                // A shortcut may have replaced the board while the archive was staged.
+                links?.reportAfterLeaving(error.localizedDescription)
             }
-            try store.commitBatch(updates, version: page.scope.version)
-            clearBoardSelection()
-            reload = UUID()
-        } catch {
-            problem = error.localizedDescription
         }
     }
 
     private func canCompleteSelected(page: Page) -> Bool {
-        page.request == request && canMutate() &&
+        !completingSelection && page.request == request && canMutate() &&
             (try? TaskBoardBatchPlan.complete(Array(selectedCardIDs), projection: page.projection,
                                               scope: page.scope)) != nil
     }

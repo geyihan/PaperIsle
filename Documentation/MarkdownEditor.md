@@ -334,8 +334,8 @@
 
 [MarkdownEditingTests](../Tests/PaperIsleTests/MarkdownEditingTests.swift) 覆盖选区边界、中文、带肤色修饰符的字符、组合重音、换行、空末行、大小写切换、过期匹配和超限替换。桌面检查可在空笔记输入两行正文，选中一行切换标题，再查找多处重复文字、全部替换、按 ⌘Z，核对预览和保存后的内容。
 
-[即时解析](../Sources/PaperIsle/LiveMarkdown.swift)输出基于原文的 UTF-16 行、前缀和行内范围。[原生排版](../Sources/PaperIsle/MarkdownTypesetter.swift)只调整字体、段落、标记的显示和装饰。超过 4,096 个 UTF-16 单元的正文停顿 70 毫秒后在后台解析，输入或切换视图会取消旧任务，应用排版前还会复核正文。[代码块补齐](../Sources/PaperIsle/MarkdownFenceInput.swift)和[列表按键](../Sources/PaperIsle/MarkdownContinuation.swift)复用同一套围栏和前缀规则。
+[即时解析](../Sources/IsleMarkdown/LiveMarkdown.swift)输出基于原文的 UTF-16 行、前缀和行内范围。[原生排版](../Sources/PaperIsle/MarkdownTypesetter.swift)只调整字体、段落、标记的显示和装饰。超过 4,096 个 UTF-16 单元的正文停顿 70 毫秒后在后台解析，输入或切换视图会取消旧任务，应用排版前还会复核正文。[代码块补齐](../Sources/PaperIsle/MarkdownFenceInput.swift)和[列表按键](../Sources/PaperIsle/MarkdownContinuation.swift)复用同一套围栏和前缀规则。
 
-[表格解析](../Sources/PaperIsle/MarkdownTable.swift)按行判断围栏、列数和对齐，记录每行的 UTF-16 位置。[表格草稿](../Sources/PaperIsle/MarkdownTableDraft.swift)将编辑结果写成一次替换，再解析验证行列、对齐和文字。[网格](../Sources/PaperIsle/MarkdownGrid.swift)使用同一行的位置绘制并判断点击。表格日志只记操作类型和行列数量。
+[表格解析](../Sources/IsleMarkdown/MarkdownTable.swift)按行判断围栏、列数和对齐，记录每行的 UTF-16 位置。[表格草稿](../Sources/PaperIsle/MarkdownTableDraft.swift)将编辑结果写成一次替换，再解析验证行列、对齐和文字。[网格](../Sources/PaperIsle/MarkdownGrid.swift)使用同一行的位置绘制并判断点击。表格日志只记操作类型和行列数量。
 
 运行 `Scripts/test.sh --filter 'Editor|Markdown|Checklist|WritingTextSelection|DocumentTheme|Reading'` 可复核[语法范围](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[代码块补齐与退出](../Tests/PaperIsleTests/MarkdownFenceInputTests.swift)、[列表续写与删除](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)与[原生文字排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)，并一起检查旧版待办定位、文档主题和写作选区。

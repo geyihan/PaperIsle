@@ -6,6 +6,7 @@ import IsleStorage
 @MainActor
 struct MCPPanel: View {
     static let menu = "MCP 访问…"
+    static let pendingReview = "请先完成提案审核或放弃编辑，再退出纸屿。"
 
     enum Page: CaseIterable {
         case connect, access, activity
@@ -19,11 +20,12 @@ struct MCPPanel: View {
         static let folder = "folder", granted = "checkmark.circle.fill", missingSymbol = "externaldrive.badge.exclamationmark"
         static let header = "MCP 访问"
         static let disclosure = "下方是无凭据模板，只能发现工具。读取资料需生成专属配置，粘贴到个人设置后重启客户端。"
-        static let accessDisclosure = "仅设置当前客户端。更改知识库范围会使该客户端的计划快照失效。客户端可能将内容发给模型。"
+        static let accessDisclosure = "更改当前客户端的知识库范围会使计划快照和待审提案失效。客户端可能将内容发给模型。"
         static let unavailableInstall = "标准位置未找到可用服务。请将完整的「\(MCPConnection.applicationName)」放入系统「应用程序」文件夹后重新检测。"
         static let detect = "检测标准路径"
         static let noGrants = "尚未授权知识库。计划授权单独管理。"
         static let plans = "计划授权…", accessTitle = "授权管理"
+        static let notes = "笔记提案…"
         static let grantedNote = "每份专属配置代表一个客户端，请勿共用。"
         static let configure = "设置范围…", edit = "修改范围…", revoke = "撤回授权…"
         static let invalid = "文件夹已失效 · 暂停读取", inactive = "未授权"
@@ -65,6 +67,7 @@ struct MCPPanel: View {
     @UIState private var editor: MCPRangeDraft?
     @UIState private var showingDrafts = false
     @UIState private var planClient: MCPAccess.Client?
+    @UIState private var noteClient: MCPAccess.Client?
     @UIState private var page: Page
     @UIState private var selection: MCPClientSelection
     @UIState private var issue: String?
@@ -94,7 +97,9 @@ struct MCPPanel: View {
             if let review, case .transfer(_, let shelf, let grant) = review {
                 transferReview(review, shelf, grant)
             } else if showingDrafts {
-                MCPProposalPane(home: model.files.home, access: nil) { showingDrafts = false }
+                MCPProposalPane(model: model, home: model.files.home, access: nil) { showingDrafts = false }
+            } else if let noteClient {
+                MCPNotePane(model: model, client: noteClient) { self.noteClient = nil }
             } else if let planClient {
                 MCPPlanEditor(model: model, client: planClient) { result in
                     self.planClient = nil
@@ -110,7 +115,7 @@ struct MCPPanel: View {
         .padding(Layout.inset)
         .frame(width: Layout.width, height: Layout.height)
         .disabled(busy)
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(busy || model.mcpReviewPending)
         .task { await reload() }
         .alert(decision?.title ?? Layout.header, isPresented: Binding(
             get: { decision != nil }, set: { if !$0 { decision = nil } }
@@ -132,9 +137,9 @@ struct MCPPanel: View {
             Button("取消", role: .cancel) {}
         } message: { action in
             if case .allow(_, _, let previews, _) = action {
-                Text((previews ? Layout.previewsOn : Layout.previewsOff) + Layout.allowNote)
+                Text((previews ? Layout.previewsOn : Layout.previewsOff) + Layout.allowNote + MCPClientDecision.invalidation)
             } else {
-                Text("文档和原件保持不变。客户端已经收到的内容无法收回。")
+                Text("文档和原件保持不变。客户端已经收到的内容无法收回。" + MCPClientDecision.invalidation)
             }
         }
     }
@@ -242,6 +247,7 @@ struct MCPPanel: View {
                 }.frame(maxWidth: .infinity)
                 if let current {
                     Button(Layout.plans) { planClient = current }
+                    Button(Layout.notes) { noteClient = current }
                     Button("移除客户端…", role: .destructive) { decision = .remove(current) }
                 }
             } else {

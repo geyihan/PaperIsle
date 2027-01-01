@@ -5,10 +5,71 @@ import OSLog
 
 typealias PlanTool = MCPContract.PlanTool
 
-private enum PlanField {
+enum PlanField {
     static let project = "project_id", task = "task_id", done = "completed", open = "open"
     static let request = "request_id", accepted = "accepted"
+    static let document = "document_id", day = "planned_day", time = "planned_time"
+    static let due = "due_at", minutes = "estimated_minutes"
     static let page: [ToolField] = [.revision, .offset, .limit]
+    static let required = [project, request, ToolResult.revision, ToolResult.title]
+    static let schedule: Set<String> = [day, time, due, minutes]
+    static let proposal = Set(required).union(schedule).union([ToolResult.sources])
+    static let references = [ToolResult.library, document, ToolResult.revision]
+    static let minimum = 1
+
+    static func id(_ key: String, in args: Object) throws -> UUID {
+        guard let raw = args[key] as? String, let id = UUID(uuidString: raw),
+              raw.uppercased() == id.uuidString else { throw RPCError.params }
+        return id
+    }
+}
+
+extension MCPAccess.ProposalSource {
+    static var schema: Object {
+        let fields = PlanField.references
+        let properties = Dictionary(uniqueKeysWithValues: fields.map { ($0, ToolField.revision.schema) })
+        let item: Object = ["type": "object", "properties": properties, "required": fields,
+                            "additionalProperties": false]
+        return ["type": "array", "items": item, "minItems": PlanField.minimum, "maxItems": limit,
+                "uniqueItems": true, "description": "已授权笔记，document_id 使用检索结果的 topic_id，revision 使用该知识库修订。"]
+    }
+
+    static func parse(_ value: Any?) throws -> [Self]? {
+        guard let value else { return nil }
+        guard let list = value as? [Any], !list.isEmpty, list.count <= limit else { throw RPCError.params }
+        let references = try list.map { element -> Self in
+            guard let row = element as? Object, Set(row.keys) == Set(PlanField.references) else { throw RPCError.params }
+            return try Self(library: PlanField.id(ToolResult.library, in: row),
+                            document: PlanField.id(PlanField.document, in: row),
+                            revision: PlanField.id(ToolResult.revision, in: row))
+        }
+        do { try validate(references) } catch { throw RPCError.params }
+        return references
+    }
+}
+
+private extension MCPAccess.PlanSchedule {
+    static func parse(_ args: Object) throws -> Self? {
+        guard !PlanField.schedule.isDisjoint(with: args.keys) else { return nil }
+        func string(_ key: String) throws -> String? {
+            guard let value = args[key] else { return nil }
+            guard let text = value as? String else { throw RPCError.params }
+            return text
+        }
+        let minutes = integer(args[PlanField.minutes])
+        guard args[PlanField.minutes] == nil || minutes != nil else { throw RPCError.params }
+        // Apply local timezone rules to new submissions in the inbox, after
+        // detecting exact retries that may have crossed timezones.
+        return try Self(plannedDay: string(PlanField.day), plannedTime: string(PlanField.time),
+                        dueAt: string(PlanField.due), estimatedMinutes: minutes)
+    }
+
+    func write(to row: inout Object) {
+        if let plannedDay { row[PlanField.day] = plannedDay }
+        if let plannedTime { row[PlanField.time] = plannedTime }
+        if let dueAt { row[PlanField.due] = dueAt }
+        if let estimatedMinutes { row[PlanField.minutes] = estimatedMinutes }
+    }
 }
 
 extension PlanTool {
@@ -23,9 +84,9 @@ extension PlanTool {
 
     private var explanation: String {
         switch self {
-        case .propose: "提交单行任务提案供用户在本机审核。重复发送同一提案须沿用 request_id。不会直接创建任务或修改计划。"
+        case .propose: "提交任务标题及可选排期、估时和来源供本机审核。计划日和时刻按此 Mac 本地时间解释，时刻需同时指定日期。截止时间须带时区。重试时沿用 request_id 和原内容。不会直接创建任务或修改计划。"
         case .projects: "列出已授权计划快照的项目及 revision。续页须带同一 revision。"
-        case .tasks: "按项目列出当前快照内的末级任务标题和完成状态。用 \(PlanTool.projects.rawValue) 返回的 project_id 与 revision。"
+        case .tasks: "按项目列出快照内的末级任务标题和状态。另获排期授权时返回已有的本地日期、时刻、截止时间和估时分钟数。用 \(PlanTool.projects.rawValue) 返回的 project_id 与 revision。"
         case .review: "按项目汇总快照内的未完成和完成数量。用 \(PlanTool.projects.rawValue) 返回的 revision。"
         }
     }
@@ -38,10 +99,17 @@ extension PlanTool {
             required.append(PlanField.project)
         }
         if self == .propose {
+            typealias Schedule = MCPAccess.PlanSchedule
             let uuid = ToolField.revision.schema
-            let text: Object = ["type": "string", "minLength": 1, "maxLength": MCPAccess.PlanProposal.titleLimit]
+            let text: Object = ["type": "string", "minLength": PlanField.minimum, "maxLength": MCPAccess.PlanProposal.titleLimit]
             schema = [PlanField.project: uuid, PlanField.request: uuid, ToolResult.revision: uuid, ToolResult.title: text]
-            required = schema.keys.sorted()
+            schema[PlanField.day] = ["type": "string", "format": "date", "pattern": Schedule.dayPattern]
+            schema[PlanField.time] = ["type": "string", "pattern": Schedule.timePattern]
+            schema[PlanField.due] = ["type": "string", "format": "date-time", "maxLength": MCPTime.maxBytes]
+            schema[PlanField.minutes] = ["type": "integer", "minimum": Schedule.estimates.lowerBound,
+                                         "maximum": Schedule.estimates.upperBound]
+            schema[ToolResult.sources] = MCPAccess.ProposalSource.schema
+            required = PlanField.required.sorted()
         }
         let input: Object = ["type": "object", "properties": schema, "required": required, "additionalProperties": false]
         return ["name": rawValue, "description": explanation, "inputSchema": input,
@@ -109,8 +177,10 @@ extension PlanTool {
             for row in snapshot.content.tasks where row.project == id {
                 try Task.checkCancellation()
                 append {
-                    [PlanField.task: row.id.uuidString, PlanField.project: id.uuidString,
-                     ToolResult.title: row.title, PlanField.done: row.completed]
+                    var item: Object = [PlanField.task: row.id.uuidString, PlanField.project: id.uuidString,
+                                        ToolResult.title: row.title, PlanField.done: row.completed]
+                    if grant.capabilities.contains(.schedule) { row.schedule?.write(to: &item) }
+                    return item
                 }
             }
         }
@@ -129,16 +199,14 @@ extension PlanTool {
     }
 
     private func proposal(_ args: Object) throws -> MCPAccess.PlanProposal {
-        func uuid(_ key: String) throws -> UUID {
-            guard let raw = args[key] as? String, let id = UUID(uuidString: raw),
-                  raw.uppercased() == id.uuidString else { throw RPCError.params }
-            return id
-        }
-        guard Set(args.keys) == [PlanField.request, ToolResult.revision, PlanField.project, ToolResult.title],
+        guard PlanField.proposal.isSuperset(of: args.keys),
               let title = args[ToolResult.title] as? String else { throw RPCError.params }
         do {
-            return try MCPAccess.PlanProposal(id: uuid(PlanField.request), revision: uuid(ToolResult.revision),
-                                              project: uuid(PlanField.project), title: title)
+            return try MCPAccess.PlanProposal(id: PlanField.id(PlanField.request, in: args),
+                                              revision: PlanField.id(ToolResult.revision, in: args),
+                                              project: PlanField.id(PlanField.project, in: args), title: title,
+                                              schedule: MCPAccess.PlanSchedule.parse(args),
+                                              sources: MCPAccess.ProposalSource.parse(args[ToolResult.sources]))
         } catch { throw RPCError.params }
     }
 

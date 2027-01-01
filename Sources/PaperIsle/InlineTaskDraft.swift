@@ -332,13 +332,38 @@ extension InlineTaskDraft {
                         catalog: catalog, local: local, external: remote)
     }
 
-    @MainActor func saveLocal(store: PlanStore, enabled: Bool) throws -> PlanItem {
-        try store.checkRevision(version)
+    /// Compare the typed row, not the copy from which date expressions have
+    /// already been removed. A late field edit must survive a rejected write.
+    func matchesLocalInput(_ live: Self) -> Bool {
+        !useOmni && !live.useOmni && version == live.version && anchor == live.anchor &&
+            depth == live.depth && local?.item == live.local?.item &&
+            title.utf8.elementsEqual(live.title.utf8) && note.utf8.elementsEqual(live.note.utf8) &&
+            planned == live.planned && plannedClock == live.plannedClock && due == live.due &&
+            estimatedMinutes == live.estimatedMinutes && tagIDs == live.tagIDs &&
+            manualSchedule == live.manualSchedule && manualEstimate == live.manualEstimate &&
+            ignoredFragments == live.ignoredFragments
+    }
+
+    @MainActor private func validatedLocal(store: PlanStore, enabled: Bool) throws -> PlanItem {
         let checked = try checkedLocal()
         let work = try store.preferences.workScope.resolve(catalog: enabled ? store.catalog : nil)
         guard !work.unavailable, work.includes(checked) else { throw PlanWorkScope.outside }
         try store.preferences.checkEditedTags(checked.tags, replacing: [], catalog: enabled ? store.catalog : nil)
+        return checked
+    }
+
+    @MainActor func saveLocal(store: PlanStore, enabled: Bool) throws -> PlanItem {
+        try store.checkRevision(version)
+        let checked = try validatedLocal(store: store, enabled: enabled)
         try store.save(checked, replacing: nil)
+        return store.items.first(where: { $0.id == checked.id }) ?? checked
+    }
+
+    @MainActor func saveLocalFromUI(store: PlanStore, enabled: Bool,
+                                    verifyBeforeCommit: @MainActor () throws -> Void) async throws -> PlanItem {
+        guard version == store.generation else { throw PlanArchivePolicy.stale }
+        let checked = try validatedLocal(store: store, enabled: enabled)
+        try await store.saveFromUI(checked, replacing: nil, version: version, verifyBeforeCommit: verifyBeforeCommit)
         return store.items.first(where: { $0.id == checked.id }) ?? checked
     }
 }

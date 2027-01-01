@@ -23,9 +23,17 @@ final class WorkspacePlanner {
     private let canAccess: @MainActor () -> Bool
     @ObservationIgnored private(set) lazy var actions = ActionPreferences(home: home)
     let omniWrites = OmniWriteback()
+    let planWrites: PlanWriteQueue
     let windowAccess = OmniWindowAccess()
     var companionEntry: CompanionNavigation?
-    @ObservationIgnored private(set) lazy var plans = PlanStore(home: home, weekClock: { .now }, weekCatalog: canAccess)
+    var quickRequest: QuickOpenNavigation?
+    @ObservationIgnored private(set) var loadedPlans: PlanStore?
+    var plans: PlanStore {
+        if let loadedPlans { return loadedPlans }
+        let store = PlanStore(home: home, writes: planWrites, weekClock: { .now }, weekCatalog: canAccess)
+        loadedPlans = store
+        return store
+    }
     var taskLinks: TaskLinkStore { plans.taskLinks }
     @ObservationIgnored private(set) lazy var omniRefresh = OmniRefreshController(
         checkpoint: .init(home: home), settingsHome: home, read: read
@@ -36,8 +44,10 @@ final class WorkspacePlanner {
         canAccess: canAccess
     )
 
-    init(home: URL, read: @escaping OmniRefreshController.Read, canAccess: @escaping @MainActor () -> Bool) {
+    init(home: URL, read: @escaping OmniRefreshController.Read, canAccess: @escaping @MainActor () -> Bool,
+         writeActivity: @escaping @MainActor () -> Void = {}) {
         self.home = home
+        planWrites = PlanWriteQueue(activityChanged: writeActivity)
         self.read = read
         self.canAccess = canAccess
     }
@@ -49,8 +59,9 @@ final class WorkspacePlanner {
     func blocked(panel: Panel?, inProgress: Bool) -> Bool {
         if case .taskLinks = panel { return true }
         if case .companion = panel { return true }
+        if case .planner = panel, quickRequest != nil { return true }
         if case .planner(let seed, _) = panel, seed != nil, !visible { return true }
-        return inProgress || editing || omniWrites.busy
+        return inProgress || editing || omniWrites.busy || planWrites.busy
     }
 }
 
@@ -61,7 +72,7 @@ extension Workspace {
     // own presentation state and still need to handle commands within it.
     var plannerHomeHasSheet: Bool { showingPlannerHome && planner.hostWindow?.attachedSheet != nil }
     var plannerHomeLocked: Bool {
-        showingPlannerHome && (editingPlan || planner.homeDraft || planner.homeDialog || omniWrites.busy)
+        showingPlannerHome && (editingPlan || planner.homeDraft || planner.homeDialog || omniWrites.busy || planner.planWrites.busy)
     }
     var presentingPlanner: Bool {
         if case .planner = panel { return true }

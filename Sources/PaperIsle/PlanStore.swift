@@ -14,6 +14,7 @@ enum PlanArchivePolicy: LocalArchivePolicy {
     static let progressSchema = 15, syncedProgressSchema = 16
     static let goalSchema = 17, syncedGoalSchema = 18
     static let headingSchema = 19, syncedHeadingSchema = 20
+    static let repeatSchema = 21, syncedRepeatSchema = 22
     static let partZone = Problem("原计划日与当前时区的日首不一致。请为首段另选日期，或切回原时区再调整。")
     static let editParts = Problem("此任务有分段排期，请在任务详情的“分段排期”中调整。")
     static let inheritedPartDeadline = Problem("下级任务的排期时段晚于新的上级截止时间，请先调整分段排期。")
@@ -42,6 +43,13 @@ enum PlanArchivePolicy: LocalArchivePolicy {
         let detail = (error as? Problem)?.message ?? invalidSync.message
         return Problem("OmniFocus 第 \(position) 条任务未通过校验。\(detail)本次未更新任何计划。")
     }
+}
+
+enum PlanRepeatUpgradeBackup: LocalArchivePolicy {
+    static let file = "plans-before-local-repeat.json"
+    static let maxBytes = PlanArchivePolicy.maxBytes
+    static let unavailable = Problem("无法保留启用本机重复任务前的备份，原计划未改写。")
+    static let stale = unavailable
 }
 
 enum PlanHeadingUpgradeBackup: LocalArchivePolicy {
@@ -278,7 +286,9 @@ final class PlanStore: ObservableObject {
                 (catalog?.hasExtendedMetadata == true)
             // Old clients must reject archives with a catalog or scheduled metadata.
             self.directories = directories.isEmpty ? nil : directories
-            if preferences.projectHeadings != nil {
+            if items.contains(where: { $0.localRepeat != nil }) {
+                schema = catalog == nil ? Config.repeatSchema : Config.syncedRepeatSchema
+            } else if preferences.projectHeadings != nil {
                 schema = catalog == nil ? Config.headingSchema : Config.syncedHeadingSchema
             } else if preferences.weeklyProjectGoals != nil ||
                 items.contains(where: { $0.progressLog?.containsPartReview == true }) {
@@ -321,7 +331,8 @@ final class PlanStore: ObservableObject {
                 schema == Config.syncedOutlineSchema || schema == Config.syncedScheduledSchema ||
                 schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
                 schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
-                schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema {
+                schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema ||
+                schema == Config.syncedRepeatSchema {
                 catalog = try fields.decode(OmniCatalog.self, forKey: .catalog)
                 documents = try fields.decode([String: [EntryKey]].self, forKey: .projectDocuments)
             } else {
@@ -338,13 +349,13 @@ final class PlanStore: ObservableObject {
                  Config.scheduledSchema, Config.syncedScheduledSchema, Config.materialSchema, Config.syncedMaterialSchema,
                  Config.sessionSchema, Config.syncedSessionSchema, Config.pinSchema, Config.syncedPinSchema,
                  Config.progressSchema, Config.syncedProgressSchema, Config.goalSchema, Config.syncedGoalSchema,
-                 Config.headingSchema, Config.syncedHeadingSchema:
+                 Config.headingSchema, Config.syncedHeadingSchema, Config.repeatSchema, Config.syncedRepeatSchema:
                 var records = try fields.nestedUnkeyedContainer(forKey: .weeks)
                 guard catalog != nil || schema == Config.outlineSchema ||
                       schema == Config.scheduledSchema || schema == Config.materialSchema ||
                       schema == Config.sessionSchema || schema == Config.pinSchema ||
                       schema == Config.progressSchema || schema == Config.goalSchema ||
-                      schema == Config.headingSchema || !records.isAtEnd,
+                      schema == Config.headingSchema || schema == Config.repeatSchema || !records.isAtEnd,
                       (records.count ?? .zero) <= WeekPolicy.maxWeeks else { throw WeekPolicy.invalid }
                 var count = 0
                 while !records.isAtEnd {
@@ -361,7 +372,8 @@ final class PlanStore: ObservableObject {
             if fields.contains(.directories) {
                 guard schema == Config.syncedMaterialSchema || schema == Config.syncedSessionSchema ||
                       schema == Config.syncedPinSchema || schema == Config.syncedProgressSchema ||
-                      schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema else { throw Config.unavailable }
+                      schema == Config.syncedGoalSchema || schema == Config.syncedHeadingSchema ||
+                      schema == Config.syncedRepeatSchema else { throw Config.unavailable }
                 directories = try fields.decode([String: [CustomerDirectory]].self, forKey: .directories)
                 guard !directories.isEmpty else { throw Config.unavailable }
                 try CustomerDirectory.validate(directories)
@@ -475,6 +487,7 @@ final class PlanStore: ObservableObject {
                 throw Config.invalidSync
             }
             try PlanWorkLog.validate(items)
+            if schema >= Config.repeatSchema { try LocalRepeatPolicy.validateSeries(items) }
             try LocalTaskTree.check(items)
             try WeekIdentities.validate(items)
             if let headings = preferences.projectHeadings {
@@ -513,7 +526,11 @@ final class PlanStore: ObservableObject {
     private var installedSchema = Config.legacy
     let taskLinks: TaskLinkStore
     let syncActivity = OmniSyncActivity()
-    @Published private(set) var generation = UUID()
+    private let writes: PlanWriteQueue
+    private(set) var derivedCache = PlanDerivedCache()
+    @Published private(set) var generation = UUID() {
+        didSet { derivedCache = PlanDerivedCache() }
+    }
     @Published private(set) var smartBatchUndo: SmartBatchUndo?
     @Published private(set) var items = [PlanItem]()
     @Published private(set) var weeks = [WeekSnapshot]()
@@ -529,9 +546,10 @@ final class PlanStore: ObservableObject {
 
     private let weekRecorder: WeekBaselineRecorder?
 
-    init(home: URL = Desktop.home, weekClock: (@MainActor () -> Date)? = nil,
+    init(home: URL = Desktop.home, writes: PlanWriteQueue? = nil, weekClock: (@MainActor () -> Date)? = nil,
          weekCatalog: @escaping @MainActor () -> Bool = { true }) {
         self.home = home
+        self.writes = writes ?? PlanWriteQueue()
         weekRecorder = weekClock.map { WeekBaselineRecorder(clock: $0, useCatalog: weekCatalog) }
         taskLinks = TaskLinkStore(home: home)
         reload()
@@ -594,20 +612,42 @@ final class PlanStore: ObservableObject {
     }
 
     /// Preserve the last successful import across unrelated local edits.
+    private typealias BuildArchive = @Sendable () throws -> Archive
+    private typealias TaskChange = (build: BuildArchive, checkLinks: (@Sendable () throws -> Void)?)
+    private typealias Occurrence = (current: PlanItem, next: PlanItem)
+
+    private func snapshotBuilder(items: [PlanItem]? = nil, preferences: PlanPreferences? = nil,
+                                 weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
+                                 dependencies: [PlanDependency]? = nil,
+                                 directories: [String: [CustomerDirectory]]? = nil,
+                                 occurrences: [Occurrence] = []) -> BuildArchive {
+        // Capture the revision as values. Neither the builder nor the encoder
+        // reads a live store when running on a background executor.
+        let previous = self.items, next = items ?? previous, prefs = preferences ?? self.preferences
+        let history = weeks ?? self.weeks, docs = documents ?? projectDocuments
+        let links = dependencies ?? self.dependencies, folders = directories ?? self.directories
+        let changed = items != nil
+        return { [catalog, lastSync] in
+            var retained = prefs.retainingFocus(in: next)
+            if changed {
+                if !occurrences.isEmpty {
+                    retained.projectHeadings = try retained.projectHeadings?.assigningNextOccurrences(occurrences)
+                }
+                retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog, previous: previous)
+                if let goals = retained.weeklyProjectGoals {
+                    retained.weeklyProjectGoals = ProjectWeeklyGoals.retaining(goals, from: previous, in: next, catalog: catalog)
+                }
+            }
+            return Archive(items: next, preferences: retained, lastSync: lastSync, weeks: history,
+                           catalog: catalog, projectDocuments: docs, dependencies: links, directories: folders)
+        }
+    }
+
     private func snapshot(items: [PlanItem]? = nil, preferences: PlanPreferences? = nil,
                           weeks: [WeekSnapshot]? = nil, documents: [String: [EntryKey]]? = nil,
                           dependencies: [PlanDependency]? = nil, directories: [String: [CustomerDirectory]]? = nil) throws -> Archive {
-        let next = items ?? self.items
-        var retained = (preferences ?? self.preferences).retainingFocus(in: next)
-        if items != nil {
-            retained.projectHeadings = try retained.projectHeadings?.retainingTasks(next, catalog: catalog, previous: self.items)
-        }
-        if items != nil, let goals = retained.weeklyProjectGoals {
-            retained.weeklyProjectGoals = ProjectWeeklyGoals.retaining(goals, from: self.items, in: next, catalog: catalog)
-        }
-        return Archive(items: next, preferences: retained, lastSync: lastSync,
-                weeks: weeks ?? self.weeks, catalog: catalog, projectDocuments: documents ?? projectDocuments,
-                dependencies: dependencies ?? self.dependencies, directories: directories ?? self.directories)
+        try snapshotBuilder(items: items, preferences: preferences, weeks: weeks, documents: documents,
+                            dependencies: dependencies, directories: directories)()
     }
 
     func configure(_ preferences: PlanPreferences) throws {
@@ -621,6 +661,12 @@ final class PlanStore: ObservableObject {
     /// which they were opened. A selection cannot authorize a different task.
     func editHeading(_ edit: ProjectHeadings.Edit, for item: PlanItem, version: UUID,
                      omniEnabled: Bool) throws {
+        let id = try validateHeading(edit, item: item, version: version, omniEnabled: omniEnabled)
+        try applyHeading(edit, projectID: id)
+    }
+
+    private func validateHeading(_ edit: ProjectHeadings.Edit, item: PlanItem, version: UUID,
+                                 omniEnabled: Bool) throws -> String {
         try checkRevision(version)
         guard let project = item.project, headingDirectory.permits(item, omniEnabled: omniEnabled),
               items.contains(item),
@@ -631,7 +677,7 @@ final class PlanStore: ObservableObject {
             guard member == item.reviewIdentity else { throw Config.stale }
         case .create(_, nil), .rename, .move, .delete: break
         }
-        try applyHeading(edit, projectID: project.id)
+        return project.id
     }
 
     /// A project without tasks may have headings. Verify its live directory
@@ -646,20 +692,50 @@ final class PlanStore: ObservableObject {
     }
 
     func editHeading(_ edit: ProjectHeadings.Edit, in projectID: String, version: UUID, omniEnabled: Bool) throws {
+        try validateHeading(edit, projectID: projectID, version: version, omniEnabled: omniEnabled)
+        try applyHeading(edit, projectID: projectID)
+    }
+
+    private func validateHeading(_ edit: ProjectHeadings.Edit, projectID: String, version: UUID,
+                                 omniEnabled: Bool) throws {
         switch edit {
         case .assign, .create(_, .some): throw Config.stale
         case .create(_, nil), .rename, .move, .delete: break
         }
         _ = try headingProject(projectID, version: version, omniEnabled: omniEnabled)
-        try applyHeading(edit, projectID: projectID)
     }
 
-    private func applyHeading(_ edit: ProjectHeadings.Edit, projectID: String) throws {
+    private func headingChange(_ edit: ProjectHeadings.Edit, projectID: String) throws -> BuildArchive? {
         var next = preferences
         let result = try (preferences.projectHeadings ?? .init()).applying(edit, in: projectID)
         next.projectHeadings = result.headings.isEmpty ? nil : result
-        guard next != preferences else { return }
-        try publish(snapshot(preferences: next), operation: .projectHeading)
+        return next == preferences ? nil : snapshotBuilder(preferences: next)
+    }
+
+    private func applyHeading(_ edit: ProjectHeadings.Edit, projectID: String) throws {
+        if let build = try headingChange(edit, projectID: projectID) {
+            try publish(build(), operation: .projectHeading)
+        }
+    }
+
+    func editHeadingFromUI(_ edit: ProjectHeadings.Edit, for item: PlanItem, version: UUID,
+                           omniEnabled: Bool, verifyBeforeCommit: @MainActor () throws -> Void = {}) async throws {
+        try await writes.run {
+            let id = try validateHeading(edit, item: item, version: version, omniEnabled: omniEnabled)
+            if let build = try headingChange(edit, projectID: id) {
+                try await publishPrepared(build, operation: .projectHeading, verifyBeforeCommit: verifyBeforeCommit)
+            }
+        }
+    }
+
+    func editHeadingFromUI(_ edit: ProjectHeadings.Edit, in projectID: String, version: UUID,
+                           omniEnabled: Bool, verifyBeforeCommit: @MainActor () throws -> Void = {}) async throws {
+        try await writes.run {
+            try validateHeading(edit, projectID: projectID, version: version, omniEnabled: omniEnabled)
+            if let build = try headingChange(edit, projectID: projectID) {
+                try await publishPrepared(build, operation: .projectHeading, verifyBeforeCommit: verifyBeforeCommit)
+            }
+        }
     }
 
     func saveDependencies(_ next: [PlanDependency], version: UUID,
@@ -792,6 +868,29 @@ final class PlanStore: ObservableObject {
     func commitBatch(_ updates: [(before: PlanItem, after: PlanItem, reason: String)], version: UUID,
                      checking lags: GanttLagArchive.Snapshot? = nil) throws {
         guard !updates.isEmpty else { return }
+        let update = try batchChange(updates, version: version)
+        try publish(update.build(), operation: .save, checking: lags) { try update.checkLinks?() }
+    }
+
+    func completeFromBoard(_ originals: [PlanItem], version: UUID,
+                           verifyBeforeCommit: @MainActor () throws -> Void) async throws {
+        try await writes.run {
+            guard !originals.isEmpty, originals.count <= items.count else { throw Config.stale }
+            let now = Date.now
+            let updates = try originals.map { item in
+                guard item.origin == .local, item.isUnfinished else { throw Config.stale }
+                return (item, try PlanWorkflow.updating(item, status: .done, now: now), "")
+            }
+            let update = try batchChange(updates, version: version)
+            try await publishPrepared(update.build, operation: .save) {
+                try verifyBeforeCommit()
+                try update.checkLinks?()
+            }
+        }
+    }
+
+    private func batchChange(_ updates: [(before: PlanItem, after: PlanItem, reason: String)],
+                             version: UUID) throws -> TaskChange {
         try checkRevision(version)
         guard updates.count <= items.count else { throw Config.stale }
         let now = Date()
@@ -801,10 +900,13 @@ final class PlanStore: ObservableObject {
             guard indices.updateValue(index, forKey: item.id) == nil else { throw Config.stale }
         }
         var cancelledIDs = Set<UUID>()
+        var occurrences = [Occurrence]()
         for entry in updates {
             try WeekSchedule.checkReason(entry.reason)
             guard let index = indices.removeValue(forKey: entry.before.id),
-                  entry.after.id == entry.before.id, next[index] == entry.before else { throw Config.stale }
+                  entry.after.id == entry.before.id, next[index] == entry.before,
+                  entry.before.origin == entry.after.origin,
+                  entry.before.localRepeat == entry.after.localRepeat else { throw Config.stale }
             var updated = entry.after
             guard updated.workLog == entry.before.workLog else { throw Config.editLog }
             try entry.before.checkWholeTaskEdit(updated)
@@ -822,6 +924,9 @@ final class PlanStore: ObservableObject {
             try PlanPolicy.validateDate(updated.due)
             if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: entry.before.planned, reason: entry.reason.clean, at: now)
+            if let future = try LocalRepeatPolicy.successor(before: entry.before, after: updated) {
+                occurrences.append((updated, future))
+            }
             if !updated.status.countsAsWork { cancelledIDs.insert(updated.id) }
             next[index] = updated
         }
@@ -840,7 +945,23 @@ final class PlanStore: ObservableObject {
         let nextDeps = cancelledIDs.isEmpty
             ? dependencies
             : PlanDependencyValidator.pruning(removedIDs: cancelledIDs, from: dependencies)
-        try publish(snapshot(items: next, dependencies: nextDeps), operation: .save, checking: lags)
+        return try taskSnapshot(next, dependencies: nextDeps, occurrences: occurrences)
+    }
+
+    // Keep completion and all newly generated tasks in one locked swap. A
+    // receipt arriving during preparation must invalidate the capacity check.
+    private func taskSnapshot(_ next: [PlanItem], dependencies: [PlanDependency],
+                              occurrences: [Occurrence], checkLinks: (@Sendable () throws -> Void)? = nil) throws -> TaskChange {
+        guard !occurrences.isEmpty else {
+            return (snapshotBuilder(items: next, dependencies: dependencies), checkLinks)
+        }
+        let verify = try checkCreationCapacity(remote: false, additional: occurrences.count)
+        Config.log.debug("Preparing local occurrences, count=\(occurrences.count, privacy: .public)")
+        let combined = occurrences.map(\.next) + next
+        return (snapshotBuilder(items: combined, dependencies: dependencies, occurrences: occurrences), {
+            try checkLinks?()
+            try verify()
+        })
     }
 
     /// Capture the receipt revision used for the count. Reread those exact
@@ -858,6 +979,11 @@ final class PlanStore: ObservableObject {
 
     func save(_ item: PlanItem, replacing original: PlanItem?, reason: String = "",
               verifyBeforeCommit: () throws -> Void = {}) throws {
+        try validateTaskEdit(item, replacing: original)
+        try persistTask(item, replacing: original, reason: reason, verifyBeforeCommit: verifyBeforeCommit)
+    }
+
+    private func validateTaskEdit(_ item: PlanItem, replacing original: PlanItem?) throws {
         if let original {
             try original.checkWholeTaskEdit(item)
             // Focus commits the note and a single new session atomically. No general
@@ -869,11 +995,44 @@ final class PlanStore: ObservableObject {
                 guard expected.workLog == item.workLog else { throw Config.editLog }
             }
         }
-        try persistTask(item, replacing: original, reason: reason, verifyBeforeCommit: verifyBeforeCommit)
+    }
+
+    /// Edits tied to an editor or a creation request require its exact version.
+    /// Consecutive local status changes can instead validate their original
+    /// occurrence when the preceding change has finished.
+    func saveFromUI(_ item: PlanItem, replacing original: PlanItem?, reason: String = "",
+                    version: UUID? = nil, verifyBeforeCommit: @MainActor () throws -> Void = {}) async throws {
+        try await writes.run {
+            if let version {
+                guard version == generation else { throw Config.stale }
+            } else {
+                guard let original, original.origin != .omniFocus,
+                      item.status != original.status,
+                      try PlanWorkflow.updating(original, status: item.status, now: item.completed ?? .now) == item
+                else { throw Config.stale }
+            }
+            try validateTaskEdit(item, replacing: original)
+            let update = try taskChange(item, replacing: original, reason: reason)
+            try await publishPrepared(update.build, operation: .save) {
+                try verifyBeforeCommit()
+                try update.checkLinks?()
+            }
+            logHierarchyChange(item, original: original)
+        }
     }
 
     private func persistTask(_ item: PlanItem, replacing original: PlanItem?, reason: String,
                              verifyBeforeCommit: () throws -> Void = {}) throws {
+        let update = try taskChange(item, replacing: original, reason: reason)
+        try publish(update.build(), operation: .save) {
+            try verifyBeforeCommit()
+            try update.checkLinks?()
+        }
+        logHierarchyChange(item, original: original)
+    }
+
+    private func taskChange(_ item: PlanItem, replacing original: PlanItem?, reason: String) throws
+        -> TaskChange {
         guard issue == nil else { throw Config.unavailable }
         try WeekSchedule.checkReason(reason)
         try PlanPolicy.validateDate(item.planned)
@@ -883,12 +1042,12 @@ final class PlanStore: ObservableObject {
             guard item.origin == .local, let parent = items.first(where: { $0.id == parentID }),
                   parent.origin == .local, item.id != parent.id else { throw LocalTaskTree.Rule.invalid }
             guard parent.scheduleParts == nil else { throw Config.editParts }
+            guard parent.localRepeat == nil else { throw LocalRepeatPolicy.invalid }
             guard LocalTaskTree.open(parent.status) else { throw LocalTaskTree.Rule.inactive }
             guard parent.project?.id == item.project?.id else { throw LocalTaskTree.Rule.project }
         }
-        let checkCapacity: (@Sendable () throws -> Void)?
+        var checkLinks: (@Sendable () throws -> Void)?
         if let original {
-            checkCapacity = nil
             guard let index = items.firstIndex(where: { $0.id == item.id }), items[index] == original,
                   original.origin == item.origin, original.original == item.original,
                   original.moves == item.moves, original.markdown == item.markdown,
@@ -907,6 +1066,7 @@ final class PlanStore: ObservableObject {
                     let addition = (item.materials ?? []).contains { !(original.materials ?? []).contains($0) }
                     guard !addition || ExistingTaskLink.canAttach(original, catalog: catalog) else { throw Config.remoteOnly }
                     try taskLinks.checkRevision()
+                    checkLinks = taskLinks.reviewRevisionCheck()
                     allowed.materials = item.materials
                 }
                 guard allowed == item else { throw Config.remoteOnly }
@@ -917,7 +1077,7 @@ final class PlanStore: ObservableObject {
         } else {
             guard item.origin != .omniFocus else { throw Config.remoteOnly }
             guard item.original == nil, item.moves.isEmpty, item.progressLog == nil else { throw Config.stale }
-            checkCapacity = try checkCreationCapacity(remote: false)
+            checkLinks = try checkCreationCapacity(remote: false)
             if updated.planned == nil { updated.plannedClock = nil }
             try schedule(&updated, previous: nil, reason: reason.clean, at: Date())
             if updated.localParentID == nil { next.insert(updated, at: .zero) }
@@ -933,10 +1093,12 @@ final class PlanStore: ObservableObject {
         let nextDependencies = updated.status.countsAsWork
             ? dependencies
             : PlanDependencyValidator.pruning(removedIDs: [updated.id], from: dependencies)
-        try publish(snapshot(items: next, dependencies: nextDependencies), operation: .save) {
-            try verifyBeforeCommit()
-            try checkCapacity?()
-        }
+        let future = try LocalRepeatPolicy.successor(before: original, after: updated)
+        return try taskSnapshot(next, dependencies: nextDependencies,
+                                occurrences: future.map { [(updated, $0)] } ?? [], checkLinks: checkLinks)
+    }
+
+    private func logHierarchyChange(_ item: PlanItem, original: PlanItem?) {
         if item.localParentID != original?.localParentID {
             Config.log.info("Saved local task hierarchy, nested=\(item.localParentID != nil)")
         }
@@ -1064,7 +1226,10 @@ final class PlanStore: ObservableObject {
         guard updated != original else { return original }
         var revised = items
         revised[index] = updated
-        try publish(snapshot(items: revised), operation: .save)
+        let future = try LocalRepeatPolicy.successor(before: original, after: updated)
+        let change = try taskSnapshot(revised, dependencies: dependencies,
+                                      occurrences: future.map { [(updated, $0)] } ?? [])
+        try publish(change.build(), operation: .save) { try change.checkLinks?() }
         Config.log.info("Saved local progress, time=\(session != nil), edit=\(editing != nil)")
         return updated
     }
@@ -1163,6 +1328,38 @@ final class PlanStore: ObservableObject {
         }
     }
 
+    /// Looking for a note must not initialize the editor, capture a weekly
+    /// baseline or decode a large plan on the main actor. Only reuse a
+    /// validated projection while the archive is byte-for-byte unchanged.
+    struct SearchSnapshot: Sendable {
+        let version = UUID()
+        let items: [PlanItem]
+        let work: PlanWorkScope
+        let catalog: OmniCatalog?
+        let digest: Data
+        private let bytes: Data?
+
+        private init(_ archive: Archive, bytes: Data?) {
+            self.bytes = bytes
+            items = archive.items
+            work = archive.preferences.workScope
+            catalog = archive.catalog
+            digest = ReportSourceStamp.digest(bytes)
+        }
+
+        static func read(home: URL, cached: Self? = nil) throws -> Self {
+            try Task.checkCancellation()
+            let file = try File(home: home)
+            let bytes = try file.read()
+            if let cached, cached.bytes == bytes { return cached }
+            let archive = try bytes.map { try JSONDecoder().decode(Archive.self, from: $0) }
+                ?? Archive(weeks: [], catalog: nil)
+            try Task.checkCancellation()
+            guard try file.read() == bytes else { throw Config.stale }
+            return Self(archive, bytes: bytes)
+        }
+    }
+
     func checkRevision(_ version: UUID) throws {
         guard issue == nil else { throw Config.unavailable }
         guard version == generation, try File(home: home).read() == baseline else {
@@ -1184,6 +1381,7 @@ final class PlanStore: ObservableObject {
     struct FollowUpUndo {
         fileprivate let before: PlanItem
         fileprivate let after: PlanItem
+        fileprivate let generated: PlanItem?
         let version: UUID
 
         var id: UUID { before.id }
@@ -1204,14 +1402,32 @@ final class PlanStore: ObservableObject {
         guard row.canToggle else { throw item.origin == .omniFocus ? Config.remoteOnly : Config.cannotToggle }
         let next = try PlanWorkflow.updating(item, status: item.status == .done ? .todo : .done)
         try save(next, replacing: item)
+        let generated = item.localRepeat.flatMap { rule in
+            items.first { $0.localRepeat?.seriesID == rule.seriesID && $0.isUnfinished }
+        }
         Config.log.info("Weekly follow-up status saved")
-        return FollowUpUndo(before: item, after: next, version: generation)
+        return FollowUpUndo(before: item, after: next, generated: generated, version: generation)
     }
 
     func undoFollowUp(_ token: FollowUpUndo, draft: WeekScheduleDraft) throws {
         guard !draft.contains(token.id) else { throw Config.pendingAssignment }
         try checkRevision(token.version)
-        try save(token.before, replacing: token.after)
+        if let generated = token.generated {
+            guard !draft.contains(generated.id) else { throw Config.pendingAssignment }
+            guard let source = items.firstIndex(of: token.after),
+                  let occurrence = items.firstIndex(of: generated), occurrence != source else { throw Config.stale }
+            var restored = items
+            restored[source] = token.before
+            restored.remove(at: occurrence)
+            let calendar = CalendarSyncStore(home: home)
+            try calendar.withExclusiveSync {
+                let receipts = try calendar.read()
+                guard receipts.value.links[generated.reviewIdentity] == nil else { throw Config.stale }
+                try publish(snapshot(items: restored), operation: .save) { try calendar.check(receipts) }
+            }
+        } else {
+            try save(token.before, replacing: token.after)
+        }
         Config.log.info("Weekly follow-up status restored")
     }
 
@@ -1831,14 +2047,24 @@ final class PlanStore: ObservableObject {
         item.moves.append(PlanMove(from: previous, to: to, reason: description, at: at))
     }
 
-    private func install(_ snapshot: Archive, baseline: Data?) {
+    private struct Installation: Sendable {
+        let preferences: PlanPreferences
+        let changedMaterials: TaskMaterialIndex?
+
+        init(_ snapshot: Archive, previous: [PlanItem]) {
+            preferences = snapshot.preferences.retainingFocus(in: snapshot.items)
+            changedMaterials = previous == snapshot.items ? nil : TaskMaterialIndex(items: snapshot.items)
+        }
+    }
+
+    private func install(_ snapshot: Archive, baseline: Data?, prepared: Installation? = nil) {
+        let changes = prepared ?? Installation(snapshot, previous: items)
         if smartBatchUndo != nil { smartBatchUndo = nil }
         generation = UUID()
         self.baseline = baseline
         installedSchema = snapshot.schema
         if weeks != (snapshot.weeks ?? []) { weeks = snapshot.weeks ?? [] }
-        let active = snapshot.preferences.retainingFocus(in: snapshot.items)
-        if preferences != active { preferences = active }
+        if preferences != changes.preferences { preferences = changes.preferences }
         if lastSync != snapshot.lastSync { lastSync = snapshot.lastSync }
         if catalog != snapshot.catalog {
             headingDirectory = ProjectHeadingDirectory(catalog: snapshot.catalog)
@@ -1847,8 +2073,8 @@ final class PlanStore: ObservableObject {
         if projectDocuments != (snapshot.projectDocuments ?? [:]) { projectDocuments = snapshot.projectDocuments ?? [:] }
         if dependencies != (snapshot.dependencies ?? []) { dependencies = snapshot.dependencies ?? [] }
         if directories != (snapshot.directories ?? [:]) { directories = snapshot.directories ?? [:] }
-        if items != snapshot.items {
-            materialIndex = TaskMaterialIndex(items: snapshot.items)
+        if let changedMaterials = changes.changedMaterials {
+            materialIndex = changedMaterials
             items = snapshot.items
         }
         captureWeekIfNeeded()
@@ -1867,127 +2093,93 @@ final class PlanStore: ObservableObject {
 
     /// Both files share the plan directory lock. Preserve the first pre-upgrade
     /// revision verbatim, even if the schema drops back after removing tasks.
+    /// Preserve the historical ordering and per-feature refusal reasons. A
+    /// single change may cross several thresholds, all from the same bytes.
+    private func preserveUpgrades(schema: Int, file: File) throws {
+        guard let baseline, schema > installedSchema else { return }
+        var validated: (bytes: Data, schema: Int)?
+
+        func preserve<Backup: LocalArchivePolicy>(_ policy: Backup.Type, before threshold: Int) throws {
+            guard installedSchema < threshold, threshold <= schema else { return }
+            guard try file.read() == baseline else { throw Config.stale }
+            do {
+                let backup = try file.siblingLocked(policy, home: home)
+                if let existing = try backup.read() {
+                    // One upgrade can leave identical originals in several
+                    // slots. Only reuse a validation of the exact same bytes.
+                    if validated?.bytes != existing {
+                        validated = (existing, try JSONDecoder().decode(Archive.self, from: existing).schema)
+                    }
+                    guard let validated, validated.schema < threshold else { throw Backup.unavailable }
+                } else {
+                    try backup.replaceLocked(baseline, replacing: nil)
+                    guard try backup.read() == baseline else { throw Backup.unavailable }
+                    Config.log.info("Preserved plan archive before schema \(threshold, privacy: .public)")
+                }
+            } catch {
+                Config.log.error("Plan upgrade stopped before schema \(threshold, privacy: .public)")
+                throw Backup.unavailable
+            }
+        }
+
+        try preserve(PlanGoalUpgradeBackup.self, before: Config.goalSchema)
+        try preserve(PlanProgressUpgradeBackup.self, before: Config.progressSchema)
+        try preserve(PlanPinUpgradeBackup.self, before: Config.pinSchema)
+        try preserve(PlanSessionUpgradeBackup.self, before: Config.sessionSchema)
+        try preserve(MaterialUpgradeBackup.self, before: Config.materialSchema)
+        try preserve(PlanUpgradeBackup.self, before: Config.scheduledSchema)
+        try preserve(PlanHeadingUpgradeBackup.self, before: Config.headingSchema)
+        try preserve(PlanRepeatUpgradeBackup.self, before: Config.repeatSchema)
+    }
+
     private func commitLocked(_ data: Data, schema: Int, file: File) throws {
-        if schema >= Config.goalSchema, installedSchema < Config.goalSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanGoalUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.goalSchema else { throw PlanGoalUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanGoalUpgradeBackup.unavailable }
-                    Config.log.info("Preserved plan archive before first weekly goal or reservation review")
-                }
-            } catch {
-                Config.log.error("Goal or reservation review archive upgrade stopped before writing")
-                throw PlanGoalUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.progressSchema, installedSchema < Config.progressSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanProgressUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.progressSchema else { throw PlanProgressUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanProgressUpgradeBackup.unavailable }
-                    Config.log.info("Preserved plan archive before first progress note")
-                }
-            } catch {
-                Config.log.error("Progress archive upgrade stopped before writing")
-                throw PlanProgressUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.pinSchema, installedSchema < Config.pinSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanPinUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.pinSchema else { throw PlanPinUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanPinUpgradeBackup.unavailable }
-                    Config.log.info("Preserved plan archive before first schedule pin")
-                }
-            } catch {
-                Config.log.error("Pinned schedule archive upgrade stopped before writing")
-                throw PlanPinUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.sessionSchema, installedSchema < Config.sessionSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanSessionUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.sessionSchema else { throw PlanSessionUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanSessionUpgradeBackup.unavailable }
-                    Config.log.info("Preserved pre-session plan archive")
-                }
-            } catch {
-                Config.log.error("Plan session archive upgrade stopped before writing")
-                throw PlanSessionUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.materialSchema, installedSchema < Config.materialSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(MaterialUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.materialSchema else { throw MaterialUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw MaterialUpgradeBackup.unavailable }
-                    Config.log.info("Preserved pre-material plan archive")
-                }
-            } catch {
-                Config.log.error("Material archive upgrade stopped before writing")
-                throw MaterialUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.scheduledSchema, installedSchema < Config.scheduledSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let previous = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard previous.schema < Config.scheduledSchema else { throw PlanUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanUpgradeBackup.unavailable }
-                    Config.log.info("Preserved local planner archive before schema upgrade")
-                }
-            } catch {
-                Config.log.error("Could not preserve local planner archive, upgrade stopped")
-                throw PlanUpgradeBackup.unavailable
-            }
-        }
-        if schema >= Config.headingSchema, installedSchema < Config.headingSchema, let baseline {
-            guard try file.read() == baseline else { throw Config.stale }
-            do {
-                let backup = try file.siblingLocked(PlanHeadingUpgradeBackup.self, home: home)
-                if let existing = try backup.read() {
-                    let saved = try JSONDecoder().decode(Archive.self, from: existing)
-                    guard saved.schema < Config.headingSchema else { throw PlanHeadingUpgradeBackup.unavailable }
-                } else {
-                    try backup.replaceLocked(baseline, replacing: nil)
-                    guard try backup.read() == baseline else { throw PlanHeadingUpgradeBackup.unavailable }
-                    Config.log.info("Preserved plan archive before first project heading")
-                }
-            } catch {
-                Config.log.error("Project heading archive upgrade stopped before writing")
-                throw PlanHeadingUpgradeBackup.unavailable
-            }
-        }
+        try preserveUpgrades(schema: schema, file: file)
         try file.replaceLocked(data, replacing: baseline)
+    }
+
+    /// Construct, validate, encode and synchronize a private candidate away
+    /// from the UI. Only the final compare and rename may publish a plan.
+    private func publishPrepared(_ build: @escaping BuildArchive, operation: Operation,
+                                 verifyBeforeCommit: @MainActor () throws -> Void) async throws {
+        let trace = UUID().uuidString
+        let version = generation, zone = TimeZone.current
+        Config.log.info("Preparing plan \(operation.rawValue, privacy: .public) \(trace, privacy: .public)")
+        do {
+            let file = try File(home: home)
+            let identity = try file.directoryID()
+            let work = Task.detached(priority: .userInitiated) { [home, items] in
+                try Task.checkCancellation()
+                let snapshot = try build()
+                let bytes = try Self.encoded(snapshot)
+                try Task.checkCancellation()
+                let changes = Installation(snapshot, previous: items)
+                let destination = try File(home: home)
+                guard try destination.directoryID() == identity else { throw Config.stale }
+                return (snapshot, changes, try destination.stagePlan(bytes))
+            }
+            let (snapshot, changes, stage) = try await withTaskCancellationHandler(
+                operation: { try await work.value }, onCancel: { work.cancel() })
+            try Task.checkCancellation()
+            guard issue == nil, generation == version, zone == TimeZone.current else { throw Config.stale }
+            try file.exclusively {
+                weekRecorder?.capture(self, lockedPlan: file)
+                try verifyBeforeCommit()
+                try Task.checkCancellation()
+                guard issue == nil, generation == version, zone == TimeZone.current else { throw Config.stale }
+                try preserveUpgrades(schema: snapshot.schema, file: file)
+                try Task.checkCancellation()
+                try file.installPlanLocked(stage, replacing: baseline)
+            }
+            // A cancellation after rename must never leave RAM behind disk.
+            install(snapshot, baseline: stage.bytes, prepared: changes)
+            Config.log.info("Plan commit \(trace, privacy: .public) finished, count \(snapshot.items.count, privacy: .public)")
+        } catch is CancellationError {
+            Config.log.info("Cancelled plan commit \(trace, privacy: .public)")
+            throw CancellationError()
+        } catch {
+            Config.log.error("Plan commit failed \(trace, privacy: .public)")
+            throw error as? Problem ?? Config.failed
+        }
     }
 
     private func publish(_ snapshot: Archive, operation: Operation,

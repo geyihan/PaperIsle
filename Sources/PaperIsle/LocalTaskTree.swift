@@ -75,7 +75,7 @@ struct LocalTaskTree: Sendable {
     static func open(_ status: PlanStatus) -> Bool { status == .todo || status == .doing }
 
     static func canAddChild(to item: PlanItem) -> Bool {
-        item.scheduleParts == nil && open(item.status)
+        item.localRepeat == nil && item.scheduleParts == nil && open(item.status)
     }
 
     func permits(_ parent: PlanItem, for item: PlanItem) -> Bool {

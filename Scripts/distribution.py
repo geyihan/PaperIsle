@@ -17,7 +17,8 @@ from bundle import (ADHOC, APPLE_EVENTS, DEVELOPER, DIST, ENTITLEMENTS, INSTALL_
 from swiftpm import MAPPINGS
 
 BUILD = ROOT / ".build"
-TARGETS = ("debug", "candidate", "release", DEVELOPER)
+REHEARSAL = "rehearsal"
+TARGETS = ("debug", "candidate", REHEARSAL, "release", DEVELOPER)
 PROFILE = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}"
 CERTIFICATE = re.compile(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"Developer ID Application: [^"\n]+ \(('
                          + TEAM + r')\)"\s*$', re.MULTILINE)
@@ -69,7 +70,7 @@ def identity(product):
 
 def workspace(path, *, staging=False):
     directory = Path(path).absolute()
-    pattern = r"package\.[A-Za-z0-9]{8}" if staging else r"distribution\.[A-Za-z0-9_-]{8}"
+    pattern = r"package\.[A-Za-z0-9_]{8}" if staging else r"distribution\.[A-Za-z0-9_-]{8}"
     require(directory.parent == BUILD and re.fullmatch(pattern, directory.name)
             and directory.resolve(strict=True) == directory and directory.is_dir()
             and directory.stat().st_uid == os.getuid() and directory.stat().st_mode & 0o077 == 0,
@@ -176,6 +177,9 @@ def package(product, target, stage):
              "--identifier", product.identifier + ".dmg", disk)
     mode = verify_image(app, disk, product, final=False, rehearse=True)
     require(mode == (DEVELOPER if signed else ADHOC), "镜像签名模式不符")
+    if target == REHEARSAL:
+        print("已核对只读镜像及模拟安装副本，演练不生成分发副本")
+        return
     if target == "release":
         promote(product, app, disk)
         return

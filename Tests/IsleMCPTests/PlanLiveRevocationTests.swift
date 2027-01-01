@@ -15,6 +15,10 @@ struct PlanLiveRevocationTests {
         static let project = "合成项目"
         static let task = "仅本次可见任务"
         static let proposal = "合成提案"
+        static let library = "隔离提案来源库"
+        static let estimate = 30
+        static let body = "合成待审正文"
+        static let grant = "grant_id", text = "body"
         static let timeout: Int32 = 5_000
         static let exitLimit: DispatchTimeInterval = .seconds(5)
         static var meta: Object {
@@ -24,10 +28,10 @@ struct PlanLiveRevocationTests {
 
     /// One request in flight. Wait for its complete frame before changing the
     /// registry, without restarting the helper or changing its environment.
-    private func call(_ tool: PlanTool, arguments: Object, input: FileHandle, output: FileHandle,
+    private func call(_ tool: String, arguments: Object, input: FileHandle, output: FileHandle,
                       denied: Bool = false) throws -> String {
         let id = UUID().uuidString
-        let params: Object = ["name": tool.rawValue, "arguments": arguments, "_meta": Fixture.meta]
+        let params: Object = ["name": tool, "arguments": arguments, "_meta": Fixture.meta]
         let request: Object = ["jsonrpc": ProtocolConfig.rpc, "id": id, "method": "tools/call", "params": params]
         var bytes = try JSONSerialization.data(withJSONObject: request)
         bytes.append(LineBuffer.delimiter)
@@ -50,7 +54,7 @@ struct PlanLiveRevocationTests {
         let result = try #require(payload["result"] as? Object)
         try #require(result["isError"] as? Bool == denied)
         if denied {
-            for name in [Fixture.task, Fixture.project, Fixture.proposal] {
+            for name in [Fixture.task, Fixture.project, Fixture.proposal, Fixture.body] {
                 #expect(frame.range(of: Data(name.utf8)) == nil)
             }
         }
@@ -68,7 +72,13 @@ struct PlanLiveRevocationTests {
         try fs.setAttributes([.posixPermissions: Fixture.file], ofItemAtPath: source.path)
         let registry = MCPAccess.Registry(home: home)
         let issued = try registry.issue(name: Fixture.client)
-        let client = issued.client
+        let root = home.appending(path: Fixture.library, directoryHint: .isDirectory)
+        let original = Document(title: Fixture.library, body: Fixture.body)
+        let book = try LibraryStore.save(original, in: LibraryStore.create(at: root, name: Fixture.library))
+        try registry.allow(book, for: issued.client)
+        let client = try #require(try registry.catalog().clients.first)
+        let citation: Object = [ToolResult.library: book.id.uuidString, ToolResult.revision: book.revision.uuidString,
+                                PlanField.document: original.id.uuidString]
         let project = UUID()
         let content = try MCPAccess.PlanExport(projects: [.init(id: project, title: Fixture.project, summary: nil)],
             tasks: [.init(id: UUID(), project: project, title: Fixture.task, completed: false)])
@@ -105,8 +115,10 @@ struct PlanLiveRevocationTests {
             if tool == .propose {
                 arguments["request_id"] = UUID().uuidString
                 arguments["title"] = Fixture.proposal
+                arguments[PlanField.minutes] = Fixture.estimate
+                arguments[ToolResult.sources] = [citation]
             }
-            return try call(tool, arguments: arguments, input: input.fileHandleForWriting,
+            return try call(tool.rawValue, arguments: arguments, input: input.fileHandleForWriting,
                             output: output.fileHandleForReading, denied: denied)
         }
         #expect(try send(.tasks, initial).contains(Fixture.task))
@@ -119,12 +131,41 @@ struct PlanLiveRevocationTests {
         _ = try send(.propose, next)
         let pending = try registry.pendingProposals(for: client, at: registry.planSlot(for: client))
         #expect(pending.map(\.title) == [Fixture.proposal])
+        #expect(pending.first?.schedule?.estimatedMinutes == Fixture.estimate)
+        #expect(pending.first?.sources?.first?.document == original.id)
+        func notes(_ tool: NoteTool, _ fields: Object = [:], denied: Bool = false) throws -> String {
+            try call(tool.rawValue, arguments: fields, input: input.fileHandleForWriting,
+                     output: output.fileHandleForReading, denied: denied)
+        }
+        func configure(_ enabled: Bool) throws {
+            let state = try registry.noteState(for: client, library: book.id)
+            try registry.configureNotes(for: client, library: book.id, replacing: state, enabled: enabled)
+        }
+        _ = try notes(.targets, denied: true)
+        try configure(true)
+        let generation = try #require(try registry.noteState(for: client, library: book.id).generation)
+        #expect(try notes(.targets).contains(generation.uuidString))
+        let note: Object = [PlanField.request: UUID().uuidString, Fixture.grant: generation.uuidString,
+                            ToolResult.library: book.id.uuidString, ToolResult.revision: book.revision.uuidString,
+                            ToolResult.title: Fixture.proposal, Fixture.text: Fixture.body, ToolResult.sources: [citation]]
+        let receipt = try notes(.propose, note)
+        #expect(!receipt.contains(Fixture.body))
+        #expect(try notes(.propose, note) == receipt)
+        let state = try registry.noteState(for: client, library: book.id)
+        #expect(state.proposals.map(\.body) == [Fixture.body])
+        try configure(false)
+        _ = try notes(.targets, denied: true)
+        try configure(true)
+        _ = try notes(.propose, note, denied: true)
+        #expect(try send(.tasks, next).contains(Fixture.task))
         _ = try registry.issue(name: Fixture.client, replacing: client)
+        _ = try notes(.targets, denied: true)
         _ = try send(.tasks, next, denied: true)
         _ = try send(.propose, next, denied: true)
         try input.fileHandleForWriting.close()
         try #require(done.wait(timeout: .now() + Fixture.exitLimit) == .success)
         #expect(child.terminationStatus == .zero)
         #expect(try Data(contentsOf: source) == Fixture.source)
+        #expect(try LibraryStore.load(at: root).revision == book.revision)
     }
 }

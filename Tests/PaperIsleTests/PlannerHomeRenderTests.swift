@@ -93,7 +93,8 @@ struct PlannerHomeRenderTests {
             window.contentView = host
             defer { window.contentView = nil; window.close() }
 
-            @MainActor func check(_ section: PlanCenter.Section?, size: CGSize, preview: String? = nil) async throws {
+            @MainActor func check(_ section: PlanCenter.Section?, size: CGSize, preview: String? = nil,
+                                  surface: PlanDerivedCache.Surface? = nil) async throws {
                 window.setContentSize(size)
                 let deadline = ContinuousClock.now.advanced(by: Sample.timeout)
                 repeat {
@@ -101,7 +102,10 @@ struct PlannerHomeRenderTests {
                     try await Task.sleep(for: Sample.step)
                     host.layoutSubtreeIfNeeded()
                     if model.plannerVisible == (section != nil), model.plannerHomeSection == section,
-                       host.bounds.size == size { break }
+                       host.bounds.size == size {
+                        guard let surface else { break }
+                        if await store.derivedCache.consumers.contains(surface) { break }
+                    }
                     try #require(ContinuousClock.now < deadline)
                 } while true
                 try #require(model.panel == nil && window.attachedSheet == nil && !window.isVisible)
@@ -114,8 +118,16 @@ struct PlannerHomeRenderTests {
 
             try await check(nil, size: Desktop.launchSize)
             model.openPlannerHome(.taskBoard)
-            try await check(.taskBoard, size: Desktop.launchSize, preview: Sample.board)
+            try await check(.taskBoard, size: Desktop.launchSize, preview: Sample.board, surface: .taskBoard)
+            let sharedCache = store.derivedCache
             #expect(model.planner.hostWindow === window && !model.plannerHomeHasSheet)
+            try await model.planner.planWrites.run {
+                #expect(model.plannerHomeLocked)
+                model.openPlannerHome(.calendar)
+                #expect(!model.closePlannerHome())
+                #expect(model.plannerHomeSection == .taskBoard)
+            }
+            #expect(!model.plannerHomeLocked)
 
             // A transient unmount cancels foreground refresh even when the new view appears in the same frame.
             let interrupted = OSAllocatedUnfairLock(initialState: false)
@@ -128,9 +140,17 @@ struct PlannerHomeRenderTests {
             try await check(.taskBoard, size: Desktop.minSize, preview: Sample.narrow)
             try await check(.taskBoard, size: Desktop.launchSize)
             model.openPlannerHome(.quadrants)
-            try await check(.quadrants, size: Desktop.launchSize, preview: Sample.quadrants)
+            try await check(.quadrants, size: Desktop.launchSize, preview: Sample.quadrants, surface: .quadrants)
             model.openPlannerHome(.calendar)
-            try await check(.calendar, size: Desktop.launchSize, preview: Sample.calendar)
+            try await check(.calendar, size: Desktop.launchSize, preview: Sample.calendar, surface: .calendar)
+            model.openPlannerHome(.gantt)
+            try await check(.gantt, size: Desktop.launchSize, surface: .gantt)
+            // Unlike projection fixtures, each real view must request the same
+            // store-owned semantics without a caller manually injecting them.
+            if day == PlanPolicy.calendar.startOfDay(for: .now) {
+                #expect(store.derivedCache === sharedCache)
+                #expect(await sharedCache.builds == 1)
+            }
             model.openPlannerHome(.today)
             try await check(.today, size: Desktop.launchSize, preview: Sample.today)
             try await check(.today, size: Desktop.minSize, preview: Sample.compactToday)

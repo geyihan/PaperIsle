@@ -17,6 +17,7 @@ WATCH = HERE / "test_timeout.py"
 SWIFTPM = HERE / "swiftpm.py"
 watch = runpy.run_path(str(WATCH))
 checks = runpy.run_path(str(HERE / "check_concurrency.py"))
+reports = runpy.run_path(str(HERE / "check_swift_tests.py"))
 PYTHON = [sys.executable, "-I", "-B"]
 COMMAND = [*PYTHON, str(WATCH)]
 MAX_WAIT = watch["GRACE_SECONDS"] + 6
@@ -142,10 +143,11 @@ class SwiftPMTests(unittest.TestCase):
         self.assertEqual([v for flag, v in zip(args, args[1:]) if flag == "-Xlinker"],
                          ["-F" + str(self.frameworks), "-rpath", str(self.frameworks), "-rpath", str(self.libs)])
 
-    def test_forward_arguments_and_failure(self):
-        script = self.root / "Scripts" / SWIFTPM.name
-        script.parent.mkdir()
-        script.write_bytes(SWIFTPM.read_bytes())
+    def install_toolchain(self):
+        scripts = self.root / "Scripts"
+        scripts.mkdir()
+        for name in (SWIFTPM.name, "run_scope.py", "run_storage.py", "test_timeout.py"):
+            (scripts / name).write_bytes((HERE / name).read_bytes())
         for name, body in {
             "xcode-select": '[ "$1" = -p ] && echo "$TOOLS"',
             "swift": 'if [ "$1" = --version ]; then echo "Apple Swift version $VERSION"; exit 0; fi\n'
@@ -154,6 +156,10 @@ class SwiftPMTests(unittest.TestCase):
             executable = self.root / name
             executable.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
             executable.chmod(0o700)
+        return scripts / SWIFTPM.name
+
+    def test_forward_arguments_and_failure(self):
+        script = self.install_toolchain()
         for version, modern in (("6.3.0", False), ("6.4.4", True)):
             env = {"PATH": str(self.root), "TOOLS": str(self.dev), "VERSION": version}
             for action, options in (("test", ["--skip-build", "--no-parallel", "--filter", "One|Two words"]),
@@ -169,11 +175,252 @@ class SwiftPMTests(unittest.TestCase):
                     self.assertEqual(argv, [action, *options])
                 self.assertEqual("-load-plugin-library" in argv, not modern and action == "test")
 
+    def test_isolated_mode_forwards_options_and_strips_wrapper_flag(self):
+        script = self.install_toolchain()
+        xcode = self.root / "Xcode.app/Contents/Developer"
+        xcode.mkdir(parents=True)
+        cache = self.root / ".build"
+        generated = {cache / "test", cache / "test-swiftbuild"}
+        toolchains = (
+            (xcode, "6.4.4", False, False),
+            (self.dev, "6.3.0", True, False),
+            (self.dev, "6.4.4", False, True),
+        )
+        tail = ["--", "--show-bin-path", "--skip-build", "--scratch-path", "/app", "--paperisle-isolated"]
+        for tools, version, legacy_flags, mapped_dev in toolchains:
+            env = {"PATH": str(self.root), "TOOLS": str(tools), "VERSION": version}
+            for action, options in (
+                ("test", ["--no-parallel", "--filter", "One|Two words", *tail]),
+                ("build", ["-c", "release", *tail]),
+            ):
+                result = subprocess.run([*PYTHON, str(script), action, "--paperisle-isolated", *options],
+                                        cwd=self.root, env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                developer, *argv = result.stdout.splitlines()
+                self.assertEqual(argv[0], action)
+                self.assertEqual(argv[1], "--scratch-path")
+                scratch = Path(argv[2])
+                self.assertTrue(scratch.is_absolute())
+                self.assertNotIn(scratch, generated)
+                self.assertEqual(argv[-len(options):], options)
+                extra = argv[3:-len(options)]
+                self.assertNotIn("--scratch-path", extra)
+                self.assertNotIn("--paperisle-isolated", extra)
+                self.assertEqual(bool(developer), mapped_dev)
+                if legacy_flags and action == "test":
+                    self.assertEqual([v for flag, v in zip(extra, extra[1:]) if flag == "-Xswiftc"],
+                                     ["-load-plugin-library", str(self.macro), "-F", str(self.frameworks)])
+                    self.assertEqual([v for flag, v in zip(extra, extra[1:]) if flag == "-Xlinker"],
+                                     ["-F" + str(self.frameworks), "-rpath", str(self.frameworks),
+                                      "-rpath", str(self.libs)])
+                else:
+                    self.assertEqual(extra, [])
+
+    def test_isolated_mode_rejects_conflicts(self):
+        script = self.install_toolchain()
+        env = {"PATH": str(self.root), "TOOLS": str(self.dev), "VERSION": "6.4.4"}
+        custom = self.root / "custom scratch"
+        conflicts = (
+            ["--paperisle-isolated"],
+            ["--filter", "One", "--paperisle-isolated"],
+            ["--scratch-path", str(custom)],
+            [f"--scratch-path={custom}"],
+            ["--show-bin-path"],
+            ["--skip-build"],
+        )
+        for action in ("build", "test"):
+            for options in conflicts:
+                result = subprocess.run([*PYTHON, str(script), action, "--paperisle-isolated", *options],
+                                        cwd=self.root, env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("SwiftPM setup failed:", result.stderr)
+
+    def test_explicit_scratch_path_and_late_flag_passthrough(self):
+        script = self.install_toolchain()
+        xcode = self.root / "Xcode.app/Contents/Developer"
+        xcode.mkdir(parents=True)
+        custom = self.root / "custom scratch"
+        for tools, version, legacy_flags, mapped_dev in (
+            (xcode, "6.4.4", False, False),
+            (self.dev, "6.3.0", True, False),
+            (self.dev, "6.4.4", False, True),
+        ):
+            env = {"PATH": str(self.root), "TOOLS": str(tools), "VERSION": version}
+            for options in (["--scratch-path", str(custom)], [f"--scratch-path={custom}"]):
+                result = subprocess.run([*PYTHON, str(script), "test", *options], cwd=self.root,
+                                        env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                developer, *argv = result.stdout.splitlines()
+                self.assertEqual(argv[0], "test")
+                self.assertEqual(argv[-len(options):], options)
+                self.assertEqual(sum(1 for a in argv if a == "--scratch-path" or a.startswith("--scratch-path=")), 1)
+                self.assertEqual(bool(developer), mapped_dev)
+                self.assertEqual("-load-plugin-library" in argv, legacy_flags)
+        env = {"PATH": str(self.root), "TOOLS": str(self.dev), "VERSION": "6.4.4"}
+        late = ["--filter", "One", "--paperisle-isolated"]
+        result = subprocess.run([*PYTHON, str(script), "test", *late], cwd=self.root,
+                                env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        developer, *argv = result.stdout.splitlines()
+        self.assertTrue(developer)
+        self.assertEqual(argv[0], "test")
+        self.assertEqual(argv[1:3], ["--scratch-path", str(self.root / ".build" / "test-swiftbuild")])
+        self.assertEqual(argv[3:], late)
+        post_sep = ["--", "--scratch-path", str(custom)]
+        result = subprocess.run([*PYTHON, str(script), "test", *post_sep], cwd=self.root,
+                                env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        _, *argv = result.stdout.splitlines()
+        self.assertEqual(argv, ["test", "--scratch-path", str(self.root / ".build" / "test-swiftbuild"), *post_sep])
+
+    def test_setup_errors_fail_before_spawn(self):
+        script = self.install_toolchain()
+        for argv, tools, version in (
+            (["run"], self.dev, "6.4.4"),
+            ([], self.dev, "6.4.4"),
+            (["test"], "relative/Developer", "6.4.4"),
+            (["test"], self.dev, "unknown"),
+        ):
+            env = {"PATH": str(self.root), "TOOLS": str(tools), "VERSION": version}
+            result = subprocess.run([*PYTHON, str(script), *argv], cwd=self.root,
+                                    env=env, capture_output=True, text=True, timeout=MAX_WAIT)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("SwiftPM setup failed:", result.stderr)
+
+
+class ModuleBoundaryTests(unittest.TestCase):
+    DOMAINS = {"IsleMarkdown", "IslePlanning"}
+    LANGUAGE = "6"
+
+    @classmethod
+    def setUpClass(cls):
+        data = subprocess.check_output(["swift", "package", "dump-package"],
+                                       cwd=HERE.parent, timeout=MAX_WAIT * 4)
+        cls.manifest = json.loads(data)
+        cls.targets = {entry["name"]: entry for entry in cls.manifest["targets"]}
+
+    def dependencies(self, target):
+        return {next(iter(item.values()))[0] for item in self.targets[target]["dependencies"]}
+
+    def test_package_language_includes_tools_and_tests(self):
+        self.assertEqual(self.manifest["swiftLanguageVersions"], [self.LANGUAGE])
+        for name, target in self.targets.items():
+            for setting in target["settings"]:
+                if setting["tool"] == "swift":
+                    kind = setting["kind"]
+                    self.assertNotIn("swiftLanguageMode", kind, name)
+                    self.assertNotIn("-swift-version", json.dumps(kind), name)
+
+    def test_domains_do_not_depend_on_the_app_or_storage(self):
+        self.assertTrue(self.DOMAINS <= self.dependencies("PaperIsle"))
+        for name in self.DOMAINS:
+            self.assertEqual(self.targets[name]["type"], "regular")
+            self.assertEqual(self.dependencies(name), {"IsleCore"})
+            tests = name + "Tests"
+            self.assertEqual(self.targets[tests]["type"], "test")
+            self.assertIn(name, self.dependencies(tests))
+            self.assertTrue(self.dependencies(tests) <= {name, "IsleCore"})
+
+
+class ReportTests(unittest.TestCase):
+    first = "AppTests.SettingsTests/save()"
+    second = "AppTests.PlansTests/day(_:)"
+    third = "ModelTests.CalendarTests/zone()"
+    inventory = (first, second, third)
+    plans = "PlansTests|CalendarTests"
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="swift reports ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.tests = self.root / "Tests"
+        for target in ("AppTests", "ModelTests"):
+            folder = self.tests / target
+            folder.mkdir(parents=True)
+            (folder / "Suite.swift").touch()
+        self.discovery = self.root / reports["INVENTORY"]
+        self.discovery.write_text("\n".join(self.inventory))
+        self.write("full", self.inventory)
+        self.write("settings", [self.first])
+        self.write("plans", [self.third, self.second])
+
+    def write(self, group, cases, status=""):
+        rows = []
+        for case in cases:
+            owner, name = case.split("/")
+            rows.append(f'<testcase classname="{owner}" name="{name}">{status}</testcase>')
+        xml = f'<testsuites><testsuite tests="{len(rows)}">{"".join(rows)}</testsuite></testsuites>'
+        (self.root / (group + ".xml")).write_text(xml)
+
+    def verify(self, pattern=plans):
+        reports["verify"](self.root, "SettingsTests", pattern, self.tests)
+
+    def test_combined_and_split_reports_allow_different_order(self):
+        self.verify()
+        self.write("full", ())
+        self.write("full-swift-testing", reversed(self.inventory))
+        self.write("plans", [self.second])
+        self.write("plans-swift-testing", [self.third])
+        self.verify()
+
+    def test_missing_duplicate_extra_or_empty_report(self):
+        for cases in ((), [self.second], [self.second, self.second], [self.second, self.first], self.inventory):
+            self.write("plans", cases)
+            with self.subTest(cases=cases), self.assertRaises(ValueError):
+                self.verify()
+        (self.root / "plans.xml").unlink()
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.write("full", self.inventory[:-1])
+        with self.assertRaisesRegex(ValueError, "full missing"):
+            self.verify()
+
+    def test_skip_failure_and_inconsistent_count(self):
+        for tag in ("error", "failure", "skipped"):
+            self.write("settings", [self.first], f"<{tag}/>")
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.verify()
+        for marker in ('skipped="1"', 'errors="1"', 'failures="1"', 'tests="2"'):
+            (self.root / "settings.xml").write_text(
+                f'<testsuite {marker}><testcase classname="AppTests.SettingsTests" name="save()"/></testsuite>')
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                self.verify()
+
+    def test_empty_filter_branch_or_undiscovered_target(self):
+        for pattern in ("", "PlansTests||CalendarTests", self.plans + "|MissingTests", ".*"):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                self.verify(pattern)
+        self.discovery.write_text("\n".join(self.inventory[:-1]))
+        self.write("full", self.inventory[:-1])
+        with self.assertRaisesRegex(ValueError, "target mismatch"):
+            self.verify()
+
+    def test_invalid_inventory_or_report(self):
+        for text in ("", "no suite", "\n".join((*self.inventory, self.first))):
+            self.discovery.write_text(text)
+            with self.assertRaises(ValueError):
+                self.verify()
+        self.discovery.write_text("\n".join(self.inventory))
+        path = self.root / "settings.xml"
+        for data in ("", "<foo/>", "<!DOCTYPE testsuite><testsuite/>"):
+            path.write_text(data)
+            with self.assertRaises(ValueError):
+                self.verify()
+        path.unlink()
+        path.symlink_to(self.root / "full.xml")
+        with self.assertRaises(ValueError):
+            self.verify()
+
 
 class DiagnosticTests(unittest.TestCase):
     def test_production_build_rejects_all_swift_warnings(self):
         build = checks["BUILD"]
         options = {option for flag, option in zip(build, build[1:]) if flag == "-Xswiftc"}
+        build_index = build.index("build")
+        self.assertEqual(build[build_index + 1], "--paperisle-isolated")
+        self.assertNotIn("--scratch-path", build)
         self.assertIn("-strict-concurrency=complete", options)
         self.assertIn("-warnings-as-errors", options)
         self.assertEqual(json.loads(checks["BASELINE"].read_text(encoding="utf-8")), {})

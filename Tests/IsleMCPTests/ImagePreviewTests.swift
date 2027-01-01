@@ -14,14 +14,14 @@ struct ImagePreviewTests {
         static let png = "图示.PNG", jpeg = "图示.jpg", tiff = "图示.tiff"
         static let marker = "TEST-CAMERA-COMMENT"
         static let orientation = CGImagePropertyOrientation.right.rawValue
-        static let metadata: [CFString: Any] = [
-            kCGImagePropertyOrientation: orientation,
-            kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: marker],
-            kCGImagePropertyGPSDictionary: [
-                kCGImagePropertyGPSLatitudeRef: "N", kCGImagePropertyGPSLatitude: 1.0,
-                kCGImagePropertyGPSLongitudeRef: "E", kCGImagePropertyGPSLongitude: 1.0
-            ] as [CFString: Any]
-        ]
+        static var metadata: [CFString: Any] {
+            [kCGImagePropertyOrientation: orientation,
+             kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: marker],
+             kCGImagePropertyGPSDictionary: [
+                 kCGImagePropertyGPSLatitudeRef: "N", kCGImagePropertyGPSLatitude: 1.0,
+                 kCGImagePropertyGPSLongitudeRef: "E", kCGImagePropertyGPSLongitude: 1.0
+             ] as [CFString: Any]]
+        }
     }
 
     private func frame(width: Int = Sample.width, height: Int = Sample.height, noise: Bool = false) throws -> CGImage {

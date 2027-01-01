@@ -19,10 +19,19 @@ final class MarkdownVolume {
     private(set) var directories: [String: UUID] = [:]
     private(set) var records: [UUID: Rule.Record] = [:]
     private(set) var pictures: [String: String] = [:]
+    private(set) var resourceStamps: [String: MarkdownDisk.ResourceStamp] = [:]
     private(set) var missing = Set<UUID>()
     private(set) var inferred = [UUID: Set<String>]()
     private(set) var deferredInference = Set<UUID>()
     var staged: [String: Data] = [:]
+
+    func readResource(_ path: String, limit: Int) throws -> Data {
+        try disk.read(path, limit: limit) { stamp in
+            guard resourceStamps[path] == nil else { return }
+            guard resourceStamps.count < MarkdownDisk.Rule.resourcesDuringReplacement else { throw MarkdownDisk.Rule.limit }
+            resourceStamps[path] = stamp
+        }
+    }
 
     private static func tree(_ inventory: MarkdownDisk.Inventory, id: UUID) throws
         -> (folders: [String: UUID], unbound: [UUID: String], proof: String) {
@@ -163,7 +172,7 @@ final class MarkdownVolume {
                 sources.append(Source(id: item.id, name: item.name, digest: item.digest, segments: []))
             }
             let body = try Self.decodeImages(header.body, path: path, record: record) { location, item in
-                let bytes = try disk.read(location, limit: Policy.maxBytes)
+                let bytes = try readResource(location, limit: Policy.maxBytes)
                 guard Format.sha(bytes) == item.digest else { throw Rule.conflict }
                 pictures[location] = item.digest
             }

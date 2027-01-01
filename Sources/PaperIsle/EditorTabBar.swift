@@ -10,7 +10,7 @@ enum TabLayout {
     static let rule: CGFloat = 1, highlightRule: CGFloat = 2
     static let library = "知识库", add = "新建笔记 ⌘N", list = "所有打开的标签 ⇧⌘\\"
     static let closeHelp = "关闭标签 ⌘W，也可中键点击标签", edited = "尚未正式保存", error = "保存有误"
-    static let search = "快速打开笔记 ⇧⌘P"
+    static let search = Workbench.quickHelp
     static let left = "向左移动", right = "向右移动"
     static let leftIcon = "arrow.left", rightIcon = "arrow.right"
     static let orderHelp = "拖到另一个标签的位置，或右键调整顺序"

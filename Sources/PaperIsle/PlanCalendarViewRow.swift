@@ -28,7 +28,7 @@ struct PlanCalendarMark {
     var isPending: Bool { item.origin == .omniFocus && completion.pending == item.id }
     var canToggle: Bool {
         if item.origin == .omniFocus { return completion.allows(item) }
-        return item.status != .cancelled && !item.missing
+        return item.status != .cancelled && !item.missing && !item.closedLocalOccurrence
     }
     /// The keyboard and row button must agree even for cancelled rows included in a review.
     var toggleTarget: PlanStatus? {
@@ -57,6 +57,7 @@ struct PlanCalendarMark {
 
     var stateLabel: String {
         if item.missing { return "来源未找到" }
+        if item.localRepeat?.skipped == true { return LocalRepeatPolicy.skippedLabel }
         if displayedStatus == .todo, let phase { return phase.label }
         return displayedStatus.label
     }
@@ -426,6 +427,10 @@ struct PlanCalendarTaskRow: View {
         if let marker = mark.marker, marker != .group || !hasDisclosure {
             Text(marker.rawValue).foregroundStyle(Ink.secondary)
         }
+        if let rule = item.localRepeat {
+            Image(systemName: LocalRepeatPolicy.symbol).foregroundStyle(Ink.secondary)
+                .help(LocalRepeatPolicy.label(rule)).accessibilityLabel(LocalRepeatPolicy.label(rule))
+        }
         if item.extra { Text("临时").foregroundStyle(weekly ? WeekPlanStyle.amber : Layout.amber) }
         if mark.displayedStatus == .doing && !item.missing {
             if weekly { weekBadge(mark.stateLabel, color: WeekPlanStyle.running) }
@@ -433,7 +438,7 @@ struct PlanCalendarTaskRow: View {
         } else if let phase, phase.hasReservationLabel, !item.missing {
             Text(phase.label).foregroundStyle(phase.color)
         } else if item.status == .cancelled && !item.missing {
-            Text(item.status.label).foregroundStyle(Ink.secondary)
+            Text(mark.stateLabel).foregroundStyle(Ink.secondary)
         }
         if weekly, let days = mark.plannedOverdueDays(isContext: isContext) {
             weekBadge(WeekRowStyle.overdue(days), color: WeekPlanStyle.overdue)

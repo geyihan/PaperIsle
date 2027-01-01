@@ -110,7 +110,7 @@ struct PlannerHomeNavigationTests {
         override var attachedSheet: NSWindow? { child }
     }
 
-    @Test("尚未上报编辑状态的嵌套窗口也能拦截外部回链")
+    @Test("尚未上报编辑状态的嵌套窗口也能拦截快速打开和外部回链")
     func nestedSheet() async throws {
         try await isolated { model, entry in
             // WorkspaceTestStartup loads the library without running app launch.
@@ -122,12 +122,17 @@ struct PlannerHomeNavigationTests {
             host.child = child
             let url = try #require(URL(string: entry.id.link))
             try #require(model.plannerHomeHasSheet && !model.plannerHomeLocked)
+            model.panel = .quickOpen
+            #expect(model.panel == nil && model.plannerHomeSection == .calendar)
             model.openURL(url)
             model.newDocument()
             #expect(model.errorMessage != nil && model.showingPlannerHome && model.editorTabs.isEmpty)
             host.child = nil
             model.errorMessage = nil
             #expect(!model.plannerHomeHasSheet)
+            model.panel = .quickOpen
+            #expect(model.panel?.id == Panel.quickOpen.id)
+            model.panel = nil
             model.openURL(url)
             #expect(!model.showingPlannerHome && model.current == entry.id)
         }

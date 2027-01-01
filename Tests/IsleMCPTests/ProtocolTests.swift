@@ -14,7 +14,7 @@ struct ProtocolTests {
         static let composed = "\u{E9}", decomposed = "e\u{301}"
         // Assert the client-facing contract independently of the implementation defaults.
         static let ttlMilliseconds = 0, cacheScope = "private"
-        static let modern: Object = [Config.versionKey: Config.modern, Config.capabilitiesKey: Object()]
+        static var modern: Object { [Config.versionKey: Config.modern, Config.capabilitiesKey: Object()] }
 
         static func handshake(version: String) -> Object {
             ["protocolVersion": version, "capabilities": Object(),

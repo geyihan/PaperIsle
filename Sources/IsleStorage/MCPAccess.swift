@@ -196,6 +196,33 @@ package enum MCPAccess {
         private var snapshots = [Grant: UUID]()
         private var mixedRevisions = false
         private var plan: PlanSlot?
+        private var notes = [UUID: UUID]()
+        private var noteSlots: [UUID: PlanFile.Stamp]?
+
+        func admittedNotes(in registry: Registry, client: Client) throws -> [UUID: PlanFile.Stamp] {
+            if let pinned = lock.withLock({ noteSlots }) { return pinned }
+            let slots = try registry.noteSlots(for: client)
+            return lock.withLock {
+                if let pinned = noteSlots { return pinned }
+                noteSlots = slots
+                return slots
+            }
+        }
+
+        func pinNotes(_ grants: [UUID: UUID]) throws {
+            try lock.withLock {
+                for (library, grant) in grants {
+                    if let previous = notes[library], previous != grant { throw ClientPolicy.stale }
+                    notes[library] = grant
+                }
+            }
+        }
+
+        func validateNotes(in registry: Registry, client: Client) throws {
+            let pinned = lock.withLock { notes }
+            guard !pinned.isEmpty else { return }
+            try registry.checkNotes(for: client, expected: pinned)
+        }
 
         /// Check the admission slot while holding the directory lock. A queued
         /// request must never read a replacement snapshot, even if its reply
@@ -249,6 +276,7 @@ package enum MCPAccess {
 
         package var id: UUID { grant.id }
         package var imagePreviews: Bool { grant.imagePreviews }
+        var usesScopedMarkdownRevision: Bool { grant.directoryProof != nil && grant.folderIDs != nil }
 
         package static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.clientID == rhs.clientID && lhs.generation == rhs.generation && lhs.grant == rhs.grant
@@ -327,11 +355,42 @@ package enum MCPAccess {
             try Task.checkCancellation()
             guard let (snapshot, slot) = try registry.readPlan(for: client, pin: delivery.pin)
             else { throw ClientPolicy.denied }
+            try snapshot.grant.require(.proposals, client: client, generation: proposal.revision, project: proposal.project)
+            let evidence = try ProposalEvidence(readers: proposal.sources == nil ? [] : readers(),
+                                                sources: proposal.sources)
             try validateForDelivery()
             try registry.enqueue(proposal, client: client, slot: slot, grant: snapshot.grant) {
                 // The audit uses a distinct subdirectory lock. A failure must
                 // occur before publishing any new proposal or returning success.
                 try audit(tool: MCPContract.PlanTool.propose.rawValue, outcome: .allowed)
+                try evidence.verify()
+            }
+        }
+
+        /// Only inspect file identities on the control thread. A queued
+        /// discovery must not pick up a permission granted after admission.
+        package func pinNoteTargets() throws -> Bool {
+            try !delivery.admittedNotes(in: registry, client: client).isEmpty
+        }
+
+        package func noteTargets() throws -> [UUID: UUID] {
+            let slots = try delivery.admittedNotes(in: registry, client: client)
+            let grants = try registry.noteTargets(for: client, matching: slots)
+            try delivery.pinNotes(grants)
+            return grants
+        }
+
+        package func submitNote(_ proposal: NoteProposal) throws {
+            try proposal.validate()
+            let target = [proposal.library: proposal.grant]
+            try registry.checkNotes(for: client, expected: target)
+            try delivery.pinNotes(target)
+            let evidence = try ProposalEvidence(readers: readers(), sources: proposal.sources,
+                                                target: (proposal.library, proposal.revision))
+            try validateForDelivery()
+            try registry.enqueueNote(proposal, client: client) {
+                try audit(tool: MCPContract.NoteTool.propose.rawValue, outcome: .allowed)
+                try evidence.verify()
             }
         }
 
@@ -353,6 +412,7 @@ package enum MCPAccess {
             try validate()
             try delivery.validate()
             try delivery.validatePlan(in: registry, client: client)
+            try delivery.validateNotes(in: registry, client: client)
             try validate()
         }
     }
@@ -406,6 +466,11 @@ package enum MCPAccess {
             guard let key, let client = try catalog().clients.first(where: { $0.digest == key.digest })
             else { throw ClientPolicy.denied }
             return Request(registry: self, client: client)
+        }
+
+        func evidence(for client: Client, sources: [ProposalSource]?,
+                      target: (library: UUID, revision: UUID)? = nil) throws -> ProposalEvidence {
+            try ProposalEvidence(readers: readers(for: client, delivery: Delivery()), sources: sources, target: target)
         }
 
         fileprivate func readers(for client: Client, delivery: Delivery) throws -> [Reader] {
@@ -590,6 +655,7 @@ package enum MCPAccess {
                     try publish(next, previous: previous, in: fd)
                 }
                 PlanFile.discardInvalidated(retired ?? records.clients, retaining: next.clients, in: fd)
+                NoteFile.discardInvalidated(retired ?? records.clients, retaining: next.clients, in: fd)
                 Mode.log.info("MCP grants \(label, privacy: .public) \(trace, privacy: .public) clients=\(next.clients.count)")
                 return nil
             } catch {

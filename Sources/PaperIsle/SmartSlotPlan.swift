@@ -100,10 +100,11 @@ struct SmartSlotPlan: Sendable {
         // still needs to fit if they decline to update the estimate.
         let minutes = item.origin == .omniFocus ? max(desired, prior ?? settings.defaultBlockMinutes) : desired
         guard PlanCapacitySettings.estimatedRange.contains(minutes) else { throw PlanPolicy.invalid }
-        let canSplit = estimate != nil && (item.origin == .local || item.origin == .markdown)
+        let canSplit = estimate != nil && item.localRepeat == nil && (item.origin == .local || item.origin == .markdown)
         // An explicit batch reservation is stored as one or more parts.
         // Parts use their exact duration, even below the grid's display minimum.
         if exactReservation {
+            guard item.localRepeat == nil else { throw LocalRepeatPolicy.invalid }
             guard canSplit, let requested = request.minutes,
                   requested <= (prior ?? PlanCapacitySettings.estimatedRange.upperBound) else {
                 throw PlanPolicy.invalid

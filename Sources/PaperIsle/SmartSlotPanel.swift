@@ -78,7 +78,8 @@ struct SmartSlotPanel: View {
     }
 
     private var canSplit: Bool {
-        request.item.origin != .omniFocus && (request.minutes ?? request.item.estimatedMinutes) != nil
+        request.item.origin != .omniFocus && request.item.localRepeat == nil &&
+            (request.minutes ?? request.item.estimatedMinutes) != nil
     }
 
     private var effectiveOptions: SmartSlotOptions {

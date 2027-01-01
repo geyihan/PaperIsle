@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IsleMarkdown
 
 struct MarkdownTableDraft: Equatable, Sendable {
     private typealias Limits = MarkdownTablePolicy

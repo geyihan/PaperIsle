@@ -6,7 +6,13 @@ extension MCPAccess {
     /// Absence of a grant is the only representation of disabled plan access.
     package struct PlanGrant: Codable, Equatable, Sendable {
         package enum Capability: String, Codable, CaseIterable, Sendable {
-            case tasks, review, proposals
+            case tasks, schedule, review, proposals
+
+            /// Scheduling data is an additional field group on a task row.
+            /// Granting proposal submission never implies either read right.
+            package static func valid(_ rights: Set<Self>) -> Bool {
+                !rights.isEmpty && (!rights.contains(.schedule) || rights.contains(.tasks))
+            }
         }
 
         package static let maxProjects = 128
@@ -32,7 +38,8 @@ extension MCPAccess {
                 throw Self.invalid
             }
             let handles = Set(projects), rights = Set(capabilities)
-            guard handles.count == projects.count, rights.count == capabilities.count else {
+            guard handles.count == projects.count, rights.count == capabilities.count,
+                  Capability.valid(rights) else {
                 throw Self.invalid
             }
             schema = Self.currentSchema

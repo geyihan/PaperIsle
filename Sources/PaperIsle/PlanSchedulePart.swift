@@ -121,6 +121,7 @@ extension PlanItem {
 
     mutating func setScheduleParts(_ parts: [PlanSchedulePart], calendar: Calendar) throws {
         guard origin != .omniFocus else { throw PartIssue.remote }
+        guard localRepeat == nil else { throw LocalRepeatPolicy.invalid }
         guard parts.count <= PlanSchedulePart.maximumCount else { throw PartIssue.count }
         let sourceZone = calendar.timeZone.identifier
         var ordered = parts

@@ -16,6 +16,7 @@ enum ToolResult {
     static let items = "items", total = "total", unavailable = "unavailable_libraries", next = "next_offset"
     static let field = "matched_field", excerpt = "excerpt", sourceName = "source_name"
     static let attributeName = "attribute_name", attributeValue = "attribute_value"
+    static let modified = "modified_at"
 
     static func encode(_ object: Object) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: ToolLimits.jsonOptions)

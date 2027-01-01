@@ -194,7 +194,8 @@ struct PlanQuadrantPage: Sendable {
     var config: PlanQuadrantConfig { input.config ?? .init() }
 
     init(input: Input, items: [PlanItem], preferences: PlanPreferences, catalog: OmniCatalog?,
-         dependencies: [PlanDependency], pending: Bool, previous: Self? = nil) throws {
+         dependencies: [PlanDependency], pending: Bool, previous: Self? = nil,
+         derivedSnapshot: PlanDerivedSnapshot? = nil) throws {
         let request = input.request, filter = request.filter
         try PlanPolicy.checkInput(input.query, "搜索", limit: PlanPolicy.maxTitle)
         try PlanPolicy.checkInput(input.railQuery, "未分级搜索", limit: PlanPolicy.maxTitle)
@@ -215,7 +216,7 @@ struct PlanQuadrantPage: Sendable {
             result = try PlanQuadrantProjection.build(items: items, preferences: preferences, filter: filter,
                 catalog: catalog, dependencies: dependencies, config: config, query: input.query, today: request.today,
                 omniEnabled: request.omniEnabled, projectDisplay: request.projectDisplay, period: input.period,
-                generation: request.version)
+                derivedSnapshot: derivedSnapshot, generation: request.version)
         }
         projection = result
         self.input = input

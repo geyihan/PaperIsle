@@ -93,6 +93,28 @@ struct MoveCapacityPreview: View {
         let calendar: CalendarState
     }
 
+    /// Snapshot observable state on the main actor. Calendar reads and
+    /// simulation use only value types on the worker.
+    private struct Calculation: Sendable {
+        let request: Request
+        let items: [PlanItem]
+        let constraints: OmniCatalog?
+        let dependencies: [PlanDependency]
+        let settings: PlanCapacitySettings
+
+        func run() throws -> Snapshot {
+            try Task.checkCancellation()
+            let state = CalendarState()
+            let query: ((DateInterval) -> CalendarBusyFeed.Result)?
+            if state.settings.enabled { query = CalendarBusyFeed.query } else { query = nil }
+            let capacity = try MoveCapacity(items: items, changes: request.changes,
+                                            catalog: request.omniEnabled ? constraints : nil,
+                                            constraintCatalog: constraints, dependencies: dependencies,
+                                            settings: settings, query: query)
+            return Snapshot(capacity: capacity, calendar: state)
+        }
+    }
+
     @ObservedObject var store: PlanStore
     let omniEnabled: Bool
     let changes: [UUID: Date]
@@ -236,18 +258,9 @@ struct MoveCapacityPreview: View {
         do {
             guard store.issue == nil, store.generation == request.version else { throw PlanArchivePolicy.stale }
             guard skipped >= .zero, skipped <= store.items.count - changes.count else { throw PlanPolicy.invalid }
-            let catalog = request.omniEnabled ? store.catalog : nil
-            let work = Task.detached(priority: .userInitiated) { [
-                items = store.items, constraints = store.catalog, dependencies = store.dependencies,
-                settings = store.preferences.effectiveCapacity
-            ] in
-                try Task.checkCancellation()
-                let state = CalendarState()
-                let capacity = try MoveCapacity(items: items, changes: request.changes, catalog: catalog,
-                                                constraintCatalog: constraints, dependencies: dependencies,
-                                                settings: settings, query: state.settings.enabled ? CalendarBusyFeed.query : nil)
-                return Snapshot(capacity: capacity, calendar: state)
-            }
+            let input = Calculation(request: request, items: store.items, constraints: store.catalog,
+                                    dependencies: store.dependencies, settings: store.preferences.effectiveCapacity)
+            let work = Task.detached(priority: .userInitiated) { try input.run() }
             let next = try await withTaskCancellationHandler(operation: { try await work.value },
                                                               onCancel: { work.cancel() })
             guard !Task.isCancelled, token == request.token else { return }

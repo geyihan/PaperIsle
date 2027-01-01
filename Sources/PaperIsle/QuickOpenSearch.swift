@@ -48,6 +48,7 @@ struct QuickOpenPage: Sendable {
         let pinned: Bool
         let recent: Bool
         let disambiguation: String?
+        let score: Int
     }
 
     let rows: [Row]
@@ -56,7 +57,7 @@ struct QuickOpenPage: Sendable {
 
 /// A path match propagates to every child via one bit per term. Only the final
 /// shortlist needs display breadcrumbs, even for very deep folder hierarchies.
-private struct QuickOpenQuery {
+struct QuickOpenQuery {
     struct Term {
         let bit: UInt64
         let name: String
@@ -272,7 +273,7 @@ enum QuickOpenSearch {
             let detail = collision ? "\(identifier) · \(index + 1)" : identifier
             return QuickOpenPage.Row(id: item.target, name: item.title, location: location, tag: item.tag,
                                      pinned: item.pin != nil, recent: item.recent != nil,
-                                     disambiguation: group.count > 1 ? detail : nil)
+                                     disambiguation: group.count > 1 ? detail : nil, score: item.score)
         }
         return QuickOpenPage(rows: rows, total: ranking.total)
     }

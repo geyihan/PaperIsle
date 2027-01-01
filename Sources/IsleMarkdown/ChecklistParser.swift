@@ -1,19 +1,19 @@
 import Foundation
 import IsleCore
 
-enum ChecklistSyntax {
-    static let bullets: Set<Character> = ["-", "*", "+"]
-    static let spaces = WikiLinks.indentation
-    static let opening: Character = "["
-    static let closing: Character = "]"
-    static let pending = " "
-    static let complete = "x"
-    static let checked = [complete, "X"]
-    static let stale = Problem("清单位置或正文已变化，无法更新这一项。")
+package enum ChecklistSyntax {
+    package static let bullets: Set<Character> = ["-", "*", "+"]
+    package static let spaces = WikiLinks.indentation
+    package static let opening: Character = "["
+    package static let closing: Character = "]"
+    package static let pending = " "
+    package static let complete = "x"
+    package static let checked = [complete, "X"]
+    package static let stale = Problem("清单位置或正文已变化，无法更新这一项。")
 
     /// The editor also recognizes an empty box as a valid prefix. The index
     /// requires a nonempty label before a row is actionable.
-    static func marker(in box: Substring) -> Substring? {
+    package static func marker(in box: Substring) -> Substring? {
         guard box.first == opening else { return nil }
         let content = box.dropFirst()
         guard let token = content.first,
@@ -24,17 +24,17 @@ enum ChecklistSyntax {
     }
 }
 
-struct ChecklistItem: Sendable {
-    let lineNumber: Int
-    let text: String
-    let heading: String?
-    let checked: Bool
-    let markerRange: NSRange
+package struct ChecklistItem: Sendable {
+    package let lineNumber: Int
+    package let text: String
+    package let heading: String?
+    package let checked: Bool
+    package let markerRange: NSRange
     // Retain the original Swift string by value. Equal labels and equivalent Unicode
     // spellings must never redirect a write to a different source line.
     fileprivate let source: String
 
-    func toggled(in body: String) throws -> String {
+    package func toggled(in body: String) throws -> String {
         guard body.utf8.count <= Policy.maxRecord, source.utf8.elementsEqual(body.utf8) else {
             throw ChecklistSyntax.stale
         }
@@ -49,12 +49,12 @@ struct ChecklistItem: Sendable {
     }
 }
 
-enum ChecklistParser {
+package enum ChecklistParser {
     private typealias Syntax = ChecklistSyntax
 
-    typealias Fence = WikiLinks.Fence
+    package typealias Fence = WikiLinks.Fence
 
-    static func tasks(in body: String) throws -> [ChecklistItem] {
+    package static func tasks(in body: String) throws -> [ChecklistItem] {
         try MarkdownPolicy.validate(body)
         guard body.contains(Syntax.opening) else { return [] }
         var result: [ChecklistItem] = []
@@ -78,7 +78,7 @@ enum ChecklistParser {
                 fence = delimiter
                 continue
             }
-            if line.first == ReadingPolicy.headingPrefix, let section = Paragraph.heading(String(line)) {
+            if line.first == MarkdownHeading.headingPrefix, let section = MarkdownHeading.parse(String(line)) {
                 heading = section.text
                 continue
             }
@@ -101,7 +101,7 @@ enum ChecklistParser {
 
     /// Only the checkbox character may differ, including when the surrounding
     /// text contains decomposed accents or CRLF line endings.
-    static func isSingleToggle(from before: String, to after: String) -> Bool {
+    package static func isSingleToggle(from before: String, to after: String) -> Bool {
         guard before.utf8.count <= Policy.maxRecord, before.utf8.count == after.utf8.count,
               let items = try? tasks(in: before),
               let difference = zip(before.utf16, after.utf16).enumerated().first(where: { $0.element.0 != $0.element.1 }),

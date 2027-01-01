@@ -143,30 +143,51 @@ extension PlanCenter {
                                    selected: catalog?.heading(for: item)?.id, creating: creating)
         }, assign: { item, heading in
             guard headingRequest == nil else { return }
-            do { try changeHeading(.assign(item.reviewIdentity, to: heading), item: item, version: version) }
-            catch { problem = error.localizedDescription }
+            Task { @MainActor in
+                do {
+                    try await changeHeading(.assign(item.reviewIdentity, to: heading), item: item, version: version) {
+                        guard headingRequest == nil else { throw PlanArchivePolicy.stale }
+                    }
+                } catch { problem = error.localizedDescription }
+            }
         })
     }
 
     func headingEditor(_ request: ProjectHeadingRequest) -> some View {
         ProjectHeadingEditor(projectName: request.project.fullName, taskTitle: request.item?.title,
                              headings: request.headings, selected: request.selected,
-                             member: request.item?.reviewIdentity, startCreating: request.creating) { edit in
-            guard headingRequest?.id == request.id, canEditHeading else { throw PlanArchivePolicy.stale }
+                             member: request.item?.reviewIdentity, startCreating: request.creating) { submission in
+            @MainActor func validate() throws {
+                try submission.validate()
+                guard headingRequest?.id == request.id, canEditHeading else { throw PlanArchivePolicy.stale }
+            }
+            try validate()
             if let item = request.item {
-                try changeHeading(edit, item: item, version: request.version)
+                try await changeHeading(submission.edit, item: item, version: request.version,
+                                        verifyBeforeCommit: validate)
             } else {
-                try store.editHeading(edit, in: request.project.id, version: request.version,
-                                      omniEnabled: model.omniEnabled && !sync.requiresRefresh)
+                let enabled = model.omniEnabled && !sync.requiresRefresh
+                try await store.editHeadingFromUI(submission.edit, in: request.project.id, version: request.version,
+                                                  omniEnabled: enabled) {
+                    try validate()
+                    guard enabled == (model.omniEnabled && !sync.requiresRefresh) else { throw PlanArchivePolicy.stale }
+                }
                 didChangeHeading()
             }
         }.paperTint()
     }
 
-    private func changeHeading(_ edit: ProjectHeadings.Edit, item: PlanItem, version: UUID) throws {
-        guard canEditHeading, item.origin != .omniFocus || (model.omniEnabled && !sync.requiresRefresh)
-        else { throw PlanArchivePolicy.stale }
-        try store.editHeading(edit, for: item, version: version, omniEnabled: model.omniEnabled)
+    private func changeHeading(_ edit: ProjectHeadings.Edit, item: PlanItem, version: UUID,
+                               verifyBeforeCommit: @MainActor () throws -> Void) async throws {
+        let enabled = model.omniEnabled
+        @MainActor func validate() throws {
+            guard canEditHeading, enabled == model.omniEnabled,
+                  item.origin != .omniFocus || (enabled && !sync.requiresRefresh) else { throw PlanArchivePolicy.stale }
+            try verifyBeforeCommit()
+        }
+        try validate()
+        try await store.editHeadingFromUI(edit, for: item, version: version, omniEnabled: enabled,
+                                          verifyBeforeCommit: validate)
         didChangeHeading()
     }
 

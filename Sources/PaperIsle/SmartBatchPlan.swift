@@ -170,7 +170,8 @@ struct SmartBatchPlan: Sendable {
                 }
                 // Project preferences cannot enable splitting for a remote task
                 // or invent a duration for a task with no explicit estimate.
-                if options.mode == .split && (item.origin == .omniFocus || (minutes ?? item.estimatedMinutes) == nil) {
+                if options.mode == .split && (item.origin == .omniFocus || item.localRepeat != nil ||
+                    (minutes ?? item.estimatedMinutes) == nil) {
                     options.mode = .continuous
                 }
                 let exact = minutes.map { $0 != item.estimatedMinutes || $0 < DayTimelineLayout.minBlockMinutes } ?? false

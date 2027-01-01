@@ -1,6 +1,10 @@
 import SwiftUI
 import IsleCore
 
+extension PlanArchivePolicy {
+    static let savedWithNewInput = Problem("已保存提交时的内容。后续输入仍在当前窗口中，尚未保存。")
+}
+
 struct PlanForm {
     var item: PlanItem
     var project: String
@@ -33,6 +37,16 @@ struct PlanForm {
         return !PlanPolicy.calendar.isDate(before, inSameDayAs: after)
     }
 
+    // An in-progress completion can be undone in the form. Only a committed
+    // occurrence (or the explicit skip action) locks the status picker.
+    func repeatLocked(since original: PlanItem?) -> Bool {
+        original?.closedLocalOccurrence == true || item.localRepeat?.skipped == true
+    }
+
+    func repeatStatusLocked(since original: PlanItem?) -> Bool {
+        repeatLocked(since: original) || (original == nil && item.localRepeat != nil)
+    }
+
     /// An unestimated task can already have reservations exceeding the maximum
     /// supported estimate. Leave it unestimated until its reservations fit.
     var estimateRange: ClosedRange<Int>? {
@@ -42,12 +56,70 @@ struct PlanForm {
         return minimum...range.upperBound
     }
 
-    /// Both editors commit the same validated snapshot. The archive owns the
-    /// normalized day, first scheduled day and move history.
+    /// Capture editable fields at the click, not when a queued write starts.
+    /// Directory choices can finish loading without invalidating typed input.
+    @MainActor
+    struct Submission {
+        private let form: PlanForm
+        private let picked: [EntryKey: CustomerWorkbenchDocuments.Revision]
+        private let version: UUID
+        private let enabled: Bool
+        private let zone = TimeZone.current
+
+        init(_ form: PlanForm, picked: [EntryKey: CustomerWorkbenchDocuments.Revision], model: Workspace) {
+            self.form = form
+            self.picked = picked
+            version = model.plans.generation
+            enabled = model.omniEnabled
+        }
+
+        func matches(_ live: PlanForm, picked choices: [EntryKey: CustomerWorkbenchDocuments.Revision]) -> Bool {
+            form.item == live.item && picked == choices &&
+                form.item.title.utf8.elementsEqual(live.item.title.utf8) &&
+                form.item.note.utf8.elementsEqual(live.item.note.utf8) &&
+                form.project.utf8.elementsEqual(live.project.utf8) &&
+                form.tags.utf8.elementsEqual(live.tags.utf8) &&
+                form.reason.utf8.elementsEqual(live.reason.utf8)
+        }
+
+        private func validate(_ model: Workspace) throws {
+            try Task.checkCancellation()
+            guard version == model.plans.generation, zone == .current, enabled == model.omniEnabled,
+                  !model.inProgress, !model.omniWrites.busy else { throw PlanArchivePolicy.stale }
+        }
+
+        func persist(in model: Workspace, replacing original: PlanItem?,
+                     prepare: ((PlanItem) throws -> PlanItem)? = nil,
+                     verifyBeforeCommit: @MainActor () throws -> Void) async throws -> PlanItem {
+            try validate(model)
+            let (checked, next) = try form.validated(in: model, replacing: original, picked: picked, prepare: prepare)
+            let store = model.plans
+            try await store.saveFromUI(next, replacing: original, reason: form.reason, version: version) {
+                try verifyBeforeCommit()
+                try validate(model)
+                // The creation sheet owns the selected document and its revision.
+                if let prepare, try prepare(checked) != next { throw PlanArchivePolicy.stale }
+                try model.validateMaterialChoices(next, picked: picked)
+            }
+            return store.items.first { $0.id == next.id } ?? next
+        }
+    }
+
     @MainActor
     func persist(in model: Workspace, replacing original: PlanItem?,
                  picked: [EntryKey: CustomerWorkbenchDocuments.Revision],
                  prepare: ((PlanItem) throws -> PlanItem)? = nil) throws -> PlanItem {
+        let (_, next) = try validated(in: model, replacing: original, picked: picked, prepare: prepare)
+        try model.plans.save(next, replacing: original, reason: reason)
+        return model.plans.items.first { $0.id == next.id } ?? next
+    }
+
+    /// Both editors commit the same validated snapshot. The archive owns the
+    /// normalized day, first scheduled day and move history.
+    @MainActor
+    private func validated(in model: Workspace, replacing original: PlanItem?,
+                           picked: [EntryKey: CustomerWorkbenchDocuments.Revision],
+                           prepare: ((PlanItem) throws -> PlanItem)?) throws -> (PlanItem, PlanItem) {
         let checked = try checked()
         let next = try prepare?(checked) ?? checked
         guard next.scheduleParts == original?.scheduleParts else { throw PlanArchivePolicy.editParts }
@@ -84,8 +156,7 @@ struct PlanForm {
             throw ExtensionPreferences.unavailable
         }
         try model.validateMaterialChoices(next, picked: picked)
-        try store.save(next, replacing: original, reason: reason)
-        return store.items.first { $0.id == next.id } ?? next
+        return (checked, next)
     }
 
     mutating func addTags() throws {
@@ -205,6 +276,7 @@ struct PlanEditor: View {
     @UIState private var documentPicker: TaskDocumentSnapshot?
     @UIState private var detachVersion: UUID?
     @UIState private var pickedMaterials = [EntryKey: CustomerWorkbenchDocuments.Revision]()
+    @UIState private var saving: Task<Void, Never>?
 
     init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
          write: ((OmniEditTarget) -> Void)? = nil, navigate: ((PlanItem) -> Void)? = nil,
@@ -274,9 +346,11 @@ struct PlanEditor: View {
                         PlanScheduleSuggestion(title: item.title) { match in
                             perform { try form.applySchedule(match) }
                         }
-                        .disabled(item.moves.count >= PlanPolicy.maxMoves)
+                        .disabled(item.moves.count >= PlanPolicy.maxMoves || form.repeatLocked(since: original))
                     }
-                    if item.origin == .local, insertion != nil { hierarchyControls }
+                    if item.origin == .local, insertion != nil {
+                        hierarchyControls.disabled(item.localRepeat != nil)
+                    }
                     field("状态") {
                         if remote {
                             Text(item.missing ? "来源未找到" : item.status.label)
@@ -289,7 +363,7 @@ struct PlanEditor: View {
                                 perform { form.item = try PlanWorkflow.updating(item, status: value) }
                             })) {
                                 ForEach(PlanStatus.allCases) { Text($0.label).tag($0) }
-                            }.navigationSegments()
+                            }.navigationSegments().disabled(form.repeatStatusLocked(since: original))
                         }
                         Spacer(minLength: MistLayout.gap)
                         Toggle("临时工作", isOn: $form.item.extra).fixedSize().help("完成后单独统计，不计入计划完成率。")
@@ -303,6 +377,7 @@ struct PlanEditor: View {
                         field("实际完成") {
                             if item.completed != nil {
                                 datePicker($form.item.completed, time: true)
+                                    .disabled(form.repeatLocked(since: original))
                             } else {
                                 Text("原文未记录时间").foregroundStyle(Ink.secondary)
                                 Button("补录时间") { form.item.completed = .now }
@@ -313,6 +388,8 @@ struct PlanEditor: View {
                         segmentSummary(parts)
                     } else {
                         singleSchedule
+                        LocalRepeatEditor(item: $form.item, original: original,
+                                          hasFamily: hasLocalFamily || (original != nil && hierarchy == nil))
                     }
                     field("截止时间") {
                         if remote {
@@ -406,7 +483,7 @@ struct PlanEditor: View {
                 if item.origin == .local, insertion != nil {
                     Menu(TreeUI.menu) {
                         Button(PlanInsertion.child.saveTitle) { save(then: .child) }
-                            .disabled(!LocalTaskTree.open(item.status))
+                            .disabled(!LocalTaskTree.canAddChild(to: item))
                         Button(PlanInsertion.sibling.saveTitle) { save(then: .sibling) }
                     }.menuStyle(.borderlessButton).fixedSize().disabled(cannotSave)
                 }
@@ -418,6 +495,8 @@ struct PlanEditor: View {
         .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
         .mistSheet().foregroundStyle(Ink.primary)
         .interactiveDismissDisabled()
+        .disabled(saving != nil)
+        .onDisappear { saving?.cancel() }
         .onAppear { focusName = original == nil }
         .task(id: model.plans.generation) { await loadHierarchy() }
         .alert("放弃未保存的计划更改并打开原文？", isPresented: $confirmReveal) {
@@ -469,6 +548,7 @@ struct PlanEditor: View {
                 }
                 form.item.planned = enabled ? (original?.planned ?? parentPlan?.day ?? Layout.calendar.startOfDay(for: .now)) : nil
             })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+                .disabled(item.localRepeat != nil)
             if item.planned != nil {
                 datePicker($form.item.planned, time: false)
                 Button("今天") { form.item.planned = Layout.calendar.startOfDay(for: .now) }
@@ -477,7 +557,7 @@ struct PlanEditor: View {
                 Text(parentPlan.fullLabel).foregroundStyle(Ink.secondary).help(UI.independent)
             } else { Text(PlanScope.unscheduled.rawValue).foregroundStyle(Ink.secondary) }
         }
-        .disabled(item.moves.count >= PlanPolicy.maxMoves)
+        .disabled(item.moves.count >= PlanPolicy.maxMoves || form.repeatLocked(since: original))
         if item.moves.count >= PlanPolicy.maxMoves {
             Text(PlanArchivePolicy.historyFull.message).font(.callout).foregroundStyle(Ink.secondary)
         }
@@ -510,7 +590,7 @@ struct PlanEditor: View {
                 } else {
                     Text("未定时刻").foregroundStyle(Ink.secondary)
                 }
-            }
+            }.disabled(form.repeatLocked(since: original))
         }
         if changedDay {
             field("改期原因") {
@@ -560,16 +640,29 @@ struct PlanEditor: View {
     }
 
     private func save(then kind: PlanInsertion?) {
-        perform {
-            let saved = try form.persist(in: model, replacing: original, picked: pickedMaterials,
-                                         prepare: creation?.prepare)
-            commit(saved)
-            if let kind { insertion?.submit(saved, kind) }
+        guard saving == nil else { return }
+        let submission = PlanForm.Submission(form, picked: pickedMaterials, model: model)
+        error = nil
+        saving = Task { @MainActor in
+            defer { saving = nil }
+            do {
+                let saved = try await submission.persist(in: model, replacing: original, prepare: creation?.prepare) {
+                    guard submission.matches(form, picked: pickedMaterials) else { throw PlanArchivePolicy.stale }
+                }
+                guard !Task.isCancelled else { return }
+                guard submission.matches(form, picked: pickedMaterials) else { throw PlanArchivePolicy.savedWithNewInput }
+                commit(saved)
+                if let kind { insertion?.submit(saved, kind) }
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 
     @MainActor private func loadHierarchy() async {
-        guard item.origin == .local, insertion != nil else { return }
+        guard item.origin == .local, insertion != nil || original != nil else { return }
         let version = model.plans.generation, items = model.plans.items
         let worker = Task.detached(priority: .userInitiated) { try LocalTaskTree(items) }
         do {

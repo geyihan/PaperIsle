@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import IsleCore
 import IsleStorage
@@ -7,7 +8,7 @@ enum Workbench {
     static let boardKey: KeyEquivalent = "b"
     static let modifiers: EventModifiers = [.shift, .command]
     static let quickSymbol = "doc.text.magnifyingglass"
-    static let quickHelp = "快速打开文档、文件夹或知识库 ⇧⌘P"
+    static let quickHelp = "快速打开笔记、任务、项目与命令 ⇧⌘P"
     static let checklistSymbol = "checklist"
     static let boardSymbol = "rectangle.split.3x1"
     static let boardHelp = "按状态查看当前目录和所有子文件夹的文档 ⇧⌘B"
@@ -16,6 +17,7 @@ enum Workbench {
 @main
 struct PaperIsleApp: App {
     @StateObject private var model = Workspace()
+    @StateObject private var capture = CaptureController()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
     var body: some Scene {
@@ -26,7 +28,10 @@ struct PaperIsleApp: App {
                 .ignoresSafeArea(.container, edges: .top)
                 .task {
                     delegate.workspace = model
-                    delegate.reopen = { [openWindow] in openWindow(id: Policy.app) }
+                    let reopen = { [openWindow] in openWindow(id: Policy.app) }
+                    delegate.reopen = reopen
+                    delegate.capture = capture
+                    capture.connect(model, reopen: reopen)
                     model.launch()
                     model.resumeFocusIfNeeded()
                 }
@@ -65,6 +70,7 @@ struct PaperIsleApp: App {
                     .disabled(model.panel != nil || model.inProgress || model.commandFolderParent?.mode.writable != true)
                 Divider()
                 Button("新建知识库…") { model.panel = .create }
+                    .disabled(model.panel != nil || model.inProgress)
                 Button(FolderOpeningUI.open) { model.browseDirectory() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.panel != nil || model.inProgress)
@@ -77,6 +83,7 @@ struct PaperIsleApp: App {
                 Button(SidebarAction.recovery) { model.panel = .recovery }
                     .disabled(model.panel != nil || model.inProgress)
                 Button("新建智能文件夹…") { model.panel = .smart(SmartRule()) }
+                    .disabled(model.panel != nil || model.inProgress)
                 Button("跳转文件夹…") { model.panel = .jump }.keyboardShortcut("p")
                     .disabled(model.panel != nil)
             }
@@ -104,6 +111,12 @@ struct PaperIsleApp: App {
                 }.keyboardShortcut(",")
                     .disabled(!model.canShowPreferences)
             }
+            CommandGroup(after: .appSettings) {
+                Button(CaptureController.Copy.action) { capture.showCapture() }
+                Toggle(CaptureController.Copy.status, isOn: $capture.menuEnabled)
+                Toggle(CaptureController.Copy.shortcut, isOn: $capture.shortcutEnabled)
+                if let issue = capture.shortcutIssue { Text(verbatim: issue) }
+            }
             CommandMenu("知识库") {
                 Button(TrailDirection.back.title) { model.travel(.back) }
                     .keyboardShortcut(TrailDirection.back.key).disabled(!model.canTravel(.back))
@@ -112,7 +125,7 @@ struct PaperIsleApp: App {
                 Divider()
                 Button("快速打开…") { model.panel = .quickOpen }
                     .keyboardShortcut(Workbench.quickKey, modifiers: Workbench.modifiers)
-                    .disabled(model.panel != nil || model.inProgress)
+                    .disabled(model.panel != nil || model.inProgress || model.plannerHomeLocked)
                 Button(PlanPolicy.groupLabel) { model.openPlannerHome(.calendar) }
                     .keyboardShortcut(KeyEquivalent(PlanPolicy.key), modifiers: Workbench.modifiers)
                     .disabled(model.panel != nil || model.inProgress || model.plannerHomeLocked)
@@ -258,6 +271,7 @@ struct PaperIsleApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var workspace: Workspace?
+    weak var capture: CaptureController?
     var reopen: (() -> Void)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
@@ -278,22 +292,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidResignActive(_ notification: Notification) { workspace?.updateOmniRefresh() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag, workspace?.extensions.background == true, let reopen else { return true }
+        guard workspace?.extensions.background == true || capture?.staysRunning == true,
+              !flag || !sender.windows.contains(where: { $0.isVisible && $0.canBecomeMain }),
+              let reopen else { return true }
         reopen()
         return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        workspace?.extensions.background != true
+        workspace?.extensions.background != true && capture?.staysRunning != true
     }
     func applicationWillTerminate(_ notification: Notification) {
+        capture?.shutdown()
         MCPPrivateClipboard.shared.clear()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         workspace?.omniRefresh.stop()
         workspace?.finishReading()
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model = workspace else { return .terminateNow }
-        if model.inProgress || model.omniWrites.busy { NSSound.beep(); return .terminateCancel }
+        if let workspace, workspace.mcpReviewPending {
+            workspace.notify(MCPPanel.pendingReview)
+            return .terminateCancel
+        }
+        let unchanged = capture?.draft.exitCheck()
+        guard capture?.allowsTermination() != false else { return .terminateCancel }
+        guard let model = workspace else { return unchanged?() == false ? .terminateCancel : .terminateNow }
+        if model.inProgress || model.omniWrites.busy || model.planner.planWrites.busy { NSSound.beep(); return .terminateCancel }
         if model.planner.homeDraft || model.plannerHomeHasSheet {
             model.notify(PlannerHomeUI.pending)
             return .terminateCancel
@@ -314,7 +337,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard prompt.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         default: break
         }
-        return model.editorTermination(sender)
+        return model.editorTermination(sender) { [weak self] in
+            if model.mcpReviewPending {
+                model.notify(MCPPanel.pendingReview)
+                return false
+            }
+            guard unchanged?() == false else { return true }
+            Desktop.log.info("Quit cancelled after quick capture changed")
+            self?.capture?.showCapture()
+            return false
+        }
     }
 }
 

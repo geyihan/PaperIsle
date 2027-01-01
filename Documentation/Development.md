@@ -719,7 +719,7 @@
 
 ## 0.48.0 知识库 Markdown 表格
 
-- [解析器](../Sources/PaperIsle/MarkdownTable.swift)读取已校验的正文，复用即时编辑的围栏判断，输出每张表、各行的 UTF-16 范围、单元格文字和列对齐。只有表头和合法分隔行建立对应关系后才显示网格。连续数据行中出现列数不齐或超限时整张表保留原文。列数、行数和单元格上限统一由 `MarkdownTablePolicy` 管理。
+- [解析器](../Sources/IsleMarkdown/MarkdownTable.swift)读取已校验的正文，复用即时编辑的围栏判断，输出每张表、各行的 UTF-16 范围、单元格文字和列对齐。只有表头和合法分隔行建立对应关系后才显示网格。连续数据行中出现列数不齐或超限时整张表保留原文。列数、行数和单元格上限统一由 `MarkdownTablePolicy` 管理。
 - [表格窗口](../Sources/PaperIsle/MarkdownTableEditor.swift)把多次操作留在本次会话，支持点击定位、键盘移动、增删行列和校正无效输入。[草稿](../Sources/PaperIsle/MarkdownTableDraft.swift)在副本上检查制表符文本，全部行列通过才接纳。[正文会话](../Sources/PaperIsle/MarkdownComposer.swift)核对文档修订、选区、正文和目标表范围。按位置区分相同表格。对齐和单格变化优先局部替换，结构变化按原表缩进和首个换行重建。回读核对文字和列对齐后，交给原生文本控件完成一次可撤销的替换。
 - [网格](../Sources/PaperIsle/MarkdownGrid.swift)使用原生文字行布局绘制，点击也从同一位置判断行列。相比整篇转为富文本再导出，保留 Markdown 便于复用草稿、历史、查找、摘录和只读 MCP，库格式不变。代价是即时和阅读页需要省略过长的单格文字，详细修改需要打开编辑窗口。未确认的表格修改留在内存，取消时舍弃。分栏及预览可横向滚动。
 - [阅读页](../Sources/PaperIsle/ReadingPage.swift)按实际显示的文字计算位置。还原转义后重新计算各行长度，遇到双链或无法对应的片段则保留阅读文字。查找、标记、跳转和选区命中的表格会展开，保留原有定位能力。One Dark 主题下，字形下伸曾在底边露出源码竖线。网格覆盖期间隐藏底层字色，离开网格恢复，原位置复核无残留。
@@ -730,7 +730,7 @@
 ## 0.47.0 知识库即时编辑
 
 - [写作页](../Sources/PaperIsle/Editor.swift)把文档标题和正文放在同一页。新建时优先聚焦空标题，回车进入正文。已有标题时直接编辑正文。视图切换保留同一原生文本控件、选区和撤销栈。保存位置、标签、资料、模板、属性和授权提示沿用原入口与检查。
-- [解析](../Sources/PaperIsle/LiveMarkdown.swift)读取校验过的 Markdown，输出每行、行首标记、行内格式和内文的 UTF-16 绝对范围。[排版](../Sources/PaperIsle/MarkdownTypesetter.swift)调整字体和段落，收起未编辑的标记，按第一处可见文字定位任务框及引用栏。这样无需在富文本与 Markdown 间往返转换。代价是复制、查找和计数仍包括原文标记，分栏右侧与预览的语法范围也可能不同。格式支持和限制见[写作说明](MarkdownEditor.md)。
+- [解析](../Sources/IsleMarkdown/LiveMarkdown.swift)读取校验过的 Markdown，输出每行、行首标记、行内格式和内文的 UTF-16 绝对范围。[排版](../Sources/PaperIsle/MarkdownTypesetter.swift)调整字体和段落，收起未编辑的标记，按第一处可见文字定位任务框及引用栏。这样无需在富文本与 Markdown 间往返转换。代价是复制、查找和计数仍包括原文标记，分栏右侧与预览的语法范围也可能不同。格式支持和限制见[写作说明](MarkdownEditor.md)。
 - [输入处理](../Sources/PaperIsle/MarkdownComposer.swift)将任务点击映射回清单解析器核对的字符。[列表换行](../Sources/PaperIsle/MarkdownContinuation.swift)保留原始符号、缩进和换行风格，复用相同的围栏判断。每次用户操作只替换一个连续范围。主题和排版本身不进入撤销历史。[编辑会话](../Sources/PaperIsle/EditorSession.swift)在组词未确认时保护保存和退出，未改变的输入不再触发暂存。文档格式、任务索引、阅读记录和 MCP 协议均未变更。
 - 最初的整页重绘在密集组合字符和 CRLF 下会同步排版屏幕外的内容。改为只请求刷新可见区域，并合并相邻标记的失效范围。6 组 40,000 字合成正文分别覆盖任务、粗体、标题、普通段落、引用与组合字符。对 13,331 个重复组合字符行加末行标题的样本，初次排版、全选、查找末行及切回源码全程从 12.36 秒降至 0.78 秒。以上为本机隔离调试进程的单次测量，逐字节复核原文通过。
 - 新增 26 项[解析](../Tests/PaperIsleTests/LiveMarkdownTests.swift)、[换行](../Tests/PaperIsleTests/MarkdownContinuationTests.swift)和[排版](../Tests/PaperIsleTests/MarkdownTypesetterTests.swift)测试。全量 170 组 1221 项通过。原生离屏主测 104 次、补测 8 次，覆盖浅深色、标记展开、回车续写、任务框跨屏点击、查找、选区、撤销重做、草稿恢复与保存重开。只使用合成内容和隔离目录，中文输入通过 AppKit 组合输入接口模拟。

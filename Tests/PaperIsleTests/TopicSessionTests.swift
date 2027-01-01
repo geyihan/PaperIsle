@@ -114,12 +114,21 @@ struct TopicSessionTests {
         }
     }
 
+    @MainActor
+    private final class MountedShelves {
+        var shelves: [Shelf]
+
+        init(_ shelf: Shelf) {
+            shelves = [shelf]
+        }
+    }
+
     @Test func rejectsUnmountBeforeLaunchAndOnDiskEditDuringGeneration() async throws {
         try await usingSession { session in
-            var mounted = [session.selection.shelf]
-            let changing = TopicSession(selection: session.selection) { mounted }
+            let mounted = MountedShelves(session.selection.shelf)
+            let changing = TopicSession(selection: session.selection) { mounted.shelves }
             await changing.prepare()
-            mounted.removeAll()
+            mounted.shelves.removeAll()
             changing.generate {
                 Issue.record("Unmounted selection reached CLI")
                 return try answer($0)

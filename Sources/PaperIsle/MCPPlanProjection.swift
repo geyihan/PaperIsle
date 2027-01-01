@@ -44,7 +44,8 @@ struct MCPPlanProjection: Sendable {
         typealias Export = MCPAccess.PlanExport
         try Task.checkCancellation()
         guard !projects.isEmpty, projects.count <= MCPAccess.PlanGrant.maxProjects,
-              !capabilities.isEmpty, capabilities.count <= MCPAccess.PlanGrant.Capability.allCases.count,
+              capabilities.count <= MCPAccess.PlanGrant.Capability.allCases.count,
+              MCPAccess.PlanGrant.Capability.valid(Set(capabilities)),
               Set(capabilities).count == capabilities.count else { throw Self.invalid }
         var handles = [String: UUID]()
         for id in projects {
@@ -52,6 +53,9 @@ struct MCPPlanProjection: Sendable {
             handles[id] = UUID()
         }
         let tasks = capabilities.contains(.tasks), review = capabilities.contains(.review)
+        let schedule = capabilities.contains(.schedule)
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = .current
         var rows = [Export.Row](), open = [String: Int](), completed = [String: Int]()
         if tasks || review {
             let groups = Set(catalog.parents.values)
@@ -83,7 +87,8 @@ struct MCPPlanProjection: Sendable {
                     else { open[project, default: 0] += 1 }
                 }
                 if tasks {
-                    rows.append(.init(id: UUID(), project: handle, title: item.title, completed: done))
+                    let metadata = schedule ? try timing(for: item, calendar: calendar) : nil
+                    rows.append(.init(id: UUID(), project: handle, title: item.title, completed: done, schedule: metadata))
                 }
             }
         }
@@ -93,5 +98,20 @@ struct MCPPlanProjection: Sendable {
             return .init(id: handle, title: name, summary: summary)
         }
         return try Export(projects: groups, tasks: rows)
+    }
+
+    /// Use the same manual-clock and remote-estimate rules as the timeline.
+    /// Do not infer missing dates or expose a deadline from an unselected parent.
+    private func timing(for item: PlanItem, calendar: Calendar) throws -> MCPAccess.PlanSchedule? {
+        let estimate = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: catalog)
+        guard item.planned != nil || item.due != nil || estimate != nil else { return nil }
+        try PlanPolicy.validateDate(item.planned)
+        try PlanPolicy.validateDate(item.due)
+        let day = item.planned.map { WeekPolicy.key($0, calendar: calendar) }
+        let clock = item.planned.flatMap {
+            DayTimelineLayout.resolvedClock(for: item, on: $0, catalog: catalog, calendar: calendar)
+        }
+        return try MCPAccess.PlanSchedule(plannedDay: day, plannedTime: clock?.label,
+                                          dueAt: item.due.map(MCPTime.format), estimatedMinutes: estimate)
     }
 }

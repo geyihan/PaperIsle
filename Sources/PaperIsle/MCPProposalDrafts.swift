@@ -3,7 +3,7 @@ import IsleCore
 import IsleStorage
 import OSLog
 
-/// Approved titles are local user drafts. They outlive the client and
+/// Approved proposals are local user drafts. They outlive the client and
 /// never appear in the snapshot or a subsequent MCP response.
 enum MCPProposalDrafts {
     enum Rule: LocalArchivePolicy {
@@ -12,6 +12,8 @@ enum MCPProposalDrafts {
         static let capacity = 256
         static let schema = 1
         static let field = "草稿标题"
+        static let project = "提案项目"
+        static let source = "来源标题"
         static let stale = Problem("提案或草稿已变更，请重新加载。")
         static let unavailable = Problem("本机提案草稿无法安全读写，原文件已保留。")
         static let full = Problem("本机提案草稿已满，请先整理已保存的草稿。")
@@ -22,6 +24,16 @@ enum MCPProposalDrafts {
         let id: UUID
         fileprivate let receipt: String
         var title: String
+        // Optional fields are omitted on encoding. An existing title-only
+        // archive must still round-trip exactly, including interrupted approvals.
+        let projectTitle: String?
+        let schedule: MCPAccess.PlanSchedule?
+        let citations: [MCPAccess.ProposalCitation]?
+
+        func matches(_ other: Self) -> Bool {
+            self == other && title.utf8.elementsEqual(other.title.utf8) &&
+            (projectTitle ?? "").utf8.elementsEqual((other.projectTitle ?? "").utf8)
+        }
     }
 
     private struct Archive: Codable {
@@ -42,6 +54,15 @@ enum MCPProposalDrafts {
         for draft in archive.drafts {
             guard LibraryFormat.validDigest(draft.receipt) else { throw Rule.unavailable }
             try validate(draft.title)
+            if let project = draft.projectTitle { try PlanPolicy.check(project, Rule.project, limit: PlanPolicy.maxTitle) }
+            if let citations = draft.citations {
+                try MCPAccess.ProposalSource.validate(citations.map(\.source))
+                guard citations.count <= MaterialPolicy.perTask else { throw Rule.unavailable }
+                for citation in citations {
+                    if let digest = citation.scopedDigest, !LibraryFormat.validDigest(digest) { throw Rule.unavailable }
+                    try PlanPolicy.check(citation.title, Rule.source, limit: Policy.maxName)
+                }
+            }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -64,19 +85,27 @@ enum MCPProposalDrafts {
     /// Called by consumeProposal with the directory already locked. A crash
     /// between draft publication and receipt publication is safe to retry.
     static func insertLocked(_ proposal: MCPAccess.PlanProposal, client: UUID,
-                             title: String, home: URL, lockedDirectory: Int32) throws {
+                             title: String, home: URL, lockedDirectory: Int32,
+                             projectTitle: String? = nil, citations: [MCPAccess.ProposalCitation] = []) throws {
         try validate(title)
+        guard citations.map(\.source) == (proposal.sources ?? []) else { throw Rule.stale }
         let key = [client, proposal.revision, proposal.id].map(\.uuidString).joined()
         let receipt = LibraryFormat.sha(Data(key.utf8))
         let file = try File(home: home, matchingLockedDirectory: lockedDirectory)
         let bytes = try file.read()
         var archive = try decode(bytes)
         if let existing = archive.drafts.first(where: { $0.receipt == receipt }) {
-            guard existing.title == title else { throw Rule.stale }
+            // A previous app may have persisted only the title before
+            // publishing the receipt. Never add fields to a reviewed draft.
+            guard existing.title.utf8.elementsEqual(title.utf8), existing.schedule == proposal.schedule,
+                  existing.projectTitle == nil || existing.projectTitle?.utf8.elementsEqual((projectTitle ?? "").utf8) == true,
+                  (existing.citations ?? []) == citations else { throw Rule.stale }
             return
         }
         guard archive.drafts.count < Rule.capacity else { throw Rule.full }
-        archive.drafts.insert(Draft(id: UUID(), receipt: receipt, title: title), at: .zero)
+        let draft = Draft(id: UUID(), receipt: receipt, title: title, projectTitle: projectTitle,
+                          schedule: proposal.schedule, citations: citations.isEmpty ? nil : citations)
+        archive.drafts.insert(draft, at: .zero)
         try file.replaceLocked(encode(archive), replacing: bytes)
         Rule.log.info("Local proposal draft saved")
     }
@@ -85,7 +114,7 @@ enum MCPProposalDrafts {
         let file = try File(home: home)
         let bytes = try file.read()
         var archive = try decode(bytes)
-        guard let index = archive.drafts.firstIndex(of: expected) else { throw Rule.stale }
+        guard let index = archive.drafts.firstIndex(where: { $0.matches(expected) }) else { throw Rule.stale }
         if let title {
             try validate(title)
             archive.drafts[index].title = title
@@ -95,5 +124,28 @@ enum MCPProposalDrafts {
         try Task.checkCancellation()
         try file.publish(encode(archive), replacing: bytes)
         Rule.log.info("Local proposal draft updated, removed=\(title == nil)")
+    }
+
+    /// Decode off the main actor. The planner only compares bytes while
+    /// holding the shared home directory lock immediately before publication.
+    static func revisionCheck(_ expected: Draft, home: URL) throws -> @Sendable () throws -> Void {
+        let bytes = try File(home: home).read()
+        guard try decode(bytes).drafts.contains(where: { $0.matches(expected) }) else { throw Rule.stale }
+        return {
+            guard try File(home: home).read() == bytes else { throw Rule.stale }
+        }
+    }
+
+    /// A crash between publishing the plan and removing the draft leaves a
+    /// recoverable pair. Only consume the original draft for this plan revision.
+    static func finish(_ expected: Draft, home: URL, verifyPlan: @escaping @Sendable () throws -> Void) throws {
+        let file = try File(home: home)
+        try file.exclusively {
+            let bytes = try file.read()
+            var archive = try decode(bytes)
+            guard let index = archive.drafts.firstIndex(where: { $0.matches(expected) }) else { throw Rule.stale }
+            archive.drafts.remove(at: index)
+            try file.replaceLocked(encode(archive), replacing: bytes, validateBeforeRename: verifyPlan)
+        }
     }
 }

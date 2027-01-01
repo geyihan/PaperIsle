@@ -74,6 +74,21 @@ final class MarkdownDownload {
         return String(name.dropFirst().dropLast(Rule.placeholder.count))
     }
 
+    /// Sources and picture folders aren't enumerated. Never let a direct lookup
+    /// select one side of a concurrent delivery or a legacy placeholder conflict.
+    static func requireSingleName(_ path: String, placeholder: Bool, in parent: Int32) throws {
+        let name = (path as NSString).lastPathComponent
+        let twin = try placeholder ? logicalName(name) : Rule.dot + name + Rule.placeholder
+        guard twin.utf8.count <= Int(NAME_MAX) else { return }
+        let base = (path as NSString).deletingLastPathComponent
+        let sibling = base.isEmpty ? twin : base + Rule.separator + twin
+        var info = stat()
+        guard fstatat(parent, sibling, &info, AT_SYMLINK_NOFOLLOW_ANY) != .zero, errno == ENOENT else {
+            Policy.logger.warning("Ambiguous Markdown placeholder during cloud check")
+            throw Rule.incomplete
+        }
+    }
+
     func enqueue(_ path: String, info: stat, placeholder: Bool) throws {
         guard path.utf8.count < Int(PATH_MAX), info.st_size >= .zero, info.st_size <= Policy.maxBytes else {
             throw Rule.limit
@@ -116,24 +131,18 @@ final class MarkdownDownload {
             // as a snapshot. Process only the validated names found so far.
         }
         guard pending else { return false }
-        if let markerBytes {
-            let reader = MarkdownDisk(root: root, fd: fd)
-            guard try reader.read(Policy.manifest, limit: Policy.maxManifest) == markerBytes else {
-                throw LibraryFormat.changed
-            }
-        }
         for item in targets {
             try Task.checkCancellation()
             try LibraryFiles.inspectRoot(root) { current in
                 guard try LibraryFiles.Identity.file(current) == identity else { throw LibraryFormat.changed }
-                try submit(item, root: root, fd: current)
+                try submit(item, root: root, fd: current, marker: markerBytes)
             }
         }
         Policy.logger.info("Requested iCloud Markdown files: \(self.targets.count, privacy: .public)")
         return true
     }
 
-    private func submit(_ item: Item, root: URL, fd: Int32) throws {
+    private func submit(_ item: Item, root: URL, fd: Int32, marker: Data?) throws {
         func verify() throws {
             var current = stat()
             guard fstatat(fd, item.path, &current, AT_SYMLINK_NOFOLLOW_ANY) == .zero,
@@ -143,10 +152,19 @@ final class MarkdownDownload {
                   current.st_ctimespec.tv_sec == item.info.st_ctimespec.tv_sec,
                   current.st_ctimespec.tv_nsec == item.info.st_ctimespec.tv_nsec
             else { throw LibraryFormat.changed }
+            try Self.requireSingleName(item.path, placeholder: item.placeholder, in: fd)
         }
         try verify()
         let url = root.appending(path: item.path, directoryHint: .notDirectory)
         let status = try service.inspect(url)
+        // A prior request can complete synchronously and replace the marker.
+        // Re-read it without queuing anything before each subsequent delivery.
+        if let marker {
+            let reader = MarkdownDisk(root: root, fd: fd, service: service)
+            guard try reader.read(Policy.manifest, limit: Policy.maxRecord) == marker else {
+                throw LibraryFormat.changed
+            }
+        }
         try LibraryFiles.inspectRoot(root) { rebound in
             guard try LibraryFiles.Identity.file(rebound) == LibraryFiles.Identity.file(fd)
             else { throw LibraryFormat.changed }

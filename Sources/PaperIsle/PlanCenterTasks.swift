@@ -120,8 +120,9 @@ extension PlanCenter {
     func submitInline(_ entry: InlineTaskEntry, _ more: Bool) {
         guard inlineEntry === entry, !entry.busy else { return }
         if entry.draft.title.clean.isEmpty && entry.draft.note.isEmpty { cancelInline(entry); return }
+        let typed = entry.draft, enabled = model.omniEnabled, zone = TimeZone.current
         let draft: InlineTaskDraft
-        do { draft = try entry.draft.submitting() }
+        do { draft = try typed.submitting() }
         catch { entry.issue = error.localizedDescription; return }
         entry.busy = true
         entry.issue = nil
@@ -143,7 +144,13 @@ extension PlanCenter {
                         return
                     }
                 } else {
-                    saved = try draft.saveLocal(store: store, enabled: model.omniEnabled)
+                    saved = try await draft.saveLocalFromUI(store: store, enabled: enabled) {
+                        guard inlineEntry === entry, entry.busy, typed.matchesLocalInput(entry.draft),
+                              !importing, !writes.busy, dialog == nil, !model.inProgress,
+                              model.omniEnabled == enabled, zone == .current else { throw PlanArchivePolicy.stale }
+                    }
+                    guard inlineEntry === entry else { return }
+                    guard typed.matchesLocalInput(entry.draft) else { throw PlanArchivePolicy.savedWithNewInput }
                 }
                 inlineEntry = nil
                 finishCreation(saved, nil)
@@ -317,9 +324,27 @@ extension PlanCenter {
             Task { @MainActor in await toggleExternal(item) }
             return
         }
-        perform {
-            let next = try PlanWorkflow.updating(item, status: target)
-            try store.save(next, replacing: item)
+        updateLocalStatus(item, to: target)
+    }
+
+    /// One request per clicked row. The store rechecks that exact occurrence
+    /// when the request reaches the front, allowing rapid edits on other rows.
+    func updateLocalStatus(_ item: PlanItem, to target: PlanStatus) {
+        guard item.origin != .omniFocus else { return }
+        let clicked = Date.now
+        clearFeedback()
+        Task { @MainActor in
+            do {
+                let next = try PlanWorkflow.updating(item, status: target, now: clicked)
+                try await store.saveFromUI(next, replacing: item) {
+                    guard canMutatePlanner, !model.inProgress, !importing, !writes.busy else {
+                        throw PlanArchivePolicy.stale
+                    }
+                }
+                PlanArchivePolicy.log.debug("Changed local task progress")
+            } catch {
+                problem = error.localizedDescription
+            }
         }
     }
 

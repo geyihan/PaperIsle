@@ -39,7 +39,7 @@ struct WeekFollowUp: Sendable {
         var canEdit: Bool { current != nil }
         var canToggle: Bool {
             guard let current else { return false }
-            return current.origin != .omniFocus && current.status != .cancelled
+            return current.origin != .omniFocus && current.status != .cancelled && !current.closedLocalOccurrence
         }
 
         fileprivate init(entry: WeekEntry, date: Date, candidate: PlanItem?) {

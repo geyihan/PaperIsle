@@ -15,11 +15,7 @@ extension PlanCenter {
     private func changeWeekProgress(_ item: PlanItem) {
         guard let next = item.weekProgressTarget, filter.scope == .week, rendered == request, canMutatePlanner,
               dialog == nil, !importing, !writes.busy, !completing, store.issue == nil else { return }
-        perform {
-            let changed = try PlanWorkflow.updating(item, status: next)
-            try store.save(changed, replacing: item)
-            PlanArchivePolicy.log.debug("Changed local week task progress")
-        }
+        updateLocalStatus(item, to: next)
     }
 
     func calendarSyncAction(_ snapshot: PlanCalendarSnapshot) -> PlanCalendarSyncAction? {

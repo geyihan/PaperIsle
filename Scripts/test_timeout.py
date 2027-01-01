@@ -44,12 +44,13 @@ def stop_group(child):
     child.wait(timeout=GRACE_SECONDS)
 
 
-def main(argv):
+def main(argv, *, env=None, timed=True, on_live_group=None, deadline=None):
     if not argv or not argv[0]:
         print("Missing test command", file=sys.stderr)
         return INVALID
     try:
-        limit = timeout_seconds(os.environ.get(TIMEOUT_KEY, str(DEFAULT_SECONDS)))
+        settings = os.environ if env is None else env
+        limit = timeout_seconds(settings.get(TIMEOUT_KEY, str(DEFAULT_SECONDS))) if timed else None
     except ValueError as error:
         print(error, file=sys.stderr)
         return INVALID
@@ -61,15 +62,17 @@ def main(argv):
         cancelled = cancelled or signum
 
     previous = {sig: signal.signal(sig, cancel) for sig in SIGNALS}
+    child = None
     try:
         try:
-            child = subprocess.Popen(argv, start_new_session=True)
+            child = subprocess.Popen(argv, start_new_session=True, env=env)
         except OSError as error:
             print(f"Cannot start tests (errno {error.errno})", file=sys.stderr)
             return START_FAILED
-        deadline = time.monotonic() + limit
+        if timed and deadline is None:
+            deadline = time.monotonic() + limit
         while not cancelled:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - time.monotonic() if timed else POLL_SECONDS
             if remaining <= 0:
                 break
             try:
@@ -84,10 +87,22 @@ def main(argv):
         try:
             stop_group(child)
         except (OSError, subprocess.TimeoutExpired):
+            if on_live_group:
+                on_live_group()
             print("Could not confirm test process cleanup", file=sys.stderr)
             return CLEANUP_FAILED
         return SIGNAL_BASE + cancelled if cancelled else TIMEOUT
     finally:
+        # A tool can exit successfully while a worker still owns temporary files.
+        if on_live_group and child is not None:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                on_live_group()
+            else:
+                on_live_group()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 

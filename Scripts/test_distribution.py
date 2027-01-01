@@ -331,6 +331,39 @@ class Isolated(OfflineCase):
             self.assertEqual(self.disk.read_bytes(), b"stapled")
             self.assertEqual([c.args[0] for c in service.call_args_list], ["submit", "info", "info", "info"])
 
+    def test_stale_download_stops_release_before_generating_assets(self):
+        repo = json.loads(bundle.read(bundle.CONFIG / "Release.json"))["repository"]
+        latest = f"https://{release.HOST}/{repo}/releases/latest"
+        stale = latest.replace("/latest", "/tag/v0.0.1")
+        wrong = latest.replace(repo, "other/project")
+        for targets in ([], [stale], [wrong], [latest, stale], ["<" + latest], [latest + "?v=1"]):
+            intro = " · ".join(f"[下载]({url})" for url in targets)
+            text = f"# Demo\n\n{intro}\n\n## 旧版记录\n\n[参考]({latest})\n"
+            with self.subTest(targets=targets), patch.object(release, "DIST", self.base), \
+                    patch.object(release, "verify_image") as check, \
+                    patch.object(release, "read", side_effect=lambda path:
+                                 text.encode() if path.name == "README.md" else bundle.read(path)):
+                for publishing in (False, True):
+                    with self.assertRaisesRegex(ValueError, "README"):
+                        release.prepare(publishing=publishing)
+                check.assert_not_called()
+                self.assertEqual(list(self.base.iterdir()), [self.disk])
+
+    def test_download_check_uses_destination_not_wording_or_history(self):
+        repo = "demo/sample"
+        url = f"https://{release.HOST}/{repo}/releases"
+        text = (f'[Get the app](<{url}/latest> "Apple Silicon")\n\n'
+                f'![Preview]({url}/download/example/demo.png)\n\n## History\n[Old]({url}/tag/v0.0.1)')
+        release.check_download(text, repo)
+
+    def test_candidate_and_verify_are_independent_of_download_link(self):
+        with patch.object(release, "DIST", self.base), patch.object(release, "workspace", return_value=self.base), \
+                patch.object(release, "verify_image", return_value=bundle.ADHOC), \
+                patch.object(release, "read", side_effect=lambda path:
+                             b"" if path.name == "README.md" else bundle.read(path)):
+            preview = release.prepare(preview=self.base)
+            self.assertEqual(preview, release.prepare(generate=False))
+
     def test_release_message_uses_verified_mode_and_standard_mcp(self):
         with patch.object(release, "DIST", self.base), patch.object(release, "verify_image") as check:
             for mode in (bundle.ADHOC, bundle.DEVELOPER):

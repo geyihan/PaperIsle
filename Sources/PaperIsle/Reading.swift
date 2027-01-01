@@ -18,11 +18,7 @@ struct Paragraph: Identifiable, Equatable {
         return Paragraph(id: id, text: value, role: .body)
     }
     static func heading(_ line: String) -> (text: String, depth: Int)? {
-        let markers = line.prefix { $0 == ReadingPolicy.headingPrefix }
-        guard !markers.isEmpty, markers.count <= ReadingPolicy.maxHeadingDepth,
-              line[markers.endIndex...].first?.isWhitespace == true else { return nil }
-        let value = String(line[markers.endIndex...]).clean
-        return value.isEmpty ? nil : (value, markers.count)
+        MarkdownHeading.parse(line)
     }
 
     /// Keep prose inert. Preserve literal link targets rather than opening external URLs.

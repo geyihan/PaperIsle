@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "Config" / "ConcurrencyBaseline.json"
@@ -24,8 +23,8 @@ DIAGNOSTIC_ALIASES = {
 # The compiler must also reject diagnostics with no file location or whose
 # text is interleaved with the progress output from parallel build jobs.
 BUILD = (sys.executable, "-I", "-B", str(ROOT / "Scripts" / "swiftpm.py"), "build",
-         "-Xswiftc", "-strict-concurrency=complete", "-Xswiftc", "-warnings-as-errors",
-         "--scratch-path")
+         "--paperisle-isolated", "-Xswiftc", "-strict-concurrency=complete",
+         "-Xswiftc", "-warnings-as-errors")
 
 
 def diagnostics(lines):
@@ -58,19 +57,16 @@ def budget(config):
 
 def main():
     allowed = budget(json.loads(BASELINE.read_text(encoding="utf-8")))
-    scratch = ROOT / ".build"
-    scratch.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="strict-") as folder:
-        result = subprocess.run([*BUILD, folder], cwd=ROOT, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace")
-        if result.returncode:
-            print(result.stdout, file=sys.stderr)
-            return result.returncode if result.returncode > 0 else 1
-        lines = result.stdout.splitlines()
-        for line in lines:
-            if "warning:" in line:
-                print(line, file=sys.stderr)
-        current = diagnostics(lines)
+    result = subprocess.run(BUILD, cwd=ROOT, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
+    if result.returncode:
+        print(result.stdout, file=sys.stderr)
+        return result.returncode if result.returncode > 0 else 1
+    lines = result.stdout.splitlines()
+    for line in lines:
+        if "warning:" in line:
+            print(line, file=sys.stderr)
+    current = diagnostics(lines)
     new = current - allowed
     removed = allowed - current
     print(f"Strict build: {sum(current.values())} source diagnostics, "

@@ -146,6 +146,7 @@ struct FocusSplitRail: View {
                             .foregroundStyle(item.status == .done ? Ink.completion : Ink.accent)
                     }
                     .buttonStyle(.plain)
+                    .disabled(item.closedLocalOccurrence)
                 }
                 Text(verbatim: item.title)
                     .font(.headline)

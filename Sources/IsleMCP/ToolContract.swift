@@ -59,16 +59,20 @@ enum ToolField: String {
 
 struct ToolArguments {
     private let values: Object
+    let filter: KnowledgeFilter?
 
     init(_ args: Object, tool: LibraryTool) throws {
         let spec = tool.spec
         let keys = Set(args.keys)
-        guard keys.isSubset(of: (spec.required + spec.optional).map(\.rawValue)),
+        let permitted = (spec.required + spec.optional).map(\.rawValue) + tool.filters.map(\.rawValue)
+        guard keys.isSubset(of: permitted),
               Set(spec.required.map(\.rawValue)).isSubset(of: keys) else { throw RPCError.params }
         for field in spec.required + spec.optional {
             if let value = args[field.rawValue] { try field.validate(value) }
         }
+        filter = try KnowledgeFilter(args)
         values = args
+        guard tool != .search || !query.isEmpty || filter != nil else { throw RPCError.params }
         guard id(.library) != nil || (id(.folder) == nil && id(.revision) == nil) else {
             throw RPCError.params
         }
@@ -89,6 +93,8 @@ enum ToolFailure: String, Error {
     case audit = "无法确认本机访问记录，已停止返回内容。"
     case planParams = "计划参数无效。请核对工具参数、项目标识和快照版本。"
     case planChanged = "未授权或计划快照已变更。请在纸屿中核对计划授权。"
+    case noteChanged = "笔记提案授权、资料版本或收件箱不可用。请核对笔记提案授权并重新查询。"
+    case noteParams = "笔记提案参数无效，请核对目标、版本、内容和来源。"
     case params = "参数缺失、超出范围或格式无效。folder_id 和 revision 需要同时指定 library_id。请对照 tools/list 重试。"
     case unavailable = "未获授权、知识库不可用或找不到记录。请通过纸屿检查授权并重新查询。"
     case range = "位置超出材料范围，请重新读取文档或目录信息。"
@@ -110,6 +116,11 @@ enum LibraryTool: String, CaseIterable {
         static let scope = "可限定 library_id。folder_id 在授权范围内筛选该目录及下级目录。folder_id 或 revision 需同时指定 library_id。"
         static let read = "offset 和 length 按 Unicode 标量计。"
         static let revision = "传回 revision 可避免混用不同修订。"
+        static let filters = "tags 要求全部标签精确匹配，忽略大小写。modified_from 含起点，modified_before 不含终点，按文档修改时间筛选。带筛选时返回 UTC modified_at。"
+    }
+
+    fileprivate var filters: [KnowledgeFilter.Field] {
+        self == .topics || self == .search ? KnowledgeFilter.Field.allCases : []
     }
 
     fileprivate var spec: (description: String, required: [ToolField], optional: [ToolField]) {
@@ -120,11 +131,12 @@ enum LibraryTool: String, CaseIterable {
             return ("列出直接子目录及其直接下属文档、文件夹数量。省略 parent_id 读取授权范围的顶层。" + Hint.page + Hint.revision,
                     [.library], [.parent, .revision, .offset, .limit])
         case .topics:
-            return ("列出授权文档、标签、目录和链接。" + Hint.scope + Hint.page,
+            return ("列出授权文档、标签、目录和链接。" + Hint.filters + Hint.scope + Hint.page,
                     [], [.library, .folder, .revision, .offset, .limit])
         case .search:
-            return ("按单个字面短语检索标题、正文、标签、属性、文件名和已提取原文。结果中的 offset 可传给 get_topic 或 get_source。"
-                    + Hint.scope + Hint.page, [.query], [.library, .folder, .revision, .offset, .limit])
+            return ("query 按单个字面短语检索标题、正文、标签、属性、文件名和已提取原文。结果中的 offset 可传给 get_topic 或 get_source。"
+                    + "至少提供 query 或一项标签、时间筛选。省略 query 只返回文档信息。"
+                    + Hint.filters + Hint.scope + Hint.page, [], [.query, .library, .folder, .revision, .offset, .limit])
         case .topic:
             return ("读取文档正文和来源目录。sources 中 image_preview 为 true 时，用该项的 source_id 调用 get_image 查看图片，markdown_path 对应正文图片。文字段用 get_source 读取。" + Hint.read + Hint.page + Hint.revision,
                     [.library, .topic], [.revision, .offset, .length])
@@ -139,9 +151,14 @@ enum LibraryTool: String, CaseIterable {
 
     var definition: Object {
         let fields = spec
-        let properties = Dictionary(uniqueKeysWithValues: (fields.required + fields.optional).map { ($0.rawValue, $0.schema) })
-        let schema: Object = ["type": "object", "properties": properties,
+        var properties = Dictionary(uniqueKeysWithValues: (fields.required + fields.optional).map { ($0.rawValue, $0.schema) })
+        for field in filters { properties[field.rawValue] = field.schema }
+        var schema: Object = ["type": "object", "properties": properties,
                               "required": fields.required.map(\.rawValue), "additionalProperties": false]
+        if self == .search {
+            let conditions = [ToolField.query.rawValue] + filters.map(\.rawValue)
+            schema["anyOf"] = conditions.map { ["required": [$0]] }
+        }
         return ["name": rawValue, "description": fields.description, "inputSchema": schema,
                 "annotations": ["readOnlyHint": true, "destructiveHint": false,
                                 "idempotentHint": true, "openWorldHint": false]]

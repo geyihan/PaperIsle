@@ -191,28 +191,38 @@ struct PlanDerivedCrossViewTests {
     }
 
     @Test("5,000 与 20,000 项任务建立共享快照并通过四视图性能门槛")
-    func performanceBaselines() throws {
+    func performanceBaselines() async throws {
         for count in PerformanceBudget.counts {
             try Task.checkCancellation()
             let items = (0..<count).map { PlanItem(title: "任务 \($0)", planned: now) }
             let version = UUID()
             let snapshotClock = ContinuousClock()
             let snapshotStart = snapshotClock.now
-            let snapshot = try PlanDerivedSnapshot(items: items, catalog: nil, now: now, generation: version)
+            let cache = PlanDerivedCache()
+            let snapshot = try await cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: [],
+                                                    generation: version, enabled: false, now: now)
             let snapshotElapsed = snapshotStart.duration(to: snapshotClock.now)
-            #expect(snapshot.actions.count == count)
-            #expect(snapshot.roots.count == count)
-            #expect(snapshot.projectIDs.isEmpty)
-            #expect(snapshot.tagIDs.isEmpty)
+            let validated = try #require(snapshot)
+            #expect(validated.actions.count == count)
+            #expect(validated.roots.count == count)
+            #expect(validated.projectIDs.isEmpty)
+            #expect(validated.tagIDs.isEmpty)
             #expect(snapshotElapsed < .seconds(PerformanceBudget.snapshotSeconds))
+            let hitStart = snapshotClock.now
+            let hit = try await cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: [],
+                                               generation: version, enabled: false, now: now)
+            let hitElapsed = hitStart.duration(to: snapshotClock.now)
+            #expect(hit?.generation == version)
+            #expect(await cache.builds == 1)
 
             let boardClock = ContinuousClock()
             let boardStart = boardClock.now
             let scope = try TaskBoardScope(items: items, catalog: nil, version: version, enabled: false,
                                            now: now, derivedSnapshot: snapshot)
             _ = try TaskBoardProjection(scope: scope, state: .init())
+            let boardElapsed = boardStart.duration(to: boardClock.now)
             #expect(scope.cards.count == count)
-            #expect(boardStart.duration(to: boardClock.now) < .seconds(PerformanceBudget.viewSeconds))
+            #expect(boardElapsed < .seconds(PerformanceBudget.viewSeconds))
 
             let calendarClock = ContinuousClock()
             let calendarStart = calendarClock.now
@@ -227,9 +237,10 @@ struct PlanDerivedCrossViewTests {
                 dependencies: [], calendar: .init(status: .off), now: now,
                 derivedSnapshot: snapshot
             )
+            let calendarElapsed = calendarStart.duration(to: calendarClock.now)
             #expect(calendar.projection.derived.actions.count == count)
             #expect(calendar.projection.rows.count == count)
-            #expect(calendarStart.duration(to: calendarClock.now) < .seconds(PerformanceBudget.viewSeconds))
+            #expect(calendarElapsed < .seconds(PerformanceBudget.viewSeconds))
 
             let quadrantClock = ContinuousClock()
             let quadrantStart = quadrantClock.now
@@ -238,8 +249,9 @@ struct PlanDerivedCrossViewTests {
                 config: .init(), today: now, omniEnabled: false, now: now,
                 derivedSnapshot: snapshot, generation: version
             )
+            let quadrantElapsed = quadrantStart.duration(to: quadrantClock.now)
             #expect(quadrants.unassigned.count == count)
-            #expect(quadrantStart.duration(to: quadrantClock.now) < .seconds(PerformanceBudget.viewSeconds))
+            #expect(quadrantElapsed < .seconds(PerformanceBudget.viewSeconds))
 
             let ganttClock = ContinuousClock()
             let ganttStart = ganttClock.now
@@ -248,10 +260,222 @@ struct PlanDerivedCrossViewTests {
                 interval: DateInterval(start: now.addingTimeInterval(-86_400), end: now.addingTimeInterval(86_400 * 7)),
                 now: now, generation: version, derivedSnapshot: snapshot
             )
-            #expect(gantt.projects.flatMap(\.rows).count == count)
             let ganttElapsed = ganttStart.duration(to: ganttClock.now)
+            #expect(gantt.projects.flatMap(\.rows).count == count)
             #expect(ganttElapsed < .seconds(PerformanceBudget.viewSeconds))
-            print("Plan view baseline count=\(count), snapshot=\(snapshotElapsed), board=\(boardStart.duration(to: boardClock.now)), calendar=\(calendarStart.duration(to: calendarClock.now)), quadrant=\(quadrantStart.duration(to: quadrantClock.now)), gantt=\(ganttElapsed)")
+            print("Plan view baseline count=\(count), snapshot=\(snapshotElapsed), hit=\(hitElapsed), board=\(boardElapsed), calendar=\(calendarElapsed), quadrant=\(quadrantElapsed), gantt=\(ganttElapsed)")
         }
+    }
+
+    private enum CacheFixture {
+        static let firstTitle = "缓存任务一"
+        static let secondTitle = "缓存任务二"
+        static let duplicateTitle = "重复任务"
+        static let storeFirstTitle = "仓库任务一"
+        static let sameDayHours = 12
+        static let nextDayOffset = 1
+        static let project = "cache-project"
+        static let missingFolder = "missing-folder"
+        static let otherZoneOffset = 3_600
+    }
+
+    @Test("共享派生缓存同日命中并在日期、启用状态、代次或任务变化时失效")
+    func derivedCacheHitAndInvalidation() async throws {
+        let cache = PlanDerivedCache()
+        var calendar = PlanPolicy.calendar
+        calendar.timeZone = .current
+        let startOfDay = calendar.startOfDay(for: now)
+        let sameDay = try #require(calendar.date(byAdding: .hour, value: CacheFixture.sameDayHours, to: startOfDay))
+        let nextDay = try #require(calendar.date(byAdding: .day, value: CacheFixture.nextDayOffset, to: startOfDay))
+        let firstItem = PlanItem(title: CacheFixture.firstTitle, planned: startOfDay)
+        let secondItem = PlanItem(title: CacheFixture.secondTitle, planned: startOfDay)
+        let version = UUID()
+
+        let initial = try await cache.snapshot(
+            items: [firstItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: version, enabled: false, now: startOfDay
+        )
+        #expect(initial?.actions.count == 1)
+        #expect(await cache.builds == 1)
+
+        let sameDayHit = try await cache.snapshot(
+            items: [firstItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: version, enabled: false, now: sameDay
+        )
+        #expect(sameDayHit?.now == initial?.now)
+        #expect(sameDayHit?.generation == version)
+        #expect(await cache.builds == 1)
+
+        let nextDayMiss = try await cache.snapshot(
+            items: [firstItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: version, enabled: false, now: nextDay
+        )
+        #expect(nextDayMiss?.now == nextDay)
+        #expect(await cache.builds == 2)
+
+        _ = try await cache.snapshot(
+            items: [firstItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: version, enabled: true, now: nextDay
+        )
+        #expect(await cache.builds == 3)
+
+        let nextVersion = UUID()
+        let generationMiss = try await cache.snapshot(
+            items: [firstItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: nextVersion, enabled: true, now: nextDay
+        )
+        #expect(generationMiss?.generation == nextVersion)
+        #expect(await cache.builds == 4)
+
+        let changedTaskMiss = try await cache.snapshot(
+            items: [firstItem, secondItem], catalog: nil, preferences: .init(), dependencies: [],
+            generation: nextVersion, enabled: true, now: nextDay
+        )
+        #expect(changedTaskMiss?.actions.count == 2)
+        #expect(await cache.builds == 5)
+    }
+
+    @Test("并发读取只构造一次，依赖变更和切换时区不会使用旧结果")
+    func derivedConcurrentRequests() async throws {
+        let cache = PlanDerivedCache(), version = UUID()
+        let first = PlanItem(title: CacheFixture.firstTitle), second = PlanItem(title: CacheFixture.secondTitle)
+        let items = [first, second]
+        let deps = [PlanDependency(predecessorID: first.id, successorID: second.id)]
+        async let a = cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: deps,
+                                     generation: version, enabled: false, now: now)
+        async let b = cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: deps,
+                                     generation: version, enabled: false, now: now)
+        let (left, right) = try await (a, b)
+        #expect(left?.action(for: second.id)?.availability == .blocked)
+        #expect(right?.action(for: second.id)?.availability == .blocked)
+        #expect(await cache.builds == 1)
+
+        let offset = TimeZone.current.secondsFromGMT() == .zero ? CacheFixture.otherZoneOffset : .zero
+        let otherZone = try #require(TimeZone(secondsFromGMT: offset))
+        await #expect(throws: Problem.self) {
+            _ = try await cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: deps,
+                                         generation: version, enabled: false, now: now, zone: otherZone)
+        }
+        let fresh = try await cache.snapshot(items: items, catalog: nil, preferences: .init(), dependencies: [],
+                                             generation: version, enabled: false, now: now)
+        #expect(fresh?.action(for: second.id)?.availability == .available)
+        #expect(await cache.builds == 2)
+    }
+
+    @Test("同日命中不冻结任务等待时间，目录变化与工作范围失效时隔离旧信息")
+    func derivedCatalogAndClock() async throws {
+        let cache = PlanDerivedCache(), version = UUID()
+        let id = CacheFixture.project
+        let item = ActionFixture.item(id), rows = [item]
+        let start = PlanPolicy.calendar.startOfDay(for: now)
+        let later = try #require(PlanPolicy.calendar.date(byAdding: .hour, value: CacheFixture.sameDayHours, to: start))
+        var catalog = ActionFixture.catalog(rows)
+        catalog.taskMeta?[id] = .init(deferDate: later)
+        catalog.taskMeta?[id]?.effectiveDueDate = later
+        for instant in [start, later] {
+            let shared = try await cache.snapshot(items: rows, catalog: catalog, preferences: .init(), dependencies: [],
+                                                  generation: version, enabled: true, now: instant)
+            let scope = try TaskBoardScope(items: rows, catalog: catalog, version: version, enabled: true,
+                                           now: instant, derivedSnapshot: shared)
+            #expect(scope.cards[item.id]?.action == (instant == start ? .deferred : .ready))
+            #expect(scope.cards[item.id]?.deadline == later)
+        }
+        #expect(await cache.builds == 1)
+        catalog.taskMeta?[id]?.effectiveDueDate = nil
+        let updated = try await cache.snapshot(items: rows, catalog: catalog, preferences: .init(), dependencies: [],
+                                               generation: version, enabled: true, now: later)
+        #expect(updated?.action(for: item.id)?.effectiveDue == nil)
+        #expect(await cache.builds == 2)
+        var preferences = PlanPreferences()
+        preferences.workScope = .init(includedFolders: [CacheFixture.missingFolder])
+        let unavailable = try await cache.snapshot(items: rows, catalog: catalog, preferences: preferences,
+                                                   dependencies: [], generation: version, enabled: true, now: later)
+        #expect(unavailable == nil)
+        // The existing customer resolution contract rejects an unavailable
+        // scope before looking at any cached hierarchy.
+        do {
+            _ = try PlanQuadrantProjection.build(items: rows, preferences: preferences, filter: .init(),
+                catalog: catalog, config: .init(), today: later, now: later, derivedSnapshot: unavailable, generation: version)
+            Issue.record("工作范围不可用时应阻止显示四象限")
+        } catch let error as Problem {
+            #expect(error.message == PlanWorkScope.unavailable.message)
+        }
+        let off = try await cache.snapshot(items: rows, catalog: catalog, preferences: .init(), dependencies: [],
+                                           generation: version, enabled: false, now: later)
+        let hidden = try TaskBoardScope(items: rows, catalog: catalog, version: version, enabled: false,
+                                        now: later, derivedSnapshot: off)
+        #expect(hidden.cards.isEmpty)
+    }
+
+    @Test("无效的重复任务会失败且不缓存")
+    func derivedCacheRejectsDuplicateTask() async throws {
+        let cache = PlanDerivedCache()
+        let item = PlanItem(title: CacheFixture.duplicateTitle, planned: now)
+        let version = UUID()
+        await #expect(throws: Problem.self) {
+            _ = try await cache.snapshot(
+                items: [item, item], catalog: nil, preferences: .init(), dependencies: [],
+                generation: version, enabled: false, now: now
+            )
+        }
+        #expect(await cache.builds == 0)
+
+        let valid = try await cache.snapshot(
+            items: [item], catalog: nil, preferences: .init(), dependencies: [],
+            generation: version, enabled: false, now: now
+        )
+        #expect(valid?.actions.count == 1)
+        #expect(await cache.builds == 1)
+    }
+
+    @Test("已取消的读取会被拒绝且不缓存")
+    func derivedCacheRejectsCancelledRead() async throws {
+        let cache = PlanDerivedCache()
+        let items = [PlanItem(title: CacheFixture.firstTitle, planned: now)]
+        let version = UUID()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await cache.snapshot(
+                items: items, catalog: nil, preferences: .init(), dependencies: [],
+                generation: version, enabled: false, now: now
+            )
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(await cache.builds == 0)
+    }
+
+    @MainActor
+    @Test("PlanStore 代次切换会隔离并替换共享派生缓存")
+    func storeGenerationReplacesDerivedCache() async throws {
+        let home = try CompleteAwaitTests.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = PlanStore(home: home)
+        let firstCache = store.derivedCache
+        let firstGeneration = store.generation
+        let before = store.items
+        try store.save(PlanItem(title: CacheFixture.storeFirstTitle), replacing: nil)
+        let secondCache = store.derivedCache
+        let secondGeneration = store.generation
+        #expect(secondGeneration != firstGeneration)
+        #expect(firstCache !== secondCache)
+
+        let firstSnapshot = try await firstCache.snapshot(
+            items: before, catalog: store.catalog, preferences: store.preferences,
+            dependencies: store.dependencies, generation: firstGeneration, enabled: false, now: now
+        )
+        #expect(firstSnapshot?.generation == firstGeneration)
+        #expect(firstSnapshot?.actions.isEmpty == true)
+        #expect(await firstCache.builds == 1)
+        #expect(await secondCache.builds == 0)
+
+        let secondSnapshot = try await secondCache.snapshot(
+            items: store.items, catalog: store.catalog, preferences: store.preferences,
+            dependencies: store.dependencies, generation: secondGeneration, enabled: false, now: now
+        )
+        #expect(secondSnapshot?.generation == secondGeneration)
+        #expect(await firstCache.builds == 1)
+        #expect(await secondCache.builds == 1)
     }
 }

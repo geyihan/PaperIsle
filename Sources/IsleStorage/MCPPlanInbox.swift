@@ -2,37 +2,49 @@ import Foundation
 import IsleCore
 
 extension MCPAccess {
-    /// Untrusted plain text only. No dates, links, host commands, addresses or
-    /// current task IDs are accepted as separate instructions.
+    /// A proposal is inert until reviewed. Only structured schedule values
+    /// and revision-bound library references may accompany its plain title.
     package struct PlanProposal: Equatable, Sendable, Codable, Identifiable {
         package let id: UUID
         package let revision: UUID
         package let project: UUID
         package let title: String
+        package let schedule: PlanSchedule?
+        package let sources: [ProposalSource]?
 
         package static let titleLimit = Policy.PlanSource.maxTitle
         static let invalid = Problem("提案内容或快照范围无效。")
         private static let unsafe = CharacterSet.controlCharacters.union(.newlines)
 
-        package init(id: UUID, revision: UUID, project: UUID, title: String) throws {
+        package init(id: UUID, revision: UUID, project: UUID, title: String, schedule: PlanSchedule? = nil,
+                     sources: [ProposalSource]? = nil) throws {
             self.id = id
             self.revision = revision
             self.project = project
             self.title = title
+            self.schedule = schedule
+            self.sources = sources
             try validate()
         }
 
-        private enum CodingKeys: String, CodingKey { case id, revision, project, title }
+        private enum CodingKeys: String, CodingKey { case id, revision, project, title, schedule, sources }
 
         package init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
+            if fields.contains(.sources) {
+                let records = try fields.nestedUnkeyedContainer(forKey: .sources)
+                guard let count = records.count, count > .zero, count <= ProposalSource.limit else { throw Self.invalid }
+            }
             try self.init(id: fields.decode(UUID.self, forKey: .id),
                           revision: fields.decode(UUID.self, forKey: .revision),
                           project: fields.decode(UUID.self, forKey: .project),
-                          title: fields.decode(String.self, forKey: .title))
+                          title: fields.decode(String.self, forKey: .title),
+                          schedule: fields.contains(.schedule) ? fields.decode(PlanSchedule.self, forKey: .schedule) : nil,
+                          sources: fields.contains(.sources) ? fields.decode([ProposalSource].self, forKey: .sources) : nil)
         }
 
         func validate() throws {
+            try ProposalSource.validate(sources)
             guard !title.isEmpty, title.utf8.count <= Self.titleLimit * 4, title.count <= Self.titleLimit,
                   title == title.clean, title.rangeOfCharacter(from: Self.unsafe) == nil else {
                 throw Self.invalid
@@ -114,6 +126,9 @@ extension MCPAccess {
                 return false
             }
             guard entries.count < Self.capacity else { throw Self.full }
+            // The Mac's civil time rules apply to a fresh submission. Do
+            // not let a timezone change invalidate unrelated inbox records.
+            _ = try proposal.schedule?.resolved()
             entries.append(Entry(id: proposal.id, digest: digest, proposal: proposal))
             return true
         }

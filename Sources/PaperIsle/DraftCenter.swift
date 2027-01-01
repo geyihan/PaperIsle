@@ -11,6 +11,8 @@ private enum DraftLayout {
     static let lines = 2
     static let untitled = "无标题笔记"
     static let conflict = "原文已变化，或原库和目录暂不可用。可将文字另存为新笔记，保留原文和这份草稿。"
+    static let captured = "仅存本机，尚未选择知识库。可复制正文，或另存为新笔记并保留这份草稿。"
+    static let approved = "已核准的 MCP 笔记，仅存本机。正文按纯文本展示，另存为新笔记时可选择知识库。"
     static let attachmentWarning = "上次的资料变动只保留了名称，继续编辑时需要核对。"
     static let copyNotice = "另存时保留原草稿，复制正文配图，不复制其他原件和链接绑定。"
 }
@@ -134,7 +136,9 @@ struct DraftCenter: View {
     }
 
     private func detail(_ item: DraftRecord) -> some View {
-        let live = model.shelves.first { $0.id == item.libraryID }
+        let captured = QuickCaptureStore.isDetached(item)
+        let approved = MCPNoteDraft.isApproved(item)
+        let live = captured ? nil : model.shelves.first { $0.id == item.libraryID }
         let matches = live.map { $0.mode.writable && item.matches($0.library) } ?? false
         return VStack(alignment: .leading, spacing: DraftLayout.gap) {
             Text(item.displayTitle).font(.title3.weight(.semibold)).lineLimit(DraftLayout.lines)
@@ -143,7 +147,8 @@ struct DraftCenter: View {
                 let path = live.displayName + " / " + live.library.folderPath(item.folderID)
                 Text(path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(path)
             } else {
-                Text(DraftLayout.conflict).foregroundStyle(Ink.accent).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Text(approved ? DraftLayout.approved : (captured ? DraftLayout.captured : DraftLayout.conflict))
+                    .foregroundStyle(Ink.accent).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             if !item.tags.isEmpty || !item.attributes.isEmpty {
                 Text("标签　\(item.tags)　·　\(item.attributes.count) 项属性")
@@ -153,8 +158,15 @@ struct DraftCenter: View {
                 Text(DraftLayout.attachmentWarning).font(.callout).foregroundStyle(Ink.accent)
             }
             Divider()
-            WritingPreview(text: item.body, live: false, theme: model.appearance.documentTheme, serif: model.serif)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if approved {
+                ScrollView {
+                    Text(verbatim: item.body).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                WritingPreview(text: item.body, live: false, theme: model.appearance.documentTheme, serif: model.serif)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
             HStack {
                 Button("复制正文") { FilePanels.copy(item.body) }.disabled(item.body.isEmpty)
                 Spacer()
@@ -163,7 +175,7 @@ struct DraftCenter: View {
                         Button("在「\(shelf.displayName)」中新建…") { resume(item, copyID: shelf.id) }
                     }
                 }.fixedSize().disabled(model.writable.isEmpty).help(DraftLayout.copyNotice)
-                Button("继续编辑") { resume(item) }.themedPrimary().disabled(!matches)
+                if !captured { Button("继续编辑") { resume(item) }.themedPrimary().disabled(!matches) }
             }
         }.padding(DraftLayout.inset)
     }

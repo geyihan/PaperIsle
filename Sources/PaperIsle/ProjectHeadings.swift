@@ -120,6 +120,22 @@ struct ProjectHeadings: Codable, Equatable, Sendable {
         return headings[offset]
     }
 
+    // Inherit the current section only within the same project. A batch
+    // completion rebuilds the heading indexes once, regardless of its size.
+    func assigningNextOccurrences(_ pairs: [(current: PlanItem, next: PlanItem)]) throws -> Self {
+        var rows = headings
+        var changed = false
+        for pair in pairs {
+            try Task.checkCancellation()
+            guard let index = byMember[pair.current.reviewIdentity],
+                  rows[index].projectID == pair.current.project?.id,
+                  pair.current.project?.id == pair.next.project?.id else { continue }
+            rows[index].members.append(pair.next.reviewIdentity)
+            changed = true
+        }
+        return changed ? try Self(validating: rows) : self
+    }
+
     func applying(_ edit: Edit, in projectID: String) throws -> Self {
         guard TaskLinkPolicy.validID(projectID) else { throw Policy.invalid }
         var rows = headings

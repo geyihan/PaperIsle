@@ -1,20 +1,20 @@
 import Foundation
 import IsleCore
 
-enum MarkdownTablePolicy {
-    static let maxColumns = 8
-    static let maxRows = 30  // Includes the header, excludes the delimiter line.
-    static let maxOutputRows = Policy.maxNote
-    static let maxCell = 512
+package enum MarkdownTablePolicy {
+    package static let maxColumns = 8
+    package static let maxRows = 30  // Includes the header, excludes the delimiter line.
+    package static let maxOutputRows = Policy.maxNote
+    package static let maxCell = 512
 
     fileprivate static let maxIndent = 3
-    static let minDashes = 3
-    static let pipe: Character = "|", escape: Character = "\\"
-    static let colon: Character = ":", dash: Character = "-"
-    static let space: Character = " ", quote: Character = ">"
+    package static let minDashes = 3
+    package static let pipe: Character = "|", escape: Character = "\\"
+    package static let colon: Character = ":", dash: Character = "-"
+    package static let space: Character = " ", quote: Character = ">"
     private static let invalidCell = CharacterSet.controlCharacters.union(.newlines)
 
-    static func accepts(_ text: String) -> Bool {
+    package static func accepts(_ text: String) -> Bool {
         text.utf8.count <= Policy.maxRecord && text.count <= maxCell &&
             text.rangeOfCharacter(from: invalidCell) == nil
     }
@@ -22,15 +22,22 @@ enum MarkdownTablePolicy {
 
 /// A local projection of a complete, rectangular Markdown table. Only source
 /// coordinates identify a table, even when two tables have identical content.
-struct MarkdownTable: Equatable, Sendable {
-    enum Alignment: String, CaseIterable, Sendable {
+package struct MarkdownTable: Equatable, Sendable {
+    package enum Alignment: String, CaseIterable, Sendable {
         case natural, left, center, right
     }
 
-    let range: NSRange
-    let lineRanges: [NSRange]
-    let rows: [[String]]
-    let alignments: [Alignment]
+    package let range: NSRange
+    package let lineRanges: [NSRange]
+    package let rows: [[String]]
+    package let alignments: [Alignment]
+
+    package init(range: NSRange, lineRanges: [NSRange], rows: [[String]], alignments: [Alignment]) {
+        self.range = range
+        self.lineRanges = lineRanges
+        self.rows = rows
+        self.alignments = alignments
+    }
 
     private typealias Policy = MarkdownTablePolicy
     private struct Field {
@@ -44,7 +51,7 @@ struct MarkdownTable: Equatable, Sendable {
         case cells([Field])
     }
 
-    static func parse(_ source: String, forOutput: Bool = false) throws -> [MarkdownTable] {
+    package static func parse(_ source: String, forOutput: Bool = false) throws -> [MarkdownTable] {
         try Task.checkCancellation()
         try MarkdownPolicy.validate(source)
         guard source.contains(Policy.pipe) else { return [] }
@@ -76,7 +83,7 @@ struct MarkdownTable: Equatable, Sendable {
 
     /// Ranges for editing a single original line, measured from its first
     /// character including any indentation. Empty cells sit at the right edge.
-    static func fields(in line: String) -> [NSRange]? {
+    package static func fields(in line: String) -> [NSRange]? {
         guard (try? MarkdownPolicy.validate(line)) != nil else { return nil }
         let stripped = line.drop(while: ChecklistSyntax.spaces.contains)
         guard ChecklistParser.Fence(stripped) == nil, case .cells(let fields) = split(line, stripped: stripped)
@@ -84,7 +91,7 @@ struct MarkdownTable: Equatable, Sendable {
         return fields.map(\.range)
     }
 
-    static func escape(_ value: String) -> String {
+    package static func escape(_ value: String) -> String {
         var output = ""
         for character in value {
             if character == Policy.pipe || character == Policy.escape { output.append(Policy.escape) }
@@ -94,7 +101,7 @@ struct MarkdownTable: Equatable, Sendable {
     }
 
     // Preserve other Markdown escapes and literal backslashes in paths.
-    static func decode(_ raw: Substring) -> String {
+    package static func decode(_ raw: Substring) -> String {
         guard raw.contains(Policy.escape) else { return String(raw) }
         var output = "", escaped = false
         for character in raw {
@@ -119,7 +126,7 @@ struct MarkdownTable: Equatable, Sendable {
               LiveMarkdown.orderedMarker(in: stripped) == nil else { return .boundary }
         if ChecklistSyntax.bullets.contains(first), let gap = stripped.dropFirst().first,
            ChecklistSyntax.spaces.contains(gap) { return .boundary }
-        if first == ReadingPolicy.headingPrefix, Paragraph.heading(String(stripped)) != nil { return .boundary }
+        if first == MarkdownHeading.headingPrefix, MarkdownHeading.parse(String(stripped)) != nil { return .boundary }
 
         var body = stripped
         while let tail = body.last, ChecklistSyntax.spaces.contains(tail) { body.removeLast() }

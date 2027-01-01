@@ -2,6 +2,16 @@ import IsleCore
 import SwiftUI
 
 struct ProjectHeadingEditor: View {
+    struct Submission {
+        let edit: ProjectHeadings.Edit
+        let current: @MainActor () -> Bool
+
+        @MainActor func validate() throws {
+            try Task.checkCancellation()
+            guard current() else { throw PlanArchivePolicy.stale }
+        }
+    }
+
     private enum EditorMode: Equatable {
         case browsing
         case creating
@@ -66,7 +76,7 @@ struct ProjectHeadingEditor: View {
     private let selected: UUID?
     private let directCreate: Bool
     private let member: UUID?
-    private let submit: (ProjectHeadings.Edit) throws -> Void
+    private let submit: @MainActor (Submission) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: FocusField?
@@ -74,7 +84,7 @@ struct ProjectHeadingEditor: View {
     @UIState private var mode: EditorMode
     @UIState private var draftTitle: String = ""
     @UIState private var assignOnCreate: Bool = true
-    @UIState private var submitted = false
+    @UIState private var saving: Task<Void, Never>?
     @UIState private var errorMessage: String?
     @UIState private var pendingDelete: ProjectHeadings.Heading?
 
@@ -85,7 +95,7 @@ struct ProjectHeadingEditor: View {
         selected: UUID?,
         member: UUID?,
         startCreating: Bool,
-        submit: @escaping (ProjectHeadings.Edit) throws -> Void
+        submit: @escaping @MainActor (Submission) async throws -> Void
     ) {
         self.projectName = projectName
         self.taskTitle = taskTitle
@@ -130,7 +140,9 @@ struct ProjectHeadingEditor: View {
         .padding(PlannerLayout.margin)
         .frame(width: Layout.sheetWidth)
         .mistSheet()
-        .disabled(submitted)
+        .disabled(saving != nil)
+        .interactiveDismissDisabled(saving != nil)
+        .onDisappear { saving?.cancel() }
         .onAppear {
             if mode == .creating {
                 focusedField = .createTitle
@@ -406,15 +418,22 @@ struct ProjectHeadingEditor: View {
     }
 
     private func perform(_ edit: ProjectHeadings.Edit) {
-        guard !submitted else { return }
-        submitted = true
+        guard saving == nil else { return }
         errorMessage = nil
-        do {
-            try submit(edit)
-            dismiss()
-        } catch {
-            submitted = false
-            errorMessage = error.localizedDescription
+        let input = draftTitle, assign = assignOnCreate, editing = mode
+        let submission = Submission(edit: edit) {
+            editing == mode && input.utf8.elementsEqual(draftTitle.utf8) && assign == assignOnCreate
+        }
+        saving = Task { @MainActor in
+            defer { saving = nil }
+            do {
+                try await submit(submission)
+                guard !Task.isCancelled else { return }
+                guard submission.current() else { throw PlanArchivePolicy.savedWithNewInput }
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

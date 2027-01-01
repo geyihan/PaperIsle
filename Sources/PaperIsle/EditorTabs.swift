@@ -361,7 +361,7 @@ extension Workspace {
         // A native edit may arrive while another tab is being staged or the
         // archive is being verified. Keep this final check on the main actor
         // with no suspension or additional disk read before releasing tabs.
-        guard !Task.isCancelled, editorWritesIdle, !planner.homeDraft, markedResponder == nil,
+        guard !Task.isCancelled, editorWritesIdle, !planner.homeDraft, !planner.planWrites.busy, markedResponder == nil,
               tabs.elementsEqual(editorTabs, by: { $0 === $1 }),
               tabs.indices.allSatisfy({ index in
                   tabs[index].readyForExit(since: inputs[index], verified: records[index])
@@ -386,17 +386,18 @@ extension Workspace {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    func editorTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !editorTabs.isEmpty else { return stageFocusExit() ? .terminateNow : .terminateCancel }
+    func editorTermination(_ sender: NSApplication,
+                           validateCapture: @escaping @MainActor () -> Bool = { true }) -> NSApplication.TerminateReply {
+        guard !editorTabs.isEmpty else { return validateCapture() && stageFocusExit() ? .terminateNow : .terminateCancel }
         guard prepareEditorClose() else { return .terminateCancel }
         guard editorTabs.contains(where: \.needsDecision) else {
             rememberEditorTabs()
-            return stageFocusExit() ? .terminateNow : .terminateCancel
+            return validateCapture() && stageFocusExit() ? .terminateNow : .terminateCancel
         }
         guard confirmEditorExit() else { return .terminateCancel }
         Task {
             let staged = await stageEditorTabs()
-            sender.reply(toApplicationShouldTerminate: staged && stageFocusExit())
+            sender.reply(toApplicationShouldTerminate: staged && validateCapture() && stageFocusExit())
         }
         return .terminateLater
     }

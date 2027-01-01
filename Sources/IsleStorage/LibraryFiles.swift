@@ -47,8 +47,37 @@ final class LibraryFiles {
         var name: String
         let flags: Int32
         let identity: Identity
+        var visible: stat?
+        var originalDigest: String?
+
+        /// After publication under a stable name, another writer may modify
+        /// the same inode. Never unlink changed bytes on a later abort.
+        private func verifyVisible(_ stamp: stat) throws {
+            func check() throws {
+                var current = stat()
+                guard fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW_ANY) == .zero else {
+                    throw LibraryFormat.changed
+                }
+                try MarkdownDisk.check(current, against: stamp)
+            }
+            try check()
+            if let originalDigest {
+                guard stamp.st_size > .zero, stamp.st_size <= Policy.maxBytes,
+                      stamp.st_flags & UInt32(SF_DATALESS) == .zero else { throw LibraryFormat.changed }
+                let fd = openat(parent, name, Mode.read | O_NOFOLLOW_ANY)
+                let data = try LibraryFiles.data(fd: fd, limit: Int(stamp.st_size), internalFile: true)
+                guard LibraryFormat.sha(data) == originalDigest else { throw LibraryFormat.changed }
+                try check()
+            }
+        }
 
         func discardIfOwned() {
+            if let visible {
+                do { try verifyVisible(visible) } catch {
+                    Policy.logger.warning("Retained externally changed file during library rollback")
+                    return
+                }
+            }
             if identity.matches(parent, name: name), unlinkat(parent, name, flags) != 0 {
                 Policy.logger.warning("Incomplete rollback, unreferenced files may remain")
             }
@@ -57,6 +86,7 @@ final class LibraryFiles {
 
     private let rootFD: Int32
     private let rootPath: String
+    private let writing: Bool
     private(set) var layout: WikiLayout?
     private var pages = [String: LibraryFormat.Page]()
     private var visible = [String: String]()
@@ -85,6 +115,7 @@ final class LibraryFiles {
 
     private init(_ root: URL, writing: Bool, fresh: Bool, publishing: Bool, expected: Identity?) throws {
         try Self.checkURL(root)
+        self.writing = writing
         rootPath = publishing ? Self.directPath(root) : root.path
         let createRoot = fresh && !publishing
         let madeRoot = createRoot && mkdir(rootPath, Mode.directoryPermissions) == 0
@@ -233,6 +264,7 @@ final class LibraryFiles {
     private var disk: MarkdownDisk {
         var reader = MarkdownDisk(root: URL(fileURLWithPath: rootPath, isDirectory: true), fd: rootFD)
         reader.transactionFiles = transactionFiles
+        reader.captureForWriting = writing && markdown == nil
         return reader
     }
 
@@ -246,6 +278,7 @@ final class LibraryFiles {
     func bindIdentity(_ data: Data, at path: String, original: Data, verify: () throws -> Library) throws -> Library {
         guard let markdown, try manifestBytes() == original else { throw MarkdownPolicy.conflict }
         let transaction = try WikiFileTransaction(rootFD: rootFD, native: true)
+        if markdown.inventory.files[path] != nil { try disk.requireUnchanged(path, since: markdown.inventory) }
         try transaction.write(data, to: path, replacing: markdown.inventory.files[path].map(LibraryFormat.sha))
         transactionFiles = transaction.rollbackPaths
         defer { transactionFiles.removeAll() }
@@ -334,7 +367,7 @@ final class LibraryFiles {
                 guard bytes.count <= limit else { throw LibraryFormat.invalid }
                 return bytes
             }
-            return try disk.read(path, limit: limit)
+            return try markdown.readResource(path, limit: limit)
         }
         let data = try rawRead(storage(path), limit: limit)
         if let page = pages[path], let entry = layout?.entries[page.id] {
@@ -392,7 +425,16 @@ final class LibraryFiles {
               renameatx_np(parent, temporary, parent, name, UInt32(RENAME_EXCL)) == 0 else {
             throw Problem("无法写入，目录中可能已有同名文件。未覆盖已有内容。")
         }
+        var info = stat()
+        guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW_ANY) == .zero,
+              info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_size == data.count,
+              Identity(info) == pending[index].identity else { throw LibraryFormat.changed }
         pending[index].name = name
+        pending[index].visible = info
+        if (path as NSString).deletingLastPathComponent == Policy.originals {
+            let digest = (name as NSString).deletingPathExtension
+            pending[index].originalDigest = LibraryFormat.validDigest(digest) ? digest : LibraryFormat.sha(data)
+        }
     }
 
     func identity() throws -> Identity { try Identity.file(rootFD) }

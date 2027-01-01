@@ -159,12 +159,15 @@ extension MarkdownVolume {
         var output = [String: Data]()
         try Self.project(next, layout: layout, previous: self,
                          pageData: { staged[$0] ?? canonical[$0] },
-                         original: { try disk.read($0, limit: $1) }) { data, path in
+                         original: { try readResource($0, limit: $1) }) { data, path in
             output[path] = data
         }
 
         let transaction = try WikiFileTransaction(rootFD: rootFD, native: true)
         var previous = inventory.files.mapValues(Format.sha)
+        var expected = Set(inventory.files.keys)
+        var unchanged = inventory.stamps
+        var imagesToVerify = Set<String>()
         previous.merge(pictures) { current, _ in current }
         // An externally removed note may still have metadata. Preserve it for
         // a later explicit reattachment, never give it to a same-name file.
@@ -183,14 +186,46 @@ extension MarkdownVolume {
         for path in layout.folders { try transaction.ensureDirectory(path) }
         for (path, data) in output.sorted(by: { $0.key < $1.key }) {
             let before = previous.removeValue(forKey: path)
+            if !expected.contains(path) {
+                if (path as NSString).deletingLastPathComponent.hasSuffix(WikiLayout.assets) {
+                    imagesToVerify.insert(path)
+                } else {
+                    expected.insert(path)
+                }
+            }
             if let before, before == Format.sha(data) {
                 try transaction.preserve(path, digest: before)
             } else {
+                if before != nil { try disk.requireUnchanged(path, since: inventory, resource: resourceStamps[path]) }
+                unchanged[path] = nil
                 try transaction.write(data, to: path, replacing: before)
             }
         }
         for (path, digest) in previous {
+            try disk.requireUnchanged(path, since: inventory, resource: resourceStamps[path])
             try transaction.withdraw(path, digest: digest)
+            expected.remove(path)
+        }
+        try verifyRoot()
+        var stagedDisk = disk
+        stagedDisk.transactionFiles = transaction.rollbackPaths
+        do {
+            try stagedDisk.verifyProjection(files: expected, folders: layout.folders, unchanged: unchanged, since: inventory)
+            for path in imagesToVerify {
+                try stagedDisk.verifyResource(path, prior: resourceStamps[path])
+            }
+            var checked = Set<String>()
+            for page in next.documents {
+                for item in page.sources where checked.insert(item.path).inserted {
+                    guard checked.count <= MarkdownDisk.Rule.originals else { throw MarkdownDisk.Rule.limit }
+                    try item.validate()
+                    try stagedDisk.verifyResource(item.path, prior: resourceStamps[item.path])
+                }
+            }
+            for path in stagedDisk.transactionFiles { try stagedDisk.requireResident(path) }
+        } catch {
+            Policy.logger.warning("Markdown projection changed before commit, retaining external changes")
+            throw error
         }
         try transaction.verify()
         try verifyRoot()

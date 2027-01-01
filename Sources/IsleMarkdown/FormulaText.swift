@@ -2,7 +2,7 @@ import Foundation
 
 /// Local, bounded math notation. Unrecognized TeX stays literal. In particular
 /// no macro expansion, file access, script, or external rendering service.
-enum FormulaText {
+package enum FormulaText {
     private enum Syntax {
         static let limit = 1_024, nesting = 12
         static let commands = [
@@ -21,7 +21,7 @@ enum FormulaText {
         static let fraction = "frac", root = "sqrt"
     }
 
-    static func render(_ body: String) -> String? {
+    package static func render(_ body: String) -> String? {
         guard !body.isEmpty, body.utf16.count <= Syntax.limit, !body.contains(where: \.isNewline),
               !body.allSatisfy(\.isWhitespace) else { return nil }
         var reader = Reader(remaining: body[...])

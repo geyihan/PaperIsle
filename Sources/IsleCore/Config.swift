@@ -25,6 +25,8 @@ package enum Policy {
         package static let maxBytes = 32 * mebibyte
         package static let maxRemote = 10_000
         package static let maxTitle = 512
+        package static let years = 1900...4000
+        package static let estimatedMinutes = 1...14_400
     }
 
     package static let maxManifest = 16 * mebibyte

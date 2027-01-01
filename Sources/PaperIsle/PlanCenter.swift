@@ -101,7 +101,8 @@ struct PlanCenter: View {
     @UIState var revealTask: UUID?
     @UIState var projectEntry: String?
     @UIState private var companionStart: CompanionNavigation?
-    @UIState private var initialProjectID: String?
+    @UIState var initialProjectID: String?
+    @UIState var quickRoutine: QuickOpenNavigation?
     @UIState var projectSources = CustomerSources.omni
     @AppStorage("PaperIsle.week.backlogOpen") var backlogPreferredOpen = true
     @AppStorage("PaperIsle.day.mode") var dayMode = "list"
@@ -162,7 +163,7 @@ struct PlanCenter: View {
     var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
     var viewingGantt: Bool { section == .gantt }
-    @UIState var pageStateLoaded = false
+    @UIState var pageStateAccess: PageStateAccess
     var ganttContext: PlanWorkScope.GanttContext? {
         viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
     }
@@ -183,7 +184,12 @@ struct PlanCenter: View {
         self.embedded = embedded
         let target = embedded ? nil : model.planner.companionEntry
         let jump = seed == nil && !startToday && model.companionEnabled && target?.request.version == model.plans.generation ? target : nil
-        self.restoresPageState = !embedded && seed == nil && !startToday && jump == nil
+        // Keep this decision for the whole sheet, even after consuming the
+        // one-shot request and SwiftUI rebuilding the view from the workspace.
+        let inspecting = seed != nil && seed?.id == model.planner.inspectionID
+        let temporary = !embedded && (inspecting || model.planner.quickRequest != nil)
+        _pageStateAccess = State(initialValue: temporary ? .temporary : .pending)
+        self.restoresPageState = !embedded && seed == nil && !startToday && jump == nil && !temporary
         _companionStart = State(initialValue: jump)
         _initialProjectID = State(initialValue: jump?.gantt == false ? jump?.project : nil)
         _projectEntry = State(initialValue: jump?.folder)
@@ -254,7 +260,7 @@ struct PlanCenter: View {
     }
 
     private var busyOutsideDialog: Bool {
-        if headingRequest != nil || viewTemplateRequest != nil { return true }
+        if headingRequest != nil || viewTemplateRequest != nil || quickRoutine != nil { return true }
         if calendarSyncTarget != nil || smartSlot != nil || weekReflection || weeklyGoals || inspector.protectsInput ||
             pendingTimeCheck != nil || meetingConfirmation != nil { return true }
         if viewingTaskBoard && boardSheetPresented { return true }
@@ -451,12 +457,12 @@ struct PlanCenter: View {
             }
         }
         .disabled(completing)
-        .interactiveDismissDisabled(completing || entering || inspector.dirty)
+        .interactiveDismissDisabled(completing || entering || inspector.dirty || model.planner.planWrites.busy)
         .frame(width: size.width, height: size.height)
         .mistSheet().foregroundStyle(Ink.primary)
     }
 
-    private var plannerLifecycle: some View {
+    private var calendarLifecycle: some View {
         plannerSurface
         .onReceive(CalendarBusyFeed.changes) { change in
             store.captureWeekIfNeeded()
@@ -489,9 +495,14 @@ struct PlanCenter: View {
             if viewingCalendar { calendarRevision = UUID() }
             if viewingTaskBoard || viewingQuadrants { refreshBoardDates() }
         }
+    }
+
+    private var navigationLifecycle: some View {
+        calendarLifecycle
         .onAppear {
             restorePageStateIfNeeded()
             loadSmartViews()
+            applyQuickRequest()
             store.captureWeekIfNeeded()
             model.planner.companionEntry = nil
             model.editingPlan = blocksSync
@@ -501,7 +512,18 @@ struct PlanCenter: View {
             timelineTaskIDs = ids
             if request.timeline, let focusedTaskID, !ids.contains(focusedTaskID) { self.focusedTaskID = nil }
         }
-        .onChange(of: request) { _, _ in focusedTaskID = nil }
+        .onChange(of: request) { _, next in
+            focusedTaskID = nil
+            if let quickRoutine, next.version != quickRoutine.version || next.filter.scope != .day ||
+                next.filter.focus != next.today { self.quickRoutine = nil }
+        }
+        .onChange(of: rendered) { _, _ in openQuickRoutineIfReady() }
+        .onChange(of: problem) { _, value in if value != nil { quickRoutine = nil } }
+        .onChange(of: store.issue) { _, value in if value != nil { quickRoutine = nil } }
+    }
+
+    private var feedbackLifecycle: some View {
+        navigationLifecycle
         .onChange(of: sync.reading) { _, state in
             if state != nil { clearFeedback() }
         }
@@ -526,7 +548,12 @@ struct PlanCenter: View {
             if inspector.item != nil { inspector.close() }
             quickMoveToast = nil
         }
+    }
+
+    private var plannerLifecycle: some View {
+        feedbackLifecycle
         .onChange(of: section) { _, current in
+            if current != .calendar { quickRoutine = nil }
             preparingProgress = nil
             if embedded { clearFeedback() }
             if !inspector.dirty { inspector.reset() }

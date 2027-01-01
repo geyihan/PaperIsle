@@ -11,6 +11,7 @@ enum LiveWritingMetrics {
     static let checkSymbol = "checkmark"
     static let asyncThreshold = 4_096
     static let singleSelection = 1
+    static let editNeighbour = 1
     static let settle: Duration = .milliseconds(70)
 }
 
@@ -35,6 +36,9 @@ enum LiveWritingMetrics {
     private var rendering = false
     private var showingSource = false
     private var appliedSelection: NSRange?
+    private var dirty: NSRange?
+    private var lineLocal = false
+    private(set) var styledRange: NSRange?
 
     func stop() {
         guard pending != nil else { return }
@@ -57,6 +61,7 @@ enum LiveWritingMetrics {
 
         stop()
         let wasLive = self.live
+        if !live || theme != view.theme || pictureRequest != view.pictures.request { lineLocal = false }
         self.live = live
         theme = view.theme
         pictureRequest = view.pictures.request
@@ -96,6 +101,14 @@ enum LiveWritingMetrics {
     }
 
     func suspend() {
+        // Composition can begin while an earlier edit is still being parsed.
+        // Its temporary attributes must never become a local paint baseline.
+        dirty = nil
+        lineLocal = false
+        invalidatePlan()
+    }
+
+    private func invalidatePlan() {
         guard live else { return }
         stop()
         source = nil
@@ -108,15 +121,31 @@ enum LiveWritingMetrics {
     func textStorage(_ storage: NSTextStorage, willProcessEditing actions: NSTextStorageEditActions,
                      range changed: NSRange, changeInLength delta: Int) {
         guard actions.contains(.editedCharacters), !rendering else { return }
-        suspend()
+        // An expanded blank line can change height when the selection moves.
+        // Untracked changes (including the start of composition) need a full paint.
+        if let plan {
+            if plan.spacers.count != folded.count { lineLocal = false }
+        } else if dirty == nil { lineLocal = false }
+        invalidatePlan()
         pictures.removeAll()
         formulas.removeAll()
         let end = NSMaxRange(changed) - delta
         guard changed.location >= .zero, end >= changed.location, NSMaxRange(changed) <= storage.length else {
+            lineLocal = false
+            dirty = nil
             hidden.removeAll()
             blocks.removeAll()
             grids.removeAll()
             return
+        }
+        if lineLocal {
+            // Between two paints the parse can be cancelled many times. Keep
+            // the union in post-edit coordinates, even when editing backwards.
+            if let prior = dirty {
+                let lower = min(prior.location, changed.location)
+                let upper = max(NSMaxRange(prior) + delta, NSMaxRange(changed))
+                dirty = NSRange(lower..<upper)
+            } else { dirty = changed }
         }
         grids = grids.compactMap { grid in
             if NSMaxRange(grid.range) <= changed.location { return grid }
@@ -144,6 +173,33 @@ enum LiveWritingMetrics {
         }
     }
 
+    // Only line-local styles survive edits without recomputing surrounding
+    // attributes. Both the old and new plans must meet these conditions.
+    private func canStyleLines(in view: MarkdownTextView, length: Int) -> Bool {
+        guard length > Metrics.asyncThreshold, let plan, plan.tables.isEmpty, plan.codeBlocks.isEmpty,
+              view.pictures.images.isEmpty else { return false }
+        return !plan.lines.contains { line in
+            line.block == .fence || line.block == .code || line.block == .rule ||
+                line.spans.contains { $0.style == .formula }
+        }
+    }
+
+    private func paintRange(in storage: NSTextStorage, previous: IndexSet) -> NSRange {
+        let whole = NSRange(location: .zero, length: storage.length)
+        guard let dirty, lineLocal, plan?.spacers.count == folded.count,
+              NSMaxRange(dirty) <= storage.length else { return whole }
+        // Include both sides of a deletion, split CRLF or paragraph join.
+        let lower = max(.zero, dirty.location - Metrics.editNeighbour)
+        let upper = min(storage.length, NSMaxRange(dirty) + Metrics.editNeighbour)
+        let range = storage.mutableString.lineRange(for: NSRange(lower..<upper))
+        // TextKit normalizes paragraph styles beyond soft line breaks.
+        guard storage.mutableString.paragraphRange(for: range) == range else { return whole }
+        let maskChanges = previous.symmetricDifference(hidden)
+        if let first = maskChanges.first, let last = maskChanges.last,
+           first < range.location || last >= NSMaxRange(range) { return whole }
+        return range
+    }
+
     private func paint(_ parsed: LiveMarkdown?, in view: MarkdownTextView) {
         guard let storage = view.textStorage, !rendering else { return }
         rendering = true
@@ -164,17 +220,23 @@ enum LiveWritingMetrics {
             }
         } ?? []
         appliedSelection = decoratedSelection(in: view)
+        let previous = hidden
         hidden = markers(in: view)
         formulas.removeAll(keepingCapacity: true)
         let style = LiveWritingStyle(theme: view.theme, live: parsed != nil)
-        let whole = NSRange(location: .zero, length: storage.length)
+        folded = collapsedLines(in: view)
+        let eligible = canStyleLines(in: view, length: storage.length)
+        if !eligible { lineLocal = false }
+        let range = paintRange(in: storage, previous: previous)
+        styledRange = range
+        dirty = nil
+        lineLocal = eligible
         // Only attribute edits. No replaceCharacters, didChangeText or undo
         // registration here. A native edit remains a single undo operation.
         storage.beginEditing()
-        storage.setAttributes(style.body, range: whole)
-        folded = collapsedLines(in: view)
+        storage.setAttributes(style.body, range: range)
         if let parsed {
-            for line in parsed.lines where line.range.length > .zero {
+            for line in parsed.lines where line.range.length > .zero && NSLocationInRange(line.range.location, range) {
                 style.apply(line, to: storage)
                 if line.block == .rule {
                     // Keep a blank glyph on the line. An entirely null run is
@@ -187,7 +249,8 @@ enum LiveWritingMetrics {
                 }
             }
             for block in panels { CodeSyntax.apply(block.tokens, to: storage, palette: view.theme.palette) }
-            for spacer in parsed.spacers where folded.contains(spacer.range.location) { spacer.collapse(in: storage) }
+            for spacer in parsed.spacers where NSLocationInRange(spacer.range.location, range) &&
+                folded.contains(spacer.range.location) { spacer.collapse(in: storage) }
         }
         grids = visibleGrids(in: view)
         for grid in grids { grid.arrange(in: storage) }

@@ -11,8 +11,9 @@ struct PlanToolTests {
         static let client = "测试客户端"
         static let list = "tools/list", call = "tools/call"
         static let source = Data("模拟原始计划".utf8)
-        static let meta: Object = [ProtocolConfig.versionKey: ProtocolConfig.modern,
-                                   ProtocolConfig.capabilitiesKey: Object()]
+        static var meta: Object {
+            [ProtocolConfig.versionKey: ProtocolConfig.modern, ProtocolConfig.capabilitiesKey: Object()]
+        }
         static let noPlans = MCPContract.tools
     }
 

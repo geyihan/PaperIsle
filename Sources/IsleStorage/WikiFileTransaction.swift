@@ -58,6 +58,7 @@ final class WikiFileTransaction {
     private struct File {
         let id: Identity
         let digest: String
+        let birth: timespec?
     }
     private struct Write {
         let path: Path
@@ -81,9 +82,12 @@ final class WikiFileTransaction {
     /// Only the exact rollback copies owned and verified by this transaction
     /// may be omitted when reopening a staged identity change.
     var rollbackPaths: Set<String> {
-        Set(writes.compactMap { item in
-            item.previous == nil ? nil : item.path.parent + Mode.separator + item.temporary
-        })
+        func relative(_ path: Path, _ temporary: String) -> String {
+            path.parent.isEmpty ? temporary : path.parent + Mode.separator + temporary
+        }
+        return Set(writes.compactMap { item in
+            item.previous == nil ? nil : relative(item.path, item.temporary)
+        }).union(withdrawals.map { relative($0.target, $0.temporary) })
     }
 
     private let native: Bool
@@ -194,6 +198,7 @@ final class WikiFileTransaction {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_flags & UInt32(SF_DATALESS) == .zero,
               info.st_dev == root.volume, info.st_size >= 0, info.st_size <= target.limit,
               info.st_size > 0 || target.markdown else { throw LibraryFormat.changed }
         let size = Int(info.st_size), identity = Identity(info)
@@ -204,7 +209,7 @@ final class WikiFileTransaction {
               fstat(fd, &info) == 0, info.st_nlink == 1, info.st_size == size,
               modified.tv_sec == info.st_mtimespec.tv_sec, modified.tv_nsec == info.st_mtimespec.tv_nsec,
               identity.matches(parent, name: name) else { throw LibraryFormat.changed }
-        return File(id: identity, digest: digest)
+        return File(id: identity, digest: digest, birth: info.st_birthtimespec)
     }
 
     func preserve(_ path: String, digest: String) throws {
@@ -234,7 +239,7 @@ final class WikiFileTransaction {
             let fd = openat(parent, temporary, Mode.create, Mode.filePermissions)
             guard fd >= 0 else { throw Mode.occupied }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            let staged = File(id: try .file(fd), digest: digest)
+            let staged = File(id: try .file(fd), digest: digest, birth: nil)
             var pending = true
             defer {
                 if pending, staged.id.matches(parent, name: temporary), unlinkat(parent, temporary, 0) != 0 {
@@ -265,6 +270,23 @@ final class WikiFileTransaction {
         }
     }
 
+    /// An open editor can keep writing the original inode after the name swap.
+    /// Restore that inode on abort, but never delete it or accept a replacement
+    /// on identity alone. The destination must still be ours or absent.
+    private func checkOriginal(_ file: File, in parent: Int32, name: String, target: Path) throws {
+        do {
+            try check(file, in: parent, name: name, target: target)
+        } catch {
+            var info = stat()
+            guard native, !committed, let birth = file.birth,
+                  fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW_ANY) == .zero,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  Identity(info) == file.id, info.st_birthtimespec.tv_sec == birth.tv_sec,
+                  info.st_birthtimespec.tv_nsec == birth.tv_nsec else { throw error }
+            Policy.logger.warning("Restoring original Markdown file modified during transaction")
+        }
+    }
+
     /// A native library has no authoritative file list. Stage removals too,
     /// otherwise a failed move could leave two visible copies with the same ID.
     func withdraw(_ path: String, digest: String) throws {
@@ -283,7 +305,7 @@ final class WikiFileTransaction {
     private func settle(_ target: Path, _ prior: File, _ temporary: String) {
         do {
             try withFolder(target.parent) { parent in
-                try check(prior, in: parent, name: temporary, target: target)
+                try checkOriginal(prior, in: parent, name: temporary, target: target)
                 let code = committed ? unlinkat(parent, temporary, 0)
                     : renameatx_np(parent, temporary, parent, target.name, UInt32(RENAME_EXCL))
                 guard code == 0 else { throw LibraryFormat.changed }
@@ -351,7 +373,7 @@ final class WikiFileTransaction {
             try withFolder(write.path.parent) { parent in
                 let path = write.path
                 if let prior = write.previous {
-                    try check(prior, in: parent, name: write.temporary, target: path)
+                    try checkOriginal(prior, in: parent, name: write.temporary, target: path)
                 }
                 if !committed {
                     try check(write.installed, in: parent, name: path.name, target: path)

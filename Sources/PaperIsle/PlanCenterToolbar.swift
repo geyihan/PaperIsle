@@ -27,9 +27,14 @@ extension PlanCenter {
     var projectHeader: some View {
         HStack(spacing: Layout.gap) {
             if !embedded || viewingGantt || viewingProjects {
-                Button { section = .calendar; clearFeedback() } label: {
+                Button {
+                    guard !model.planner.planWrites.busy else { return }
+                    section = .calendar
+                    clearFeedback()
+                } label: {
                     Label(Layout.back, systemImage: Layout.backIcon).navigationTarget()
                 }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    .disabled(model.planner.planWrites.busy)
                 Divider().frame(height: Layout.Plain.compactTitle)
             }
             Text(sectionTitle)
@@ -294,6 +299,6 @@ extension PlanCenter {
                 if inspector.item != nil { inspector.close() }
                 else if !entering { dismiss() }
             }.keyboardShortcut(entering || inspector.item != nil ? nil : .cancelAction)
-        }
+        }.disabled(model.planner.planWrites.busy)
     }
 }

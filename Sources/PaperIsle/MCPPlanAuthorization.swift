@@ -49,16 +49,28 @@ struct MCPPlanAuthorization: Sendable {
         case reject
     }
 
-    func decide(_ proposal: MCPAccess.PlanProposal, action: Decision, home: URL) throws {
+    func citations(for proposal: MCPAccess.PlanProposal) throws -> [MCPAccess.ProposalCitation] {
+        try registry.planCitations(for: client, proposal: proposal, at: slot)
+    }
+
+    func decide(_ proposal: MCPAccess.PlanProposal, action: Decision, home: URL,
+                approving citations: [MCPAccess.ProposalCitation]? = nil) throws {
         try registry.checkPlanHome(home)
         guard let active, active.capabilities.contains(.proposals),
               active.generation == proposal.revision, active.projects.contains(proposal.project) else {
             throw Self.stale
         }
-        try registry.consumeProposal(proposal, for: client, at: slot) { directory in
+        let approved: [MCPAccess.ProposalCitation]?
+        if case .approve = action {
+            _ = try proposal.schedule?.resolved()
+            approved = citations ?? []
+        } else { approved = nil }
+        try registry.consumeProposal(proposal, for: client, at: slot, approving: approved) { directory in
             if case .approve(let title) = action {
+                guard let project = activeProjects.first(where: { $0.id == proposal.project }) else { throw Self.stale }
                 try MCPProposalDrafts.insertLocked(proposal, client: client.id, title: title,
-                                                   home: home, lockedDirectory: directory)
+                                                   home: home, lockedDirectory: directory,
+                                                   projectTitle: project.title, citations: approved ?? [])
             }
         }
     }
@@ -68,8 +80,18 @@ struct MCPPlanAuthorization: Sendable {
         var rights = Set<Capability>()
 
         var ready: Bool {
-            !rights.isEmpty && !projects.isEmpty && projects.count <= MCPAccess.PlanGrant.maxProjects &&
+            Capability.valid(rights) && !projects.isEmpty && projects.count <= MCPAccess.PlanGrant.maxProjects &&
             Set(projects).count == projects.count && projects.allSatisfy(TaskLinkPolicy.validID)
+        }
+
+        mutating func set(_ right: Capability, enabled: Bool) {
+            if enabled {
+                guard right != .schedule || rights.contains(.tasks) else { return }
+                rights.insert(right)
+            } else {
+                rights.remove(right)
+                if right == .tasks { rights.remove(.schedule) }
+            }
         }
     }
 

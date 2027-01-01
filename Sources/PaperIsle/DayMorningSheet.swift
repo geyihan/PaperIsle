@@ -50,6 +50,9 @@ enum DayRoutineModel {
         var totalEffortSeconds: Int { effortSeconds.values.reduce(.zero, +) }
         var hasTasks: Bool { plan.hasReportRows || !completedToday.isEmpty || !effortOnly.isEmpty }
         var movable: [PlanItem] { remainingToday.filter { $0.scheduleParts == nil && !$0.hasSchedulePin } }
+        func movable(to day: Date?) -> [PlanItem] {
+            day == nil ? movable.filter { $0.localRepeat == nil } : movable
+        }
     }
 
     static func nextMonday(after day: Date, calendar: Calendar = PlanPolicy.calendar) -> Date {
@@ -503,12 +506,14 @@ struct DayMorningSheet: View {
             ForEach(DayRoutineModel.CarryoverAction.allCases) { option in
                 let target = DayRoutineModel.targetDate(for: option, today: today)
                 let conflicts = target.map { PlanDeadline.conflicts(day: $0, due: item.due) } ?? false
-                let disabled = conflicts || (option == .cancel && item.origin == .omniFocus)
+                let requiresDay = option == .unschedule && item.localRepeat != nil
+                let disabled = requiresDay || conflicts || (option == .cancel && item.origin == .omniFocus)
+                let label = option == .cancel && item.localRepeat != nil ? LocalRepeatPolicy.cancelSeries : option.rawValue
                 Button {
                     carryoverActions[item.id] = option
                     error = nil
                 } label: {
-                    Text(option.rawValue)
+                    Text(label)
                         .font(.caption)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .foregroundStyle(action == option ? Ink.sheet : (disabled ? Ink.secondary.opacity(0.45) : Ink.primary))
@@ -517,7 +522,7 @@ struct DayMorningSheet: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(disabled)
-                .help(conflicts ? PlanDeadline.exceeded.message : option.rawValue)
+                .help(requiresDay ? LocalRepeatPolicy.needsDate : (conflicts ? PlanDeadline.exceeded.message : label))
             }
         }
     }
@@ -608,6 +613,7 @@ struct DayMorningSheet: View {
             case .today, .tomorrow, .nextMonday:
                 next.planned = DayRoutineModel.targetDate(for: action, today: todayStart)
             case .unschedule:
+                guard item.localRepeat == nil else { continue }
                 next.planned = nil
                 next.plannedClock = nil
             case .cancel:

@@ -1,13 +1,15 @@
 """Read-only distribution checks shared by packaging, notarization and release."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import stat
 import subprocess
-import tempfile
+from run_storage import RunFolder
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "Config"
@@ -237,6 +239,36 @@ def check_volume(volume, product, files, mode):
     require(check_app(volume / product.app, product) == (mode, files), "镜像与待分发应用的文件或权限不符")
 
 
+@contextmanager
+def mounted_image(disk, product, *, private_copy=False):
+    staging = RunFolder()
+    expected = {"volume", product.app}
+    try:
+        if private_copy:
+            # On macOS even a read-only attach can update the source image's metadata.
+            copy = staging.path / disk.name
+            expected.add(copy.name)
+            shutil.copyfile(disk, copy)
+            require(sha256(copy) == sha256(disk), "镜像副本与原件不符")
+            disk = copy
+        volume = staging.path / "volume"
+        volume.mkdir()
+        try:
+            tool("hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", volume, "-quiet", disk)
+            require(volume.is_mount(), "镜像未挂载到预期位置")
+            yield volume
+        finally:
+            if volume.is_mount():
+                try:
+                    tool("hdiutil", "detach", "-quiet", volume)
+                except (ValueError, OSError):
+                    staging.block()
+                    raise
+    finally:
+        cleaned = staging.cleanup(expected=expected)
+    require(cleaned, "模拟安装临时目录未清理")
+
+
 def verify_image(app, disk, product, *, final=True, rehearse=False):
     require(not disk.is_symlink() and disk.is_file() and disk.stat().st_size > 0, "缺少版本镜像")
     original = sha256(disk)
@@ -247,21 +279,13 @@ def verify_image(app, disk, product, *, final=True, rehearse=False):
         if final:
             tool("xcrun", "stapler", "validate", disk)
             tool("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", disk)
-    with tempfile.TemporaryDirectory() as temp:
-        volume = Path(temp) / "volume"
-        volume.mkdir()
-        try:
-            tool("hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", volume, "-quiet", disk)
-            require(volume.is_mount(), "镜像未挂载到预期位置")
-            check_volume(volume, product, files, mode)
-            if rehearse:
-                copy = Path(temp) / product.app
-                tool("ditto", volume / product.app, copy)
-                require(check_app(copy, product) == (mode, files), "模拟安装后应用不一致")
-                if mode == DEVELOPER and final:
-                    tool("syspolicy_check", "distribution", copy)
-        finally:
-            if volume.is_mount():
-                tool("hdiutil", "detach", "-quiet", volume)
+    with mounted_image(disk, product) as volume:
+        check_volume(volume, product, files, mode)
+        if rehearse:
+            copy = volume.parent / product.app
+            tool("ditto", volume / product.app, copy)
+            require(check_app(copy, product) == (mode, files), "模拟安装后应用不一致")
+            if mode == DEVELOPER and final:
+                tool("syspolicy_check", "distribution", copy)
     require(not disk.is_symlink() and sha256(disk) == original, "核验期间镜像发生变化")
     return mode

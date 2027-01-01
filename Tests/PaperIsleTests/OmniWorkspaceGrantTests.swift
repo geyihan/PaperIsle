@@ -138,7 +138,7 @@ struct OmniWorkspaceGrantTests {
                     Issue.record("撤权后仍读取了宿主")
                     return Sample.empty
                 }
-                func apply() async throws -> OmniWriteback.Outcome {
+                @MainActor func apply() async throws -> OmniWriteback.Outcome {
                     try await planner.omniWrites.apply(draft, store: store, sync: sync, preferences: { options },
                                                        writer: writer, reader: reader, links: { [] })
                 }

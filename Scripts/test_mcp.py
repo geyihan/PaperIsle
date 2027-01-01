@@ -45,6 +45,8 @@ PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
 MANIFEST = "paperisle.json"
 IMAGE_TOOL = "get_image"
 TOOLS = {"list_libraries", "list_folders", "list_topics", "search_knowledge", "get_topic", "get_source", IMAGE_TOOL}
+NOTE_TOOLS = {"list_note_targets", "submit_note_proposal"}
+FILTERS = {"tags", "modified_from", "modified_before"}
 DEMO_CHECKS = json.loads((Path(__file__).resolve().parents[1] / "Config" / "DemoChecks.json").read_text(encoding="utf-8"))
 if (not isinstance(DEMO_CHECKS, dict) or set(DEMO_CHECKS) != {"title", "source", "body", "attribute", "filename"}
         or not all(isinstance(term, str) and term.strip() == term and 0 < len(term) <= MAX_QUERY
@@ -292,6 +294,12 @@ def initialize(client, name="PaperIsleUI"):
     for tool in listed:
         assert tool["annotations"]["readOnlyHint"] and not tool["annotations"]["destructiveHint"]
         assert tool["inputSchema"]["additionalProperties"] is False
+        if tool["name"] in {"list_topics", "search_knowledge"}:
+            assert FILTERS.issubset(tool["inputSchema"]["properties"])
+        if tool["name"] == "search_knowledge":
+            schema = tool["inputSchema"]
+            assert not schema["required"]
+            assert {option["required"][0] for option in schema["anyOf"]} == FILTERS | {"query"}
         if tool["name"] == IMAGE_TOOL:
             schema = tool["inputSchema"]
             assert set(schema["required"]) == {"library_id", "topic_id", "source_id"}
@@ -339,6 +347,24 @@ def second_fixture(root, shared_id):
     return manifest
 
 
+def filter_checks(client, library, documents):
+    """Derive expected results from the fixture, including a round-trip of the actual UTC boundary."""
+    tags = next(doc["tags"] for doc in documents if len(doc.get("tags", [])) > 1)
+    selected = {doc["id"] for doc in documents if set(tags).issubset(doc.get("tags", []))}
+    args = {**library, "tags": tags}
+    rows = client.invoke("search_knowledge", args, modern=True)["items"]
+    assert {item["topic_id"] for item in rows} == selected
+    assert all("excerpt" not in item and "matched_field" not in item for item in rows)
+    start = min(item["modified_at"] for item in rows)
+    assert start.endswith("Z")
+    assert client.invoke("list_topics", {**args, "modified_from": start})["total"] == len(selected)
+    assert client.invoke("search_knowledge", {**args, "modified_before": start})["total"] == 0
+    client.invoke("list_topics", {**args, "modified_from": start, "modified_before": start}, denied=True)
+    client.invoke("search_knowledge", {**library, "tags": tags + tags}, denied=True)
+    for tool in sorted(NOTE_TOOLS):
+        client.invoke(tool, denied=True)
+
+
 def demo_checks(client, manifest):
     library = {"library_id": manifest["id"]}
     # The session may acknowledge ping before its concurrent tools/call finishes.
@@ -356,6 +382,7 @@ def demo_checks(client, manifest):
     next_page = client.invoke("list_topics", {**library, "offset": page["next_offset"]})
     all_ids = {d["topic_id"] for d in page["items"] + next_page["items"]}
     assert all_ids == {d["id"] for d in manifest["documents"]}
+    filter_checks(client, library, manifest["documents"])
     results = client.invoke("search_knowledge", {"query": TOPIC_TERM})
     assert results["total"] == 1
     hit = results["items"][0]
@@ -722,7 +749,7 @@ def main():
         finally:
             client.close()
         print(f"MCP stdio OK · {frames} input frames · {len(TOOLS)} tools, protocol, schema {SCAN_SCHEMA}, "
-              "client isolation, token rejection, legacy isolation, "
+              "client isolation, token rejection, legacy isolation, tag and time filters, note isolation, "
               "image preview, folder grants, scope changes, nested scopes, paging, citations, path privacy, ID isolation, revocation, revision, "
               "identity and unchanged libraries")
 

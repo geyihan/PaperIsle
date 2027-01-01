@@ -96,6 +96,36 @@ struct DraftStore: Sendable {
         return try prepare(items.filter { $0.id != id }).publish()
     }
 
+    /// Encode before the MCP receipt transaction. The callback only borrows
+    /// the directory lock, so neither the draft queue nor flock is reacquired.
+    func prepareApprovedNote(_ record: DraftRecord, in expectedHome: URL) throws
+        -> @Sendable (Int32) throws -> DraftStore {
+        guard expectedHome == home, MCPNoteDraft.isApproved(record) else { throw DraftPolicy.stale }
+        let next: Self
+        if let prior = items.first(where: { $0.id == record.id }) {
+            // A retry can follow a crash between saving the draft and its
+            // receipt. Never overwrite a different title or Unicode spelling.
+            guard prior == record, prior.title.utf8.elementsEqual(record.title.utf8),
+                  prior.body.utf8.elementsEqual(record.body.utf8),
+                  prior.libraryName.utf8.elementsEqual(record.libraryName.utf8) else { throw DraftPolicy.stale }
+            next = self
+        } else {
+            let publication = try prepare([record] + items)
+            next = Self(home: home, baseline: publication.bytes, items: publication.records)
+        }
+        return { [home, baseline] directory in
+            try Task.checkCancellation()
+            let file = try File(home: home, matchingLockedDirectory: directory)
+            guard let bytes = next.baseline else { throw DraftPolicy.unavailable }
+            if bytes == baseline {
+                guard try file.read() == baseline else { throw DraftPolicy.stale }
+            } else {
+                try file.replaceLocked(bytes, replacing: baseline) { try Task.checkCancellation() }
+            }
+            return next
+        }
+    }
+
     // Only this store can create a publication. Preflight its exact encoded
     // bytes before the library commit, then compare the baseline again on disk.
     struct Publication {

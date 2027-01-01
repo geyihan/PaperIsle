@@ -14,6 +14,8 @@ from bundle import (CONFIG, DEVELOPER, DIST, INSTALL_DIR, ROOT, TIMEOUT, Product
 from distribution import candidate, workspace
 
 HOST = "github.com"
+RELEASES = "/releases/"
+README_LINK = re.compile(r'(?<!!)\[[^\[\]\n]+\]\(\s*(<[^<>\s]+>|[^\s<>)]+)(?:\s+"[^"\n]*")?\s*\)')
 MCP_SERVER = "paperisle"
 GIT_REMOTE = "origin"
 WRITE_ROLES = {"ADMIN", "MAINTAIN", "WRITE"}
@@ -40,6 +42,14 @@ def section(text, version, titles):
     return body
 
 
+def check_download(text, repo):
+    # Historical links below the introduction do not serve as the main download.
+    intro = text.partition("\n## ")[0]
+    expected = f"https://{HOST}/{repo}{RELEASES}latest"
+    targets = {url.strip("<>") for url in README_LINK.findall(intro) if RELEASES in url}
+    require(targets == {expected}, f"README 首页下载链接应指向 {expected}")
+
+
 def mcp_asset(path, bundle, helper, generate):
     command = INSTALL_DIR / bundle.name / "Contents/Helpers" / helper
     expected = {"mcpServers": {MCP_SERVER: {"command": str(command), "args": []}}}
@@ -63,6 +73,8 @@ def prepare(*, generate=True, preview=None, publishing=False):
     tag = cfg["versionPrefix"] + version
     notes = section(read(ROOT / "CHANGELOG.md").decode(), version, cfg["sections"])
     require(preview is None or not publishing, "候选目录仅供预览")
+    if preview is None and (generate or publishing):
+        check_download(read(ROOT / "README.md").decode(), repo)
     base = DIST if preview is None else workspace(preview)
     require(not base.is_symlink(), "分发目录不能为链接")
     bundle, disk = candidate(product, base)
@@ -131,6 +143,13 @@ def publish(cfg, tag, title, notes, files):
     print(f"已创建 {tag}，正在核对标签和附件 {url}", flush=True)
     run("git", "fetch", GIT_REMOTE, "tag", tag)
     verify(cfg, tag, title, notes, files, expected_head=head)
+    # Keep read-only verification and failed publication free of cleanup side effects.
+    try:
+        from retention import after_publish
+        after_publish(tag.removeprefix(cfg["versionPrefix"]), MCP_SERVER)
+    except (ImportError, OSError, KeyError, TypeError, ValueError, AttributeError,
+            plistlib.InvalidFileException, subprocess.SubprocessError) as error:
+        print(f"发布已核验，本地历史清理未完成。{error}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ImageIO
 import IsleCore
@@ -421,6 +422,47 @@ struct MarkdownVolumeTests {
             #expect(note.id == doc.id && note.folderID == folder.id)
             #expect(note.body == image.markdown && note.sources == [source])
             #expect(try LibraryStore.noteImage(source, document: note.id, in: reopened) == image.bytes)
+        }
+    }
+
+    @Test("移走配图前复核身份及同名占位，保留外部同字节换件和原有正文", arguments: [true, false])
+    func pictureReplacedBeforeMove(placeholder: Bool) throws {
+        try fixture { base, wiki in
+            let image = try makeImage()
+            let folder = LibraryFolder(name: Sample.folder)
+            let tree = try LibraryStore.organize(.create(folder), in: base)
+            let note = Document(title: Sample.title, body: image.markdown)
+            let saved = try LibraryStore.save(note, in: tree, images: [image])
+            let asset = try picture(wiki, image: image)
+            let twin = asset.deletingLastPathComponent().appending(path:
+                MarkdownDisk.Rule.dot + asset.lastPathComponent + MarkdownDisk.Rule.placeholder)
+            let article = file(wiki)
+            let prior = try Data(contentsOf: article)
+            try LibraryFiles.inspectRoot(saved.root) { fd in
+                try #require(flock(fd, LOCK_EX | LOCK_NB) == .zero)
+                defer { _ = flock(fd, LOCK_UN) }
+                var disk = MarkdownDisk(root: saved.root, fd: fd)
+                disk.captureForWriting = true
+                let volume = try MarkdownVolume(disk: disk, marker: .init(id: saved.id, name: saved.name))
+                var next = volume.manifest
+                let index = try #require(next.documents.indices.first)
+                next.documents[index].folderID = folder.id
+                if placeholder {
+                    try Data().write(to: twin)
+                } else {
+                    try image.bytes.write(to: asset, options: .atomic)
+                }
+                #expect(throws: Problem.self) {
+                    try volume.publish(next, rootFD: fd, verifyRoot: {})
+                }
+            }
+            #expect(try Data(contentsOf: article) == prior)
+            #expect(try Data(contentsOf: asset) == image.bytes)
+            if placeholder { try fs.removeItem(at: twin) }
+            let reloaded = try LibraryStore.load(at: saved.root)
+            #expect(reloaded.documents == saved.documents)
+            let moved = try LibraryStore.organize(.moveDocuments([note.id], folder.id), in: reloaded, imagePolicy: .move)
+            #expect(moved.documents.first?.folderID == folder.id)
         }
     }
 

@@ -19,9 +19,9 @@ extension MCPAccess {
             return "mcp-inbox-\(client.uuidString)-\(id.device)-\(id.inode)-\(id.birth)-\(id.fraction).bin"
         }
 
-        private struct Record: Codable {
+        private struct Record<Payload: Codable>: Codable {
             let identity: PlanFile.Identity
-            let inbox: PlanInbox
+            let inbox: Payload
 
             func encode() throws -> Data {
                 let encoder = JSONEncoder()
@@ -33,6 +33,13 @@ extension MCPAccess {
         }
 
         static func read(_ name: String, grant: PlanGrant, in directory: Int32) throws -> (PlanInbox, Stamp) {
+            let (inbox, stamp) = try readRecord(PlanInbox.self, name: name, in: directory)
+            try inbox.validate(grant: grant)
+            return (inbox, stamp)
+        }
+
+        static func readRecord<Payload: Codable>(_ type: Payload.Type, name: String,
+                                                 in directory: Int32) throws -> (Payload, Stamp) {
             guard let prior = try PlanFile.stamp(name, in: directory),
                   prior.readable(limit: maxBytes), prior.bytes > digestSize else { throw unavailable }
             let fd = openat(directory, name, Mode.read)
@@ -44,16 +51,15 @@ extension MCPAccess {
                   fstat(fd, &info) == 0, try Stamp(info) == prior else { throw unavailable }
             let body = Data(bytes.dropFirst(digestSize))
             guard bytes.prefix(digestSize).elementsEqual(LibraryFormat.sha(body).utf8),
-                  let record = try? JSONDecoder().decode(Record.self, from: body),
+                  let record = try? JSONDecoder().decode(Record<Payload>.self, from: body),
                   record.identity == prior.identity, try record.encode() == bytes,
                   try PlanFile.stamp(name, in: directory) == prior else { throw unavailable }
-            try record.inbox.validate(grant: grant)
             return (record.inbox, prior)
         }
 
         /// Held under the same exclusive directory lock as revocation.
         /// Never bootstrap a missing inbox when handling a tool call.
-        static func publish(_ inbox: PlanInbox, name: String, previous: Stamp?, in directory: Int32,
+        static func publish<Payload: Codable>(_ inbox: Payload, name: String, previous: Stamp?, in directory: Int32,
                             beforeCommit: () throws -> Void) throws {
             try Task.checkCancellation()
             let temporary = Mode.staging + UUID().uuidString
@@ -163,11 +169,20 @@ extension MCPAccess.Registry {
     /// receipt. The callback borrows the locked directory for identity checks
     /// only. It must not close the descriptor or acquire a second lock.
     package func consumeProposal(_ proposal: MCPAccess.PlanProposal, for client: MCPAccess.Client,
-                                 at expected: MCPAccess.PlanSlot, beforeCommit: (Int32) throws -> Void) throws {
+                                 at expected: MCPAccess.PlanSlot, approving citations: [MCPAccess.ProposalCitation]? = nil,
+                                 beforeCommit: (Int32) throws -> Void) throws {
         guard let (snapshot, slot) = try readPlan(for: client), slot == expected else { throw InboxFile.unavailable }
         let grant = snapshot.grant
         try grant.require(.proposals, client: client, generation: proposal.revision, project: proposal.project)
-        try withInbox(client: client, slot: slot, grant: grant, writing: true, beforeCommit: beforeCommit) {
+        let evidence = try citations.map { reviewed in
+            let current = try self.evidence(for: client, sources: proposal.sources)
+            guard current.citations == reviewed else { throw MCPAccess.ClientPolicy.stale }
+            return current
+        }
+        try withInbox(client: client, slot: slot, grant: grant, writing: true, beforeCommit: { directory in
+            try evidence?.verify()
+            try beforeCommit(directory)
+        }) {
             try $0.consume(proposal, grant: grant)
         }
     }

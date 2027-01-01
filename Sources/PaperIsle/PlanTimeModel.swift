@@ -71,7 +71,7 @@ struct PlanCapacitySettings: Codable, Equatable, Sendable {
     static let defaultWorkMinutes = 360
     static let defaultBlock = 30
     static let blockChoices = [15, 30, 45, 60, 90, 120]
-    static let estimatedRange = 1...14_400
+    static let estimatedRange = Policy.PlanSource.estimatedMinutes
     static let durationDaysRange = 1...365
     static let actualMinutesRange = 1...60_000
     static let maxWeeklyFocus = 3

@@ -160,6 +160,7 @@ struct PlanCreationRequest: Identifiable, Sendable {
 }
 
 struct PlanCreationDraft {
+    private static let localRepeatOnly = Problem("本机重复规则不能发送到 OmniFocus。请先将重复设为不重复。")
     var local: PlanForm
     var omni: OmniEditDraft?
     var useOmni: Bool
@@ -181,6 +182,7 @@ struct PlanCreationDraft {
     // Only fields shared by both editors cross the boundary. In particular a
     // local note, status, custom tags and project text never become write input.
     mutating func switchToOmni(_ form: PlanForm) throws {
+        guard form.item.localRepeat == nil else { throw Self.localRepeatOnly }
         guard var remote = omni else { throw OmniWritePolicy.refresh }
         remote.values.title = form.item.title
         remote.values.due = form.item.due

@@ -3,13 +3,14 @@ import Foundation
 /// One row per execution. This is the gap shown in the UI, not the duration
 /// passed to RemainingReservation, which expects all still-needed minutes.
 enum DayClosingDecision: Equatable, Sendable {
-    case reserve(Int), shortExternal(Int), manual, covered, active, review, pinned, external, otherZone
+    case reserve(Int), shortExternal(Int), manual, covered, active, review, pinned, external, otherZone, wholeOccurrence
 
     private enum Copy {
         static let manual = "未估时，勾选后填写仍需分钟数"
         static let covered = "已有后续安排，保留原时段"
         static let review = "需核对估时与原排期，暂不自动顺延"
         static let external = "请单独核对 OmniFocus 估时与已用时间，保留原排期"
+        static let wholeOccurrence = "本机重复任务只能整项连续排期，请在任务详情中调整本次安排。"
         static func gap(_ minutes: Int) -> String { "仅补缺口 " + PlanTimeModel.formatMinutes(minutes) }
         static func shortExternal(_ minutes: Int) -> String {
             "OmniFocus 估时 " + PlanTimeModel.formatMinutes(minutes)
@@ -28,6 +29,7 @@ enum DayClosingDecision: Equatable, Sendable {
         case .pinned: SmartBatchInput.Note.fixed
         case .external: Copy.external
         case .otherZone: SmartBatchInput.Note.otherZone
+        case .wholeOccurrence: Copy.wholeOccurrence
         }
     }
 
@@ -84,6 +86,12 @@ enum DayClosingDecision: Equatable, Sendable {
                 return
             }
             let work = try PlanRemainder(item: item, now: now)
+            // Evening promises to book only the gap. A whole-task move would
+            // overbook partial work, short estimates, or an unknown duration.
+            if item.localRepeat != nil, work.remainingMinutes != .zero {
+                guard item.actualSeconds == .zero, let minutes = item.estimatedMinutes,
+                      minutes >= DayTimelineLayout.minBlockMinutes else { self = .wholeOccurrence; return }
+            }
             guard let amount = work.remainingMinutes else { self = .manual; return }
             self = amount > .zero ? .reserve(amount) : .review
         } catch {

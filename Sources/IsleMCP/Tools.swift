@@ -148,10 +148,16 @@ extension LibraryTool {
                     try Task.checkCancellation()
                     guard ContinuousClock.now < deadline else { throw ToolFailure.timeout }
                     if let included, doc.folderID.map(included.contains) != true { continue }
-                    guard self == .topics || doc.matches(query) else { continue }
+                    if let filter = args.filter, !filter.includes(doc) { continue }
+                    guard query.isEmpty || doc.matches(query) else { continue }
                     try page.append {
                         var row = try view.row(doc)
-                        if self == .search { try ToolMatch.annotate(&row, doc: doc, query: query) }
+                        if args.filter != nil {
+                            let timestamp = MCPTime.lowerBound(doc.modified)
+                            guard !timestamp.isEmpty else { throw ToolFailure.unavailable }
+                            row[ToolResult.modified] = timestamp
+                        }
+                        if !query.isEmpty { try ToolMatch.annotate(&row, doc: doc, query: query) }
                         return row
                     }
                 }

@@ -44,6 +44,14 @@ struct FocusChildrenTests {
 
     private typealias S = Sample
 
+    @Test func repeatingTaskDoesNotOfferInvalidSubtaskCreation() throws {
+        var task = PlanItem(title: S.title)
+        task.planned = S.completed
+        task.localRepeat = LocalRepeat(seriesID: task.id, frequency: .daily)
+        let snapshot = try FocusChildrenSnapshot(root: task, items: [task], catalog: nil, context: S.context)
+        #expect(!snapshot.canAdd(task))
+    }
+
     @Test func newChildIsLocatedOnlyAfterItsOccurrenceAppears() throws {
         let root = PlanItem(title: S.title)
         let children = (0...FocusChildrenUI.pageSize).map { _ in PlanItem(title: S.title, localParentID: root.id) }

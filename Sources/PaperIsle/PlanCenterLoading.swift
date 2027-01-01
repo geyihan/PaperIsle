@@ -23,16 +23,23 @@ extension PlanCenter {
     }
 
     private func load(_ input: PlanRequest, feed: CalendarBusyFeed.Result?) async {
-        guard store.issue == nil else { return }
+        guard store.issue == nil, input.version == store.generation else { return }
         let prefs = store.preferences, items = store.items, deps = store.dependencies
         let catalog = input.omniEnabled ? store.catalog : nil
+        let derivedCache = store.derivedCache
         var libraries = [UUID: String]()
         for shelf in model.shelves { libraries[shelf.id] = shelf.displayName }
         let work = Task.detached(priority: .userInitiated) { [libraries] in
             let calendar = feed ?? (input.calendarEnabled && input.filter.scope != .unscheduled
                 ? CalendarBusyFeed.query(input.filter.interval) : .init(status: .off))
+            let now = Date.now
+            let derived = try await derivedCache.snapshot(
+                items: items, catalog: catalog, preferences: prefs, dependencies: deps,
+                generation: input.version, enabled: input.omniEnabled, now: now, zone: input.zone, surface: .calendar
+            )
             return try PlanCalendarSnapshot(request: input, items: items, preferences: prefs, libraries: libraries,
-                                            catalog: catalog, dependencies: deps, calendar: calendar)
+                                            catalog: catalog, dependencies: deps, calendar: calendar, now: now,
+                                            derivedSnapshot: derived)
         }
         do {
             let loaded = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })

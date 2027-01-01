@@ -19,6 +19,13 @@ package enum MCPContract {
         case propose = "submit_plan_proposal"
     }
 
+    package enum NoteTool: String, CaseIterable, Sendable {
+        case targets = "list_note_targets"
+        case propose = "submit_note_proposal"
+    }
+
+    package static let noteTools = Set(NoteTool.allCases.map(\.rawValue))
+
     // Public discovery and uncredentialed capability probes stay document-only.
     package static let planTools = Set(PlanTool.allCases.map(\.rawValue))
     package static let tools: Set<String> = [

@@ -32,12 +32,14 @@ extension MCPAccess {
             package let project: UUID
             package let title: String
             package let completed: Bool
+            package let schedule: PlanSchedule?
 
-            package init(id: UUID, project: UUID, title: String, completed: Bool) {
+            package init(id: UUID, project: UUID, title: String, completed: Bool, schedule: PlanSchedule? = nil) {
                 self.id = id
                 self.project = project
                 self.title = title
                 self.completed = completed
+                self.schedule = schedule
             }
         }
 
@@ -88,6 +90,7 @@ extension MCPAccess {
                 try Task.checkCancellation()
                 guard valid(task.title), handles.contains(task.project), seen.insert(task.id).inserted
                 else { throw Self.invalid }
+                if task.schedule != nil, let grant, !grant.capabilities.contains(.schedule) { throw Self.invalid }
                 if task.completed { completed[task.project, default: 0] += 1 }
                 else { open[task.project, default: 0] += 1 }
             }

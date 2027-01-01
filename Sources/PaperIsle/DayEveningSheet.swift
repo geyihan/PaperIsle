@@ -29,6 +29,7 @@ struct DayEveningSheet: View {
         static let nextReason = "当日收尾顺延至次日", mondayReason = "当日收尾顺延至下周一"
         static let removeReason = "当日收尾移回未排期"
         static let removed = "已移回未排期。"
+        static func retained(_ count: Int) -> String { "保留了 \(count) 项重复任务的排期。" }
         static let check = "标为已完成", checkIcon = "circle", external = "外部完成…"
         static let confirmExternal = "在 OmniFocus 中标记完成？", cancelExternal = "取消", done = "确认完成"
         static let externalNote = "\n只提交此项的完成状态。OmniFocus 可能联动完成上级任务。"
@@ -57,6 +58,7 @@ struct DayEveningSheet: View {
         let hierarchy: PlannerListHierarchy
         let skipped: Int
         var single = false
+        var retained = Int.zero
     }
 
     @ObservedObject var model: Workspace
@@ -229,6 +231,7 @@ struct DayEveningSheet: View {
                                 Button(Layout.next) { moveAllRemaining(to: tomorrow, reason: Layout.nextReason) }
                                 Button(Layout.monday) { moveAllRemaining(to: nextMonday, reason: Layout.mondayReason) }
                                 Button(Layout.remove) { moveAllRemaining(to: nil, reason: Layout.removeReason) }
+                                    .disabled(!movable.contains { $0.localRepeat == nil })
                             }.fixedSize().disabled(movable.isEmpty)
                             if model.omniEnabled, movable.contains(where: { $0.origin == .omniFocus }) {
                                 Menu(Layout.write) {
@@ -285,6 +288,8 @@ struct DayEveningSheet: View {
                                     Button(Layout.localNext) { moveSingle(item, to: tomorrow, reason: Layout.nextReason) }
                                         .disabled(tomorrowConflict)
                                     Button(Layout.localRemove) { moveSingle(item, to: nil, reason: Layout.removeReason) }
+                                        .disabled(item.localRepeat != nil)
+                                        .help(item.localRepeat == nil ? Layout.remove : LocalRepeatPolicy.needsDate)
                                 }
                             }
                             .padding(MistLayout.gap)
@@ -477,7 +482,9 @@ struct DayEveningSheet: View {
             let limits = try GanttDateBounds.Index(timeBlocks: store.items, catalog: store.catalog)
             var updates = [MoveDraft.Update](), changes = [UUID: Date]()
             var skipped = 0
-            for item in list.summary.movable {
+            let eligible = list.summary.movable(to: day)
+            let retained = day == nil ? list.summary.movable.count - eligible.count : .zero
+            for item in eligible {
                 if let day, limits.conflicts(item, on: day) {
                     skipped += 1
                     continue
@@ -489,11 +496,13 @@ struct DayEveningSheet: View {
                 updates.append((item, next, reason))
             }
             guard !updates.isEmpty else {
+                if retained > .zero { message = Layout.retained(retained) }
                 error = skipped > .zero ? Layout.conflicts : nil
                 return
             }
             let draft = MoveDraft(version: store.generation, filter: filter, target: day,
-                                  changes: changes, updates: updates, hierarchy: list.hierarchy, skipped: skipped)
+                                  changes: changes, updates: updates, hierarchy: list.hierarchy,
+                                  skipped: skipped, retained: retained)
             if day == nil { commit(draft) }
             else { pending = draft }
         } catch {
@@ -568,9 +577,10 @@ struct DayEveningSheet: View {
             try store.commitBatch(draft.updates, version: draft.version)
             pending = nil
             let msg = Layout.committed(draft.updates.count, skipped: draft.skipped)
+                + (draft.retained > .zero ? Layout.retained(draft.retained) : "")
             message = msg
             Desktop.log.info("Committed local day wrap-up batch")
-            if draft.skipped == .zero { finish(msg) }
+            if draft.skipped == .zero && draft.retained == .zero { finish(msg) }
         } catch {
             self.error = error.localizedDescription
             Desktop.log.warning("Rejected local day wrap-up batch")

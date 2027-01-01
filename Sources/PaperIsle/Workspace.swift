@@ -213,7 +213,8 @@ final class Workspace: ObservableObject {
     private(set) lazy var planner = WorkspacePlanner(home: files.home, read: { [weak self] trigger in
         guard let self else { throw CancellationError() }
         return try await self.readOmni(trigger)
-    }, canAccess: { [weak self] in self?.omniEnabled == true })
+    }, canAccess: { [weak self] in self?.omniEnabled == true },
+       writeActivity: { [weak self] in self?.updateOmniRefresh() })
 
     var citationCache = CitationCache()
     @Published private(set) var shelves: [Shelf] = [] {
@@ -301,13 +302,24 @@ final class Workspace: ObservableObject {
     var panel: Panel? {
         get { presentedPanel }
         set {
+            // Menu commands can replace a sheet without an interactive dismissal.
+            if case .mcp = presentedPanel, mcpReviewPending { return }
             if newValue != nil, showingPlannerHome {
                 guard !plannerHomeLocked else { return }
+                // A nested planner sheet can attach before its presentation
+                // state reaches the workspace. Keep its input and focus intact.
+                if case .quickOpen = newValue, plannerHomeHasSheet { return }
                 // Planner-related sheets share the same store and foreground refresh owner.
                 switch newValue {
                 case .planner, .companion, .taskLinks: finishPlannerHome()
                 default: break
                 }
+            }
+            // A one-shot palette jump belongs only to the planner sheet it
+            // just requested, even if dismissed before its first appearance.
+            switch newValue {
+            case .planner(nil, false): break
+            default: planner.quickRequest = nil
             }
             presentedPanel = newValue
             updateOmniRefresh()
@@ -316,6 +328,7 @@ final class Workspace: ObservableObject {
     @Published var removal: Entry?
     @Published var errorMessage: String?
     @Published var inProgress = false { didSet { updateOmniRefresh() } }
+    @Published var mcpReviewPending = false
     @Published var started = false
     @Published var status: String?
     @Published var requestSearch: UUID?

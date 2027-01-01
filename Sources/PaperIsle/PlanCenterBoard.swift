@@ -17,6 +17,7 @@ struct PlannerBoardActions {
     let openPriority: (PlanItem, PlanQuadrantPage?) -> Void
     let priority: (PlanQuadrantPage, PlanQuadrantProjection.Row) -> PlanQuadrantRowActions
     let advance: (TaskBoardScope.Card, PlanNextStep.Action, UUID) -> Void
+    let reportAfterLeaving: (String) -> Void
 }
 
 extension PlanCenter {
@@ -70,7 +71,10 @@ extension PlanCenter {
                 }
                 continueBoardCreation(item, placement: placement)
             },
-            openPriority: locatePriority, priority: boardPriority, advance: advance)
+            openPriority: locatePriority, priority: boardPriority, advance: advance,
+            reportAfterLeaving: { message in
+                if !viewingTaskBoard { problem = message }
+            })
         return VStack(spacing: MistLayout.gap) {
             if let inline = inlineAccess {
                 InlineTaskRow(inline, compact: true).id(inline.entry.id)
@@ -85,7 +89,7 @@ extension PlanCenter {
                               }
                               edit(item)
                           },
-                          canMutate: { inlineDraftContext.permits(.mutate) },
+                          canMutate: { viewingTaskBoard && inlineDraftContext.permits(.mutate) },
                           reader: completionReader,
                           sheetChanged: { boardSheetPresented = $0 }, inspector: inspector,
                           period: boardSession.board.periodAtEntry(now: .now, zone: .current,

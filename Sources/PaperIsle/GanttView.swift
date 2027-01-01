@@ -743,9 +743,11 @@ struct GanttView: View {
     }
 
     private func load(_ input: Request) async {
+        guard input.version == store.generation else { return }
         issue = nil
         let items = store.items, catalog = input.omni ? store.catalog : nil, preferences = store.preferences
         let projectDocs = store.projectDocuments
+        let derivedCache = store.derivedCache
         // Folding only changes the visible rows. Keep the validated hierarchy,
         // project counts and next deadline from this exact input generation.
         let cached = display.flatMap { previous in
@@ -773,10 +775,14 @@ struct GanttView: View {
             }
             let now = Date.now
             let period = try GanttPeriod(focus: input.filter.focus, zoom: input.zoom, now: now, timeZone: input.zone)
+            let derived = try await derivedCache.snapshot(
+                items: items, catalog: catalog, preferences: preferences, dependencies: dependencies,
+                generation: input.version, enabled: input.omni, now: now, zone: input.zone, surface: .gantt
+            )
             let projection = try GanttProjection.make(items: items, catalog: catalog, preferences: preferences,
                                                       filter: input.filter, interval: period.interval, now: now,
                                                       projectDocuments: projectDocs, dependencies: dependencies,
-                                                      generation: input.version)
+                                                      generation: input.version, derivedSnapshot: derived)
             let listing = try GanttListing(period: period, projection: projection, selection: input.selection,
                                            visibility: options)
             guard var refresh = PlanPolicy.calendar.dateInterval(of: .day, for: now)?.end else {
