@@ -46,7 +46,7 @@ struct PlannerHomeBar: View {
     private var destinations: some View {
         let current = model.plannerHomeSection ?? .calendar
         let target = current == .projects || current == .gantt ? PlanCenter.Section.calendar : current
-        return Picker(UI.views, selection: Binding(get: { target }, set: { @MainActor section in
+        return Picker(UI.views, selection: Binding(get: { target }, set: { section in
             model.openPlannerHome(section)
         })) {
             ForEach(PlannerHomeLink.allCases) { link in

@@ -123,7 +123,7 @@ struct QuadrantPeriodBar: View {
     }
 
     private func picker(_ value: Cursor) -> some View {
-        Picker(UI.title, selection: Binding(get: { value.choice }, set: { @MainActor target in
+        Picker(UI.title, selection: Binding(get: { value.choice }, set: { target in
             apply(value.selecting(target))
         })) {
             ForEach(Cursor.Choice.allCases, id: \.self) { choice in

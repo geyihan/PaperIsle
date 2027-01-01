@@ -102,7 +102,7 @@ struct PlanTaskInspector: View {
 
     private var childEditor: Binding<PlanTaskInspectorState.ChildEditor?> {
         let id = state.child?.id
-        return Binding(get: { state.child }, set: { @MainActor next in
+        return Binding(get: { state.child }, set: { next in
             if next == nil, let id { state.dismissChild(id, model: model) }
         })
     }
@@ -446,7 +446,7 @@ private struct InspectorFields: View {
 
     private func timePicker(_ name: String, value: Int, maximum: Int, update: @escaping @MainActor @Sendable (Int) -> Void) -> some View {
         HStack(spacing: MistLayout.compact) {
-            Picker(name, selection: Binding(get: { value }, set: update)) {
+            Picker(name, selection: Binding(get: { value }, set: { update($0) })) {
                 ForEach(Int.zero...maximum, id: \.self) { Text(String(format: UI.timeFormat, $0)).tag($0) }
             }.labelsHidden().frame(width: UI.timeWidth)
             Text(name).font(.caption).foregroundStyle(Ink.secondary)
