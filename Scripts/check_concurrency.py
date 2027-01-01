@@ -14,6 +14,13 @@ DIAGNOSTIC = re.compile(
     r"^(?:.*?Sources/(?P<file>[^:]+\.swift)|(?P<unknown><unknown>))"
     r":(?P<line>\d+)(?::(?P<column>\d+))?: warning: (?P<message>.+)$")
 SUFFIX = re.compile(r"(?:; this is an error in the Swift 6 language mode)?(?: \[#[^\]]+\])?$")
+# Swift 6.3 and 6.4 describe the same closure transfer diagnostic differently.
+# Match the complete message. Each file and source location still counts.
+SENDING_CLOSURE = ("passing closure as a 'sending' parameter risks causing data races between code in the "
+                   "current isolation context and concurrent execution of the closure")
+DIAGNOSTIC_ALIASES = {
+    SENDING_CLOSURE.replace("current isolation context", "current task"): SENDING_CLOSURE,
+}
 BUILD = ("swift", "build", "-Xswiftc", "-strict-concurrency=complete", "--scratch-path")
 
 
@@ -26,6 +33,7 @@ def diagnostics(lines):
         if result:
             path = result["file"] or UNKNOWN
             message = SUFFIX.sub("", result["message"])
+            message = DIAGNOSTIC_ALIASES.get(message, message)
             seen.add((path, message, result["line"], result["column"]))
     return collections.Counter((path, message) for path, message, _, _ in seen)
 

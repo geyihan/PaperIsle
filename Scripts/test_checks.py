@@ -64,6 +64,20 @@ class TimeoutTests(unittest.TestCase):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_sending_closure_wording_shares_one_location_budget(self):
+        old = ("passing closure as a 'sending' parameter risks causing data races between code in the "
+               "current task and concurrent execution of the closure")
+        current = checks["SENDING_CLOSURE"]
+        path = "Example/Transport.swift"
+        location = f"Sources/{path}:10:2: warning: "
+        baseline = checks["budget"]({path: {current: 1}})
+        line = location + old + "; this is an error in the Swift 6 language mode [#Sending]"
+        parse = checks["diagnostics"]
+        self.assertEqual(parse([line, line]), baseline)
+        self.assertEqual(parse([line, location.replace(":10:", ":11:") + current]) - baseline, baseline)
+        self.assertTrue(parse([line.replace(path, "Example/Other.swift")]) - baseline)
+        self.assertTrue(parse([location + old + " changed"]) - baseline)
+
     def test_location_count_and_unknown_diagnostics(self):
         issue = "not Sendable"
         first = f"/a b/Sources/Example/Model.swift:10:2: warning: {issue}"
