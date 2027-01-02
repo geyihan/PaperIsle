@@ -12,6 +12,7 @@ struct PlanProjectProgress: Sendable {
         let runningIDs: Set<UUID>
         let totalSeconds: Int
         let weekSeconds: Int
+        var tasks: [PlanItem] = []
         func status(for item: PlanItem) -> PlanStatus {
             item.displayedStatus(running: runningIDs.contains(item.id))
         }
@@ -93,7 +94,8 @@ struct PlanProjectProgress: Sendable {
                               finished: tasks.count - remaining.count,
                               remaining: remaining.sorted { Self.pendingOrder($0, $1, running: running) },
                               runningIDs: running,
-                              totalSeconds: total, weekSeconds: weekTotal))
+                              totalSeconds: total, weekSeconds: weekTotal,
+                              tasks: tasks))
         }
         rows = try values.sorted { left, right in
             try Task.checkCancellation()

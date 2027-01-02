@@ -153,7 +153,6 @@ struct FocusSplitRail: View {
                     .strikethrough(item.status == .done)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            GoalFocusHeaderBadge(model: model, goals: model.goals, item: item)
             HStack(spacing: MistLayout.gap) {
                 if let est = PlanTimeModel.effectiveEstimatedMinutes(for: item, catalog: model.omniEnabled ? model.plans.catalog : nil) {
                     Text("预计 \(PlanTimeModel.formatMinutes(est))")

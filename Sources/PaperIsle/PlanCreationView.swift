@@ -29,7 +29,6 @@ struct PlanLocalCreation {
     let header: (PlanForm) -> AnyView
     let source: AnyView
     let prepare: (PlanItem) throws -> PlanItem
-    var fixedGoal = false
 }
 
 struct PlanCreationView: View {
@@ -64,7 +63,7 @@ struct PlanCreationView: View {
                 } else {
                     let creation = PlanLocalCreation(form: draft.local, header: { current in
                         AnyView(header(draft, local: current))
-                    }, source: AnyView(source), prepare: prepareLocal, fixedGoal: fixedGoal)
+                    }, source: AnyView(source), prepare: prepareLocal)
                     PlanEditor(model: model, item: draft.local.item, original: nil, creation: creation) {
                         finish($0, nil)
                     }

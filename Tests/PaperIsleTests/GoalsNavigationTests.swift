@@ -36,8 +36,12 @@ struct GoalsNavigationTests {
         #expect(cycle.effectiveStatus(at: weeks[6].start) == .pendingReview)
     }
 
-    @Test("已有周期直达目标概览和周复盘时保留周次，加载过程不改写归档")
+    @Test("窄窗口挂载历史周期入口等待异步加载完成，展示自然尺寸且不改写归档")
     func narrowWorkspace() async throws {
+        enum Timing {
+            static let loadTimeout: Duration = .seconds(5)
+            static let pollInterval: Duration = .milliseconds(10)
+        }
         try await WorkspaceTestStartup.run { files in
             let local = LocalState(examples: false)
             try local.save(to: files.settings)
@@ -49,21 +53,37 @@ struct GoalsNavigationTests {
             let store = model.goals
             let cycle = try #require(store.activeCycle)
             #expect(cycle.id == identity.0)
-            let nav = GoalsNavigationState()
-            nav.select(cycle.id, week: 4)
-            let host = NSHostingView(rootView: GoalsCenterView(model: model, goalStore: store,
-                planStore: model.plans, nav: nav, compact: true, openTask: { _ in },
-                openWeekGrid: { _ in }, openGantt: {}, openDocument: { _ in })
-                .frame(width: Desktop.minSize.width - Desktop.sidebarWidth, height: Desktop.minSize.height))
-            for tab in [GoalsUI.SubTab.overview, .review, .overview] {
-                nav.activeTab = tab
+            let beforeMount = GoalStore(home: store.home)
+            #expect(beforeMount.activeCycle?.id == identity.0)
+            #expect(beforeMount.generation == identity.1)
+            let size = NSSize(width: Desktop.minSize.width - Desktop.sidebarWidth, height: Desktop.minSize.height)
+            let host = NSHostingView(rootView: ProjectPeriodHistoryButton(
+                home: store.home, projectID: nil, items: [], onSelect: nil))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.layoutSubtreeIfNeeded()
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: Timing.loadTimeout)
+            var fittingSize = host.fittingSize
+            while fittingSize.width <= 0 || fittingSize.height <= 0 {
+                guard clock.now < deadline else { break }
+                try await clock.sleep(for: Timing.pollInterval)
                 host.layoutSubtreeIfNeeded()
-                await Task.yield()
-                #expect(host.fittingSize.height == Desktop.minSize.height)
-                #expect(nav.selectedWeekIndex == 4)
+                fittingSize = host.fittingSize
             }
-            let reloaded = GoalStore(home: store.home)
-            #expect(reloaded.generation == identity.1)
+            #expect(!window.isVisible)
+            #expect(fittingSize.width > 0)
+            #expect(fittingSize.height > 0)
+            #expect(fittingSize.width <= size.width)
+            let projection = ProjectPeriodHistory.project(
+                document: store.document, projectID: nil, items: [], targetTimeZone: .current)
+            #expect(projection.cycles.contains { $0.id == identity.0 })
+            let afterMount = GoalStore(home: store.home)
+            #expect(afterMount.activeCycle?.id == identity.0)
+            #expect(afterMount.generation == identity.1)
         }
     }
 

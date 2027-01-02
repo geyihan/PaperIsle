@@ -16,7 +16,7 @@ struct GoalRoadmapNavigationTests {
         nav.selectedCycleID = UUID()
         nav.selectedWeekIndex = first.index
 
-        let updated = GoalsCenterView.syncGridNavigation(for: target.start, cycle: cycle, nav: nav)
+        let updated = GoalsNavigationState.syncGridNavigation(for: target.start, cycle: cycle, nav: nav)
 
         #expect(updated)
         #expect(nav.selectedCycleID == cycle.id)
@@ -32,7 +32,7 @@ struct GoalRoadmapNavigationTests {
         nav.selectedCycleID = previousCycleID
         nav.selectedWeekIndex = 3
 
-        let updated = GoalsCenterView.syncGridNavigation(for: earliestStart.addingTimeInterval(-86_400), cycle: cycle, nav: nav)
+        let updated = GoalsNavigationState.syncGridNavigation(for: earliestStart.addingTimeInterval(-86_400), cycle: cycle, nav: nav)
 
         #expect(!updated)
         #expect(nav.selectedCycleID == previousCycleID)

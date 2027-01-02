@@ -1,5 +1,6 @@
 import Foundation
 import IsleCore
+import IslePlanning
 import Testing
 @testable import PaperIsle
 
@@ -46,6 +47,41 @@ struct PlanInputCommitTests {
             #expect(saved.note.utf8.elementsEqual(Sample.decomposed.utf8))
             #expect(saved.estimatedMinutes == Sample.estimate && state.draft == nil && !state.dirty)
             #expect(PlanStore(home: store.reportHome).items == [saved])
+        }
+    }
+
+    @Test("侧栏更新曾关联目标任务并新建任务时不改写历史目标归档")
+    func planSavesPreserveGoalArchive() async throws {
+        try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in
+            let store = model.plans, goals = model.goals, state = PlanTaskInspectorState()
+            let task = PlanItem(title: Sample.task, project: try .local(Sample.project))
+            try store.save(task, replacing: nil)
+            let template = try goals.createTwelveWeekTemplateDraft()
+            _ = try goals.linkTask(task, toGoal: template.starterGoal.id, isPrimary: true)
+            let archive = store.reportHome.appending(path: GoalArchivePolicy.file)
+            let beforeGoals = try Data(contentsOf: archive), goalVersion = goals.generation
+            #expect(!beforeGoals.isEmpty)
+
+            state.open(task, model: model)
+            let draft = try #require(state.draft)
+            draft.form.item.note = Sample.note
+            let update = PlanForm.Submission(draft.form, picked: draft.picked, model: model)
+            let updated = try await state.saveFromUI(draft, submission: update, model: model) {}
+            #expect(updated.id == task.id && updated.note == Sample.note && state.draft == nil && !state.dirty)
+
+            var form = PlanForm(PlanItem(title: Sample.other, project: try .local(Sample.project)), choices: store.items)
+            form.item.estimatedMinutes = Sample.estimate
+            let submitted = PlanForm.Submission(form, picked: [:], model: model)
+            let created = try await submitted.persist(in: model, replacing: nil) {}
+
+            let reloaded = PlanStore(home: store.reportHome).items
+            #expect(reloaded.count == 2 && created.id != updated.id)
+            let savedExisting = try #require(reloaded.first { $0.id == updated.id })
+            let savedCreated = try #require(reloaded.first { $0.id == created.id })
+            #expect(savedExisting == updated && savedExisting.note == Sample.note)
+            #expect(savedCreated == created && savedCreated.title == Sample.other && savedCreated.estimatedMinutes == Sample.estimate)
+            #expect(goals.generation == goalVersion)
+            #expect(try Data(contentsOf: archive) == beforeGoals)
         }
     }
 

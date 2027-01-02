@@ -67,6 +67,32 @@ struct PlanProjectProgressTests {
         #expect(current.weekSeconds == .zero)
     }
 
+    @Test("项目行 tasks 保留全部可见任务、隔离同名项目、包含已完成项目且排除取消与失联")
+    func rowTasksPreserveCompletedAndIsolatePeers() throws {
+        let active = PlanItem(title: S.topic, status: .doing, project: S.project)
+        let completed = PlanItem(title: S.other, status: .done, completed: end, extra: true, project: S.project)
+        let cancelled = PlanItem(title: S.other, status: .cancelled, project: S.project)
+        let missing = PlanItem(title: S.other, origin: .omniFocus, remoteID: S.remote,
+                               missing: true, actualMinutes: S.legacy)
+        let peerDone = PlanItem(title: S.other, status: .done, completed: end, extra: true, project: S.peer)
+        let unassigned = PlanItem(title: S.other)
+        let report = try PlanProjectProgress(
+            items: [active, completed, cancelled, missing, peerDone, unassigned],
+            preferences: .init(), filter: .init(focus: start), now: end
+        )
+        #expect(Set(report.rows.map(\.id)) == Set([S.project.id, S.peer.id, PlanProjection.unassigned]))
+        let first = try #require(report.rows.first(where: { $0.id == S.project.id }))
+        let peer = try #require(report.rows.first(where: { $0.id == S.peer.id }))
+        let other = try #require(report.rows.first(where: { $0.id == PlanProjection.unassigned }))
+        #expect(Set(first.tasks.map(\.id)) == Set([active.id, completed.id]))
+        #expect(first.finished == S.one && first.remaining == [active])
+        #expect(S.peer.path == S.project.path)
+        #expect(peer.path != first.path && peer.id != first.id)
+        #expect(peer.remaining.isEmpty && peer.finished == S.one)
+        #expect(peer.tasks.map(\.id) == [peerDone.id])
+        #expect(other.tasks.map(\.id) == [unassigned.id])
+    }
+
     @Test("项目未完成清单与日历共用排期和实耗状态，打开详情仍传入原任务")
     func projectedStatus() throws {
         let slot = try #require(S.clock.exactDate(on: start))

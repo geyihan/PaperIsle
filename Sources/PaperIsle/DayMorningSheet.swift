@@ -392,7 +392,6 @@ enum DayRoutineModel {
 
 struct DayMorningSheet: View {
     @ObservedObject var model: Workspace
-    @ObservedObject private var goals: GoalStore
     @ObservedObject var store: PlanStore
     let today: Date
     let filter: PlanFilter
@@ -412,22 +411,16 @@ struct DayMorningSheet: View {
          finish: @escaping (String) -> Void) {
         self.model = model
         self.store = store
-        goals = model.goals
         self.today = today
         self.filter = filter
         self.busy = busy
         self.finish = finish
     }
 
-    private var commitments: [GoalDayRow] {
-        GoalDayRow.current(model: model, store: store, today: today, goals: goals).filter(\.needsTime)
-    }
-
-    private func snapshot(includeHierarchy: Bool, rows: [GoalDayRow]) -> DayRoutineModel.MorningSnapshot {
-        let identities = Set(rows.map(\.item.reviewIdentity))
-        return (try? DayRoutineModel.morning(in: store.items, today: today, catalog: catalog,
+    private func snapshot(includeHierarchy: Bool) -> DayRoutineModel.MorningSnapshot {
+        (try? DayRoutineModel.morning(in: store.items, today: today, catalog: catalog,
             preferences: store.preferences, filter: filter, includeHierarchy: includeHierarchy,
-            dependencies: store.dependencies, goalIdentities: identities)) ?? .init()
+            dependencies: store.dependencies)) ?? .init()
     }
 
     private func projectedCapacity(_ data: DayRoutineModel.MorningSnapshot) -> DayCapacitySummary {
@@ -450,21 +443,17 @@ struct DayMorningSheet: View {
     }
 
     var body: some View {
-        let rows = commitments
-        let data = snapshot(includeHierarchy: true, rows: rows)
+        let data = snapshot(includeHierarchy: true)
         let carryover = data.carryover
         let changeCount = selectedChanges(in: data).count
-        let suggestions = data.suggestions.filter { !$0.tags.contains(.goalCommitment) }
-        let candidates = rows.filter { data.visibleGoals.contains($0.item.reviewIdentity) }
-        let candidateTags = Dictionary(data.suggestions.filter { $0.tags.contains(.goalCommitment) }
-            .map { ($0.id, $0.tags) }, uniquingKeysWith: { first, _ in first })
+        let suggestions = data.suggestions
         VStack(spacing: .zero) {
             HStack {
                 Label("每日早规划", systemImage: "sunrise").font(.title3.weight(.semibold))
                 Spacer()
                 Picker("步骤", selection: $step) {
                     Text("1. 清理昨日遗留 (\(carryover.count))").tag(1)
-                    Text("2. 今日聚焦与排期 (\(suggestions.count + candidates.count))").tag(2)
+                    Text("2. 今日聚焦与排期 (\(suggestions.count))").tag(2)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
@@ -480,14 +469,7 @@ struct DayMorningSheet: View {
                             if PlanPolicy.calendar.isDateInToday(today) {
                                 DailyFocusPanel(model: model, store: store, scope: .morning(filter))
                             }
-                            GoalDayCommitments(model: model, store: store, goals: goals, rows: candidates,
-                                               tags: candidateTags, picked: pickedIDs) { item in
-                                if !pickedIDs.insert(item.id).inserted { pickedIDs.remove(item.id) }
-                                error = nil
-                            }
-                            if !suggestions.isEmpty || candidates.isEmpty {
-                                suggestionsSection(suggestions, hierarchy: data.hierarchy)
-                            }
+                            suggestionsSection(suggestions, hierarchy: data.hierarchy)
                         }
                     }
                     .padding(PlannerLayout.margin)
@@ -512,7 +494,7 @@ struct DayMorningSheet: View {
                 }
                 Spacer(minLength: .zero)
                 Button(PlannerLayout.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                if step == 1 && (!suggestions.isEmpty || !candidates.isEmpty) {
+                if step == 1 && !suggestions.isEmpty {
                     Button("下一步") { step = 2 }
                 }
                 if model.omniEnabled {
@@ -533,7 +515,6 @@ struct DayMorningSheet: View {
         }
         .onChange(of: model.omniEnabled) { _, _ in clearInvalidSelection() }
         .onChange(of: model.shelves.map(\.id)) { _, _ in clearInvalidSelection() }
-        .onChange(of: goals.generation) { _, _ in clearInvalidSelection() }
         .sheet(item: $batch) { draft in
             OmniBatchPreview(model: model, batch: draft, hierarchy: data.hierarchy) { outcome in
                 for id in outcome.states.keys { carryoverActions[id] = nil }
@@ -688,7 +669,7 @@ struct DayMorningSheet: View {
     }
 
     private func checkedChanges() -> [(before: PlanItem, after: PlanItem, reason: String)]? {
-        let updates = selectedChanges(in: snapshot(includeHierarchy: false, rows: commitments))
+        let updates = selectedChanges(in: snapshot(includeHierarchy: false))
         let expected = carryoverActions.values.filter { $0 != .skip }.count + pickedIDs.count
         guard store.issue == nil, !updates.isEmpty, updates.count == expected else {
             error = PlanArchivePolicy.stale.message

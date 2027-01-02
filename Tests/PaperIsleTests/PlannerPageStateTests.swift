@@ -36,6 +36,58 @@ struct PlannerPageStateTests {
         #expect(PlannerPageStateStore(home: second).load() == nil)
     }
 
+    @MainActor @Test("旧 goals 持久化值可解码并恢复至日历，保留看板和四象限状态")
+    func legacyGoalsSectionFallback() throws {
+        let directory = home()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PlannerPageStateStore(home: directory)
+        let focus = PlanPolicy.calendar.startOfDay(for: .now)
+        let topID = UUID()
+        let boardPeriod = TaskBoardPeriod(unit: .week, focus: focus, subset: .doing)
+        let baseline = PlannerPageStateStore.State(
+            section: .taskBoard,
+            board: .init(period: .init(boardPeriod), query: "保留看板",
+                         top: [.init(lane: TaskBoardLane.doing.rawValue, id: topID)]),
+            quadrants: .init(period: nil, query: "保留象限", railQuery: "保留未分级",
+                             selected: PlanQuadrant.q3.rawValue, railOpen: true, positions: []))
+        store.save(baseline)
+
+        let rawData = try Data(contentsOf: store.url)
+        let rawText = try #require(String(data: rawData, encoding: .utf8))
+        #expect(rawText.contains("\"section\":\"taskBoard\""))
+        let legacyData = Data(rawText.replacingOccurrences(of: "\"section\":\"taskBoard\"",
+                                                           with: "\"section\":\"goals\"").utf8)
+        let handle = try FileHandle(forWritingTo: store.url)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: legacyData)
+        try handle.close()
+
+        let loaded = try #require(store.load())
+        #expect(loaded.section == .goals)
+        #expect(loaded.section?.restoredSection == .calendar)
+        #expect(loaded.board == baseline.board)
+        #expect(loaded.quadrants == baseline.quadrants)
+        #expect(try Data(contentsOf: store.url) == legacyData)
+
+        let session = PlannerBoardSession()
+        loaded.apply(to: session)
+        #expect(session.board.period == boardPeriod)
+        #expect(session.board.query == "保留看板")
+        #expect(session.board.top == [.doing: topID])
+        #expect(session.quadrants.period == nil)
+        #expect(session.quadrants.query == "保留象限")
+        #expect(session.quadrants.railQuery == "保留未分级")
+        #expect(session.quadrants.selected == .q3)
+        #expect(session.quadrants.railOpen)
+
+        #expect(PlannerPageStateStore.Section.calendar.restoredSection == .calendar)
+        #expect(PlannerPageStateStore.Section.gantt.restoredSection == .gantt)
+        #expect(PlannerPageStateStore.Section.projects.restoredSection == .projects)
+        #expect(PlannerPageStateStore.Section.today.restoredSection == .today)
+        #expect(PlannerPageStateStore.Section.quadrants.restoredSection == .quadrants)
+        #expect(PlannerPageStateStore.Section.taskBoard.restoredSection == .taskBoard)
+    }
+
     @MainActor @Test("临时查看任务和快速进入智能视图，交接与关闭均保留原页面状态")
     func transientNavigation() async throws {
         try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in

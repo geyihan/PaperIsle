@@ -5,24 +5,11 @@ import OSLog
 
 extension PlanCenter {
     private var sectionTitle: String {
-        if viewingGoals { return GoalsUI.fullTitle }
         if viewingTaskBoard { return TaskBoardUI.title }
         if viewingQuadrants { return PlanQuadrantUI.title }
         if viewingGantt { return GanttUI.title }
         if viewingToday { return activeCustomer == nil || todayFilter.sources == .all ? OmniTodayUI.shortTitle : OmniTodayUI.title }
         return projectEntry == nil ? Layout.projectTitle : CustomerUI.workspace
-    }
-
-    private var goalsButton: some View {
-        Button {
-            guard !importing, !writes.busy, store.issue == nil, dialog == nil else { return }
-            clearFeedback()
-            section = .goals
-        } label: {
-            Label(GoalsUI.title, systemImage: GoalsUI.icon)
-        }
-        .keyboardShortcut(GoalsUI.key, modifiers: [.command, .option])
-        .help(GoalsUI.shortcut)
     }
 
     private var taskBoardButton: some View {
@@ -202,7 +189,6 @@ extension PlanCenter {
             Group {
                 if compactHeader {
                     Menu {
-                        if goalsEntryVisible { goalsButton }
                         taskBoardButton
                         Button(PlanQuadrantUI.title, action: openQuadrants)
                             .keyboardShortcut(PlanQuadrantUI.key, modifiers: [.command, .option])
@@ -210,9 +196,6 @@ extension PlanCenter {
                     } label: { Image(systemName: PlanQuadrantUI.icon) }
                     .fixedSize().help(TaskBoardUI.views).accessibilityLabel(TaskBoardUI.views)
                 } else {
-                    if goalsEntryVisible {
-                        goalsButton.fixedSize()
-                    }
                     taskBoardButton.labelStyle(.iconOnly).fixedSize()
                     Button(action: openQuadrants) {
                         Label(PlanQuadrantUI.title, systemImage: PlanQuadrantUI.icon)

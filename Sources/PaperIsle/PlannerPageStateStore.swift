@@ -25,6 +25,17 @@ struct PlannerPageStateStore {
 
     enum Section: String, Codable, Sendable {
         case calendar, gantt, projects, today, quadrants, taskBoard, goals
+
+        var restoredSection: PlanCenter.Section {
+            switch self {
+            case .calendar, .goals: .calendar
+            case .gantt: .gantt
+            case .projects: .projects
+            case .today: .today
+            case .quadrants: .quadrants
+            case .taskBoard: .taskBoard
+            }
+        }
     }
 
     struct Period: Codable, Equatable, Sendable {
@@ -188,7 +199,6 @@ extension PlannerPageStateStore.State {
             case .today: .today
             case .quadrants: .quadrants
             case .taskBoard: .taskBoard
-            case .goals: .goals
             }
         }, board: .init(period: .init(board.period), query: board.query,
                         top: board.top.map { .init(lane: $0.key?.rawValue, id: $0.value) }),

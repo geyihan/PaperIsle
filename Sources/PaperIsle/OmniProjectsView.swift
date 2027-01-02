@@ -694,8 +694,28 @@ struct OmniProjectsView: View {
         }
     }
 
+    private enum ProjectPeriodUI {
+        static let allowHistory = false
+    }
+
+    private func periodTarget(_ page: Index.Page) -> (id: String, title: String)? {
+        guard rendered == request, scope != .cancelled,
+              let id = projectID, page.projectIDs == [id],
+              listing?.current?.id == .project(id),
+              let title = listing?.current?.path, !title.isEmpty
+        else { return nil }
+        return (id, title)
+    }
+
     private func scopeStrip(_ page: Index.Page) -> some View {
-        HStack(spacing: MistLayout.gap) {
+        let period = periodTarget(page)
+        let showHeading: Bool
+        if let id = projectID, let access = headingAccess {
+            showHeading = access.directory.permitsProject(id, omniEnabled: access.external)
+        } else {
+            showHeading = false
+        }
+        return HStack(spacing: MistLayout.gap) {
             ForEach(page.scopes(selected: scope), id: \.self) { option in
                 Button { scope = option } label: {
                     HStack(spacing: MistLayout.gap) {
@@ -711,9 +731,14 @@ struct OmniProjectsView: View {
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(option == scope ? .isSelected : [])
             }
-            if let id = projectID, let access = headingAccess,
-               access.directory.permitsProject(id, omniEnabled: access.external) {
-                Divider()
+            if period != nil || showHeading { Divider() }
+            if let period {
+                ProjectPeriodButton(store: store, projectID: period.id, title: period.title,
+                                    items: page.projectItems, version: request.version,
+                                    allowHistory: ProjectPeriodUI.allowHistory)
+                    .disabled(inline != nil || model.inProgress)
+            }
+            if let id = projectID, let access = headingAccess, showHeading {
                 Button {
                     guard rendered == request, projectID == id else { return }
                     access.manage(id)

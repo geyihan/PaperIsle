@@ -90,6 +90,7 @@ struct OmniProjectIndex: Sendable {
         let progress: ArraySlice<ProjectProgress>?
         let nextRefresh: Date
         fileprivate let folderDepth: Int?
+        var projectItems: [PlanItem] = []
 
         var hasCancelled: Bool { counts[.cancelled, default: .zero] > .zero }
 
@@ -440,10 +441,18 @@ struct OmniProjectIndex: Sendable {
         }
         try Task.checkCancellation()
         let selected = projects[span.projects]
+        let projectIDs = selected.map(\.id)
+        let projectItems: [PlanItem]
+        if case .project(let id) = selection, includeWork, projectIDs == [id] {
+            projectItems = hierarchyItems
+        } else {
+            projectItems = []
+        }
         let hierarchy = try PlannerListHierarchy(items: hierarchyItems, catalog: catalog)
         return Page(sources: activeSources, projectFolderID: projectFolderID, rows: rows, hierarchy: hierarchy,
-                    projectIDs: selected.map(\.id),
+                    projectIDs: projectIDs,
                     total: total, finished: finished, counts: counts,
-                    progress: folder ? selected : nil, nextRefresh: nextRefresh, folderDepth: span.folderDepth)
+                    progress: folder ? selected : nil, nextRefresh: nextRefresh, folderDepth: span.folderDepth,
+                    projectItems: projectItems)
     }
 }

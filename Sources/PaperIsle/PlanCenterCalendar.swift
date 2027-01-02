@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import IsleCore
-import IslePlanning
 import OSLog
 
 extension PlanItem {
@@ -49,9 +48,6 @@ extension PlanCenter {
                 filters(page, backlogCount: backlogItems.count, unfinishedCount: snapshot.unfinishedCount)
                 if rendered == request { snapshot.loadReadout(request).indicator }
                 if filter.scope == .week, focusItems.isEmpty { focusStrip.fixedSize() }
-            }
-            if goalsEntryVisible, filter.scope != .review, model.goals.hasPersistedArchive || goalSelection != nil {
-                GoalPlannerFilterRow(goals: model.goals, selection: $goalSelection)
             }
             if let warning = snapshot.calendar.status.warning {
                 Label(warning, systemImage: CalendarBusyFeed.warningIcon)
@@ -154,13 +150,6 @@ extension PlanCenter {
                             confirmation: WeekConfirmationContext(store: store, omniEnabled: model.omniEnabled, model: model))
                 .disabled(entering || rendered != request)
                 .padding(.bottom, compact ? .zero : max(.zero, WeekPlanStyle.sectionGap - Layout.gap))
-            if goalsEntryVisible {
-                CalendarGoalEntry(model: model, goalStore: model.goals, planStore: store, weekStart: weekStart) { cycleID, week in
-                    goalsNav.openFromCalendar(cycleID: cycleID, week: week)
-                    section = .goals
-                }
-                .disabled(entering || rendered != request || importing || writes.busy)
-            }
         } else if filter.scope != .unscheduled {
             PlanSummary(stats: page.stats)
         }
@@ -293,36 +282,5 @@ extension PlanCenter {
             onHideHighlight: { focusedTaskID = nil; createdID = nil },
             narrowWeek: plannerWorkWidth < Layout.min.width
         )
-    }
-}
-
-/// Observe the loaded archive even when the goal page has not been opened yet.
-/// Match the calendar's civil week key, not a date at the other zone's midnight.
-private struct CalendarGoalEntry: View {
-    @ObservedObject var model: Workspace
-    @ObservedObject var goalStore: GoalStore
-    @ObservedObject var planStore: PlanStore
-    let weekStart: Date
-    let open: (UUID, Int) -> Void
-
-    private var matching: (GoalCycle, Int)? {
-        guard goalStore.hasPersistedArchive, goalStore.issue == nil else { return nil }
-        let key = WeekPolicy.key(weekStart)
-        let now = goalStore.clock()
-        for cycle in goalStore.cycles {
-            let state = cycle.effectiveStatus(at: now)
-            guard state == .active || state == .scheduled,
-                  let windows = try? GoalCycleCalendar.windows(for: cycle),
-                  let win = windows.first(where: { !$0.isReviewWeek && $0.weekKey == key }) else { continue }
-            return (cycle, win.index)
-        }
-        return nil
-    }
-
-    var body: some View {
-        if let (cycle, week) = matching {
-            WeekGoalSummaryStrip(model: model, goalStore: goalStore, planStore: planStore,
-                                 cycle: cycle, weekStart: weekStart, openGoals: { open(cycle.id, week) })
-        }
     }
 }

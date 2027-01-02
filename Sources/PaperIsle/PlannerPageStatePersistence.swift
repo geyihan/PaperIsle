@@ -21,18 +21,6 @@ extension PlanCenter {
         PlannerPageStateStore(home: store.reportHome)
     }
 
-    private func stateSection(_ value: PlannerPageStateStore.Section) -> Section {
-        switch value {
-        case .calendar: .calendar
-        case .gantt: .gantt
-        case .projects: .projects
-        case .today: .today
-        case .quadrants: .quadrants
-        case .taskBoard: .taskBoard
-        case .goals: goalsEntryVisible ? .goals : .calendar
-        }
-    }
-
     var pageStateSignature: PlannerPageStateSignature {
         .init(boardPeriod: boardSession.board.period, boardQuery: boardSession.board.query,
               boardTop: boardSession.board.top, quadrantPeriod: boardSession.quadrants.period,
@@ -52,7 +40,7 @@ extension PlanCenter {
         }
         guard let state = pageStateStore.load() else { return }
         if let value = state.section {
-            let restored = stateSection(value)
+            let restored = value.restoredSection
             if restored != .projects || model.omniEnabled { sheetSection = restored }
         }
         state.apply(to: boardSession)

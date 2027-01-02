@@ -2,17 +2,6 @@ import SwiftUI
 import IsleCore
 import IslePlanning
 
-private struct BoardGoalBadgesKey: EnvironmentKey {
-    static let defaultValue: [UUID: String] = [:]
-}
-
-extension EnvironmentValues {
-    var boardGoalBadges: [UUID: String] {
-        get { self[BoardGoalBadgesKey.self] }
-        set { self[BoardGoalBadgesKey.self] = newValue }
-    }
-}
-
 @MainActor
 enum TaskBoardGoalBadges {
     static let undecidedWeek = "未定周"
@@ -20,17 +9,6 @@ enum TaskBoardGoalBadges {
         let week = candidateWeekIndex.flatMap { $0 > 0 ? "第 \($0) 周" : nil } ?? undecidedWeek
         let title = goalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty ? week : "\(title) · \(week)"
-    }
-
-    static func make(model: Workspace, store: PlanStore, selectedGoalID: UUID?) -> [UUID: String] {
-        let goals = model.goals
-        guard goals.hasPersistedArchive, goals.issue == nil else { return [:] }
-        let ordered = (goals.activeCycle.map { [$0] } ?? []) + goals.scheduledCycles + goals.draftCycles
-        return make(
-            cycleIDs: ordered.map(\.id), goals: goals.goals, links: goals.links,
-            items: GoalTaskAccess.visibleItems(model: model, store: store),
-            mounted: Set(model.shelves.map(\.id)), selectedGoalID: selectedGoalID
-        )
     }
 
     static func make(

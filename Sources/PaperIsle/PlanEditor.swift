@@ -255,12 +255,6 @@ struct PlanEditor: View {
         static let saveFirst = "更改关联前，请先保存本机更改。"
         static let missing = "知识库未挂载或文档已移除"
         static let detach = "解除关联"
-        static let noPrimary = "不设主目标"
-        static let pendingGoal = "请先在原目标详情补全或放弃待处理的关联。"
-        static let savedWithoutGoal = "任务已保存，目标归属未更新"
-        static let retryGoal = "可到对应目标详情补全关联，无需重复保存任务。"
-        static let reopenGoal = "请重新打开已保存的任务，核对并修改目标归属。"
-        static let refreshGoal = "重新读取归属"
         static let confirmDetach = "解除任务与文档的本机关联？"
         static let detachNotice = "仅解除本机关联，保留原文和 OmniFocus 任务。若任务中已有回链，仍可打开文档，但无法再定位选区。"
     }
@@ -284,21 +278,6 @@ struct PlanEditor: View {
     @UIState private var documentPicker: TaskDocumentSnapshot?
     @UIState private var detachVersion: UUID?
     @UIState private var pickedMaterials = [EntryKey: CustomerWorkbenchDocuments.Revision]()
-    private struct GoalSelection: Equatable {
-        let revision: UUID
-        let cycleID: UUID
-        let originalID: UUID?
-        var selectedID: UUID?
-        var changed: Bool { selectedID != originalID }
-    }
-
-    private struct IncompleteSave {
-        let item: PlanItem
-        let notice: String
-    }
-
-    @UIState private var goalSelection: GoalSelection?
-    @UIState private var incompleteSave: IncompleteSave?
     @UIState private var saving: Task<Void, Never>?
 
     init(model: Workspace, item: PlanItem, original: PlanItem?, canReveal: Bool = true,
@@ -321,7 +300,7 @@ struct PlanEditor: View {
     private var canAttach: Bool {
         managesSource && item.key == nil && ExistingTaskLink.canAttach(item, catalog: model.plans.catalog)
     }
-    private var unsaved: Bool { form.hasChanges(since: original) || goalSelection?.changed == true }
+    private var unsaved: Bool { form.hasChanges(since: original) }
     private var changedDay: Bool { form.requiresMoveReason(since: original) }
 
     var body: some View {
@@ -476,7 +455,6 @@ struct PlanEditor: View {
                     if item.scheduleParts == nil { ganttDuration }
                     Divider()
                     classifications
-                    goalAssociationField
                     if let creation {
                         creation.source
                     } else {
@@ -519,20 +497,9 @@ struct PlanEditor: View {
         .frame(width: Desktop.sheetWidth, height: Layout.editorHeight)
         .mistSheet().foregroundStyle(Ink.primary)
         .interactiveDismissDisabled()
-        .disabled(saving != nil || incompleteSave != nil)
-        .alert(UI.savedWithoutGoal, isPresented: Binding(
-            get: { incompleteSave != nil },
-            set: { if !$0 { incompleteSave = nil } }
-        ), presenting: incompleteSave) { partial in
-            Button("完成") { commit(partial.item) }
-        } message: { partial in
-            Text(partial.notice)
-        }
+        .disabled(saving != nil)
         .onDisappear { saving?.cancel() }
-        .onAppear {
-            focusName = original == nil
-            if goalSelection == nil { loadGoalSelection() }
-        }
+        .onAppear { focusName = original == nil }
         .task(id: model.plans.generation) { await loadHierarchy() }
         .alert("放弃未保存的计划更改并打开原文？", isPresented: $confirmReveal) {
             Button(Layout.cancel, role: .cancel) {}
@@ -675,26 +642,19 @@ struct PlanEditor: View {
     }
 
     private func save(then kind: PlanInsertion?) {
-        guard saving == nil, incompleteSave == nil else { return }
-        let selection = goalSelection
-        let taskAtSubmit = item
+        guard saving == nil else { return }
         let submission = PlanForm.Submission(form, picked: pickedMaterials, model: model)
         error = nil
         saving = Task { @MainActor in
             defer { saving = nil }
             do {
-                try validateGoalChange(selection, item: taskAtSubmit)
                 let saved = try await submission.persist(in: model, replacing: original, prepare: creation?.prepare) {
-                    guard selection == goalSelection, submission.matches(form, picked: pickedMaterials) else {
+                    guard submission.matches(form, picked: pickedMaterials) else {
                         throw PlanArchivePolicy.stale
                     }
-                    try validateGoalChange(selection, item: taskAtSubmit)
                 }
                 guard !Task.isCancelled else { return }
                 guard submission.matches(form, picked: pickedMaterials) else { throw PlanArchivePolicy.savedWithNewInput }
-                if let selection, selection.changed {
-                    guard finishGoalChange(selection, saved: saved, submitted: taskAtSubmit) else { return }
-                }
                 commit(saved)
                 if let kind { insertion?.submit(saved, kind) }
             } catch is CancellationError {
@@ -809,113 +769,6 @@ struct PlanEditor: View {
                             }.font(.callout)
                         }
                     }
-                }
-            }
-        }
-    }
-
-    private func loadGoalSelection() {
-        if creation?.fixedGoal == true {
-            goalSelection = nil
-            return
-        }
-        let store = model.goals
-        guard store.issue == nil, store.hasPersistedArchive,
-              let cycle = store.activeCycle ?? store.draftCycles.first else {
-            goalSelection = nil
-            return
-        }
-        let primary = original.flatMap { old in
-            store.links(for: cycle.id).first {
-                $0.isPrimaryGoal && $0.reviewIdentity == old.reviewIdentity && $0.origin == GoalStore.sourceOrigin(for: old.origin)
-            }?.goalID
-        }
-        goalSelection = GoalSelection(
-            revision: store.generation, cycleID: cycle.id, originalID: primary, selectedID: primary
-        )
-    }
-
-    /// An unchanged picker must never rewrite a link or block an ordinary plan edit.
-    private func validateGoalChange(_ selection: GoalSelection?, item: PlanItem) throws {
-        guard let selection, selection.changed else { return }
-        let store = model.goals
-        guard store.issue == nil, store.generation == selection.revision,
-              let cycle = store.cycles.first(where: { $0.id == selection.cycleID }),
-              cycle.status == .draft || cycle.effectiveStatus(at: .now) == .active else {
-            throw GoalCyclePolicy.archiveStale
-        }
-        let enabled = model.omniEnabled
-        let scope = try model.plans.preferences.workScope.resolve(catalog: enabled ? model.plans.catalog : nil)
-        guard !item.missing, !scope.unavailable, GoalTaskAccess.allows(
-            item, scope: scope, omniEnabled: enabled, mountedLibraryIDs: Set(model.shelves.map(\.id))
-        ) else { throw PlanWorkScope.outside }
-        if let id = selection.selectedID {
-            guard store.goals(in: cycle.id).contains(where: { $0.id == id && $0.status == .active }) else {
-                throw GoalCyclePolicy.archiveStale
-            }
-            guard store.pendingReceipt?.needsLinkRetry != true else { throw Problem(UI.pendingGoal) }
-        }
-    }
-
-    /// Recover the relationship step without resubmitting an already-persisted task.
-    private func finishGoalChange(_ selection: GoalSelection, saved: PlanItem, submitted: PlanItem) -> Bool {
-        do {
-            guard saved.origin == submitted.origin, saved.reviewIdentity == submitted.reviewIdentity else {
-                throw PlanArchivePolicy.stale
-            }
-            try validateGoalChange(selection, item: saved)
-            try model.goals.setPrimaryGoal(
-                for: saved, cycleID: selection.cycleID, goalID: selection.selectedID, expectedRevision: selection.revision
-            )
-            return true
-        } catch {
-            var notice = UI.reopenGoal
-            if let goalID = selection.selectedID,
-               saved.origin == submitted.origin, saved.reviewIdentity == submitted.reviewIdentity,
-               GoalTaskAccess.visibleItems(model: model, store: model.plans).contains(saved) {
-                do {
-                    try model.goals.retainPendingTaskLink(saved, toGoal: goalID, in: model.plans)
-                    notice = UI.retryGoal
-                } catch {
-                    GoalArchivePolicy.log.error("Plan saved but goal link recovery receipt could not be recorded")
-                }
-            }
-            GoalArchivePolicy.log.error("Plan saved but primary goal link change failed")
-            incompleteSave = IncompleteSave(item: saved, notice: error.localizedDescription + "\n" + notice)
-            return false
-        }
-    }
-
-    private var allowsGoalAssociation: Bool {
-        let plans = model.plans
-        let enabled = model.omniEnabled
-        guard plans.issue == nil, !item.missing,
-              let scope = try? plans.preferences.workScope.resolve(catalog: enabled ? plans.catalog : nil),
-              !scope.unavailable else { return false }
-        // New tasks may still be choosing a project. Validate the completed form before writing.
-        if original == nil { return true }
-        return GoalTaskAccess.allows(item, scope: scope, omniEnabled: enabled,
-                                     mountedLibraryIDs: Set(model.shelves.map(\.id)))
-    }
-
-    @ViewBuilder private var goalAssociationField: some View {
-        if let selection = goalSelection, allowsGoalAssociation {
-            let store = model.goals
-            let choices = store.goals(in: selection.cycleID).filter { $0.status == .active || $0.id == selection.originalID }
-            if selection.revision != store.generation || store.issue != nil {
-                field(GoalsUI.cycleGoalLabel) {
-                    Button(UI.refreshGoal) { loadGoalSelection() }
-                }
-            } else if !choices.isEmpty {
-                field(GoalsUI.cycleGoalLabel) {
-                    Picker(GoalsUI.cycleGoalLabel, selection: Binding<UUID?>(
-                        get: { selection.selectedID }, set: { goalSelection?.selectedID = $0 }
-                    )) {
-                        Text(UI.noPrimary).tag(Optional<UUID>.none)
-                        ForEach(choices) { goal in
-                            Text(verbatim: goal.title).tag(Optional(goal.id))
-                        }
-                    }.labelsHidden()
                 }
             }
         }

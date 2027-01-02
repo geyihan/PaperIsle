@@ -39,7 +39,6 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
     @UIState private var cardHovering = false
     @UIState private var peekHovering = false
     @UIState private var peekToken = UUID()
-    @Environment(\.boardGoalBadges) private var goalBadges
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: MistLayout.gap)
@@ -56,10 +55,6 @@ struct TaskBoardCardFace<Priority: View, Actions: View, Progress: View>: View {
                     .lineLimit(TaskBoardUI.single).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading).help(project)
                 priority().layoutPriority(UI.badgePriority)
-            }
-            if let badge = goalBadges[row.item.reviewIdentity] {
-                Text(verbatim: badge).font(.caption).foregroundStyle(Ink.accent)
-                    .lineLimit(TaskBoardUI.single).help(badge)
             }
             schedule
             progress()

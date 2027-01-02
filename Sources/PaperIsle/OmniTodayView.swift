@@ -415,7 +415,6 @@ struct OmniTodayView: View {
                 } else if scope.count(in: page) == .zero && inline == nil {
                     empty
                 } else {
-                    let labels = goalLabels(at: display.date)
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: .zero, pinnedViews: [.sectionHeaders]) {
                             ForEach(Index.Group.allCases) { group in
@@ -427,7 +426,7 @@ struct OmniTodayView: View {
                                                             reveal: group == targetGroup ? target : nil,
                                                             locked: inline != nil) { row in
                                                 VStack(alignment: .leading, spacing: .zero) {
-                                                    task(row, at: display.date, compact: compact, goal: labels[row.item.reviewIdentity])
+                                                    task(row, at: display.date, compact: compact)
                                                         .modifier(TodayDragSource(projection: compact ? display.agenda : nil,
                                                                                   id: row.id))
                                                         .disabled(inline != nil)
@@ -485,21 +484,12 @@ struct OmniTodayView: View {
         }.buttonStyle(.plain)
     }
 
-    private func goalLabels(at date: Date) -> [UUID: String] {
-        guard let workspace, let cycle = workspace.goals.activeCycle,
-              let week = try? GoalCycleCalendar.weekIndex(containing: date, in: cycle) else { return [:] }
-        return GoalDayLink.index(model: workspace, store: store, cycle: cycle).compactMapValues { links in
-            guard let goal = links.first(where: { $0.link.isPrimaryGoal })?.goal else { return nil }
-            return "目标：\(goal.title)（第 \(week)/\(cycle.executionWeeks) 周）"
-        }
-    }
-
-    private func task(_ row: Index.Row, at date: Date, compact: Bool, goal: String?) -> some View {
+    private func task(_ row: Index.Row, at date: Date, compact: Bool) -> some View {
         let item = row.item
         let mark = PlanCalendarMark(item: item, today: date, completion: completion, running: row.running, phase: row.phase)
         let canEdit = row.canInspect && mark.marker != .past
         let project = row.project?.fullName ?? (item.origin == .omniFocus ? OmniSyncUI.inbox : PlanGroup.project.unassigned)
-        let metadata = [compact ? project : nil, context(row, marker: mark.marker, goal: goal)]
+        let metadata = [compact ? project : nil, context(row, marker: mark.marker)]
             .compactMap { $0 }.joined(separator: UI.separator)
         return HStack(spacing: PlannerLayout.gap) {
             PlanTaskStatusButton(mark: mark, edit: { edit(item) }, toggle: { toggle(item) })
@@ -576,7 +566,7 @@ struct OmniTodayView: View {
         .contextMenu { if canEdit { actions(row, mark: mark) } }
     }
 
-    private func context(_ row: Index.Row, marker: OmniCompletionAccess.Marker?, goal: String?) -> String {
+    private func context(_ row: Index.Row, marker: OmniCompletionAccess.Marker?) -> String {
         var parts = [String]()
         if !row.canInspect || marker == .past { parts.append(UI.readOnly) }
         if row.schedule?.inherited == true { parts.append(UI.following) }
@@ -584,7 +574,6 @@ struct OmniTodayView: View {
             parts.append(phase.label)
         }
         if row.todaySeconds > .zero { parts.append(UI.effort(row.todaySeconds)) }
-        if let goal { parts.append(goal) }
         if filter.folderID == nil || filter.sources == .all { parts.append(row.item.origin.label) }
         if let marker { parts.append(marker.rawValue) }
         let tags = row.item.tags

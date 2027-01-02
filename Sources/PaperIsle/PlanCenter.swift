@@ -4,7 +4,7 @@ import IsleCore
 import OSLog
 
 struct PlanCenter: View {
-    enum Section { case calendar, gantt, projects, today, quadrants, taskBoard, goals }
+    enum Section { case calendar, gantt, projects, today, quadrants, taskBoard }
     typealias Layout = PlannerLayout
     @ObservedObject var model: Workspace
     @ObservedObject var store: PlanStore
@@ -29,7 +29,7 @@ struct PlanCenter: View {
         case .today: .today
         case .quadrants: .quadrants
         case .taskBoard: .taskBoard
-        case .gantt, .goals: nil
+        case .gantt: nil
         }
         if let entry = inlineEntry {
             return .init(requestID: entry.id, phase: entry.busy ? .saving : .editing,
@@ -160,19 +160,14 @@ struct PlanCenter: View {
     @UIState var quadrantSettingsRevision = UUID()
     @UIState var boardSheetPresented = false
     @UIState private var ganttSheetPresented = false
-    @StateObject var goalsNav = GoalsNavigationState()
-    @StateObject var goalFilterCache = GoalPlannerFilterCache()
-    @UIState var goalSelection: GoalPlannerFilter?
-    @AppStorage(GoalsUI.entryVisibleKey) var goalsEntryVisible = GoalsUI.entryDefault
     var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
     var viewingGantt: Bool { section == .gantt }
-    var viewingGoals: Bool { section == .goals }
     @UIState var pageStateAccess: PageStateAccess
     var ganttContext: PlanWorkScope.GanttContext? {
         viewingGantt ? .init(filter: filter, zoom: ganttZoom, selection: ganttSelection) : nil
     }
-    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants && !viewingTaskBoard && !viewingGoals }
+    var viewingCalendar: Bool { !viewingProjects && !viewingToday && !viewingGantt && !viewingQuadrants && !viewingTaskBoard }
 
     init(model: Workspace, seed: PlanItem? = nil, size: CGSize? = nil, filter: PlanFilter = PlanFilter(),
          startToday: Bool = false, embedded: Bool = false,
@@ -222,12 +217,7 @@ struct PlanCenter: View {
                     onlyUnfinished: viewingCalendar && filter.scope != .review && onlyUnfinished,
                     calendarSyncOrigins: calendarSyncOrigins,
                     weekBreakdown: viewingCalendar && filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil,
-                    sort: viewingCalendar ? TaskBoardSortPreset.resolve(calendarSortRaw) : .manual,
-                    goalTaskIDs: activeGoalTaskIDs)
-    }
-    private var activeGoalTaskIDs: Set<UUID>? {
-        guard goalsEntryVisible, viewingCalendar, filter.scope != .review, let goalSelection else { return nil }
-        return goalFilterCache.resolve(selection: goalSelection, model: model, store: store)
+                    sort: viewingCalendar ? TaskBoardSortPreset.resolve(calendarSortRaw) : .manual)
     }
     private var calendarSyncOrigins: Set<PlanOrigin> {
         guard viewingCalendar, includeCalendar, calendarSync.config.enabled else { return [] }
@@ -373,38 +363,12 @@ struct PlanCenter: View {
                 BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
                 Button("重新载入") { store.reload() }
             }
-        } else if viewingGoals {
-            GoalsCenterView(
-                model: model,
-                goalStore: model.goals,
-                planStore: store,
-                nav: goalsNav,
-                compact: compact,
-                openTask: edit,
-                openWeekGrid: { weekStart in
-                    filter.scope = .week
-                    filter.focus = weekStart
-                    weekMode = PlanRequest.weekGrid
-                    backlogPreferredOpen = true
-                    narrowBacklogOpen = true
-                    backlogFilter = .unscheduled
-                    backlogQuery = ""
-                    goalSelection = GoalPlannerFilter.selection(for: goalsNav.selectedCycleID, weekStart: weekStart, in: model.goals)
-                    section = .calendar
-                },
-                openGantt: { section = .gantt },
-                openDocument: { key in
-                    do { try model.revealPlan(PlanItem(title: "", key: key)) }
-                    catch { problem = error.localizedDescription }
-                }
-            )
-            .disabled(importing || writes.busy)
         } else if viewingTaskBoard {
             linkedTaskBoard
         } else if viewingQuadrants {
             quadrantBoard.disabled(importing)
         } else if viewingGantt {
-            GanttView(store: store, ganttWorkspace: model, filter: $filter, zoom: $ganttZoom, selection: $ganttSelection,
+            GanttView(store: store, filter: $filter, zoom: $ganttZoom, selection: $ganttSelection,
                       omniEnabled: model.omniEnabled, protectedRoots: { model.shelves.map(\.library.root) + [Desktop.home] }, edit: edit, workAction: ganttWork,
                       create: { day, projects in
                           create(.init(version: store.generation, day: day, filter: filter, ganttProjects: projects))
@@ -620,9 +584,6 @@ struct PlanCenter: View {
 
     private var plannerLifecycle: some View {
         feedbackLifecycle
-        .onChange(of: goalsEntryVisible) { _, visible in
-            if !visible && viewingGoals { section = .calendar }
-        }
         .onChange(of: section) { _, current in
             if current != .calendar { quickRoutine = nil }
             preparingProgress = nil
@@ -834,7 +795,6 @@ struct PlanCenter: View {
 
     var body: some View {
         plannerWithDialogs
-        .modifier(GoalTaskOutcomeSync(model: model, goalStore: model.goals, planStore: store))
         .alert("从 OmniFocus 读取计划", isPresented: $confirmSync) {
             Button(Layout.cancel, role: .cancel) {}
             Button("读取并更新") { refreshManually() }

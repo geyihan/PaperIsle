@@ -206,7 +206,6 @@ private struct InspectorFields: View {
                     schedule
                     Divider()
                     classifications
-                    GoalTaskInspectorSection(model: model, item: draft.original)
                     Divider()
                     documents
                     notes

@@ -6,7 +6,7 @@ struct PlanProjectProgressView: View {
     private typealias Style = WeekPlanStyle
     private typealias Row = PlanProjectProgress.Row
     private enum UI {
-        static let width: CGFloat = 710, height: CGFloat = 536, shareWidth: CGFloat = 192
+        static let width: CGFloat = 820, height: CGFloat = 536, shareWidth: CGFloat = 180
         static let single = 1, titleLines = 2
         static let title = "项目进度", done = "完成", back = "全部项目"
         static let warning = "exclamationmark.triangle", unavailable = "暂时无法查看项目进度"
@@ -51,12 +51,28 @@ struct PlanProjectProgressView: View {
               watchesLinks: store.preferences.group == .library && !filter.selected.isEmpty)
     }
 
+    private func allowsHistory(for key: Query) -> Bool {
+        !key.filter.hideUnavailable
+            && key.filter.source == nil
+            && key.filter.customer == nil
+            && key.filter.selected.isEmpty
+            && !store.preferences.workScope.active
+            && store.issue == nil
+            && problem == nil
+            && loaded == key
+    }
+
     var body: some View {
         let key = query
+        let allowHistory = allowsHistory(for: key)
+        let activeRow = loaded == key ? project.flatMap { id in report?.rows.first(where: { $0.id == id }) } : nil
         VStack(spacing: .zero) {
             HStack {
                 Text(UI.title).font(.title2.bold())
                 Spacer()
+                if allowHistory, report != nil, activeRow == nil {
+                    ProjectPeriodHistoryButton(home: store.reportHome, projectID: nil, items: [], onSelect: nil)
+                }
                 Button(UI.done) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(Style.dayTop)
@@ -65,12 +81,12 @@ struct PlanProjectProgressView: View {
                 if let issue = store.issue ?? problem {
                     BlankState(symbol: UI.warning, title: UI.unavailable, detail: issue)
                 } else if let report, loaded == key {
-                    if let project, let row = report.rows.first(where: { $0.id == project }) {
+                    if let row = activeRow {
                         tasks(row, hierarchy: report.hierarchy, key: key)
                     } else if report.rows.isEmpty {
                         BlankState(symbol: UI.emptySymbol, title: UI.empty, detail: report.scope)
                     } else {
-                        projects(report)
+                        projects(report, key: key, allowHistory: allowHistory)
                     }
                 } else {
                     ProgressView().controlSize(.small)
@@ -104,7 +120,7 @@ struct PlanProjectProgressView: View {
         }
     }
 
-    private func projects(_ value: PlanProjectProgress) -> some View {
+    private func projects(_ value: PlanProjectProgress, key: Query, allowHistory: Bool) -> some View {
         VStack(alignment: .leading, spacing: .zero) {
             VStack(alignment: .leading, spacing: Style.gap) {
                 HStack {
@@ -138,6 +154,12 @@ struct PlanProjectProgressView: View {
                                     background: Style.selected, tint: Style.running)
                             }
                             .frame(width: UI.shareWidth)
+                            if row.id != PlanProjection.unassigned {
+                                ProjectPeriodButton(store: store, projectID: row.id, title: row.path,
+                                                    items: row.tasks, version: key.version,
+                                                    allowHistory: allowHistory)
+                                    .fixedSize()
+                            }
                             Button(UI.remaining(row.remaining.count)) { project = row.id }
                                 .disabled(row.remaining.isEmpty)
                                 .fixedSize()

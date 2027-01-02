@@ -461,6 +461,40 @@ struct OmniProjectIndexTests {
         #expect(outline.rows.map(\.id) == [parent.id, child.id, leaf.id, extra.id])
         #expect(outline.rows.compactMap(\.title) == [parent.title, child.title])
         #expect(completed.total == page.total && completed.finished == page.finished)
+        let expectedIDs = [parent.id, child.id, leaf.id, extra.id]
+        #expect(page.projectItems.map(\.id) == expectedIDs)
+        let projectFolded = try index.page(selection: .project(Sample.first.id), scope: .all,
+                                           collapsed: [parent.id], now: day)
+        #expect(projectFolded.rows.map(\.id) == [parent.id, extra.id])
+        #expect(projectFolded.projectItems.map(\.id) == expectedIDs)
+        #expect(projectFolded.total == page.total && projectFolded.finished == page.finished)
+        let projectCompleted = try index.page(selection: .project(Sample.first.id), scope: .completed,
+                                              collapsed: [parent.id, child.id], now: day)
+        #expect(projectCompleted.rows.map(\.id) == [leaf.id, extra.id])
+        #expect(projectCompleted.projectItems.map(\.id) == expectedIDs)
+        let projectToday = try index.page(selection: .project(Sample.first.id), scope: .today,
+                                          collapsed: [], now: day)
+        #expect(projectToday.projectItems.map(\.id) == expectedIDs)
+        let projectWeek = try index.page(selection: .project(Sample.first.id), scope: .week,
+                                         collapsed: [], now: day)
+        #expect(projectWeek.projectItems.map(\.id) == expectedIDs)
+        let projectCancelled = try index.page(selection: .project(Sample.first.id), scope: .cancelled,
+                                              collapsed: [], now: day)
+        #expect(projectCancelled.projectItems.isEmpty)
+        #expect(folded.projectItems.isEmpty)
+        #expect(completed.projectItems.isEmpty)
+        for node in index.nodes {
+            switch node.id {
+            case .inbox, .folder:
+                let other = try index.page(selection: node.id, scope: .all, collapsed: [], now: day)
+                #expect(other.projectItems.isEmpty)
+            case .project(let id) where id != Sample.first.id:
+                let other = try index.page(selection: node.id, scope: .all, collapsed: [], now: day)
+                #expect(other.projectItems.isEmpty)
+            case .project:
+                break
+            }
+        }
     }
 
     @Test("今日完成保留历史实例内部的父子关系，禁止补回当前重复任务")

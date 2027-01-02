@@ -13,7 +13,7 @@
 - **写作与检索**　在[写作工作区](Documentation/MarkdownEditor.md#写作工作区)打开多篇笔记，拖入配图、编辑表格，按 ⌥⌘S 分库保存所有改动。用 [⇧⌘K 跨库搜索](Documentation/Search.md)查找正文和附件文字，从[引文](Documentation/Topic.md#核对已保存的引文)回到原文。
 - **安排今天的任务**　按 ⇧⌘Y 打开[计划中心](Documentation/Planner.md)，将任务拖到[今日时间轴](Documentation/Planner.md#今日任务与时间轴)的空档。按项目分节整理任务，在[排期负载](Documentation/Planner.md#排序和负载)中查看哪天超出可用时长。
 - **跟踪项目**　在[看板](Documentation/Planner.md#任务看板)上预览卡片、批量移动任务，按估时或截止日排序。把常用筛选保存为智能视图，或用[列模板和视图模板](Documentation/Planner.md#列模板和视图模板)切换布局。用[四象限](Documentation/Planner.md#四象限)查看优先级，用[甘特图](Documentation/Planner.md#甘特图)检查依赖。
-- **管理周期目标**　在计划中心用 [12 周模板](Documentation/Goals.md)设定验收条件，把笔记大纲或已有任务拆成每周行动。周末分别核对成果、承诺和工时，复盘后可将未完成的任务带入下一轮。
+- **跟踪项目周期**　在项目详情或「项目进度」中打开[周期与复盘](Documentation/Goals.md)，自选起止日期，对照时间进度、任务完成率与实际投入，记录成果、阻碍和下一步。
 - **整理进展**　把[笔记和摘录关联到任务](Documentation/Planner.md#任务与资料)，记录实际用时，在[周复盘](Documentation/Planner.md#智能周复盘)中核对完成情况和下周安排。在[报告草稿](Documentation/Planner.md#报告草稿与版本历史)中比较和恢复历史版本。
 
 ## 安装与第一次使用

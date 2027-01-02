@@ -1,22 +1,11 @@
 import SwiftUI
 import IslePlanning
 
-/// Centralized UI labels, icons, shortcuts, and optional entry visibility
-/// toggle for native goal management. Hiding the entry only hides display
-/// and never deletes goal archives or impacts ordinary tasks/timers/reports (Section 01/02).
+/// Shared UI labels, icons, and terminology for cycle goals and archive views.
+/// Standalone cycle goal navigation has been retired while existing tasks and
+/// goal archives remain preserved.
 enum GoalsUI {
-    static let title = "目标"
-    static let fullTitle = "周期目标"
     static let icon = "target"
-    static let shortcut = "目标 ⌥⌘6"
-    static let key: KeyEquivalent = "6"
-    static let entryVisibleKey = "PaperIsle.goals.entryVisible"
-    static let entryDefault = true
-    static let sidebarPinKey = "PaperIsle.goals.sidebarPinned"
-    static let sidebarPinDefault = false
-    static let sidebarPinTitle = "在主页侧栏固定「目标」"
-    static let sidebarToggleTitle = "显示「目标」入口"
-    static let sidebarToggleHint = "隐藏目标入口只收起展示，原有任务、计时和报告不受影响。"
 
     static let createCycle = "创建周期"
     static let useTwelveWeekTemplate = "使用 12 周模板"
@@ -45,17 +34,5 @@ enum GoalsUI {
             case .history: "clock.arrow.circlepath"
             }
         }
-    }
-}
-
-struct GoalsEntryOptionToggle: View {
-    @AppStorage(GoalsUI.entryVisibleKey) private var entryVisible = GoalsUI.entryDefault
-    @AppStorage(GoalsUI.sidebarPinKey) private var sidebarPinned = GoalsUI.sidebarPinDefault
-
-    var body: some View {
-        Toggle(GoalsUI.sidebarToggleTitle, isOn: $entryVisible)
-            .help(GoalsUI.sidebarToggleHint)
-        Toggle(GoalsUI.sidebarPinTitle, isOn: $sidebarPinned)
-            .disabled(!entryVisible)
     }
 }

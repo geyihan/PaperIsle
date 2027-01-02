@@ -663,7 +663,7 @@ struct GoalPhase5DeliveryAndPrivacyTests {
         #expect(!encoded.contains("SECRET_TRADEOFF_TOKEN_D08"))
     }
 
-    @Test("C10: 窄窗与标准宽度下渲染目标中心与周期复盘界面，状态切换保留周期、周次与筛选")
+    @Test("C10: 窄窗与标准宽度下渲染主页固定选项，状态切换保留周期、周次与筛选")
     func navigationPersistenceAndLayoutRender() throws {
         let nav = GoalsNavigationState()
         let cycleID = UUID()
@@ -678,11 +678,16 @@ struct GoalPhase5DeliveryAndPrivacyTests {
         #expect(nav.activeTab == .review)
         #expect(nav.filterDomain == "深度写作")
 
-        // Verify narrow-window layout instantiation of `GoalsEntryOptionToggle` in light & dark modes without crashes.
-        let toggleView = GoalsEntryOptionToggle()
+        let suiteName = "PaperIsle.GoalPhase5Tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Verify narrow-window layout instantiation of `PlannerHomeOptions` in light & dark modes without crashes.
+        let optionsView = PlannerHomeOptions().defaultAppStorage(defaults)
         for appearanceName: NSAppearance.Name in [.aqua, .darkAqua] {
             for width: CGFloat in [360, 760] {
-                let host = NSHostingView(rootView: toggleView.frame(width: width))
+                let host = NSHostingView(rootView: optionsView.frame(width: width))
                 host.appearance = NSAppearance(named: appearanceName)
                 host.frame = NSRect(x: 0, y: 0, width: width, height: 60)
                 host.layoutSubtreeIfNeeded()
