@@ -131,6 +131,7 @@ extension PlanCenter {
             do {
                 guard !importing, !writes.busy, dialog == nil, !model.inProgress,
                       store.issue == nil, draft.version == store.generation else { throw PlanArchivePolicy.stale }
+                let transitionBaseline = draft.useOmni ? nil : rendered
                 let saved: PlanItem
                 if draft.useOmni {
                     let remote = try draft.checkedOmni()
@@ -139,6 +140,7 @@ extension PlanCenter {
                     case .saved(let verified):
                         saved = verified
                     case .needsRefresh(let message):
+                        inlineCreationTransition = nil
                         inlineEntry = nil
                         problem = message
                         return
@@ -154,6 +156,25 @@ extension PlanCenter {
                 }
                 inlineEntry = nil
                 finishCreation(saved, nil)
+                if !draft.useOmni,
+                   viewingCalendar,
+                   store.issue == nil,
+                   calendarPage != nil,
+                   let transitionBaseline,
+                   let currentRendered = rendered,
+                   transitionBaseline.version == draft.version,
+                   currentRendered.version == draft.version {
+                    inlineCreationTransition = PlanInlineCreationTransition.make(
+                        from: currentRendered,
+                        to: request,
+                        createdID: createdID,
+                        savedID: saved.id,
+                        origin: saved.origin,
+                        planned: saved.planned
+                    )
+                } else {
+                    inlineCreationTransition = nil
+                }
                 // A read-back can reorder rows or move one outside the active filter.
                 // Follow the confirmed identity only. Never submit the previous draft again.
                 if viewingTaskBoard {

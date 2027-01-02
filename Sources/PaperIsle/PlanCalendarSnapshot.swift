@@ -33,6 +33,92 @@ struct PlanRequest: Equatable, Sendable {
     }
 }
 
+struct PlanInlineCreationTransition: Equatable, Sendable {
+    static let requiredScope: PlanScope = .week
+    static let requiredOrigin: PlanOrigin = .local
+    static let weekComponent: Calendar.Component = .weekOfYear
+
+    let fromVersion: UUID
+    let toVersion: UUID
+    let createdID: UUID
+    let weekStart: Date
+
+    static func weekStart(for date: Date, calendar: Calendar = PlanPolicy.calendar) -> Date? {
+        guard let interval = calendar.dateInterval(of: weekComponent, for: date),
+              interval.duration > 0 else { return nil }
+        return interval.start
+    }
+
+    static func normalized(_ request: PlanRequest, version: UUID, weekStart: Date) -> PlanRequest {
+        var filter = request.filter
+        filter.focus = weekStart
+        return PlanRequest(
+            version: version,
+            restricted: request.restricted,
+            filter: filter,
+            omniEnabled: request.omniEnabled,
+            projectDisplay: request.projectDisplay,
+            calendarEnabled: request.calendarEnabled,
+            calendarRevision: request.calendarRevision,
+            zone: request.zone,
+            today: request.today,
+            timeline: request.timeline,
+            backlog: request.backlog,
+            onlyUnfinished: request.onlyUnfinished,
+            calendarSyncOrigins: request.calendarSyncOrigins,
+            weekBreakdown: request.weekBreakdown,
+            sort: request.sort,
+            goalTaskIDs: request.goalTaskIDs
+        )
+    }
+
+    static func compatibleRequests(_ from: PlanRequest, _ to: PlanRequest, weekStart: Date? = nil,
+                                   calendar: Calendar = PlanPolicy.calendar) -> Bool {
+        guard from.version != to.version,
+              from.filter.scope == requiredScope, to.filter.scope == requiredScope,
+              !from.timeline, !to.timeline,
+              !from.restricted, !to.restricted,
+              from.filter.customer == nil, to.filter.customer == nil,
+              let fromWeek = Self.weekStart(for: from.filter.focus, calendar: calendar),
+              let toWeek = Self.weekStart(for: to.filter.focus, calendar: calendar),
+              fromWeek == toWeek
+        else { return false }
+        if let weekStart, fromWeek != weekStart { return false }
+        return normalized(from, version: from.version, weekStart: fromWeek) ==
+            normalized(to, version: from.version, weekStart: toWeek)
+    }
+
+    static func make(from rendered: PlanRequest, to request: PlanRequest, createdID: UUID?,
+                     savedID: UUID, origin: PlanOrigin, planned: Date?,
+                     calendar: Calendar = PlanPolicy.calendar) -> Self? {
+        guard origin == requiredOrigin,
+              createdID == savedID,
+              let planned,
+              let renderedWeek = Self.weekStart(for: rendered.filter.focus, calendar: calendar),
+              let plannedWeek = Self.weekStart(for: planned, calendar: calendar),
+              plannedWeek == renderedWeek,
+              compatibleRequests(rendered, request, weekStart: renderedWeek, calendar: calendar)
+        else { return nil }
+        return Self(fromVersion: rendered.version, toVersion: request.version,
+                    createdID: savedID, weekStart: renderedWeek)
+    }
+
+    func allows(from rendered: PlanRequest?, to request: PlanRequest, createdID: UUID?,
+                calendar: Calendar = PlanPolicy.calendar) -> Bool {
+        guard let rendered,
+              createdID == self.createdID,
+              rendered.version == fromVersion,
+              request.version == toVersion
+        else { return false }
+        return Self.compatibleRequests(rendered, request, weekStart: weekStart, calendar: calendar)
+    }
+
+    static func highlightTimerID(createdID: UUID?, transition: Self?) -> UUID? {
+        guard let createdID, transition?.createdID != createdID else { return nil }
+        return createdID
+    }
+}
+
 /// Constructed once per request, on the same background worker as the validated projection.
 /// No global cache: a new generation, scope, calendar revision or time zone invalidates the entire page.
 struct PlanCalendarSnapshot: Sendable {

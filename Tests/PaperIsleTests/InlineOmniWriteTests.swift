@@ -206,6 +206,48 @@ struct InlineOmniWriteTests {
         }
     }
 
+    @Test("隔离 Omni 草稿默认保留短横线数字候选，显式填入才修改待写值且不发起写入")
+    func hyphenDateDraft() async throws {
+        try await isolated { session in
+            enum DraftSample {
+                static let plain = "01-05"
+                static let ambiguous = "06-10 学习"
+                static let cleaned = "学习"
+            }
+            let store = session.store
+            let anchor = try session.item(S.anchor)
+            let request = PlanCreationRequest(version: store.generation, day: anchor.planned,
+                                              insertion: LocalInsertion(anchor: anchor, kind: .sibling))
+            var row = try InlineTaskDraft.prepare(request, items: store.items, preferences: store.preferences,
+                                                  catalog: store.catalog, enabled: true, pending: false)
+            let reference = try WeekPolicy.decode("2026-12-28")
+            let expected = try #require(PlanPolicy.calendar.date(from: DateComponents(year: 2026, month: 6, day: 10)))
+
+            row.title = DraftSample.plain
+            #expect(row.suggestion(at: reference) == nil)
+            let plainDraft = try row.submitting(at: reference).checkedOmni()
+            #expect(plainDraft.values.title == DraftSample.plain)
+            #expect(plainDraft.values.planned == S.planned)
+            #expect(plainDraft.values.parentID == S.root)
+
+            row.title = DraftSample.ambiguous
+            let match = try #require(row.suggestion(at: reference))
+            #expect(match.requiresConfirmation && !match.ambiguous)
+            let unconfirmed = try row.submitting(at: reference).checkedOmni()
+            #expect(unconfirmed.values.title == DraftSample.ambiguous)
+            #expect(unconfirmed.values.planned == S.planned)
+            #expect(unconfirmed.values.parentID == S.root)
+
+            try row.apply(match, now: reference)
+            let applied = try row.checkedOmni()
+            #expect(applied.values.title == DraftSample.cleaned)
+            let appliedDay = try #require(applied.values.planned)
+            #expect(PlanPolicy.calendar.isDate(appliedDay, inSameDayAs: expected))
+            #expect(applied.values.parentID == S.root)
+            #expect(session.requests.isEmpty && store.generation == request.version)
+        }
+    }
+
     @Test("缩进到最大层后仍能新建同级，继续缩进被拒绝")
     func depthLimit() async throws {
         try await isolated { session in

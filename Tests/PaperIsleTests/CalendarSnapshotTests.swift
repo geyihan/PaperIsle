@@ -20,6 +20,139 @@ struct CalendarSnapshotTests {
                     backlog: .unscheduled)
     }
 
+    private func weekRequest(
+        version: UUID = UUID(),
+        restricted: Bool = false,
+        scope: PlanScope = .week,
+        focus: Date,
+        source: PlanOrigin? = nil,
+        selected: Set<String> = [],
+        reviewDay: Bool = false,
+        showCancelled: Bool = false,
+        hideUnavailable: Bool = false,
+        omniEnabled: Bool = false,
+        calendarEnabled: Bool = true,
+        calendarRevision: UUID,
+        zone: TimeZone = .current,
+        today: Date,
+        timeline: Bool = false,
+        onlyUnfinished: Bool = false,
+        calendarSyncOrigins: Set<PlanOrigin> = [],
+        goalTaskIDs: Set<UUID>? = nil
+    ) -> PlanRequest {
+        PlanRequest(
+            version: version,
+            restricted: restricted,
+            filter: PlanFilter(scope: scope, focus: focus, source: source, selected: selected,
+                               reviewDay: reviewDay, showCancelled: showCancelled,
+                               hideUnavailable: hideUnavailable),
+            omniEnabled: omniEnabled,
+            projectDisplay: .automatic,
+            calendarEnabled: calendarEnabled,
+            calendarRevision: calendarRevision,
+            zone: zone,
+            today: today,
+            timeline: timeline,
+            backlog: .unscheduled,
+            onlyUnfinished: onlyUnfinished,
+            calendarSyncOrigins: calendarSyncOrigins,
+            goalTaskIDs: goalTaskIDs
+        )
+    }
+
+    @Test("行内新建过渡允许同周不同焦点并精确绑定版本与任务")
+    func inlineTransitionAllowsSameWeekFocus() throws {
+        let interval = try #require(calendar.dateInterval(of: .weekOfYear, for: monday))
+        let sameWeekOther = try #require(calendar.date(byAdding: .day, value: 1, to: interval.start))
+        let revision = UUID(), savedID = UUID()
+        let from = weekRequest(focus: interval.start, calendarRevision: revision, today: monday)
+        let to = weekRequest(focus: sameWeekOther, calendarRevision: revision, today: monday)
+        let transition = try #require(PlanInlineCreationTransition.make(
+            from: from, to: to, createdID: savedID, savedID: savedID,
+            origin: .local, planned: sameWeekOther, calendar: calendar
+        ))
+        #expect(transition.allows(from: from, to: to, createdID: savedID, calendar: calendar))
+        #expect(!transition.allows(from: nil, to: to, createdID: savedID, calendar: calendar))
+        #expect(!transition.allows(from: from, to: to, createdID: UUID(), calendar: calendar))
+        #expect(!transition.allows(from: from, to: to, createdID: nil, calendar: calendar))
+        #expect(!transition.allows(from: from, to: weekRequest(focus: sameWeekOther, calendarRevision: revision, today: monday),
+                                  createdID: savedID, calendar: calendar))
+        #expect(!transition.allows(from: weekRequest(focus: interval.start, calendarRevision: revision, today: monday),
+                                  to: to, createdID: savedID, calendar: calendar))
+        #expect(PlanInlineCreationTransition.highlightTimerID(createdID: savedID, transition: transition) == nil)
+        #expect(PlanInlineCreationTransition.highlightTimerID(createdID: savedID, transition: nil) == savedID)
+        let otherID = UUID()
+        #expect(PlanInlineCreationTransition.highlightTimerID(createdID: otherID, transition: transition) == otherID)
+        #expect(PlanInlineCreationTransition.highlightTimerID(createdID: nil, transition: transition) == nil)
+    }
+
+    @Test("行内新建过渡拒绝跨周、非本机、同版本与非周视图")
+    func inlineTransitionRejectsCrossWeekAndScopeChanges() throws {
+        let interval = try #require(calendar.dateInterval(of: .weekOfYear, for: monday))
+        let nextWeek = interval.end
+        let prevWeek = try #require(calendar.date(byAdding: .day, value: -1, to: interval.start))
+        let revision = UUID(), savedID = UUID()
+        let from = weekRequest(focus: interval.start, calendarRevision: revision, today: monday)
+        let to = weekRequest(focus: interval.start, calendarRevision: revision, today: monday)
+
+        #expect(PlanInlineCreationTransition.make(from: from, to: weekRequest(focus: nextWeek, calendarRevision: revision, today: monday),
+                                                  createdID: savedID, savedID: savedID, origin: .local, planned: interval.start, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: weekRequest(focus: prevWeek, calendarRevision: revision, today: monday),
+                                                  createdID: savedID, savedID: savedID, origin: .local, planned: interval.start, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: to, createdID: savedID, savedID: savedID,
+                                                  origin: .local, planned: nextWeek, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: to, createdID: savedID, savedID: savedID,
+                                                  origin: .local, planned: nil, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: to, createdID: savedID, savedID: savedID,
+                                                  origin: .omniFocus, planned: interval.start, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: to, createdID: savedID, savedID: savedID,
+                                                  origin: .markdown, planned: interval.start, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: to, createdID: UUID(), savedID: savedID,
+                                                  origin: .local, planned: interval.start, calendar: calendar) == nil)
+        #expect(PlanInlineCreationTransition.make(from: from, to: from, createdID: savedID, savedID: savedID,
+                                                  origin: .local, planned: interval.start, calendar: calendar) == nil)
+        for scope in [PlanScope.day, .month, .review, .unscheduled] {
+            let scoped = weekRequest(scope: scope, focus: interval.start, calendarRevision: revision, today: monday)
+            #expect(!PlanInlineCreationTransition.compatibleRequests(from, scoped, calendar: calendar))
+            #expect(!PlanInlineCreationTransition.compatibleRequests(scoped, to, calendar: calendar))
+        }
+    }
+
+    @Test("行内新建过渡拒绝权限、修订、时区及过滤变化")
+    func inlineTransitionRejectsPermissionsAndFilterChanges() throws {
+        let interval = try #require(calendar.dateInterval(of: .weekOfYear, for: monday))
+        let gmt = try #require(TimeZone(secondsFromGMT: 0))
+        let plusOne = try #require(TimeZone(secondsFromGMT: 3600))
+        let revision = UUID(), savedID = UUID()
+        let from = weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday)
+        let validTo = weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday)
+        let transition = try #require(PlanInlineCreationTransition.make(
+            from: from, to: validTo, createdID: savedID, savedID: savedID,
+            origin: .local, planned: interval.start, calendar: calendar
+        ))
+        let rejected: [PlanRequest] = [
+            weekRequest(restricted: true, focus: interval.start, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, omniEnabled: true, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, calendarEnabled: false, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, calendarRevision: UUID(), zone: gmt, today: monday),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: plusOne, today: monday),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: try day(1)),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday, timeline: true),
+            weekRequest(focus: interval.start, source: .local, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, selected: ["tag"], calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, reviewDay: true, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, showCancelled: true, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, hideUnavailable: true, calendarRevision: revision, zone: gmt, today: monday),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday, onlyUnfinished: true),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday, calendarSyncOrigins: [.local]),
+            weekRequest(focus: interval.start, calendarRevision: revision, zone: gmt, today: monday, goalTaskIDs: [UUID()])
+        ]
+        for candidate in rejected {
+            #expect(!PlanInlineCreationTransition.compatibleRequests(from, candidate, calendar: calendar))
+            #expect(!transition.allows(from: from, to: candidate, createdID: savedID, calendar: calendar))
+        }
+    }
+
     @Test("万级计划中七日布局共享依赖索引，重绘不再扫描全库")
     func benchmark() throws {
         let days = try (0..<365).map(day)

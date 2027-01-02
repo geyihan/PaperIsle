@@ -253,7 +253,13 @@ struct PlanCenter: View {
         return filter.customer
     }
 
+    @UIState var inlineCreationTransition: PlanInlineCreationTransition?
+
     private var canShowSnapshot: Bool {
+        if request.version != rendered?.version {
+            return store.issue == nil &&
+                inlineCreationTransition?.allows(from: rendered, to: request, createdID: createdID) == true
+        }
         guard request.calendarEnabled == rendered?.calendarEnabled, request.calendarRevision == rendered?.calendarRevision,
               request.omniEnabled == rendered?.omniEnabled, request.version == rendered?.version,
               request.onlyUnfinished == rendered?.onlyUnfinished, request.activeBreakdown == rendered?.activeBreakdown,
@@ -262,6 +268,12 @@ struct PlanCenter: View {
         if request.restricted || rendered?.restricted == true { return rendered == request }
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
+    }
+
+    private var shouldClearInlineTransition: Bool {
+        guard let transition = inlineCreationTransition else { return false }
+        if store.issue != nil || !viewingCalendar || rendered == request { return true }
+        return !transition.allows(from: rendered, to: request, createdID: createdID)
     }
     var permitsViewTemplate: Bool {
         canMutatePlanner && !importing && !writes.busy && !calendarSync.busy && !model.inProgress &&
@@ -355,6 +367,7 @@ struct PlanCenter: View {
     }
 
     @ViewBuilder private var sectionContent: some View {
+        Group {
         if let issue = store.issue {
             VStack(spacing: Layout.gap) {
                 BlankState(symbol: "externaldrive.badge.exclamationmark", title: "计划归档不可用", detail: issue)
@@ -419,11 +432,18 @@ struct PlanCenter: View {
                              triage: { dialog = .inbox($0) })
                 .disabled(importing)
         } else if let calendarPage, canShowSnapshot {
-            content(calendarPage).disabled(importing || rendered != request)
+            let awaitingVersion = rendered?.version != request.version
+            content(calendarPage)
+                .disabled(importing || rendered != request)
+                .allowsHitTesting(!awaitingVersion)
         } else if let problem {
             BlankState(symbol: "exclamationmark.circle", title: "无法显示计划", detail: problem)
         } else {
             ProgressView().controlSize(.small)
+        }
+        }
+        .task(id: shouldClearInlineTransition) {
+            if shouldClearInlineTransition { inlineCreationTransition = nil }
         }
     }
 
@@ -576,10 +596,21 @@ struct PlanCenter: View {
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
             if quickMoveToast?.token.version == version { quickMoveToast = nil }
         }
-        .task(id: createdID) {
-            guard let id = createdID, viewingCalendar else { return }
+        .task(id: PlanInlineCreationTransition.highlightTimerID(
+            createdID: createdID, transition: inlineCreationTransition
+        )) {
+            guard viewingCalendar,
+                  let id = PlanInlineCreationTransition.highlightTimerID(
+                      createdID: createdID, transition: inlineCreationTransition
+                  )
+            else { return }
             do { try await Task.sleep(for: PlanCreationUI.highlightDuration) } catch { return }
-            if createdID == id { createdID = nil }
+            if !Task.isCancelled,
+               PlanInlineCreationTransition.highlightTimerID(
+                   createdID: createdID, transition: inlineCreationTransition
+               ) == id {
+                createdID = nil
+            }
         }
         .onChange(of: inspectorScope) { _, _ in
             if inspector.item != nil { inspector.close() }

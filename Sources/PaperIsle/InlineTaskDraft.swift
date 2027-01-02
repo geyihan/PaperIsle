@@ -232,7 +232,8 @@ struct InlineTaskDraft {
     /// The row remains unchanged until the validated write succeeds, even on a retry.
     func submitting(at now: Date = .now) throws -> Self {
         var copy = self
-        if let match = suggestion(at: now), match.hasStructuredFields, !conflicts(with: match) {
+        if let match = suggestion(at: now), match.hasStructuredFields,
+           !match.requiresConfirmation, !conflicts(with: match) {
             try copy.apply(match, now: now)
         }
         return copy

@@ -23,7 +23,15 @@ extension PlanCenter {
     }
 
     private func load(_ input: PlanRequest, feed: CalendarBusyFeed.Result?) async {
-        guard store.issue == nil, input.version == store.generation else { return }
+        if input == request,
+           let transition = inlineCreationTransition,
+           !transition.allows(from: rendered, to: input, createdID: createdID) {
+            inlineCreationTransition = nil
+        }
+        guard store.issue == nil, input.version == store.generation else {
+            if store.issue != nil || input == request { inlineCreationTransition = nil }
+            return
+        }
         let prefs = store.preferences, items = store.items, deps = store.dependencies
         let catalog = input.omniEnabled ? store.catalog : nil
         let derivedCache = store.derivedCache
@@ -47,6 +55,7 @@ extension PlanCenter {
             let output = loaded.projection
             calendarPage = loaded
             rendered = input
+            inlineCreationTransition = nil
             PlanArchivePolicy.log.debug("Calendar ready, group=\(prefs.group.rawValue, privacy: .public), shortcuts=\(output.buckets.count), selected=\(output.selected.count)")
             if output.selected != filter.selected { filter.selected = output.selected }
             if !openedSeed, let seed {
@@ -70,6 +79,7 @@ extension PlanCenter {
             guard request == input else { return }
             problem = error.localizedDescription
             calendarPage = nil
+            inlineCreationTransition = nil
         }
     }
 

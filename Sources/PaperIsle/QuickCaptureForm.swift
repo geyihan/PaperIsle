@@ -248,7 +248,13 @@ final class QuickCaptureDraft: NSObject, ObservableObject, NSTextViewDelegate {
     @Published var kind = Kind.note {
         didSet { if kind != oldValue { refresh() } }
     }
-    @Published var applySuggestion = true
+    @Published var applySuggestion = true {
+        didSet {
+            if !updatingApplySuggestion && suggestion?.requiresConfirmation != true {
+                preferredApplySuggestion = applySuggestion
+            }
+        }
+    }
     @Published var text = String() {
         didSet {
             guard !oldValue.utf8.elementsEqual(text.utf8) else { return }
@@ -265,6 +271,8 @@ final class QuickCaptureDraft: NSObject, ObservableObject, NSTextViewDelegate {
     private var zone = TimeZone.current
     private var suggestion: NaturalDateMatch?
     private var valid = false
+    private var preferredApplySuggestion = true
+    private var updatingApplySuggestion = false
     private weak var editor: FocusJotTextView?
 
     var hasInput: Bool { !text.isEmpty || editor?.composing == true || editor?.string.isEmpty == false }
@@ -295,13 +303,23 @@ final class QuickCaptureDraft: NSObject, ObservableObject, NSTextViewDelegate {
         }
     }
 
+    private func setApplySuggestion(_ value: Bool) {
+        guard applySuggestion != value else { return }
+        updatingApplySuggestion = true
+        applySuggestion = value
+        updatingApplySuggestion = false
+    }
+
     private func refresh() {
         valid = false
         reference = .now
         zone = .current
         issue = nil
         suggestion = nil
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else {
+            setApplySuggestion(preferredApplySuggestion)
+            return
+        }
         do {
             try QuickCaptureStore.validate(text, as: kind)
             if kind == .task, let parsed = QuickCaptureStore.suggestion(text, at: reference),
@@ -310,6 +328,11 @@ final class QuickCaptureDraft: NSObject, ObservableObject, NSTextViewDelegate {
             }
             valid = true
         } catch { issue = (error as? Problem)?.message ?? UI.failed }
+        if suggestion?.requiresConfirmation == true {
+            setApplySuggestion(false)
+        } else if suggestion != nil {
+            setApplySuggestion(preferredApplySuggestion)
+        }
     }
 
     private func settled() -> Bool {

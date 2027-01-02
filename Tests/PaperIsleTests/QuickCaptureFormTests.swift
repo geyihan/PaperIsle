@@ -150,6 +150,59 @@ struct QuickCaptureFormTests {
         #expect(!draft.hasInput)
     }
 
+    @Test("短横线数字候选默认关闭开关，变更需重新确认，不回退清晰日期默认与手动选择")
+    func hyphenConfirmation() async throws {
+        enum Ambiguous {
+            static let task = "06-10 学习"
+            static let edited = "06-10 学习 2"
+            static let other = "06-11 整理"
+            static let withClock = "06-10 下午三点 学习"
+            static let cleaned = "学习"
+            static let pure = "01-05"
+        }
+        let draft = QuickCaptureDraft()
+        draft.kind = .task
+        draft.text = Ambiguous.task
+        #expect(!draft.applySuggestion && draft.titlePreview == Ambiguous.cleaned && draft.schedulePreview != nil)
+        var unconfirmed: QuickCaptureDraft.Submission?
+        let pendingFirst = draft.submit(using: { unconfirmed = $0 }, onSaved: {})
+        let first = try #require(pendingFirst)
+        await first.value
+        #expect(unconfirmed?.text == Ambiguous.task && unconfirmed?.applySuggestion == false)
+
+        draft.text = Ambiguous.other
+        #expect(!draft.applySuggestion)
+        draft.applySuggestion = true
+        var confirmed: QuickCaptureDraft.Submission?
+        let pendingSecond = draft.submit(using: { confirmed = $0 }, onSaved: {})
+        let second = try #require(pendingSecond)
+        await second.value
+        #expect(confirmed?.text == Ambiguous.other && confirmed?.applySuggestion == true)
+
+        draft.text = Ambiguous.task
+        #expect(!draft.applySuggestion)
+        draft.applySuggestion = true
+        draft.text = Ambiguous.edited
+        #expect(!draft.applySuggestion)
+        draft.text = Ambiguous.withClock
+        #expect(!draft.applySuggestion && draft.schedulePreview != nil)
+        draft.applySuggestion = true
+        draft.kind = .note
+        draft.kind = .task
+        #expect(!draft.applySuggestion)
+
+        draft.text = Sample.task
+        #expect(draft.applySuggestion && draft.titlePreview == Sample.title)
+        draft.applySuggestion = false
+        draft.text = Ambiguous.task
+        #expect(!draft.applySuggestion)
+        draft.applySuggestion = true
+        draft.text = Sample.task
+        #expect(!draft.applySuggestion)
+        draft.text = Ambiguous.pure
+        #expect(draft.canSave && draft.titlePreview == nil && draft.schedulePreview == nil)
+    }
+
     @Test("保存只触发一次，期间不能读取剪贴板或隐藏，失败保留输入，重试成功才清空")
     func submitOnce() async throws {
         let draft = QuickCaptureDraft()

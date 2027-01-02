@@ -14,6 +14,10 @@ struct NaturalDateMatch: Equatable, Sendable {
         !ambiguous && (plannedDay != nil || plannedClock != nil || estimatedMinutes != nil)
     }
 
+    var requiresConfirmation: Bool {
+        hasStructuredFields && matchedFragments.contains(where: NaturalDateParser.isHyphenNumericDate)
+    }
+
     func summary(calendar: Calendar = PlanPolicy.calendar) -> String {
         var parts = [String]()
         if let plannedDay {
@@ -33,9 +37,36 @@ struct NaturalDateMatch: Equatable, Sendable {
 }
 
 enum NaturalDateParser {
+    private enum Rule {
+        static let hyphen = "-"
+        static let underscore: Character = "_"
+        static let numericDateRegex = try? NSRegularExpression(
+            pattern: #"(?<![\d./-])(\d{1,2})([/-])(\d{1,2})(?![\d./-])"#
+        )
+        static let hyphenDateRegex = try? NSRegularExpression(pattern: #"\A\d{1,2}-\d{1,2}\z"#)
+        static let numberedPrefixes = ["第", "编号", "序号", "章节", "小节", "习题", "例题"]
+        static let numberedSuffixes = [
+            "小节", "单元", "部分", "模块", "阶段", "讲义",
+            "节", "讲", "章", "课", "集", "期", "页", "题", "条", "步", "项", "组",
+            "篇", "卷", "册", "回", "幕", "段", "行", "列", "号", "版", "轮", "批",
+            "次", "层", "季", "周", "天"
+        ]
+        static let englishNumberedPrefixes = [
+            "chapter", "ch", "section", "sec", "unit", "module", "lesson",
+            "part", "episode", "ep", "no", "page", "slide", "step", "item"
+        ]
+    }
+
     private static let weekdayMap: [Character: Int] = [
         "一": 2, "二": 3, "三": 4, "四": 5, "五": 6, "六": 7, "日": 1, "天": 1
     ]
+
+    fileprivate static func isHyphenNumericDate(_ fragment: String) -> Bool {
+        guard let rx = Rule.hyphenDateRegex else { return false }
+        let ns = fragment as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        return rx.firstMatch(in: fragment, range: full)?.range == full
+    }
 
     static func parse(
         _ input: String,
@@ -95,11 +126,17 @@ enum NaturalDateParser {
         }
 
         // 3. Numeric M/D or M-D (bounded so it doesn't collide with version numbers like 0.61.0 or times)
-        if let rx = try? NSRegularExpression(pattern: #"(?<![\d./-])(\d{1,2})[/-](\d{1,2})(?![\d./-])"#) {
+        if let rx = Rule.numericDateRegex {
             for match in rx.matches(in: input, range: full) where !occupied(match.range) {
                 let text = ns.substring(with: match.range)
                 let m = Int(ns.substring(with: match.range(at: 1))) ?? 0
-                let d = Int(ns.substring(with: match.range(at: 2))) ?? 0
+                let separator = ns.substring(with: match.range(at: 2))
+                let d = Int(ns.substring(with: match.range(at: 3))) ?? 0
+                if separator == Rule.hyphen,
+                   let swiftRange = Range(match.range, in: input),
+                   isOrdinaryHyphenRange(text: text, range: swiftRange, in: input) {
+                    continue
+                }
                 let year = calendar.component(.year, from: today)
                 if let date = validCivilDate(year: year, month: m, day: d, calendar: calendar) {
                     dateMatches.append((match.range, date, text))
@@ -284,5 +321,46 @@ enum NaturalDateParser {
             let delta = (targetOffset - currentOffset + 7) % 7
             return calendar.date(byAdding: .day, value: delta, to: today)
         }
+    }
+
+    private static func isOrdinaryHyphenRange(text: String, range: Range<String.Index>, in input: String) -> Bool {
+        if input.clean == text { return true }
+        if range.lowerBound > input.startIndex {
+            let prev = input[input.index(before: range.lowerBound)]
+            if prev.isASCII && (prev.isLetter || prev == Rule.underscore) { return true }
+        }
+        if range.upperBound < input.endIndex {
+            let next = input[range.upperBound]
+            if next.isASCII && (next.isLetter || next == Rule.underscore) { return true }
+        }
+        var prefixEnd = range.lowerBound
+        while prefixEnd > input.startIndex {
+            let before = input.index(before: prefixEnd)
+            if input[before].isWhitespace {
+                prefixEnd = before
+            } else {
+                break
+            }
+        }
+        let prefix = input[..<prefixEnd]
+        if Rule.numberedPrefixes.contains(where: { prefix.hasSuffix($0) }) { return true }
+        let prefixLower = prefix.lowercased()
+        if Rule.englishNumberedPrefixes.contains(where: { word in
+            guard prefixLower.hasSuffix(word),
+                  let start = prefixLower.index(prefixLower.endIndex, offsetBy: -word.count,
+                                                limitedBy: prefixLower.startIndex) else { return false }
+            guard start > prefixLower.startIndex else { return true }
+            let before = prefixLower[prefixLower.index(before: start)]
+            return !(before.isASCII && (before.isLetter || before == Rule.underscore))
+        }) {
+            return true
+        }
+        let suffix = input[range.upperBound...]
+        return Rule.numberedSuffixes.contains(where: { unit in
+            guard suffix.hasPrefix(unit),
+                  let end = suffix.index(suffix.startIndex, offsetBy: unit.count,
+                                         limitedBy: suffix.endIndex) else { return false }
+            return end == suffix.endIndex || (!suffix[end].isLetter && !suffix[end].isNumber)
+        })
     }
 }

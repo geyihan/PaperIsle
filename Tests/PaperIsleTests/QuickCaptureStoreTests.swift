@@ -91,6 +91,38 @@ struct QuickCaptureStoreTests {
         }
     }
 
+    @Test("短横线数字候选默认不套用，显式开启才应用；纯编号和章节保留原文")
+    func hyphenDateConfirmation() async throws {
+        try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in
+            enum HyphenSample {
+                static let reference = DateComponents(year: 2026, month: 12, day: 28, hour: 9)
+                static let expected = DateComponents(year: 2026, month: 6, day: 10)
+                static let ambiguous = "06-10 学习"
+                static let cleaned = "学习"
+                static let pure = "01-05"
+                static let chapter = "课程第1-5讲"
+            }
+            let reference = try #require(PlanPolicy.calendar.date(from: HyphenSample.reference))
+            let expected = try #require(PlanPolicy.calendar.date(from: HyphenSample.expected))
+            let keptID = try await Capture.save(HyphenSample.ambiguous, as: .task, in: model, at: reference)
+            let appliedID = try await Capture.save(HyphenSample.ambiguous, as: .task, in: model,
+                                                   applySuggestion: true, at: reference)
+            let pureID = try await Capture.save(HyphenSample.pure, as: .task, in: model,
+                                                applySuggestion: true, at: reference)
+            let chapterID = try await Capture.save(HyphenSample.chapter, as: .task, in: model,
+                                                   applySuggestion: true, at: reference)
+            let items = PlanStore(home: model.files.home).items
+            let kept = try #require(items.first { $0.id == keptID })
+            #expect(kept.title == HyphenSample.ambiguous && kept.planned == nil && kept.plannedClock == nil)
+            let applied = try #require(items.first { $0.id == appliedID })
+            #expect(applied.title == HyphenSample.cleaned && applied.planned == expected)
+            let pure = try #require(items.first { $0.id == pureID })
+            #expect(pure.title == HyphenSample.pure && pure.planned == nil)
+            let chapter = try #require(items.first { $0.id == chapterID })
+            #expect(chapter.title == HyphenSample.chapter && chapter.planned == nil)
+        }
+    }
+
     @Test("外部草稿变更、计划正在编辑或工作范围失效时拒写，原数据保持不变")
     func changed() async throws {
         try await WorkspaceTestStartup.run(prepare: { _ in () }) { model, _ in

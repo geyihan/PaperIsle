@@ -36,7 +36,7 @@ enum QuickCaptureStore {
 
     @MainActor @discardableResult
     static func save(_ text: String, as kind: Kind, in model: Workspace,
-                     applySuggestion: Bool = true, at reference: Date = .now) async throws -> UUID {
+                     applySuggestion: Bool? = nil, at reference: Date = .now) async throws -> UUID {
         try Task.checkCancellation()
         try validate(text, as: kind)
         guard !model.inProgress else { throw Rule.unavailable }
@@ -66,7 +66,8 @@ enum QuickCaptureStore {
             let creation = PlanCreationDraft(local: form, useOmni: false, clock: reference)
             var entry = try InlineTaskDraft(request: request, resolved: creation)
             entry.title = text
-            if applySuggestion, let match = suggestion(text, at: reference), match.hasStructuredFields {
+            if applySuggestion != false, let match = suggestion(text, at: reference), match.hasStructuredFields,
+               applySuggestion == true || !match.requiresConfirmation {
                 try entry.apply(match, now: reference)
             }
             let task = try await entry.saveLocalFromUI(store: store, enabled: enabled, verifyBeforeCommit: verify)
