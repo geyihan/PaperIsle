@@ -2,6 +2,41 @@ import SwiftUI
 import IsleCore
 import IslePlanning
 
+internal enum GoalOutlineWeekDistribution {
+    static let buttonTitle = "均分到剩余周"
+
+    static func distribute(
+        _ rows: [GoalOutlinePreviewRow],
+        currentWeekIndex: Int,
+        executionWeeks: Int
+    ) -> [GoalOutlinePreviewRow] {
+        guard GoalCyclePolicy.executionWeeksRange.contains(executionWeeks),
+              currentWeekIndex >= 1,
+              currentWeekIndex <= executionWeeks,
+              rows.count <= GoalCyclePolicy.maxOutlineItems else {
+            return rows
+        }
+
+        let eligibleIndices = rows.indices.filter { rows[$0].selected && !rows[$0].hasBlockingIssue }
+        guard !eligibleIndices.isEmpty else { return rows }
+
+        let weekCount = executionWeeks - currentWeekIndex + 1
+        let (baseCount, remainder) = eligibleIndices.count.quotientAndRemainder(dividingBy: weekCount)
+
+        var updated = rows
+        var cursor = 0
+        for weekOffset in 0..<weekCount {
+            let quota = baseCount + (weekOffset < remainder ? 1 : 0)
+            let week = currentWeekIndex + weekOffset
+            for _ in 0..<quota {
+                updated[eligibleIndices[cursor]].candidateWeekIndex = week
+                cursor += 1
+            }
+        }
+        return updated
+    }
+}
+
 /// Local Markdown outline batch breakdown preview sheet (Section 06 / A09).
 /// Never modifies the source Markdown document or its checkboxes.
 struct GoalOutlineBreakdownSheet: View {
@@ -17,8 +52,25 @@ struct GoalOutlineBreakdownSheet: View {
     @UIState private var selectedDocKey: EntryKey?
     @UIState private var preview: GoalOutlinePreview?
     @UIState private var errorMessage: String?
+    private enum FolderCopy {
+        static let buttonTitle = "从文件夹…"
+        static let unavailable = "目标、工作范围已变化或存在待处理回执，请刷新后再操作。"
+        static func created(_ count: Int) -> String { "已从文件夹创建并关联 \(count) 项任务。" }
+    }
+
+    private struct FolderSnapshot: Identifiable {
+        let id = UUID()
+        let signature: String
+        let planRevision: UUID
+        let goalRevision: UUID
+        let excludedTitles: Set<String>
+        let projects: [PlanFacet]
+    }
+
     @UIState private var parsing: Task<Void, Never>?
     @UIState private var projects: [PlanFacet] = []
+    @UIState private var folderSnapshot: FolderSnapshot?
+    @UIState private var folderReceiptMessage: String?
 
     private var availableEntries: [Entry] {
         model.shelves.flatMap { shelf in
@@ -47,6 +99,18 @@ struct GoalOutlineBreakdownSheet: View {
         projects = []
     }
 
+    private func distributeSelectedWeeks() {
+        guard var latestPreview = currentPreview else { return }
+        let updatedRows = GoalOutlineWeekDistribution.distribute(
+            latestPreview.rows,
+            currentWeekIndex: currentWeekIndex,
+            executionWeeks: cycle.executionWeeks
+        )
+        guard updatedRows != latestPreview.rows else { return }
+        latestPreview.rows = updatedRows
+        self.preview = latestPreview
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: .zero) {
             HStack {
@@ -54,6 +118,9 @@ struct GoalOutlineBreakdownSheet: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Text("只读解析，不写回正文复选框").font(.caption).foregroundStyle(Ink.secondary)
+                Button(FolderCopy.buttonTitle) { openFolderPicker() }
+                    .controlSize(.small)
+                    .disabled(goalStore.pendingReceipt != nil)
             }
             .padding(PlannerLayout.margin)
             Divider()
@@ -84,6 +151,11 @@ struct GoalOutlineBreakdownSheet: View {
                         Spacer()
                         Text("已勾选 \(preview.rows.filter(\.selected).count) 项")
                             .font(.caption.weight(.medium)).foregroundStyle(Ink.accent)
+                        Button(GoalOutlineWeekDistribution.buttonTitle) {
+                            distributeSelectedWeeks()
+                        }
+                        .controlSize(.small)
+                        .disabled(!preview.rows.contains { $0.selected && !$0.hasBlockingIssue })
                     }
                 }
             }
@@ -136,6 +208,17 @@ struct GoalOutlineBreakdownSheet: View {
                 invalidatePreview()
                 errorMessage = "目标、计划或可见范围已变化，请重新生成预览。"
             }
+        }
+        .sheet(item: $folderSnapshot, onDismiss: handleFolderSheetDismiss) { snapshot in
+            GoalFolderBreakdownPicker(
+                excluded: snapshot.excludedTitles,
+                startWeek: currentWeekIndex,
+                lastWeek: cycle.executionWeeks,
+                projects: snapshot.projects,
+                onAccept: { rows, projectID in
+                    try commitFolder(rows, projectID: projectID, snapshot: snapshot)
+                }
+            )
         }
     }
 
@@ -203,6 +286,57 @@ struct GoalOutlineBreakdownSheet: View {
         }
         .padding(MistLayout.gap)
         .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+    }
+
+    private func openFolderPicker() {
+        guard folderReceiptMessage == nil, goalStore.pendingReceipt == nil,
+              goalStore.goals.contains(where: { $0.id == goal.id && $0.status == .active }),
+              let scope = try? planStore.preferences.workScope.resolve(catalog: model.omniEnabled ? planStore.catalog : nil),
+              !scope.unavailable else {
+            errorMessage = FolderCopy.unavailable
+            return
+        }
+        errorMessage = nil
+        let visible = GoalTaskAccess.visibleItems(model: model, store: planStore)
+        var byID = [String: PlanFacet]()
+        for task in visible {
+            if let project = task.project, scope.allowsProject(project.id) { byID[project.id] = project }
+        }
+        if model.omniEnabled, let facets = try? planStore.catalog?.projectFacets() {
+            for facet in facets where scope.allowsProject(facet.id) { byID[facet.id] = facet }
+        }
+        folderSnapshot = FolderSnapshot(
+            signature: workScopeSignature, planRevision: planStore.generation, goalRevision: goalStore.generation,
+            excludedTitles: Set(visible.map(\.title)),
+            projects: byID.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+        )
+    }
+
+    private func commitFolder(_ rows: [GoalFolderBreakdownRow], projectID: String?, snapshot: FolderSnapshot) throws {
+        guard folderReceiptMessage == nil, goalStore.pendingReceipt == nil,
+              workScopeSignature == snapshot.signature,
+              goalStore.goals.contains(where: { $0.id == goal.id && $0.status == .active }) else {
+            throw GoalArchivePolicy.stale
+        }
+        let scope = try planStore.preferences.workScope.resolve(catalog: model.omniEnabled ? planStore.catalog : nil)
+        guard !scope.unavailable else { throw PlanWorkScope.unavailable }
+        let project = try projectID.map { id -> PlanFacet in
+            guard let matched = snapshot.projects.first(where: { $0.id == id }),
+                  scope.allowsProject(matched.id) else { throw PlanWorkScope.outside }
+            return matched
+        }
+        let receipt = try goalStore.commitFolderRows(
+            rows, goalID: goal.id, project: project, planStore: planStore,
+            goalRevision: snapshot.goalRevision, planRevision: snapshot.planRevision, omniEnabled: model.omniEnabled
+        )
+        folderReceiptMessage = receipt.errorMessage ?? FolderCopy.created(rows.count)
+    }
+
+    private func handleFolderSheetDismiss() {
+        guard let message = folderReceiptMessage else { return }
+        folderReceiptMessage = nil
+        onFinished(message)
+        dismiss()
     }
 
     private func generatePreview() {

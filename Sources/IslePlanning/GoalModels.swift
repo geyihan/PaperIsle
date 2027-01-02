@@ -1114,6 +1114,7 @@ package struct GoalTaskLink: Identifiable, Codable, Equatable, Sendable {
     package var sourceDocumentKey: GoalDocumentRef?
     package var sourceLine: Int?
     package var isKeyAction: Bool
+    package var countsAsOutcome: Bool?
 
     package init(
         id: UUID = UUID(),
@@ -1130,7 +1131,8 @@ package struct GoalTaskLink: Identifiable, Codable, Equatable, Sendable {
         unlinkedAt: Date? = nil,
         sourceDocumentKey: GoalDocumentRef? = nil,
         sourceLine: Int? = nil,
-        isKeyAction: Bool = true
+        isKeyAction: Bool = true,
+        countsAsOutcome: Bool? = nil
     ) {
         self.id = id
         self.cycleID = cycleID
@@ -1147,6 +1149,7 @@ package struct GoalTaskLink: Identifiable, Codable, Equatable, Sendable {
         self.sourceDocumentKey = sourceDocumentKey
         self.sourceLine = sourceLine
         self.isKeyAction = isKeyAction
+        self.countsAsOutcome = countsAsOutcome
     }
 
     package var isActive: Bool { unlinkedAt == nil }

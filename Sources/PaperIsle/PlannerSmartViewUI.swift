@@ -213,8 +213,12 @@ extension PlanCenter {
             boardSession.quadrants.query = view.quadrantQuery
             boardSession.quadrants.railQuery = view.quadrantRailQuery
             switch application.target {
-            case .calendar: section = .calendar
+            case .calendar:
+                goalSelection = nil
+                section = .calendar
             case .taskBoard:
+                boardSession.board.goalFilterID = nil
+                boardSession.board.weekScope = .all
                 boardSession.board.period = TaskBoardPeriod(unit: boardUnit(for: next.scope), focus: next.focus,
                                                             subset: boardSubset(for: next.scope))
                 boardDisplayRevision = UUID()

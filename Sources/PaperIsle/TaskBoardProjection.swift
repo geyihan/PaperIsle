@@ -17,13 +17,33 @@ struct TaskBoardProjection: Sendable {
 
     /// Keep full lane membership for placement and work-in-progress limits.
     /// Restrict only the projected executions, including summary and parent work.
+    enum WeekScope: Equatable, Sendable {
+        case calendar
+        case all
+        case unassigned
+        case week(Int)
+
+        func matches(_ candidateWeekIndex: Int?) -> Bool {
+            switch self {
+            case .calendar, .all:
+                return true
+            case .unassigned:
+                return candidateWeekIndex == nil
+            case .week(let index):
+                return GoalCyclePolicy.executionWeeksRange.contains(index) && candidateWeekIndex == index
+            }
+        }
+    }
+
     struct GoalFilter: Sendable {
         let instances: Set<UUID>
         let authorized: Set<UUID>
+        let weekScope: WeekScope
 
         init(goalID: UUID, links: [GoalTaskLink], items: [PlanItem], scope: PlanWorkScope.Resolution,
-             omniEnabled: Bool, mountedLibraries: Set<UUID>) throws {
+             omniEnabled: Bool, mountedLibraries: Set<UUID>, weekScope: WeekScope = .calendar) throws {
             guard !scope.unavailable else { throw PlanWorkScope.unavailable }
+            self.weekScope = weekScope
             var origins = [UUID: GoalSourceOrigin]()
             for item in items {
                 try Task.checkCancellation()
@@ -36,7 +56,8 @@ struct TaskBoardProjection: Sendable {
             for link in links where link.isActive && link.goalID == goalID {
                 try Task.checkCancellation()
                 guard origins[link.reviewIdentity] == link.origin,
-                      link.sourceDocumentKey.map({ mountedLibraries.contains($0.library) }) != false else { continue }
+                      link.sourceDocumentKey.map({ mountedLibraries.contains($0.library) }) != false,
+                      weekScope.matches(link.candidateWeekIndex) else { continue }
                 matches.insert(link.reviewIdentity)
             }
             instances = matches
@@ -141,7 +162,8 @@ struct TaskBoardProjection: Sendable {
             if let period {
                 let value = period.metrics(for: card, now: scope.now)
                 summary.include(card, metrics: value, lane: placement[id])
-                guard value.matches(period.subset, lane: placement[id]) else { continue }
+                let ignoresCalendar = goalFilter.map { $0.weekScope != .calendar } ?? false
+                if !ignoresCalendar, !value.matches(period.subset, lane: placement[id]) { continue }
                 metrics[id] = value
             }
             guard shown.insert(id).inserted else { throw PlanArchivePolicy.invalidSync }

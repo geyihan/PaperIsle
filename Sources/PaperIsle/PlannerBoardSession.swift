@@ -58,6 +58,7 @@ final class PlannerBoardSession {
         var period = TaskBoardPeriod()
         var query = ""
         var goalFilterID: UUID?
+        var weekScope: TaskBoardProjection.WeekScope = .all
         var top = [TaskBoardLane?: UUID]()
         var target: PlannerCardTarget?
         var time = Date()

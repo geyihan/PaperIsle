@@ -29,6 +29,7 @@ struct PlanLocalCreation {
     let header: (PlanForm) -> AnyView
     let source: AnyView
     let prepare: (PlanItem) throws -> PlanItem
+    var fixedGoal = false
 }
 
 struct PlanCreationView: View {
@@ -37,6 +38,7 @@ struct PlanCreationView: View {
 
     @ObservedObject var model: Workspace
     let request: PlanCreationRequest
+    var fixedGoal = false
     let finish: (PlanItem?, String?) -> Void
     @Environment(\.dismiss) private var dismiss
     @UIState private var draft: PlanCreationDraft?
@@ -62,7 +64,7 @@ struct PlanCreationView: View {
                 } else {
                     let creation = PlanLocalCreation(form: draft.local, header: { current in
                         AnyView(header(draft, local: current))
-                    }, source: AnyView(source), prepare: prepareLocal)
+                    }, source: AnyView(source), prepare: prepareLocal, fixedGoal: fixedGoal)
                     PlanEditor(model: model, item: draft.local.item, original: nil, creation: creation) {
                         finish($0, nil)
                     }

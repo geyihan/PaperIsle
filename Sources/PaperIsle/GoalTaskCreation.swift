@@ -39,7 +39,8 @@ extension GoalStore {
                 cycleID: old.cycleID, goalID: old.goalID, taskID: old.taskID, reviewIdentity: old.reviewIdentity,
                 origin: old.origin, remoteID: old.remoteID, isPrimaryGoal: false,
                 candidateWeekIndex: old.candidateWeekIndex, milestoneID: old.milestoneID, linkedAt: now,
-                sourceDocumentKey: old.sourceDocumentKey, sourceLine: old.sourceLine, isKeyAction: old.isKeyAction
+                sourceDocumentKey: old.sourceDocumentKey, sourceLine: old.sourceLine, isKeyAction: old.isKeyAction,
+                countsAsOutcome: old.countsAsOutcome
             ))
         }
         let sameRole = prior?.isPrimaryGoal == primary
@@ -51,7 +52,8 @@ extension GoalStore {
             milestoneID: milestoneID ?? prior?.milestoneID,
             linkedAt: sameRole ? prior?.linkedAt ?? now : now,
             sourceDocumentKey: sourceDocumentKey.map(GoalDocumentRef.init) ?? prior?.sourceDocumentKey ?? item.key.map(GoalDocumentRef.init),
-            sourceLine: sourceLine ?? prior?.sourceLine, isKeyAction: isKeyAction
+            sourceLine: sourceLine ?? prior?.sourceLine, isKeyAction: isKeyAction,
+            countsAsOutcome: prior?.countsAsOutcome
         )
         try link.validate(executionWeeks: cycle.executionWeeks)
         if let current, sameRole {
@@ -364,5 +366,36 @@ extension GoalStore {
                                            isOutline: true, rows: rows)
         let receipt = try commitTaskLinks(pending, tasks: tasks, additions: additions, plans: planStore)
         return (additions.map(\.id), receipt.linkArtifactStatus == .succeeded ? rows.map(\.taskID) : [], receipt)
+    }
+
+    func commitFolderRows(
+        _ rows: [GoalFolderBreakdownRow], goalID: UUID, project: PlanFacet?,
+        planStore: PlanStore, goalRevision: UUID, planRevision: UUID, omniEnabled: Bool
+    ) throws -> GoalMultiStepReceipt {
+        guard generation == goalRevision, planStore.generation == planRevision,
+              let goal = goals.first(where: { $0.id == goalID }), goal.status == .active,
+              let cycle = cycles.first(where: { $0.id == goal.cycleID }), cycle.status != .archived,
+              pendingTaskReceipt(for: goal.id) == nil else { throw GoalArchivePolicy.stale }
+        guard !rows.isEmpty, rows.count <= GoalCyclePolicy.maxOutlineItems else {
+            throw GoalCyclePolicy.ValidationError(field: "任务列表", message: "任务数量需在 1 到 \(GoalCyclePolicy.maxOutlineItems) 项之间。")
+        }
+        let scope = try planStore.preferences.workScope.resolve(catalog: omniEnabled ? planStore.catalog : nil)
+        guard !scope.unavailable else { throw PlanWorkScope.unavailable }
+        var seen = Set<String>(), tasks = [UUID: PlanItem](), additions = [PlanItem](), journalRows = [GoalPendingTaskLinks.Row]()
+        for row in rows {
+            guard row.selected else { throw GoalCyclePolicy.ValidationError(field: "任务列表", message: "仅可提交已选中的任务。") }
+            guard row.week >= GoalCyclePolicy.executionWeeksRange.lowerBound, row.week <= cycle.executionWeeks else {
+                throw GoalCyclePolicy.ValidationError(field: "候选周", message: "候选周超出周期执行周范围。")
+            }
+            let title = try GoalCyclePolicy.validateSingleLine(row.title, field: "任务标题", limit: GoalCyclePolicy.maxTitle)
+            guard seen.insert(title).inserted else { throw GoalCyclePolicy.ValidationError(field: "任务标题", message: "任务标题存在重复。") }
+            let task = PlanItem(title: title, origin: .local, project: project)
+            guard scope.includes(task) else { throw PlanWorkScope.outside }
+            tasks[task.id] = task; additions.append(task)
+            journalRows.append(.init(task, week: row.week, isNew: true))
+        }
+        let pending = GoalPendingTaskLinks(id: UUID(), goalID: goal.id, cycleID: goal.cycleID,
+                                           isOutline: true, rows: journalRows, isFolderBatch: true)
+        return try commitTaskLinks(pending, tasks: tasks, additions: additions, plans: planStore)
     }
 }

@@ -104,6 +104,7 @@ extension PlanCenter {
             if !timeline && scope != .month && scope != .review { calendarSortRaw = value.sort.rawValue }
             onlyUnfinished = unfinished
             weekBreakdown = nil
+            goalSelection = nil
             focusedTaskID = nil
             filter = next
             section = .calendar

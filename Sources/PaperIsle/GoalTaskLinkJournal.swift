@@ -36,19 +36,28 @@ struct GoalPendingTaskLinks: Codable, Equatable {
     let cycleID: UUID
     let isOutline: Bool
     var rows: [Row]
+    var isFolderBatch: Bool? = nil
 
     func validate() throws {
+        let folder = isFolderBatch == true
         guard !rows.isEmpty, rows.count <= GoalCyclePolicy.maxOutlineItems,
               Set(rows.map(\.taskID)).count == rows.count,
               Set(rows.map(\.occurrence)).count == rows.count,
-              isOutline || rows.count == 1 else { throw GoalTaskLinkJournal.invalid }
+              isOutline || rows.count == 1,
+              !folder || isOutline else { throw GoalTaskLinkJournal.invalid }
         for row in rows {
-            guard !row.isNew || row.origin == .local,
-                  isOutline == (row.line != nil),
-                  !isOutline || row.source != nil,
-                  row.line.map({ $0 > .zero }) ?? true,
-                  row.week.map({ GoalCyclePolicy.executionWeeksRange.contains($0) }) ?? true
-            else { throw GoalTaskLinkJournal.invalid }
+            if folder {
+                guard row.isNew, row.origin == .local, row.source == nil, row.line == nil,
+                      row.week.map({ GoalCyclePolicy.executionWeeksRange.contains($0) }) ?? false
+                else { throw GoalTaskLinkJournal.invalid }
+            } else {
+                guard !row.isNew || row.origin == .local,
+                      isOutline == (row.line != nil),
+                      !isOutline || row.source != nil,
+                      row.line.map({ $0 > .zero }) ?? true,
+                      row.week.map({ GoalCyclePolicy.executionWeeksRange.contains($0) }) ?? true
+                else { throw GoalTaskLinkJournal.invalid }
+            }
         }
     }
 

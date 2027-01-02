@@ -50,6 +50,9 @@ extension PlanCenter {
                 if rendered == request { snapshot.loadReadout(request).indicator }
                 if filter.scope == .week, focusItems.isEmpty { focusStrip.fixedSize() }
             }
+            if goalsEntryVisible, filter.scope != .review, model.goals.hasPersistedArchive || goalSelection != nil {
+                GoalPlannerFilterRow(goals: model.goals, selection: $goalSelection)
+            }
             if let warning = snapshot.calendar.status.warning {
                 Label(warning, systemImage: CalendarBusyFeed.warningIcon)
                     .font(.caption).foregroundStyle(PlanCalendarLayout.amber)

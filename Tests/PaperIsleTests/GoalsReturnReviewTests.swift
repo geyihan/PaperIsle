@@ -61,6 +61,52 @@ struct GoalsReturnReviewTests {
         }
     }
 
+    @Test("未排期本地任务支持候选周调整、持久化与周结算")
+    func unscheduledLocalTaskCandidateWeekAndSettlement() throws {
+        let s = try Scenario()
+        defer { try? FileManager.default.removeItem(at: s.home) }
+
+        let created = s.store.createLocalTaskAndLink(
+            title: "未排期任务", planned: nil, toGoal: s.goal.id, candidateWeekIndex: 2, in: s.plans
+        )
+        let task = try #require(created.task)
+        let links = s.store.links(for: s.cycle.id)
+        #expect(links.count == 1)
+        let link = try #require(links.first)
+        #expect(link.candidateWeekIndex == 2)
+
+        let scope = try s.plans.preferences.workScope.resolve(catalog: nil)
+        let filter = try TaskBoardProjection.GoalFilter(
+            goalID: s.goal.id, links: links, items: s.plans.items,
+            scope: scope, omniEnabled: false, mountedLibraries: []
+        )
+        #expect(filter.instances == [task.reviewIdentity])
+
+        try s.store.setCandidateWeek(linkID: link.id, weekIndex: 1)
+        try s.confirm(task)
+        let reloadedPlans = PlanStore(home: s.home)
+        #expect(reloadedPlans.items.count == 1)
+        let reloadedTask = try #require(reloadedPlans.items.first)
+        #expect(reloadedTask.id == task.id)
+        #expect(reloadedTask.planned == nil)
+        #expect(reloadedTask.due == nil)
+        let reloadedLinks = GoalStore(home: s.home).links(for: s.cycle.id)
+        #expect(reloadedLinks.count == 1)
+        #expect(reloadedLinks.first?.id == link.id)
+        #expect(reloadedLinks.first?.candidateWeekIndex == 1)
+
+        s.advance(1)
+        var done = task
+        done.status = .done
+        done.completed = s.now
+        try s.plans.save(done, replacing: task)
+        s.advance(6)
+        _ = try s.store.settleWeek(cycleID: s.cycle.id, weekIndex: 1, tasks: s.snapshots())
+        let settlement = try #require(GoalStore(home: s.home).settlements.first)
+        #expect(settlement.fulfilledCount == 1)
+        #expect(settlement.totalCount == 1)
+    }
+
     @Test("R01 仅关联的任务失去资料库访问后不得出现在复盘正文")
     func restrictedLinkedTitle() throws {
         let s = try Scenario()

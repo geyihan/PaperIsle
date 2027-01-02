@@ -166,6 +166,7 @@ struct TaskBoardView: View {
         let cycleID: UUID?
         let generation: UUID
         let mountedLibraries: Set<UUID>
+        let weekScope: TaskBoardProjection.WeekScope
     }
     struct Request: Equatable, Sendable {
         let input: Input
@@ -251,7 +252,27 @@ struct TaskBoardView: View {
     @UIState private var dropLane: TaskBoardLane?
     @UIState private var lastDropScroll = Date.distantPast
     @FocusState private var focusedCardID: UUID?
+    private enum WeekUI {
+        static let all = "所有周"
+        static let unassigned = "未定周"
+        static let calendar = "跟随日期"
+        static let icon = "calendar"
+        static let unscheduledHint = "当前按目标候选周筛选，包含未排期、跨日及已完成任务。"
+
+        static func week(_ index: Int) -> String { "第 \(index) 周" }
+
+        static func label(for scope: TaskBoardProjection.WeekScope) -> String {
+            switch scope {
+            case .calendar: return calendar
+            case .all: return all
+            case .unassigned: return unassigned
+            case .week(let index): return week(index)
+            }
+        }
+    }
+
     @UIState private var standaloneGoalID: UUID?
+    @UIState private var standaloneWeekScope: TaskBoardProjection.WeekScope = .all
     private var goalFilterID: UUID? {
         get {
             if let links { return links.session.board.goalFilterID }
@@ -259,26 +280,105 @@ struct TaskBoardView: View {
         }
         nonmutating set {
             if let links {
+                if links.session.board.goalFilterID != newValue {
+                    links.session.board.weekScope = .all
+                }
                 links.session.board.goalFilterID = newValue
                 links.session.board.target = nil
             } else {
+                if standaloneGoalID != newValue {
+                    standaloneWeekScope = .all
+                }
                 standaloneGoalID = newValue
+            }
+        }
+    }
+
+    private var weekScope: TaskBoardProjection.WeekScope {
+        get {
+            if let links { return links.session.board.weekScope }
+            return standaloneWeekScope
+        }
+        nonmutating set {
+            if let links {
+                if links.session.board.weekScope != newValue { links.session.board.target = nil }
+                links.session.board.weekScope = newValue
+            } else {
+                standaloneWeekScope = newValue
+            }
+        }
+    }
+
+    static func selectableCycles(_ cycles: [GoalCycle], at now: Date) -> [GoalCycle] {
+        cycles.filter { cycle in
+            switch cycle.effectiveStatus(at: now) {
+            case .active, .scheduled, .draft:
+                return true
+            case .pendingReview, .archived:
+                return false
             }
         }
     }
 
     private var cycleGoals: [GoalItem] {
         let goals = model.goals
-        guard goals.issue == nil, goals.hasPersistedArchive, let cycle = goals.activeCycle else { return [] }
-        return goals.goals(in: cycle.id)
+        guard goals.issue == nil, goals.hasPersistedArchive else { return [] }
+        let now = goals.clock()
+        return Self.selectableCycles(goals.cycles, at: now).flatMap { goals.goals(in: $0.id) }
     }
 
     private var goalSelection: GoalSelection? {
         guard let goalID = goalFilterID else { return nil }
         let goals = model.goals
-        let cycleID = store.issue == nil && goals.issue == nil ? goals.activeCycle?.id : nil
+        let cycleID = store.issue == nil ? cycleGoals.first { $0.id == goalID }?.cycleID : nil
         return GoalSelection(goalID: goalID, cycleID: cycleID, generation: goals.generation,
-                             mountedLibraries: Set(model.shelves.map(\.id)))
+                             mountedLibraries: Set(model.shelves.map(\.id)), weekScope: weekScope)
+    }
+
+    private func ignoresCalendar(for current: Request) -> Bool {
+        current.goal.map { $0.weekScope != .calendar } ?? false
+    }
+
+    private func weekNumbers(for cycleID: UUID?) -> [Int] {
+        let valid = GoalCyclePolicy.executionWeeksRange
+        guard let cycleID,
+              let weeks = model.goals.cycles.first(where: { $0.id == cycleID })?.executionWeeks,
+              valid.contains(weeks) else { return [] }
+        return Array(valid.lowerBound...weeks)
+    }
+
+    @ViewBuilder
+    private func weekFilterMenu(_ selection: GoalSelection) -> some View {
+        let weeks = weekNumbers(for: selection.cycleID)
+        Menu {
+            Button(WeekUI.all) { weekScope = .all }
+            Button(WeekUI.unassigned) { weekScope = .unassigned }
+            if !weeks.isEmpty {
+                Divider()
+                ForEach(weeks, id: \.self) { index in
+                    Button(WeekUI.week(index)) { weekScope = .week(index) }
+                }
+            }
+            Divider()
+            Button(WeekUI.calendar) { weekScope = .calendar }
+        } label: {
+            Label(WeekUI.label(for: selection.weekScope), systemImage: WeekUI.icon)
+        }
+        .fixedSize()
+    }
+
+    private func weekHintBanner() -> some View {
+        Label(WeekUI.unscheduledHint, systemImage: WeekUI.icon)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func goalOptionTitle(_ title: String, cycleID: UUID,
+                                 titleCounts: [String: Int], cycleTitles: [UUID: String]) -> String {
+        guard titleCounts[title, default: 0] > 1,
+              let cycleTitle = cycleTitles[cycleID]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cycleTitle.isEmpty else { return title }
+        return "\(title)（\(cycleTitle)）"
     }
 
     @AppStorage(UI.sortKey) private var sortRaw = TaskBoardSortPreset.manual.rawValue
@@ -330,18 +430,35 @@ struct TaskBoardView: View {
             if !filter.selected.isEmpty { Button("清除分组筛选", action: clearSelection) }
             let goals = cycleGoals
             if !goals.isEmpty || goalFilterID != nil {
+                let titleCounts = goals.reduce(into: [String: Int]()) { counts, goal in
+                    counts[goal.title, default: 0] += 1
+                }
+                let cycleTitles = titleCounts.values.contains { $0 > 1 }
+                    ? model.goals.cycles.reduce(into: [UUID: String]()) { map, cycle in
+                        if map[cycle.id] == nil { map[cycle.id] = cycle.title }
+                    }
+                    : [:]
                 Menu {
                     Button(UI.allGoals) { goalFilterID = nil }
                     if !goals.isEmpty { Divider() }
                     ForEach(goals) { goal in
-                        Button(goal.title) { goalFilterID = goal.id }
+                        Button(goalOptionTitle(goal.title, cycleID: goal.cycleID,
+                                               titleCounts: titleCounts, cycleTitles: cycleTitles)) {
+                            goalFilterID = goal.id
+                        }
                     }
                 } label: {
-                    let title = goals.first { $0.id == goalFilterID }?.title
+                    let title = goals.first { $0.id == goalFilterID }.map {
+                        goalOptionTitle($0.title, cycleID: $0.cycleID,
+                                        titleCounts: titleCounts, cycleTitles: cycleTitles)
+                    }
                     Label(title ?? (goalFilterID == nil ? UI.goalFilter : UI.unavailableGoal),
                           systemImage: GoalsUI.icon)
                 }
                 .fixedSize()
+            }
+            if let goal = current.goal {
+                weekFilterMenu(goal)
             }
             if !selectedCardIDs.isEmpty, page?.request == current {
                 Text("\(UI.selectedCount) \(selectedCardIDs.count) 项").font(.caption).foregroundStyle(Ink.accent)
@@ -365,7 +482,7 @@ struct TaskBoardView: View {
                 Button(UI.selectAll) { selectAllVisible(page: page) }
             }
             Spacer()
-            if page?.request == current { loadReadout.indicator }
+            if page?.request == current, !ignoresCalendar(for: current) { loadReadout.indicator }
             Menu {
                 PlannerSortChoices(raw: $sortRaw, board: true) { clearBoardSelection() }
                 if sortPreset != .manual { Text(UI.sortHelp) }
@@ -392,11 +509,15 @@ struct TaskBoardView: View {
 
     private func boardContent(_ current: Request) -> some View {
         VStack(alignment: .leading, spacing: MistLayout.interval) {
-            TaskBoardToolbar(period: $period,
-                             summary: page?.request.keepsLayout(for: current) == true ? page?.projection.summary : nil,
-                             showDone: doneBinding,
-                             doingTitle: page?.projection.lanes.first { $0.id == .doing }?.column.title
-                                ?? TaskBoardLane.doing.name)
+            if ignoresCalendar(for: current) {
+                weekHintBanner()
+            } else {
+                TaskBoardToolbar(period: $period,
+                                 summary: page?.request.keepsLayout(for: current) == true ? page?.projection.summary : nil,
+                                 showDone: doneBinding,
+                                 doingTitle: page?.projection.lanes.first { $0.id == .doing }?.column.title
+                                    ?? TaskBoardLane.doing.name)
+            }
             GeometryReader { area in
                 ScrollView(.horizontal, showsIndicators: false) {
                     displayControls(current, narrow: area.size.width < PlannerLayout.min.width)
@@ -417,7 +538,10 @@ struct TaskBoardView: View {
                                              showDone: doneBinding.wrappedValue, projection: page.projection) {
                     emptyBanner(state)
                 }
-                columns(page).disabled(page.request != current)
+                columns(page)
+                    .environment(\.boardGoalBadges,
+                                 TaskBoardGoalBadges.make(model: model, store: store, selectedGoalID: current.goal?.goalID))
+                    .disabled(page.request != current)
             } else if problem == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -651,7 +775,7 @@ struct TaskBoardView: View {
                 try TaskBoardProjection.GoalFilter(
                     goalID: selection.goalID, links: goalLinks, items: items,
                     scope: prefs.workScope.resolve(catalog: catalog), omniEnabled: value.input.enabled,
-                    mountedLibraries: selection.mountedLibraries)
+                    mountedLibraries: selection.mountedLibraries, weekScope: selection.weekScope)
             }
             let projection = try TaskBoardProjection(scope: scope, state: snapshot.state, query: value.query,
                                                       period: value.period, sort: value.sort, goalFilter: goalFilter)

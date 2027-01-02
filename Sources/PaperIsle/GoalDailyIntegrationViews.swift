@@ -179,69 +179,435 @@ struct GoalEveningRiskSection: View {
 struct GoalTaskInspectorSection: View {
     @ObservedObject var model: Workspace
     let item: PlanItem
+    @ObservedObject private var plans: PlanStore
     @ObservedObject private var goalStore: GoalStore
 
     init(model: Workspace, item: PlanItem) {
         self.model = model
         self.item = item
+        plans = model.plans
         goalStore = model.goals
     }
 
     @UIState private var recordTarget: (cycle: GoalCycle, goal: GoalItem)?
+    @UIState private var linkRequest: LinkRequest?
+    @UIState private var selectedCycleID: UUID?
+    @UIState private var selectedGoalID: UUID?
+    @UIState private var selectedWeek: Int?
+    @UIState private var linkError: String?
 
-    private var linkedContext: (cycle: GoalCycle, weekIndex: Int?, links: [(link: GoalTaskLink, goal: GoalItem)])? {
-        guard let cycle = goalStore.activeCycle ?? goalStore.draftCycles.first,
-              let resolved = GoalDayLink.index(model: model, store: model.plans,
-                                               cycle: cycle)[item.reviewIdentity] else { return nil }
-        guard !resolved.isEmpty else { return nil }
-        let wk = try? GoalCycleCalendar.weekIndex(containing: .now, in: cycle)
-        return (cycle, wk, resolved)
+    private enum Copy {
+        static let primary = "主归属"
+        static let contributor = "贡献"
+        static let recordDeliverable = "记录成果…"
+        static let linkAction = "关联目标…"
+        static let sheetTitle = "关联周期目标"
+        static let cycleLabel = "周期"
+        static let goalLabel = "目标"
+        static let weekLabel = "候选周"
+        static let unscheduledWeek = "未定周"
+        static let roleLabel = "归属身份"
+        static let primaryNotice = "该任务在此周期已有主归属，本次将以贡献身份添加。"
+        static let cancel = "取消"
+        static let confirm = "确认关联"
+        static let staleRevision = "数据已变化，请关闭弹窗后重试。"
+        static let unavailable = "当前状态不可关联目标，请关闭后重试。"
+        static let missingPermission = "当前任务或目标关联资料不可见，无法关联。"
+        static let notEditable = "所选周期或目标已不可编辑。"
+        static let invalidWeek = "所选候选周超出该周期范围。"
+        static let alreadyLinked = "该任务已关联此目标。"
+
+        static func weekProgress(_ week: Int, total: Int) -> String { "第 \(week)/\(total) 周" }
+        static func candidateWeek(_ week: Int) -> String { "候选第 \(week) 周" }
+        static func weekOption(_ week: Int) -> String { "第 \(week) 周" }
+        static func acceptance(_ criteria: String) -> String { "验收条件：\(criteria)" }
+    }
+
+    private struct LinkedGroup {
+        let cycle: GoalCycle
+        let statusLabel: String
+        let weekIndex: Int?
+        let links: [(link: GoalTaskLink, goal: GoalItem)]
+    }
+
+    private struct LinkCycleOption {
+        let cycle: GoalCycle
+        let statusLabel: String
+        let goals: [GoalItem]
+        let hasPrimary: Bool
+    }
+
+    private struct LinkRequest: Identifiable {
+        let id = UUID()
+        let planRevision: UUID
+        let goalRevision: UUID
+        let item: PlanItem
+        let options: [LinkCycleOption]
+    }
+
+    private func cycleRank(_ cycle: GoalCycle, at now: Date) -> Int? {
+        switch cycle.effectiveStatus(at: now) {
+        case .active: return 0
+        case .scheduled: return 1
+        case .draft: return 2
+        default: return nil
+        }
+    }
+
+    private func orderedCycles(matching cycleIDs: Set<UUID>? = nil, at now: Date) -> [GoalCycle] {
+        goalStore.cycles.compactMap { cycle -> (rank: Int, cycle: GoalCycle)? in
+            if let cycleIDs, !cycleIDs.contains(cycle.id) { return nil }
+            guard let rank = cycleRank(cycle, at: now) else { return nil }
+            return (rank, cycle)
+        }
+        .sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            if lhs.cycle.startWeekKey != rhs.cycle.startWeekKey {
+                return lhs.cycle.startWeekKey < rhs.cycle.startWeekKey
+            }
+            return lhs.cycle.id.uuidString < rhs.cycle.id.uuidString
+        }
+        .map(\.cycle)
+    }
+
+    private func linkedGroups(at now: Date) -> [LinkedGroup] {
+        guard goalStore.hasPersistedArchive, goalStore.issue == nil else { return [] }
+        let origin = GoalStore.sourceOrigin(for: item.origin)
+        let matchedCycleIDs = Set(goalStore.links.compactMap { link -> UUID? in
+            guard link.isActive,
+                  link.reviewIdentity == item.reviewIdentity,
+                  link.origin == origin else { return nil }
+            return link.cycleID
+        })
+        guard !matchedCycleIDs.isEmpty else { return [] }
+        return orderedCycles(matching: matchedCycleIDs, at: now).compactMap { cycle in
+            guard let resolved = GoalDayLink.index(model: model, store: plans,
+                                                   cycle: cycle)[item.reviewIdentity],
+                  !resolved.isEmpty else { return nil }
+            let wk = try? GoalCycleCalendar.weekIndex(containing: now, in: cycle)
+            return LinkedGroup(
+                cycle: cycle,
+                statusLabel: cycle.effectiveStatus(at: now).label,
+                weekIndex: wk,
+                links: resolved
+            )
+        }
+    }
+
+    private func linkCycleOptions(at now: Date) -> [LinkCycleOption] {
+        guard goalStore.hasPersistedArchive,
+              plans.issue == nil,
+              goalStore.issue == nil,
+              goalStore.pendingReceipt == nil,
+              item.status.countsAsWork else { return [] }
+        let visible = GoalTaskAccess.visibleItems(model: model, store: plans)
+        let matches = visible.filter { $0.reviewIdentity == item.reviewIdentity }
+        guard matches.count == 1, matches.first == item else { return [] }
+        let mounted = Set(model.shelves.map(\.id))
+        let origin = GoalStore.sourceOrigin(for: item.origin)
+        let existingByCycle = Dictionary(
+            grouping: goalStore.links.filter {
+                $0.isActive && $0.reviewIdentity == item.reviewIdentity && $0.origin == origin
+            },
+            by: \.cycleID
+        )
+        return orderedCycles(at: now).compactMap { cycle in
+            let existing = existingByCycle[cycle.id] ?? []
+            let linkedGoalIDs = Set(existing.map(\.goalID))
+            let availableGoals = goalStore.goals(in: cycle.id).filter { goal in
+                goal.status == .active
+                    && goal.materialKeys.allSatisfy { mounted.contains($0.library) }
+                    && !linkedGoalIDs.contains(goal.id)
+            }
+            guard !availableGoals.isEmpty else { return nil }
+            return LinkCycleOption(
+                cycle: cycle,
+                statusLabel: cycle.effectiveStatus(at: now).label,
+                goals: availableGoals,
+                hasPrimary: existing.contains(where: \.isPrimaryGoal)
+            )
+        }
+    }
+
+    private func weekChoices(for cycle: GoalCycle) -> [Int] {
+        guard cycle.executionWeeks > 0 else { return [] }
+        return Array(1...cycle.executionWeeks)
+    }
+
+    private func openLinkSheet(options: [LinkCycleOption]) {
+        guard let firstCycle = options.first, let firstGoal = firstCycle.goals.first else { return }
+        selectedCycleID = firstCycle.cycle.id
+        selectedGoalID = firstGoal.id
+        selectedWeek = nil
+        linkError = nil
+        linkRequest = LinkRequest(
+            planRevision: plans.generation,
+            goalRevision: goalStore.generation,
+            item: item,
+            options: options
+        )
+    }
+
+    private func submitLink(request: LinkRequest, cycleID: UUID, goalID: UUID, candidateWeekIndex: Int?) {
+        guard plans.generation == request.planRevision,
+              goalStore.generation == request.goalRevision else {
+            linkError = Copy.staleRevision
+            return
+        }
+        guard goalStore.hasPersistedArchive,
+              plans.issue == nil,
+              goalStore.issue == nil,
+              goalStore.pendingReceipt == nil else {
+            linkError = Copy.unavailable
+            return
+        }
+        let visible = GoalTaskAccess.visibleItems(model: model, store: plans)
+        let matches = visible.filter { $0.reviewIdentity == request.item.reviewIdentity }
+        guard matches.count == 1, let liveItem = matches.first else {
+            linkError = Copy.missingPermission
+            return
+        }
+        guard liveItem == request.item, liveItem == item else {
+            linkError = Copy.staleRevision
+            return
+        }
+        guard liveItem.status.countsAsWork else {
+            linkError = Copy.unavailable
+            return
+        }
+        let now = goalStore.clock()
+        guard let cycle = goalStore.cycles.first(where: { $0.id == cycleID }),
+              cycleRank(cycle, at: now) != nil,
+              let goal = goalStore.goals(in: cycle.id).first(where: { $0.id == goalID }),
+              goal.status == .active else {
+            linkError = Copy.notEditable
+            return
+        }
+        let mounted = Set(model.shelves.map(\.id))
+        guard goal.materialKeys.allSatisfy({ mounted.contains($0.library) }) else {
+            linkError = Copy.missingPermission
+            return
+        }
+        if let week = candidateWeekIndex, !(week >= 1 && week <= cycle.executionWeeks) {
+            linkError = Copy.invalidWeek
+            return
+        }
+        let origin = GoalStore.sourceOrigin(for: liveItem.origin)
+        let existingLinks = goalStore.links(for: cycle.id).filter {
+            $0.reviewIdentity == liveItem.reviewIdentity && $0.origin == origin
+        }
+        guard !existingLinks.contains(where: { $0.goalID == goal.id }) else {
+            linkError = Copy.alreadyLinked
+            return
+        }
+        let isPrimary = !existingLinks.contains(where: \.isPrimaryGoal)
+        do {
+            try goalStore.linkTask(
+                liveItem,
+                toGoal: goal.id,
+                isPrimary: isPrimary,
+                candidateWeekIndex: candidateWeekIndex,
+                expectedRevision: request.goalRevision
+            )
+            linkRequest = nil
+        } catch {
+            linkError = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder
+    private func linkSheet(request: LinkRequest, isAvailable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: MistLayout.interval) {
+            Text(Copy.sheetTitle).font(.headline)
+            if isAvailable,
+               let activeOption = request.options.first(where: { $0.cycle.id == selectedCycleID }) ?? request.options.first,
+               let activeGoal = activeOption.goals.first(where: { $0.id == selectedGoalID }) ?? activeOption.goals.first {
+                let cycleBinding = Binding<UUID>(
+                    get: { activeOption.cycle.id },
+                    set: { newID in
+                        selectedCycleID = newID
+                        if let next = request.options.first(where: { $0.cycle.id == newID }) {
+                            if !next.goals.contains(where: { $0.id == selectedGoalID }) {
+                                selectedGoalID = next.goals.first?.id
+                            }
+                            if let week = selectedWeek, !(week >= 1 && week <= next.cycle.executionWeeks) {
+                                selectedWeek = nil
+                            }
+                        }
+                        linkError = nil
+                    }
+                )
+                let goalBinding = Binding<UUID>(
+                    get: { activeGoal.id },
+                    set: { newID in
+                        selectedGoalID = newID
+                        linkError = nil
+                    }
+                )
+                let weekBinding = Binding<Int?>(
+                    get: { selectedWeek },
+                    set: { newWeek in
+                        selectedWeek = newWeek
+                        linkError = nil
+                    }
+                )
+                Picker(Copy.cycleLabel, selection: cycleBinding) {
+                    ForEach(request.options, id: \.cycle.id) { option in
+                        Text(verbatim: [option.cycle.title, option.statusLabel]
+                            .joined(separator: PlanCalendarLayout.separator))
+                            .tag(option.cycle.id)
+                    }
+                }
+                Picker(Copy.goalLabel, selection: goalBinding) {
+                    ForEach(activeOption.goals, id: \.id) { goal in
+                        Text(verbatim: goal.title).tag(goal.id)
+                    }
+                }
+                Picker(Copy.weekLabel, selection: weekBinding) {
+                    Text(Copy.unscheduledWeek).tag(Int?.none)
+                    ForEach(weekChoices(for: activeOption.cycle), id: \.self) { week in
+                        Text(verbatim: Copy.weekOption(week)).tag(Int?.some(week))
+                    }
+                }
+                HStack {
+                    Text(Copy.roleLabel).font(.caption).foregroundStyle(Ink.secondary)
+                    Spacer()
+                    Text(activeOption.hasPrimary ? Copy.contributor : Copy.primary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(activeOption.hasPrimary ? Ink.secondary : Ink.accent)
+                }
+                if activeOption.hasPrimary {
+                    Text(Copy.primaryNotice)
+                        .font(.caption)
+                        .foregroundStyle(Ink.secondary)
+                }
+                if let linkError {
+                    Text(verbatim: linkError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                HStack {
+                    Spacer()
+                    Button(Copy.cancel) { linkRequest = nil }
+                    Button(Copy.confirm) {
+                        submitLink(
+                            request: request,
+                            cycleID: activeOption.cycle.id,
+                            goalID: activeGoal.id,
+                            candidateWeekIndex: selectedWeek
+                        )
+                    }
+                }
+            } else {
+                Text(Copy.unavailable).font(.caption).foregroundStyle(Ink.secondary)
+                HStack {
+                    Spacer()
+                    Button(Copy.cancel) { linkRequest = nil }
+                }
+            }
+        }
+        .padding(MistLayout.interval)
+        .frame(minWidth: 360)
     }
 
     var body: some View {
-        if let ctx = linkedContext {
+        let now = goalStore.clock()
+        let groups = linkedGroups(at: now)
+        let options = linkCycleOptions(at: now)
+        if !groups.isEmpty || !options.isEmpty {
             VStack(alignment: .leading, spacing: MistLayout.gap) {
                 HStack {
                     Label(GoalsUI.cycleGoalLabel, systemImage: GoalsUI.icon).font(.headline)
                     Spacer()
-                    if let wk = ctx.weekIndex {
-                        Text("第 \(wk)/\(ctx.cycle.executionWeeks) 周")
-                            .font(.caption).foregroundStyle(Ink.secondary)
+                    if !options.isEmpty {
+                        Button(Copy.linkAction) {
+                            openLinkSheet(options: options)
+                        }
+                        .font(.caption)
                     }
                 }
-                ForEach(ctx.links, id: \.link.id) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
+                ForEach(groups, id: \.cycle.id) { group in
+                    VStack(alignment: .leading, spacing: MistLayout.compact) {
                         HStack {
-                            Text(verbatim: entry.goal.title).font(.callout.weight(.medium)).lineLimit(2)
+                            Text(verbatim: [group.cycle.title, group.statusLabel]
+                                .joined(separator: PlanCalendarLayout.separator))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Ink.secondary)
                             Spacer()
-                            Text(entry.link.isPrimaryGoal ? "主归属" : "贡献")
-                                .font(.caption2).foregroundStyle(entry.link.isPrimaryGoal ? Ink.accent : Ink.secondary)
+                            if let wk = group.weekIndex {
+                                Text(verbatim: Copy.weekProgress(wk, total: group.cycle.executionWeeks))
+                                    .font(.caption).foregroundStyle(Ink.secondary)
+                            }
                         }
-                        Text("验收条件：\(entry.goal.acceptanceCriteria)")
-                            .font(.caption2).foregroundStyle(Ink.secondary).lineLimit(2)
-                        HStack {
-                            if let cw = entry.link.candidateWeekIndex {
-                                Text("候选第 \(cw) 周").font(.caption2).foregroundStyle(Ink.secondary)
+                        ForEach(group.links, id: \.link.id) { entry in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(verbatim: entry.goal.title).font(.callout.weight(.medium)).lineLimit(2)
+                                    Spacer()
+                                    Text(entry.link.isPrimaryGoal ? Copy.primary : Copy.contributor)
+                                        .font(.caption2)
+                                        .foregroundStyle(entry.link.isPrimaryGoal ? Ink.accent : Ink.secondary)
+                                }
+                                Text(verbatim: Copy.acceptance(entry.goal.acceptanceCriteria))
+                                    .font(.caption2).foregroundStyle(Ink.secondary).lineLimit(2)
+                                HStack {
+                                    if let cw = entry.link.candidateWeekIndex {
+                                        Text(verbatim: Copy.candidateWeek(cw))
+                                            .font(.caption2).foregroundStyle(Ink.secondary)
+                                    }
+                                    Spacer()
+                                    Button(Copy.recordDeliverable) {
+                                        recordTarget = (group.cycle, entry.goal)
+                                    }
+                                    .font(.caption)
+                                }
                             }
-                            Spacer()
-                            Button("记录成果…") {
-                                recordTarget = (ctx.cycle, entry.goal)
-                            }
-                            .font(.caption)
+                            .padding(MistLayout.gap)
+                            .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                         }
                     }
-                    .padding(MistLayout.gap)
-                    .background(Ink.paper, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
                 }
             }
             .sheet(isPresented: Binding(get: { recordTarget != nil }, set: { if !$0 { recordTarget = nil } })) {
-                if let target = recordTarget, target.cycle.id == ctx.cycle.id,
-                   ctx.links.contains(where: { $0.goal.id == target.goal.id }) {
+                if let target = recordTarget,
+                   let group = groups.first(where: { $0.cycle.id == target.cycle.id }),
+                   let entry = group.links.first(where: { $0.goal.id == target.goal.id }) {
                     GoalObservationSheet(
-                        goalStore: goalStore, cycle: target.cycle,
-                        goal: target.goal, metric: target.goal.primaryMetric
+                        goalStore: goalStore, cycle: group.cycle,
+                        goal: entry.goal, metric: entry.goal.primaryMetric
                     )
                 }
+            }
+            .sheet(item: $linkRequest) { request in
+                let visible = GoalTaskAccess.visibleItems(model: model, store: plans)
+                let matches = visible.filter { $0.reviewIdentity == request.item.reviewIdentity }
+                let liveItem = matches.count == 1 ? matches.first : nil
+                let mounted = Set(model.shelves.map(\.id))
+                let isAvailable = plans.generation == request.planRevision
+                    && goalStore.generation == request.goalRevision
+                    && goalStore.hasPersistedArchive
+                    && plans.issue == nil
+                    && goalStore.issue == nil
+                    && goalStore.pendingReceipt == nil
+                    && liveItem == request.item
+                    && liveItem == item
+                    && (liveItem?.status.countsAsWork ?? false)
+                    && !options.isEmpty
+                    && options.count == request.options.count
+                    && zip(options, request.options).allSatisfy { current, captured in
+                        let cycleGoals = goalStore.goals(in: current.cycle.id)
+                        return current.cycle.id == captured.cycle.id
+                            && current.goals.map(\.id) == captured.goals.map(\.id)
+                            && captured.goals.allSatisfy { candidate in
+                                guard let liveGoal = cycleGoals.first(where: { $0.id == candidate.id }) else {
+                                    return false
+                                }
+                                return liveGoal.status == .active
+                                    && liveGoal.materialKeys.allSatisfy { mounted.contains($0.library) }
+                            }
+                    }
+                linkSheet(request: request, isAvailable: isAvailable)
+                    .id(request.id)
             }
         }
     }

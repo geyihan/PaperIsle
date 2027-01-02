@@ -688,6 +688,67 @@ struct GoalDetailView: View {
     @UIState private var statusChangeTarget: GoalStatus?
     @UIState private var statusChangeReason = ""
     @UIState private var feedback: String?
+    @UIState private var showCreateAction = false
+    @UIState private var showWeekCommitment = false
+
+    private enum ActionCopy {
+        static let sectionTitle = "关联行动与拆解"
+        static let newTaskButton = "新建任务…"
+        static let quickBreakdownButton = "快速新建本地任务"
+        static let linkExistingButton = "关联任务或项目…"
+        static let outlineBreakdownButton = "从大纲或文件夹拆解…"
+        static let unscheduled = "未排期"
+        static let primaryAttribution = "主要归属"
+        static let relatedAttribution = "关联贡献"
+        static let viewTaskButton = "查看任务"
+        static let unlinkButton = "取消关联"
+        static let emptyObservations = "数量累计目标可为任务开启「完成计入成果」。需要证据的成果会先进入待验证。其他任务请用「记录成果」手动验收。"
+        static let commitBlockedIssue = "目标数据存在异常，当前为只读状态，不可确认周承诺。"
+        static let commitBlockedArchived = "当前周期已归档，不可确认周承诺。"
+        static let commitBlockedDraft = "当前周期仍为草稿，启用周期后才可确认周承诺。"
+        static let commitBlockedNotEffective = "当前周期未到生效时间或未处于进行中状态，暂不可确认周承诺。"
+
+        static func sectionTitleCount(_ count: Int) -> String {
+            "关联行动与拆解（\(count)）"
+        }
+
+        static func candidateWeekCaption(_ weekIndex: Int) -> String {
+            "当前候选周：第 \(weekIndex) 周"
+        }
+
+        static func candidateWeekBadge(_ weekIndex: Int) -> String {
+            "候选第 \(weekIndex) 周"
+        }
+
+        static func commitButton(_ weekIndex: Int) -> String {
+            "确认第 \(weekIndex) 周承诺…"
+        }
+
+        static func commitBlockedSettled(_ weekIndex: Int) -> String {
+            "第 \(weekIndex) 周已结算，不可重复确认承诺。"
+        }
+
+        static func commitBlockedMissingWindow(_ weekIndex: Int) -> String {
+            "未找到第 \(weekIndex) 周对应的周窗口，暂不可确认承诺。"
+        }
+
+        static func plannedDate(_ date: Date?) -> String {
+            guard let date else { return unscheduled }
+            return "计划 \(date.formatted(date: .abbreviated, time: .omitted))"
+        }
+
+        static func savedFallback(for item: PlanItem) -> String {
+            if let planned = item.planned {
+                return "已保存「\(item.title)」（\(plannedDate(planned))）。"
+            }
+            return "已保存「\(item.title)」（\(unscheduled)，可在计划中心待排栏查看）。"
+        }
+    }
+
+    private enum WeekCommitmentAvailability {
+        case ready(GoalWeekWindow)
+        case blocked(String)
+    }
 
     private var readOnly: Bool {
         cycle.status == .archived || goalStore.issue != nil ||
@@ -836,6 +897,39 @@ struct GoalDetailView: View {
                 linkExistingTaskSheet
             } else {
                 unavailableSheet { showLinkTask = false }
+            }
+        }
+        .sheet(isPresented: $showCreateAction) {
+            if !readOnly && goal.status == .active {
+                GoalActionCreationSheet(
+                    model: model,
+                    cycle: cycle,
+                    goal: goal,
+                    weekIndex: currentWeekIndex,
+                    onSaved: { (item: PlanItem, message: String?) in
+                        showCreateAction = false
+                        let note = message?.clean ?? ""
+                        feedback = note.isEmpty ? ActionCopy.savedFallback(for: item) : note
+                    }
+                )
+            } else {
+                unavailableSheet { showCreateAction = false }
+            }
+        }
+        .sheet(isPresented: $showWeekCommitment) {
+            if case .ready(let window) = weekCommitmentAvailability {
+                GoalCommitmentSheet(
+                    model: model,
+                    planStore: planStore,
+                    goalStore: goalStore,
+                    cycle: cycle,
+                    weekWindow: window,
+                    omniEnabled: model.omniEnabled
+                ) { receipt in
+                    feedback = receipt.errorMessage
+                }
+            } else {
+                unavailableSheet { showWeekCommitment = false }
             }
         }
         .alert("放弃补关联？", isPresented: $confirmAbandonLink) {
@@ -1013,38 +1107,166 @@ struct GoalDetailView: View {
         }
     }
 
+    private var weekCommitmentAvailability: WeekCommitmentAvailability {
+        if goalStore.issue != nil {
+            return .blocked(ActionCopy.commitBlockedIssue)
+        }
+        if readOnly {
+            return .blocked(ActionCopy.commitBlockedArchived)
+        }
+        if cycle.status == .draft {
+            return .blocked(ActionCopy.commitBlockedDraft)
+        }
+        let effectiveStatus = cycle.effectiveStatus(at: goalStore.clock())
+        if effectiveStatus == .archived {
+            return .blocked(ActionCopy.commitBlockedArchived)
+        }
+        if effectiveStatus != .active && effectiveStatus != .scheduled {
+            return .blocked(ActionCopy.commitBlockedNotEffective)
+        }
+        if goalStore.settlement(in: cycle.id, weekIndex: currentWeekIndex) != nil {
+            return .blocked(ActionCopy.commitBlockedSettled(currentWeekIndex))
+        }
+        guard let window = (try? GoalCycleCalendar.windows(for: cycle))?.first(where: { $0.index == currentWeekIndex }) else {
+            return .blocked(ActionCopy.commitBlockedMissingWindow(currentWeekIndex))
+        }
+        do {
+            _ = try GoalConfirmationStamp.capture(
+                cycle: cycle,
+                window: window,
+                planStore: planStore,
+                goalStore: goalStore,
+                omniEnabled: model.omniEnabled,
+                mounted: Set(model.shelves.map(\.id))
+            )
+        } catch {
+            return .blocked(error.localizedDescription)
+        }
+        return .ready(window)
+    }
+
+    private var weekCommitmentBar: some View {
+        let availability = weekCommitmentAvailability
+        let canCommit: Bool
+        let blockedReason: String?
+        switch availability {
+        case .ready:
+            canCommit = true
+            blockedReason = nil
+        case .blocked(let reason):
+            canCommit = false
+            blockedReason = reason
+        }
+        return adaptiveRow {
+            Button(ActionCopy.commitButton(currentWeekIndex)) {
+                guard case .ready = weekCommitmentAvailability else { return }
+                showWeekCommitment = true
+            }
+            .font(.caption)
+            .fixedSize()
+            .disabled(!canCommit)
+            if let blockedReason {
+                Text(blockedReason)
+                    .font(.caption2)
+                    .foregroundStyle(Ink.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(MistLayout.gap)
+        .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
+    }
+
+    @ViewBuilder
+    private func adaptiveRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if #available(macOS 13.0, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: MistLayout.gap) {
+                    content()
+                }
+                VStack(alignment: .leading, spacing: MistLayout.gap) {
+                    content()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: MistLayout.gap) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func linkedActionsSection(_ scope: DetailScope) -> some View {
         let pending = goalStore.pendingReceipt?.needsLinkRetry == true
+        let canStartCreate = !readOnly && goal.status == .active && !pending
         return VStack(alignment: .leading, spacing: MistLayout.gap) {
-            HStack {
-                Text(scope.limited ? "关联行动与拆解" : "关联行动与拆解（\(scope.links.count)）").font(.headline)
-                Spacer()
-                Button("拆解行动") { showQuickBreakdown.toggle() }.font(.caption).disabled(readOnly || pending)
-                Button("关联任务或项目…") {
+            HStack(alignment: .firstTextBaseline, spacing: MistLayout.gap) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(scope.limited ? ActionCopy.sectionTitle : ActionCopy.sectionTitleCount(scope.links.count))
+                        .font(.headline)
+                    Text(ActionCopy.candidateWeekCaption(currentWeekIndex))
+                        .font(.caption)
+                        .foregroundStyle(Ink.secondary)
+                }
+                Spacer(minLength: MistLayout.gap)
+                let isEditableCycle: () -> Bool = {
+                    switch cycle.effectiveStatus(at: goalStore.clock()) {
+                    case .draft, .scheduled, .active: return true
+                    default: return false
+                    }
+                }
+                let canCreate = canStartCreate && isEditableCycle()
+                Button(ActionCopy.newTaskButton) {
+                    guard canStartCreate && isEditableCycle() else { return }
+                    showCreateAction = true
+                }
+                .mistPrimaryAction()
+                .fixedSize()
+                .disabled(!canCreate)
+            }
+            adaptiveRow {
+                Button(ActionCopy.quickBreakdownButton) { showQuickBreakdown.toggle() }
+                    .font(.caption)
+                    .fixedSize()
+                    .disabled(readOnly || pending)
+                Button(ActionCopy.linkExistingButton) {
                     linkError = nil
                     taskQuery = ""
                     showProjectChoices = false
                     actionRevision = goalStore.generation
                     linkPlanRevision = planStore.generation
                     showLinkTask = true
-                }.font(.caption).disabled(readOnly)
-                Button("从笔记大纲拆解…") { onOpenOutlineBreakdown() }.font(.caption).disabled(readOnly || pending)
+                }
+                .font(.caption)
+                .fixedSize()
+                .disabled(readOnly)
+                Button(ActionCopy.outlineBreakdownButton) { onOpenOutlineBreakdown() }
+                    .font(.caption)
+                    .fixedSize()
+                    .disabled(readOnly || pending)
             }
+            weekCommitmentBar
             if showQuickBreakdown && !readOnly && !pending {
-                HStack {
+                VStack(alignment: .leading, spacing: MistLayout.gap) {
                     TextField("输入纸屿本地任务标题（可暂不指定项目和日期）", text: $quickTaskTitle).textFieldStyle(.roundedBorder)
-                    TextField("估时(分)", text: $quickTaskMinutes).textFieldStyle(.roundedBorder).frame(width: 72)
-                    Button("创建并关联", action: createTask)
-                        .disabled(quickTaskTitle.clean.isEmpty)
+                    HStack(spacing: MistLayout.gap) {
+                        TextField("估时(分)", text: $quickTaskMinutes).textFieldStyle(.roundedBorder).frame(width: 72)
+                        Spacer(minLength: MistLayout.gap)
+                        Button("创建并关联", action: createTask)
+                            .fixedSize()
+                            .disabled(quickTaskTitle.clean.isEmpty)
+                    }
                 }
             }
             if let receipt = goalStore.pendingTaskReceipt(for: goal.id) {
-                HStack {
+                adaptiveRow {
                     Label("该目标有未完成的任务关联", systemImage: "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(PlanCalendarLayout.amber)
-                    Spacer()
-                    Button("仅重试补全关联") { retryLinks(receipt) }.disabled(readOnly)
+                    Button("仅重试补全关联") { retryLinks(receipt) }
+                        .fixedSize()
+                        .disabled(readOnly)
                     Button("放弃补关联…") { confirmAbandonLink = true }
+                        .fixedSize()
                 }
                 .padding(MistLayout.gap)
                 .background(PlanCalendarLayout.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: ControlLayout.radius))
@@ -1052,7 +1274,7 @@ struct GoalDetailView: View {
                 Text("已有待补全的任务关联，请到对应目标完成或放弃关联。").font(.caption)
             }
             ForEach(scope.links) { entry in
-                linkedActionRow(entry)
+                linkedActionRow(entry, limited: scope.limited, pending: pending)
             }
             if !readOnly && !scope.deleted.isEmpty {
                 let planRevision = planStore.generation
@@ -1102,34 +1324,100 @@ struct GoalDetailView: View {
         } catch { feedback = error.localizedDescription }
     }
 
-    private func linkedActionRow(_ entry: VisibleLink) -> some View {
-        HStack {
-            Image(systemName: entry.item.status == .done ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(entry.item.status == .done ? Ink.completion : Ink.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: entry.item.title).font(.callout)
-                HStack(spacing: MistLayout.gap) {
-                    Text(entry.link.isPrimaryGoal ? "主要归属" : "关联贡献")
-                        .font(.caption2).foregroundStyle(entry.link.isPrimaryGoal ? Ink.accent : Ink.secondary)
-                    if let wk = entry.link.candidateWeekIndex {
-                        Text("候选第 \(wk) 周").font(.caption2).foregroundStyle(Ink.secondary)
+    private func linkedActionRow(_ entry: VisibleLink, limited: Bool, pending: Bool) -> some View {
+        let canEditRow = !readOnly && !limited
+        let showOutcomeControl = canEditRow && goal.primaryMetric.kind == .count
+        let canEditCycle: Bool = {
+            switch cycle.effectiveStatus(at: goalStore.clock()) {
+            case .draft, .scheduled, .active: return true
+            default: return false
+            }
+        }()
+        let showOmniBinding = canEditRow
+            && goal.status == .active
+            && canEditCycle
+            && entry.link.origin == .local
+            && entry.item.origin == .local
+            && model.omniEnabled
+            && !pending
+        return VStack(alignment: .leading, spacing: MistLayout.gap) {
+            HStack(alignment: .top, spacing: MistLayout.gap) {
+                Image(systemName: entry.item.status == .done ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(entry.item.status == .done ? Ink.completion : Ink.secondary)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: entry.item.title)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    adaptiveRow {
+                        HStack(spacing: MistLayout.gap) {
+                            Text(entry.item.origin.label)
+                                .font(.caption2)
+                                .foregroundStyle(Ink.secondary)
+                            Text(ActionCopy.plannedDate(entry.item.planned))
+                                .font(.caption2)
+                                .foregroundStyle(entry.item.planned == nil ? PlanCalendarLayout.amber : Ink.secondary)
+                            if let wk = entry.link.candidateWeekIndex {
+                                Text(ActionCopy.candidateWeekBadge(wk))
+                                    .font(.caption2)
+                                    .foregroundStyle(Ink.secondary)
+                            }
+                        }
+                        HStack(spacing: MistLayout.gap) {
+                            Text(entry.link.isPrimaryGoal ? ActionCopy.primaryAttribution : ActionCopy.relatedAttribution)
+                                .font(.caption2)
+                                .foregroundStyle(entry.link.isPrimaryGoal ? Ink.accent : Ink.secondary)
+                            if entry.item.actualSeconds > 0 {
+                                Text("已投入 \(PlanWorkFormat.duration(entry.item.actualSeconds))")
+                                    .font(.caption2)
+                                    .foregroundStyle(Ink.secondary)
+                            }
+                        }
                     }
-                    if entry.item.actualSeconds > 0 {
-                        Text("已投入 \(PlanWorkFormat.duration(entry.item.actualSeconds))").font(.caption2).foregroundStyle(Ink.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: MistLayout.gap) {
+                Spacer(minLength: 0)
+                Button(ActionCopy.viewTaskButton) {
+                    do { onOpenTask(try currentTask(entry.item)) } catch { feedback = error.localizedDescription }
+                }
+                .font(.caption)
+                .fixedSize()
+                Button(ActionCopy.unlinkButton) {
+                    do {
+                        _ = try currentTask(entry.item)
+                        try goalStore.unlinkTask(linkID: entry.link.id, expectedRevision: goalStore.generation)
+                    } catch { feedback = error.localizedDescription }
+                }
+                .font(.caption)
+                .foregroundStyle(Ink.secondary)
+                .fixedSize()
+                .disabled(readOnly)
+            }
+            if showOutcomeControl || showOmniBinding {
+                Divider()
+                adaptiveRow {
+                    if showOutcomeControl {
+                        GoalTaskOutcomeControl(
+                            model: model,
+                            goal: goal,
+                            cycle: cycle,
+                            link: entry.link,
+                            item: entry.item
+                        )
+                    }
+                    if showOmniBinding {
+                        GoalOmniBindingButton(
+                            model: model,
+                            goal: goal,
+                            cycle: cycle,
+                            link: entry.link,
+                            item: entry.item
+                        )
                     }
                 }
             }
-            Spacer()
-            Button("查看任务") {
-                do { onOpenTask(try currentTask(entry.item)) } catch { feedback = error.localizedDescription }
-            }.font(.caption)
-            Button("取消关联") {
-                do {
-                    _ = try currentTask(entry.item)
-                    try goalStore.unlinkTask(linkID: entry.link.id, expectedRevision: goalStore.generation)
-                } catch { feedback = error.localizedDescription }
-            }
-            .font(.caption).foregroundStyle(Ink.secondary).disabled(readOnly)
         }
         .padding(MistLayout.gap)
         .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
@@ -1139,7 +1427,7 @@ struct GoalDetailView: View {
         VStack(alignment: .leading, spacing: MistLayout.gap) {
             Text("成果与观测记录（\(goalObservations.count)）").font(.headline)
             if goalObservations.isEmpty {
-                Text("尚无观测或成果记录。计时与完成任务不会自动增加交付成果数，验收通过后请点击「记录成果」。")
+                Text(ActionCopy.emptyObservations)
                     .font(.caption).foregroundStyle(Ink.secondary)
             }
             ForEach(goalObservations) { obs in
@@ -1147,7 +1435,7 @@ struct GoalDetailView: View {
                     HStack {
                         Text(obs.verdict.label).font(.caption.weight(.semibold))
                             .foregroundStyle(obs.verdict == .passed ? Ink.completion : (obs.verdict == .revoked ? .red : PlanCalendarLayout.amber))
-                        if let key = obs.deliverableKey { Text(verbatim: key).font(.callout.weight(.medium)) }
+                        if let key = obs.deliverableKey { Text(verbatim: key).font(.callout.weight(.medium)).textSelection(.enabled) }
                         if let val = obs.value { Text("\(GoalMetricFormat.number(val))\(obs.unit)").font(.callout.monospacedDigit()) }
                         if let cnt = obs.count, obs.kind == .habitCount { Text("\(cnt)\(obs.unit)").font(.callout.monospacedDigit()) }
                         if obs.isOutsideCycle { Text("周期外说明").font(.caption2).foregroundStyle(Ink.secondary) }

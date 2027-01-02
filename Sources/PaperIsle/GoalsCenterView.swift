@@ -407,9 +407,30 @@ struct GoalsCenterView: View {
         .background(Ink.sheet)
     }
 
+    private enum OverviewCopy {
+        static let goalDetail = "目标详情"
+        static let commitmentScope = "本栏列出已确认任务，里程碑见“目标详情”。"
+        static let draftCommitment = "草稿周期启用后才能确认本周或下周承诺。"
+    }
+
+    @MainActor
+    static func syncGridNavigation(for date: Date, cycle: GoalCycle, nav: GoalsNavigationState) -> Bool {
+        guard let week = try? GoalCycleCalendar.windows(for: cycle).first(where: { !$0.isReviewWeek && $0.contains(date) }) else {
+            return false
+        }
+        nav.selectedCycleID = cycle.id
+        nav.selectedWeekIndex = week.index
+        return true
+    }
+
     private func showGrid(_ date: Date, cycle: GoalCycle) {
-        do { openWeekGrid(try GoalsNavigationState.gridMonday(for: date, cycle: cycle)) }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            let monday = try GoalsNavigationState.gridMonday(for: date, cycle: cycle)
+            _ = Self.syncGridNavigation(for: date, cycle: cycle, nav: nav)
+            openWeekGrid(monday)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     // MARK: - Overview Tab (Section 02 Week-4 layout)
@@ -520,7 +541,11 @@ struct GoalsCenterView: View {
                                         Text("原口径 \(orig.primaryDisplay)").font(.caption2).foregroundStyle(Ink.secondary)
                                     }
                                 }
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Ink.secondary)
+                                HStack(spacing: 4) {
+                                    Text(OverviewCopy.goalDetail)
+                                    Image(systemName: "chevron.right")
+                                }
+                                .font(.caption).foregroundStyle(Ink.secondary)
                             }
                             .padding(MistLayout.interval)
                             .background(Ink.sheet, in: RoundedRectangle(cornerRadius: ControlLayout.radius))
@@ -563,6 +588,12 @@ struct GoalsCenterView: View {
                         Text(rate).font(.callout).foregroundStyle(Ink.accent)
                     }
                 }
+            }
+            Text(OverviewCopy.commitmentScope)
+                .font(.caption).foregroundStyle(Ink.secondary)
+            if state == .draft {
+                Text(OverviewCopy.draftCommitment)
+                    .font(.caption).foregroundStyle(Ink.secondary)
             }
             if let summary = weekSummary {
                 if summary.hasRestrictedItems {
@@ -615,7 +646,11 @@ struct GoalsCenterView: View {
             model: model, goalStore: goalStore, planStore: planStore,
             cycle: cycle, execWeeks: execWeeks, currentWeekIndex: Binding(get: { currentWeek }, set: { nav.selectedWeekIndex = $0 }),
             openTask: openTask, openWeekGrid: { showGrid($0, cycle: cycle) }, openGantt: openGantt,
-            onOpenCommitSheet: { commitSheetWeek = $0 }
+            onOpenCommitSheet: { commitSheetWeek = $0 },
+            onOpenGoal: { goalID, week in
+                nav.selectedWeekIndex = week
+                nav.selectedGoalID = goalID
+            }
         )
     }
 

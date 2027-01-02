@@ -19,6 +19,15 @@ struct GoalRoadmapView: View {
         static let titleLines = 2
     }
 
+    private enum Copy {
+        static let addAction = "添加任务"
+        static let linkInDetail = "去详情关联"
+        static let openGoalHelp = "查看目标详情"
+        static func savedAction(_ title: String, week: Int) -> String {
+            title.isEmpty ? "已添加第 \(week) 周任务" : "已添加第 \(week) 周任务：\(title)"
+        }
+    }
+
     @ObservedObject var model: Workspace
     @ObservedObject var goalStore: GoalStore
     @ObservedObject var planStore: PlanStore
@@ -29,6 +38,7 @@ struct GoalRoadmapView: View {
     let openWeekGrid: (Date) -> Void
     let openGantt: () -> Void
     let onOpenCommitSheet: (GoalWeekWindow) -> Void
+    let onOpenGoal: (UUID, Int) -> Void
 
     @AppStorage(CalendarBusyFeed.preference) private var includeCalendar = false
     @UIState private var refresh = UUID()
@@ -61,7 +71,14 @@ struct GoalRoadmapView: View {
                        readable: includeCalendar && CalendarBusyFeed.readable,
                        omni: model.omniEnabled, mounted: Set(model.shelves.map(\.id)), refresh: refresh)
     }
+    private struct ActionRoute: Identifiable {
+        let id = UUID()
+        let goal: GoalItem
+        let weekIndex: Int
+    }
+
     @UIState private var feedback: String?
+    @UIState private var actionRoute: ActionRoute?
 
     init(
         model: Workspace,
@@ -73,7 +90,8 @@ struct GoalRoadmapView: View {
         openTask: @escaping (PlanItem) -> Void,
         openWeekGrid: @escaping (Date) -> Void,
         openGantt: @escaping () -> Void,
-        onOpenCommitSheet: @escaping (GoalWeekWindow) -> Void
+        onOpenCommitSheet: @escaping (GoalWeekWindow) -> Void,
+        onOpenGoal: @escaping (UUID, Int) -> Void
     ) {
         self.model = model
         self.goalStore = goalStore
@@ -85,6 +103,7 @@ struct GoalRoadmapView: View {
         self.openWeekGrid = openWeekGrid
         self.openGantt = openGantt
         self.onOpenCommitSheet = onOpenCommitSheet
+        self.onOpenGoal = onOpenGoal
     }
 
     private func refreshCapacity(_ input: Request?) async {
@@ -138,6 +157,43 @@ struct GoalRoadmapView: View {
                                              mounted: Set(model.shelves.map(\.id)))) != nil
     }
 
+    private enum RoadmapCopy {
+        static let scopeNetAvailable = "工作范围净可用"
+        static let goalWeeklyBudget = "目标每周预算"
+        static let budgetShortfall = "工作范围净可用时间少"
+        static let budgetMet = "工作范围净可用时间满足预期"
+        static let budgetIncomplete = "日历信息不完整，暂不比较"
+        static let rescheduleTitle = "已移动候选周"
+        static let openToReschedule = "打开任务调整排期"
+        static let moveCandidateOnly = "仅移动候选周"
+        static let moveMenuLabel = "移动行动候选周"
+        static let moveUnassigned = "移回未定周"
+        static let movedUnassigned = "已将行动移回未定周（排期、截止与承诺未变）。"
+        static func unassigned(_ count: Int) -> String { "未定周任务（\(count)）" }
+        static func moveToWeek(_ week: Int) -> String { "移到第 \(week) 周" }
+        static func movedToWeek(_ week: Int) -> String { "已将候选周调至第 \(week) 周（排期、截止与承诺未变）。" }
+        static func rescheduleMessage(_ title: String, week: Int?) -> String {
+            let dest = week.map { "已调至第 \($0) 周" } ?? "已移回未定周"
+            return "“\(title)”候选周\(dest)，排期、截止和承诺未变。是否打开任务调整排期？"
+        }
+    }
+
+    private struct ReschedulePrompt: Identifiable {
+        let task: PlanItem
+        let targetWeek: Int?
+        var id: UUID { task.id }
+    }
+
+    @UIState private var reschedulePrompt: ReschedulePrompt?
+
+    private func canEdit(_ goal: GoalItem) -> Bool {
+        guard goal.status == .active, goalStore.issue == nil, planStore.issue == nil else { return false }
+        switch cycle.effectiveStatus(at: goalStore.clock()) {
+        case .draft, .scheduled, .active: return true
+        default: return false
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: MistLayout.gap) {
             capacityHeader
@@ -151,6 +207,27 @@ struct GoalRoadmapView: View {
         .background(Ink.paper)
         .task(id: request) { await refreshCapacity(request) }
         .onReceive(CalendarBusyFeed.changes) { _ in refresh = UUID() }
+        .sheet(item: $actionRoute) { route in
+            GoalActionCreationSheet(
+                model: model,
+                cycle: cycle,
+                goal: route.goal,
+                weekIndex: route.weekIndex,
+                onSaved: { (item: PlanItem, message: String?) in
+                    actionRoute = nil
+                    let text = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    feedback = (text?.isEmpty == false) ? text : Copy.savedAction(item.title, week: route.weekIndex)
+                }
+            )
+        }
+        .alert(item: $reschedulePrompt) { prompt in
+            Alert(
+                title: Text(RoadmapCopy.rescheduleTitle),
+                message: Text(RoadmapCopy.rescheduleMessage(prompt.task.title, week: prompt.targetWeek)),
+                primaryButton: .default(Text(RoadmapCopy.openToReschedule)) { reveal(prompt.task) },
+                secondaryButton: .cancel(Text(RoadmapCopy.moveCandidateOnly))
+            )
+        }
     }
 
     private var capacityHeader: some View {
@@ -176,7 +253,7 @@ struct GoalRoadmapView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.capacityColumnWidth),
                                              spacing: MistLayout.gap, alignment: .leading)],
                           alignment: .leading, spacing: MistLayout.gap) {
-                    metricChip("净可用", PlanTimeModel.formatHours(cap.availableMinutes))
+                    metricChip(RoadmapCopy.scopeNetAvailable, PlanTimeModel.formatHours(cap.availableMinutes))
                     metricChip("范围内安排（含筛选外）", PlanTimeModel.formatHours(cap.existingScheduledMinutes))
                     metricChip("待排目标行动", PlanTimeModel.formatHours(cap.uncoveredGoalActionMinutes))
                     metricChip(
@@ -213,15 +290,15 @@ struct GoalRoadmapView: View {
     private func resourceComparison(_ cap: GoalWeekCapacitySummary) -> some View {
         let assumptions = cycle.resourceAssumptions
         if let budget = assumptions.weeklyBudgetMinutes {
-            let label = "每周预计可投入 \(PlanTimeModel.formatMinutes(budget))"
+            let label = "\(RoadmapCopy.goalWeeklyBudget) \(PlanTimeModel.formatMinutes(budget))"
             if let deficit = cap.budgetDeficit(for: budget) {
                 let comparison = deficit > .zero
-                    ? "本周净可用时间少 \(PlanTimeModel.formatMinutes(deficit))"
-                    : "本周净可用时间满足预期"
+                    ? "\(RoadmapCopy.budgetShortfall) \(PlanTimeModel.formatMinutes(deficit))"
+                    : RoadmapCopy.budgetMet
                 Text("\(label) · \(comparison)").font(.caption)
                     .foregroundStyle(deficit > .zero ? PlanCalendarLayout.amber : Ink.secondary)
             } else {
-                Text("\(label) · 日历信息不完整，暂不比较").font(.caption).foregroundStyle(Ink.secondary)
+                Text("\(label) · \(RoadmapCopy.budgetIncomplete)").font(.caption).foregroundStyle(Ink.secondary)
             }
         }
         if !assumptions.excludedTimeNote.isEmpty || !assumptions.primaryRiskNote.isEmpty {
@@ -306,9 +383,42 @@ struct GoalRoadmapView: View {
         let frozen = Dictionary(grouping: commitments, by: \.weekIndex)
         return HStack(alignment: .top, spacing: MistLayout.gap) {
             VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
-                Text(verbatim: goal.title).font(.callout.weight(.semibold)).lineLimit(Layout.titleLines)
-                Text("截止第 \(goal.targetWeek) 周 · \(goal.status.label)")
+                Button {
+                    onOpenGoal(goal.id, currentWeekIndex)
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: MistLayout.compact) {
+                        Text(verbatim: goal.title)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(Layout.titleLines)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Ink.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Ink.accent)
+                .help(Copy.openGoalHelp)
+                Text("截止第 \(goal.targetWeek) 周 · \(goal.status == .active ? cycle.effectiveStatus(at: goalStore.clock()).label : goal.status.label)")
                     .font(.caption2).foregroundStyle(Ink.secondary)
+                let unassigned = (rows[nil] ?? []).filter {
+                    byExecution[GoalExecutionKey($0.origin, $0.reviewIdentity)] != nil
+                }
+                if !unassigned.isEmpty {
+                    DisclosureGroup(RoadmapCopy.unassigned(unassigned.count)) {
+                        VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
+                            ForEach(unassigned) { link in
+                                if let task = byExecution[GoalExecutionKey(link.origin, link.reviewIdentity)] {
+                                    roadmapLinkRow(link: link, task: task, isCommitted: false, canMove: canEdit(goal))
+                                }
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                }
             }
             .frame(width: Layout.labelWidth, alignment: .leading)
             .padding(Layout.labelInset)
@@ -332,6 +442,7 @@ struct GoalRoadmapView: View {
         let candidates = Set(links.map { GoalExecutionKey($0.origin, $0.reviewIdentity) })
         let original = commitments.filter { !candidates.contains(GoalExecutionKey($0.origin, $0.reviewIdentity)) }
         let confirmed = Set(commitments.map { GoalExecutionKey($0.origin, $0.reviewIdentity) })
+        let editable = canEdit(goal)
         return VStack(alignment: .leading, spacing: MistLayout.verticalInset) {
             ForEach(ms) { m in
                 Label(m.title, systemImage: "flag.fill")
@@ -353,9 +464,24 @@ struct GoalRoadmapView: View {
             ForEach(links) { link in
                 let key = GoalExecutionKey(link.origin, link.reviewIdentity)
                 if let task = byExecution[key] {
-                    roadmapLinkRow(link: link, task: task, isCommitted: confirmed.contains(key))
+                    roadmapLinkRow(link: link, task: task, isCommitted: confirmed.contains(key), canMove: editable)
                 }
             }
+            HStack(spacing: MistLayout.compact) {
+                Button(Copy.addAction) {
+                    guard editable else { return }
+                    currentWeekIndex = win.index
+                    actionRoute = ActionRoute(goal: goal, weekIndex: win.index)
+                }
+                Button(Copy.linkInDetail) {
+                    guard editable else { return }
+                    onOpenGoal(goal.id, win.index)
+                }
+            }
+            .font(.caption)
+            .controlSize(.small)
+            .lineLimit(1)
+            .disabled(!editable)
         }
         .frame(minWidth: Layout.weekWidth, maxWidth: Layout.weekWidth, minHeight: Layout.cellHeight, alignment: .topLeading)
         .padding(MistLayout.gap)
@@ -369,8 +495,7 @@ struct GoalRoadmapView: View {
         }) { openTask(live) }
     }
 
-    private func roadmapLinkRow(link: GoalTaskLink, task: PlanItem, isCommitted: Bool) -> some View {
-        let weekNumbers = Array(GoalCyclePolicy.executionWeeksRange.lowerBound...cycle.executionWeeks)
+    private func roadmapLinkRow(link: GoalTaskLink, task: PlanItem, isCommitted: Bool, canMove: Bool) -> some View {
         return HStack(spacing: MistLayout.verticalInset) {
             if isCommitted {
                 Image(systemName: "checkmark.seal.fill").font(.caption2).foregroundStyle(Ink.accent)
@@ -384,21 +509,21 @@ struct GoalRoadmapView: View {
             .buttonStyle(.plain)
             Spacer(minLength: MistLayout.compact)
             Menu {
-                ForEach(weekNumbers, id: \.self) { targetWk in
-                    Button("移到第 \(targetWk) 周") {
-                        moveLink(link.id, toWeek: targetWk)
+                ForEach(execWeeks) { win in
+                    Button(RoadmapCopy.moveToWeek(win.index)) {
+                        moveLink(link.id, toWeek: win.index)
                     }
                 }
                 Divider()
-                Button("移回未定周") {
+                Button(RoadmapCopy.moveUnassigned) {
                     moveLink(link.id, toWeek: nil)
                 }
             } label: {
                 Image(systemName: "arrow.left.arrow.right").font(.caption2)
             }
             .menuStyle(.borderlessButton).fixedSize()
-            .accessibilityLabel("移动行动候选周")
-            .disabled(cycle.effectiveStatus(at: goalStore.clock()) == .archived)
+            .accessibilityLabel(RoadmapCopy.moveMenuLabel)
+            .disabled(!canMove)
         }
         .padding(MistLayout.verticalInset)
         .background(Ink.paper, in: RoundedRectangle(cornerRadius: Layout.itemRadius))
@@ -407,14 +532,26 @@ struct GoalRoadmapView: View {
     private func moveLink(_ linkID: UUID, toWeek targetWk: Int?) {
         do {
             guard let link = goalStore.links(for: cycle.id).first(where: { $0.id == linkID }),
-                  GoalTaskAccess.visibleItems(model: model, store: planStore).contains(where: {
-                      GoalExecutionKey($0) == GoalExecutionKey(link.origin, link.reviewIdentity)
-                  }) else { throw PlanWorkScope.stale }
+                  let goal = goalStore.goals(in: cycle.id).first(where: { $0.id == link.goalID }),
+                  canEdit(goal) else { throw PlanWorkScope.stale }
+            if let targetWk, !execWeeks.contains(where: { $0.index == targetWk }) {
+                throw PlanWorkScope.stale
+            }
+            let mounted = Set(model.shelves.map(\.id))
+            guard link.sourceDocumentKey.map({ mounted.contains($0.library) }) ?? true else {
+                throw PlanWorkScope.stale
+            }
+            let key = GoalExecutionKey(link.origin, link.reviewIdentity)
+            let matches = GoalTaskAccess.visibleItems(model: model, store: planStore).filter {
+                GoalExecutionKey($0) == key
+            }
+            guard matches.count == 1, let task = matches.first else {
+                throw PlanWorkScope.stale
+            }
             try goalStore.setCandidateWeek(linkID: linkID, weekIndex: targetWk)
-            if let targetWk {
-                feedback = "已将候选周调至第 \(targetWk) 周（原日历排期与截止时间未变）。"
-            } else {
-                feedback = "已将行动移回未定周。"
+            feedback = targetWk.map(RoadmapCopy.movedToWeek) ?? RoadmapCopy.movedUnassigned
+            if task.planned != nil {
+                reschedulePrompt = ReschedulePrompt(task: task, targetWeek: targetWk)
             }
         } catch {
             feedback = error.localizedDescription

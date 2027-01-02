@@ -815,6 +815,10 @@ struct PlanEditor: View {
     }
 
     private func loadGoalSelection() {
+        if creation?.fixedGoal == true {
+            goalSelection = nil
+            return
+        }
         let store = model.goals
         guard store.issue == nil, store.hasPersistedArchive,
               let cycle = store.activeCycle ?? store.draftCycles.first else {

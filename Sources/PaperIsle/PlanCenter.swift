@@ -161,6 +161,8 @@ struct PlanCenter: View {
     @UIState var boardSheetPresented = false
     @UIState private var ganttSheetPresented = false
     @StateObject var goalsNav = GoalsNavigationState()
+    @StateObject var goalFilterCache = GoalPlannerFilterCache()
+    @UIState var goalSelection: GoalPlannerFilter?
     @AppStorage(GoalsUI.entryVisibleKey) var goalsEntryVisible = GoalsUI.entryDefault
     var viewingTaskBoard: Bool { section == .taskBoard }
     var viewingQuadrants: Bool { section == .quadrants }
@@ -220,7 +222,12 @@ struct PlanCenter: View {
                     onlyUnfinished: viewingCalendar && filter.scope != .review && onlyUnfinished,
                     calendarSyncOrigins: calendarSyncOrigins,
                     weekBreakdown: viewingCalendar && filter.scope == .week && !onlyUnfinished ? weekBreakdown : nil,
-                    sort: viewingCalendar ? TaskBoardSortPreset.resolve(calendarSortRaw) : .manual)
+                    sort: viewingCalendar ? TaskBoardSortPreset.resolve(calendarSortRaw) : .manual,
+                    goalTaskIDs: activeGoalTaskIDs)
+    }
+    private var activeGoalTaskIDs: Set<UUID>? {
+        guard goalsEntryVisible, viewingCalendar, filter.scope != .review, let goalSelection else { return nil }
+        return goalFilterCache.resolve(selection: goalSelection, model: model, store: store)
     }
     private var calendarSyncOrigins: Set<PlanOrigin> {
         guard viewingCalendar, includeCalendar, calendarSync.config.enabled else { return [] }
@@ -250,7 +257,8 @@ struct PlanCenter: View {
         guard request.calendarEnabled == rendered?.calendarEnabled, request.calendarRevision == rendered?.calendarRevision,
               request.omniEnabled == rendered?.omniEnabled, request.version == rendered?.version,
               request.onlyUnfinished == rendered?.onlyUnfinished, request.activeBreakdown == rendered?.activeBreakdown,
-              request.timeline == rendered?.timeline, request.filter.scope == rendered?.filter.scope else { return false }
+              request.timeline == rendered?.timeline, request.filter.scope == rendered?.filter.scope,
+              request.goalTaskIDs == rendered?.goalTaskIDs else { return false }
         if request.restricted || rendered?.restricted == true { return rendered == request }
         guard filter.customer != nil || rendered?.filter.customer != nil else { return true }
         return rendered == request
@@ -364,6 +372,11 @@ struct PlanCenter: View {
                     filter.scope = .week
                     filter.focus = weekStart
                     weekMode = PlanRequest.weekGrid
+                    backlogPreferredOpen = true
+                    narrowBacklogOpen = true
+                    backlogFilter = .unscheduled
+                    backlogQuery = ""
+                    goalSelection = GoalPlannerFilter.selection(for: goalsNav.selectedCycleID, weekStart: weekStart, in: model.goals)
                     section = .calendar
                 },
                 openGantt: { section = .gantt },
@@ -790,6 +803,7 @@ struct PlanCenter: View {
 
     var body: some View {
         plannerWithDialogs
+        .modifier(GoalTaskOutcomeSync(model: model, goalStore: model.goals, planStore: store))
         .alert("从 OmniFocus 读取计划", isPresented: $confirmSync) {
             Button(Layout.cancel, role: .cancel) {}
             Button("读取并更新") { refreshManually() }
